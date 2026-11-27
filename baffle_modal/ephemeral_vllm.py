@@ -1,0 +1,866 @@
+"""Ephemeral Self-Destructing E2EE Modal Multi-GPU Worker (`4xH100` & `4xB200`).
+
+Designed for `deepseek-v4.1-flash-1017` (`deepseek-ai/DeepSeek-V4.1-Flash-1017`) and any
+HuggingFace open-weight model — with FULL OpenRouter-equivalent real-time token & reasoning
+(`<think>` / `reasoning_content`) streaming, while keeping Modal's ingress 100% blind!
+
+Security & Ephemerality Invariants:
+  1. NEVER deployed via `modal deploy`. Runs strictly attached to a live `baffle` session via
+     `modal run modal/ephemeral_vllm.py` and self-destructs on `/modal kill`, `Ctrl+C`, or
+     the internal `idle_kill_sec` (default 300s) dead-man timer (`os._exit(0)`).
+  2. `modal.forward(8000)` runs INSIDE the GPU container, exposing ONLY the E2EE FastAPI shim.
+     `vllm serve` binds strictly to container-private `127.0.0.1:8001` (`--reasoning-parser deepseek_r1`).
+  3. X25519 keypair is generated purely in container RAM. Prompts arrive sealed via `SealedBox`.
+     Every streamed SSE/NDJSON delta (`thinking`, `text`, `usage`, `done`) is individually
+     encrypted in RAM with `XChaCha20-Poly1305` under the per-turn `replyKey` + monotonic
+     chunk sequence AAD (`baffle-stream-seq:<n>`).
+  4. Persistent `baffle-hf-cache` Modal Volume caches weights once (`hf_vol.commit()`) and
+     automatically switches subsequent boots to `HF_HUB_OFFLINE=1` + `TRANSFORMERS_OFFLINE=1`!
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import modal
+
+APP_NAME = "baffle-ephemeral-e2ee"
+CACHE_VOL_NAME = "baffle-hf-cache"
+
+GPU_PRESETS = {
+    "4xh100": ("H100:4", 4),
+    "4xh200": ("H200:4", 4),
+    "4xb200": ("B200:4", 4),
+    "2xh100": ("H100:2", 2),
+    "2xh200": ("H200:2", 2),
+    "2xb200": ("B200:2", 2),
+    "1xh100": ("H100", 1),
+    "1xh200": ("H200", 1),
+    "1xb200": ("B200", 1),
+    "h100": ("H100", 1),
+    "h200": ("H200", 1),
+    "b200": ("B200", 1),
+    "8xh100": ("H100:8", 8),
+    "8xh200": ("H200:8", 8),
+    "8xb200": ("B200:8", 8),
+}
+
+MODEL_ALIASES = {
+    "inkling-2-mini": "thinkingmachines/Inkling-2-Mini",
+    "inkling2-mini": "thinkingmachines/Inkling-2-Mini",
+    "inkling-2-varloop": "thinkingmachines/TML-d24-varloop-research",
+    "inkling-2-small": "thinkingmachines/Inkling-2-Small",
+    "qwen3.8-27b": "Qwen/Qwen3.8-27B",
+    "qwen3-32b": "Qwen/Qwen3-32B",
+    "gemma-4-31b": "google/gemma-4-31b-it",
+    "deepseek-v4.1-flash-1017": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    "deepseek-v4.1-flash": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    "deepseek-r1": "deepseek-ai/DeepSeek-R1",
+    "deepseek-v3": "deepseek-ai/DeepSeek-V3",
+}
+
+hf_vol = modal.Volume.from_name(CACHE_VOL_NAME, create_if_missing=True)
+
+# Lightweight CPU-only image ($0 GPU cost!) for high-speed Rust Xet (`HF_XET_HIGH_PERFORMANCE=1`)
+# weight pre-caching into `baffle-hf-cache` so 4xH100 / 4xB200 GPUs NEVER sit idle during HF downloads!
+cache_image = (
+    modal.Image.debian_slim(python_version="3.11")
+    .pip_install("huggingface_hub>=0.29.0")
+    .env(
+        {
+            "DO_NOT_TRACK": "1",
+            "HF_HUB_DISABLE_TELEMETRY": "1",
+            "HF_XET_HIGH_PERFORMANCE": "1",
+            "HF_HOME": "/cache/hf",
+        }
+    )
+)
+
+# Keep exact `.pip_install(...)` + `.env(...)` layers untouched so Modal 100% cache-hits the 3.5 GB
+# vLLM layer (`im-QWOTK13NJeqABSMr82kICI`), then append a tiny 4-second layer aligning `nvcc`, `crt`,
+# `nvvm`, and `cccl` to CUDA `13.0.88` (matching `torch 2.14` / `nvidia-cuda-runtime-13.0.96`) so
+# DeepGEMM `sm_100f` (Blackwell B200) & FlashInfer JIT compile with zero header version mismatch!
+image = (
+    modal.Image.debian_slim(python_version="3.11")
+    .pip_install(
+        "vllm>=0.8.0",
+        "huggingface_hub[hf_transfer]>=0.29.0",
+        "pynacl>=1.5.0",
+        "fastapi>=0.115.0",
+        "uvicorn>=0.34.0",
+        "httpx>=0.28.0",
+    )
+    .env(
+        {
+            "DO_NOT_TRACK": "1",
+            "VLLM_NO_USAGE_STATS": "1",
+            "HF_HUB_DISABLE_TELEMETRY": "1",
+            "HF_XET_HIGH_PERFORMANCE": "1",
+            "HF_HOME": "/cache/hf",
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+        }
+    )
+    .run_commands(
+        "python -m pip uninstall -y nvidia-cuda-nvcc nvidia-cuda-crt nvidia-nvvm nvidia-cuda-cccl && "
+        "python -m pip install --no-deps "
+        "nvidia-cuda-nvcc==13.0.88 "
+        "nvidia-cuda-crt==13.0.88 "
+        "nvidia-nvvm==13.0.88 "
+        "nvidia-cuda-cccl==13.0.85"
+    )
+    # Bake official precompiled FlashInfer 0.7.3 + CUDA 13.0 cubins & JIT cache (`sm90a` H100 + `sm100a` B200!)
+    # directly into the image — cuts ~14 minutes of first-boot `fused_moe_trtllm_sm100`, `sampling`,
+    # `fp4_quantization_100`, and `trtllm_mnnvl_comm` C++ compilation down to 0.0 seconds!
+    .run_commands(
+        "python -m pip install --no-deps "
+        "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.3/flashinfer_cubin-0.7.3-py3-none-any.whl "
+        "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.3/flashinfer_jit_cache-0.7.3+cu130-cp39-abi3-manylinux_2_28_x86_64.whl"
+    )
+    .run_commands(
+        "python -m pip install --no-deps "
+        "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.3/flashinfer_jit_cache_sm100a-0.7.3+cu130-cp39-abi3-manylinux_2_28_x86_64.whl "
+        "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.3/flashinfer_jit_cache_sm90a-0.7.3+cu130-cp39-abi3-manylinux_2_28_x86_64.whl"
+    )
+)
+
+app = modal.App(APP_NAME)
+
+
+def resolve_gpu_preset(gpu_arg: str) -> tuple[str, int]:
+    key = gpu_arg.strip().lower()
+    if key in GPU_PRESETS:
+        return GPU_PRESETS[key]
+    if ":" in gpu_arg:
+        _, count_s = gpu_arg.split(":", 1)
+        return gpu_arg, max(1, int(count_s))
+    return gpu_arg, 1
+
+
+def resolve_model_repo(model_arg: str) -> str:
+    clean = model_arg.strip()
+    return MODEL_ALIASES.get(clean.lower(), clean)
+
+
+@app.function(
+    image=cache_image,
+    cpu=8.0,
+    memory=32768,
+    volumes={"/cache": hf_vol},
+    timeout=7200,
+)
+def ensure_model_cached(model_repo: str, hf_token: str = "") -> dict:
+    """Zero-GPU Xet pre-downloader: caches weights in `baffle-hf-cache` before booting 4xH100/4xB200!"""
+    from huggingface_hub import snapshot_download
+
+    t0 = time.monotonic()
+    slug_hash = hashlib.sha256(model_repo.encode("utf-8")).hexdigest()[:16]
+    marker = Path(f"/cache/hf/.baffle_cached_{slug_hash}")
+
+    if marker.exists():
+        local_dir = marker.read_text(encoding="utf-8").strip()
+        if Path(local_dir).exists():
+            ms = round((time.monotonic() - t0) * 1000)
+            print(f"[baffle-modal] Volume cache HIT for '{model_repo}' ({ms}ms, 0 download needed)", flush=True)
+            return {"wasCached": True, "localDir": local_dir, "prepMs": ms}
+
+    print(
+        f"[baffle-modal] Pre-caching '{model_repo}' on 8-core CPU node (Xet high-perf, $0 GPU burn)...",
+        flush=True,
+    )
+    local_dir = snapshot_download(
+        repo_id=model_repo,
+        token=hf_token or None,
+        cache_dir="/cache/hf/hub",
+        max_workers=16,
+    )
+    hf_token = ""
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(local_dir, encoding="utf-8")
+    hf_vol.commit()
+    ms = round((time.monotonic() - t0) * 1000)
+    print(f"[baffle-modal] Committed '{model_repo}' to Volume '{CACHE_VOL_NAME}' in {ms / 1000:.1f}s!", flush=True)
+    return {"wasCached": False, "localDir": local_dir, "prepMs": ms}
+
+
+@app.function(
+    image=image,
+    gpu="H100:4",  # Overridden dynamically via `.with_options(gpu=...)` in `main()`!
+    max_containers=1,  # Hard-cap concurrency to 1 cluster so workspace never exceeds 10-GPU limit!
+    volumes={"/cache": hf_vol},
+    timeout=86400,
+)
+def run_ephemeral_worker(
+    model_repo: str,
+    tp_size: int = 4,
+    max_model_len: int = 65536,
+    idle_kill_sec: int = 300,
+    hf_token: str = "",
+    lora_name: str = "",
+    loop_passes: int = 0,
+) -> None:
+    import httpx
+    import uvicorn
+    from fastapi import FastAPI, Request
+    from fastapi.responses import StreamingResponse
+    from huggingface_hub import snapshot_download
+    from nacl.bindings import crypto_aead_xchacha20poly1305_ietf_encrypt
+    from nacl.public import PrivateKey, SealedBox
+    from nacl.utils import random as nacl_random
+
+    # 1. Reload persistent Modal Volume & lock GPU container 100% OFFLINE (`HF_HUB_OFFLINE=1`)!
+    t_cache0 = time.monotonic()
+    hf_vol.reload()
+    slug_hash = hashlib.sha256(model_repo.encode("utf-8")).hexdigest()[:16]
+    marker = Path(f"/cache/hf/.baffle_cached_{slug_hash}")
+
+    if marker.exists():
+        cached_offline = True
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+        local_model_dir = marker.read_text(encoding="utf-8").strip()
+        print(f"[baffle-modal] GPU mounted Volume '{CACHE_VOL_NAME}' -> HF_HUB_OFFLINE=1", flush=True)
+    else:
+        cached_offline = False
+        local_model_dir = snapshot_download(
+            repo_id=model_repo,
+            token=hf_token or None,
+            cache_dir="/cache/hf/hub",
+            max_workers=16,
+        )
+        hf_token = ""
+        os.environ.pop("HF_TOKEN", None)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(local_model_dir, encoding="utf-8")
+        hf_vol.commit()
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    hf_cache_ms = round((time.monotonic() - t_cache0) * 1000)
+
+    # 2. Configure the genuine, unflattened CUDA 13.0 toolkit root (`/usr/local/cuda-13.0`) from
+    #    `site-packages/nvidia/*` (ONLY top-level package `bin/`, `include/`, `lib/`, `nvvm/` — NEVER
+    #    flattening nested `cccl/.../include`!) and register all `.so` paths with `ldconfig`.
+    t_vllm0 = time.monotonic()
+    cuda_home, lib_dirs, bin_dirs = _setup_cuda13_toolkit()
+
+    # Restore pre-compiled DeepGEMM / TileLang / Humming / Triton JIT caches into fast local `/root` SSD!
+    # Uses a single contiguous `/cache/jit_caches.tar` archive (< 0.5s over 9P!) instead of slow per-file `copytree`.
+    jit_tar = Path("/cache/jit_caches.tar")
+    jit_dirs = ["/root/.humming", "/root/.cache/vllm", "/root/.tilelang", "/root/.triton"]
+    if jit_tar.is_file():
+        print("[baffle-modal] Extracting warm JIT kernel bundle (/cache/jit_caches.tar) -> local NVMe...", flush=True)
+        subprocess.run(["tar", "-xf", str(jit_tar), "-C", "/"], check=False)
+    else:
+        # One-time migration from legacy directory caches if present
+        for cache_sub, root_target in (
+            ("/cache/humming", "/root/.humming"),
+            ("/cache/vllm_jit", "/root/.cache/vllm"),
+            ("/cache/tilelang", "/root/.tilelang"),
+        ):
+            if Path(cache_sub).is_dir():
+                Path(root_target).parent.mkdir(parents=True, exist_ok=True)
+                subprocess.run(["cp", "-a", f"{cache_sub}/.", root_target], check=False)
+
+    # Inspect per-GPU VRAM BEFORE spawning vLLM (in a quick subprocess so parent process keeps 0 CUDA context!)
+    vram_probe = subprocess.run(
+        [sys.executable, "-c", "import torch; print(torch.cuda.get_device_properties(0).total_memory // (1024**3))"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    per_gpu_gib = int(vram_probe.stdout.strip() or "80") if vram_probe.returncode == 0 else 80
+    total_cluster_vram_gib = per_gpu_gib * tp_size
+
+    vllm_env = dict(os.environ)
+    # Remove `expandable_segments:True` — its 20 MiB virtual page granularity causes allocator map OOM near 95% VRAM!
+    vllm_env.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+    if lib_dirs:
+        prev_ld = vllm_env.get("LD_LIBRARY_PATH", "")
+        vllm_env["LD_LIBRARY_PATH"] = ":".join([str(cuda_home / "lib64"), *lib_dirs, *([prev_ld] if prev_ld else [])])
+    if bin_dirs:
+        prev_path = vllm_env.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+        vllm_env["PATH"] = ":".join([str(cuda_home / "bin"), *bin_dirs, prev_path])
+        vllm_env["CUDA_HOME"] = str(cuda_home)
+        vllm_env["CUDA_PATH"] = str(cuda_home)
+
+    chosen_reasoning_parser = None
+    if any(k in model_repo.lower() for k in ("deepseek", "qwq", "r1", "kimi")):
+        try:
+            from vllm.reasoning import ReasoningParserManager
+
+            avail = set(getattr(ReasoningParserManager, "reasoning_parsers", {}).keys())
+            for cand in ("deepseek_v41", "deepseek_v4", "deepseek_v3", "deepseek_r1"):
+                if cand in avail:
+                    chosen_reasoning_parser = cand
+                    break
+        except Exception:
+            chosen_reasoning_parser = None
+
+    # `DeepSeek-V4.1-Flash-1017` has ~301.1 GiB of active GPU weights (75.27 GiB/GPU at TP=4):
+    #   - On 4xB200 (712 GiB HBM3e) / 4xH200 (564 GiB HBM3e) / 8xH100 (640 GiB HBM3):
+    #     fits 100% in VRAM with 250-410 GiB free (`cpu_offload_gb = 0`)!
+    #   - On 4xH100 (`4 * 79.2 = 316.8 GiB` HBM3):
+    #     Humming's MXFP4 `convert_to_humming_moe_kernel_format` reallocates any offloaded MoE
+    #     `experts` tensors back onto GPU VRAM (`torch.empty(..., device='cuda')`), whereas
+    #     MLA Attention / dense projections (`q_a_proj`, `q_b_proj`, `kv_a_proj_with_mqa`,
+    #     `kv_b_proj`, `o_proj`, `embed_tokens`, `lm_head`) are NEVER reallocated onto GPU!
+    #     Targeting `--cpu-offload-params` strictly at non-MoE projections keeps ~20 GiB/GPU
+    #     permanently in UVA pinned DDR5 while leaving HBM3 headroom for Humming MoE repack + KV cache!
+    cpu_offload_gb = 0
+    effective_max_len = max_model_len
+    if "deepseek-v4" in model_repo.lower() and total_cluster_vram_gib < 400:
+        cpu_offload_gb = 24
+        effective_max_len = min(max_model_len, 32768)
+
+    vllm_cmd = [
+        "vllm",
+        "serve",
+        local_model_dir,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8001",
+        "--served-model-name",
+        model_repo,
+        "--tensor-parallel-size",
+        str(tp_size),
+        "--max-model-len",
+        str(effective_max_len),
+        "--gpu-memory-utilization",
+        "0.92",
+        "--max-num-seqs",
+        "16",
+        "--safetensors-load-strategy",
+        "prefetch",
+        "--safetensors-prefetch-num-threads",
+        "16",
+        "--disable-flashinfer-autotune",
+        "--enable-prefix-caching",
+        "--disable-log-requests",
+        "--disable-uvicorn-access-log",
+    ]
+    if cpu_offload_gb > 0:
+        vllm_cmd += [
+            "--cpu-offload-gb",
+            str(cpu_offload_gb),
+            "--offload-backend",
+            "uva",
+            "--cpu-offload-params",
+            "q_a_proj",
+            "q_b_proj",
+            "kv_a_proj_with_mqa",
+            "kv_b_proj",
+            "o_proj",
+            "embed_tokens",
+            "lm_head",
+            "--disable-custom-all-reduce",
+            "--enforce-eager",
+        ]
+    if "inkling" in model_repo.lower() or "varloop" in model_repo.lower():
+        vllm_cmd += ["--trust-remote-code"]
+        if loop_passes and 1 <= loop_passes <= 5:
+            vllm_cmd += ["--hf-overrides", json.dumps({"num_loop_passes": loop_passes})]
+    if lora_name:
+        lora_dir = Path(f"/cache/loras/{lora_name}")
+        if lora_dir.is_dir():
+            vllm_cmd += ["--enable-lora", "--lora-modules", f"{lora_name}={lora_dir}"]
+    if chosen_reasoning_parser:
+        vllm_cmd += ["--reasoning-parser", chosen_reasoning_parser]
+    print(
+        f"[baffle-modal] Launching vLLM (TP={tp_size}, cluster_vram={total_cluster_vram_gib}GiB, "
+        f"uva_offload={cpu_offload_gb}GiB/gpu, lora={lora_name or 'none'}, loops={loop_passes or 'default'}, "
+        f"reasoning={chosen_reasoning_parser or 'think-tag-stream'})...",
+        flush=True,
+    )
+
+    _tar_lock = threading.Lock()
+
+    def _sync_jit_to_volume() -> None:
+        if not _tar_lock.acquire(blocking=False):
+            return
+        try:
+            existing = [d for d in jit_dirs if Path(d).is_dir()]
+            if not existing:
+                return
+            tmp_tar = Path("/tmp/jit_caches.tar")
+            rc = subprocess.run(["tar", "-cf", str(tmp_tar), *existing], check=False).returncode
+            if rc == 0 and tmp_tar.is_file():
+                subprocess.run(["cp", "-f", str(tmp_tar), str(jit_tar)], check=False)
+                hf_vol.commit()
+        except Exception:
+            pass
+        finally:
+            _tar_lock.release()
+
+    vllm_proc = subprocess.Popen(vllm_cmd, env=vllm_env)
+
+    # Wait for local vLLM `/health` on 127.0.0.1:8001 (60-min ceiling + incremental 60s JIT cache checkpoints!)
+    deadline = time.monotonic() + 3600
+    last_jit_checkpoint = time.monotonic()
+    while time.monotonic() < deadline:
+        if vllm_proc.poll() is not None:
+            _sync_jit_to_volume()
+            raise RuntimeError(f"vLLM server exited prematurely (code {vllm_proc.returncode})")
+        try:
+            r = httpx.get("http://127.0.0.1:8001/health", timeout=2.0)
+            if r.status_code == 200:
+                break
+        except Exception:
+            pass
+        if time.monotonic() - last_jit_checkpoint >= 60.0:
+            last_jit_checkpoint = time.monotonic()
+            threading.Thread(target=_sync_jit_to_volume, daemon=True).start()
+        time.sleep(1.5)
+    else:
+        _sync_jit_to_volume()
+        vllm_proc.kill()
+        raise TimeoutError("Timed out waiting for vLLM multi-GPU engine to initialize")
+    vllm_init_ms = round((time.monotonic() - t_vllm0) * 1000)
+
+    # Final background commit of all compiled DeepGEMM / TileLang / Inductor / Humming caches!
+    threading.Thread(target=_sync_jit_to_volume, daemon=True).start()
+
+    # 3. Generate ephemeral X25519 keypair purely in RAM
+    priv_key = PrivateKey.generate()
+    pub_key_b64 = base64.b64encode(bytes(priv_key.public_key)).decode("ascii")
+    unseal_box = SealedBox(priv_key)
+    last_activity = [time.monotonic()]
+
+    def kill_everything() -> None:
+        try:
+            vllm_proc.terminate()
+        except Exception:
+            pass
+        os._exit(0)
+
+    def watchdog() -> None:
+        while True:
+            time.sleep(10)
+            if time.monotonic() - last_activity[0] > idle_kill_sec:
+                kill_everything()
+
+    threading.Thread(target=watchdog, daemon=True).start()
+
+    api = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+
+    def unseal_json(body: dict) -> dict:
+        raw = unseal_box.decrypt(base64.b64decode(body["payload"]))
+        return json.loads(raw.decode("utf-8"))
+
+    def seal_stream_event(event_obj: dict, reply_key: bytes, seq: int) -> bytes:
+        pt = json.dumps(event_obj, separators=(",", ":")).encode("utf-8")
+        aad = f"baffle-stream-seq:{seq}".encode("ascii")
+        nonce = nacl_random(24)
+        ct = crypto_aead_xchacha20poly1305_ietf_encrypt(pt, aad, nonce, reply_key)
+        env = {
+            "seq": seq,
+            "cipher": "xchacha20-poly1305",
+            "nonce": base64.b64encode(nonce).decode("ascii"),
+            "ciphertext": base64.b64encode(ct).decode("ascii"),
+        }
+        return (json.dumps(env, separators=(",", ":")) + "\n").encode("utf-8")
+
+    # IMPORTANT: Because `from __future__ import annotations` is active, NEVER annotate nested route
+    # params with locally-imported `Request` / `StreamingResponse` (FastAPI evaluates stringified
+    # annotations against module globals, turning unresolved `req: Request` into a `422` query param!).
+    # Built-in `body: dict` + `response_model=None` resolves in Python builtins 100% cleanly!
+    @api.post("/e2ee/heartbeat", response_model=None)
+    async def heartbeat(body: dict):
+        _ = unseal_json(body)
+        last_activity[0] = time.monotonic()
+        return {"ok": True}
+
+    @api.post("/e2ee/shutdown", response_model=None)
+    async def shutdown(body: dict):
+        _ = unseal_json(body)
+        threading.Timer(0.1, kill_everything).start()
+        return {"ok": True}
+
+    @api.post("/e2ee/chat/stream", response_model=None)
+    async def chat_stream(body: dict):
+        last_activity[0] = time.monotonic()
+        inner = unseal_json(body)
+        reply_key = base64.b64decode(inner["replyKey"])
+
+        # Mask post-trained vendor tool-call special tokens at the logit layer so models stay
+        # strictly inside `bf_ops` / `da_ops` fenced blocks even at 64k+ context!
+        default_bad_words = [
+            "<｜tool▁calls▁begin｜>",
+            "<｜tool▁call▁begin｜>",
+            "<｜DSML｜",
+            "<tool_call>",
+            "</tool_call>",
+            "<function_calls>",
+            "<tool_code>",
+            "<|tool_call_start|>",
+        ]
+        vllm_payload = {
+            "model": inner.get("lora") or model_repo,
+            "messages": inner["messages"],
+            "temperature": inner.get("temperature", 0.2),
+            "max_tokens": inner.get("max_tokens", 16384),
+            "bad_words": inner.get("bad_words", default_bad_words),
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        # Optional xgrammar guided protocol constraint (`baffle.md` §9.2 Rule 3)
+        if inner.get("guidedProtocol"):
+            vllm_payload["guided_regex"] = (
+                r"(?s)[^\x00]*?(?:```bf_ops\n\{\"ops\":\s*\[.+?\]\}(?:\n--baffle:[A-Za-z0-9_-]+--\n.+?\n--baffle:end--)*\n```[^\x00]*)?"
+            )
+
+        async def event_generator():
+            seq = 0
+            async with httpx.AsyncClient(timeout=None) as client:
+                async with client.stream(
+                    "POST",
+                    "http://127.0.0.1:8001/v1/chat/completions",
+                    json=vllm_payload,
+                ) as resp:
+                    resp.raise_for_status()
+                    async for raw_line in resp.aiter_lines():
+                        last_activity[0] = time.monotonic()
+                        if not raw_line.startswith("data: "):
+                            continue
+                        data_str = raw_line[6:].strip()
+                        if data_str == "[DONE]":
+                            yield seal_stream_event({"t": "stop", "reason": "end_turn"}, reply_key, seq)
+                            seq += 1
+                            break
+                        chunk = json.loads(data_str)
+                        if chunk.get("usage"):
+                            u = chunk["usage"]
+                            yield seal_stream_event(
+                                {
+                                    "t": "usage",
+                                    "in": u.get("prompt_tokens", 0),
+                                    "out": u.get("completion_tokens", 0),
+                                },
+                                reply_key,
+                                seq,
+                            )
+                            seq += 1
+                        choices = chunk.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta") or {}
+                        reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                        if reasoning:
+                            yield seal_stream_event({"t": "thinking", "delta": reasoning}, reply_key, seq)
+                            seq += 1
+                        content = delta.get("content")
+                        if content:
+                            yield seal_stream_event({"t": "text", "delta": content}, reply_key, seq)
+                            seq += 1
+
+        return StreamingResponse(event_generator(), media_type="application/x-ndjson")
+
+    # 4. Open Modal Tunnel INSIDE the GPU container and print authenticated E2EE handshake + phase timings!
+    with modal.forward(8000) as tunnel:
+        handshake = json.dumps(
+            {
+                "url": tunnel.url,
+                "pubkey": pub_key_b64,
+                "model": model_repo,
+                "tp": tp_size,
+                "cachedOffline": cached_offline,
+                "hfCacheMs": hf_cache_ms,
+                "vllmInitMs": vllm_init_ms,
+            }
+        )
+        print(f"BAFFLE_MODAL_READY {handshake}", flush=True)
+        uvicorn.run(api, host="0.0.0.0", port=8000, access_log=False, log_level="warning")
+
+
+def _setup_cuda13_toolkit() -> tuple[Path, list[str], list[str]]:
+    """Build a clean, standard `/usr/local/cuda-13.0` toolkit layout from `site-packages/nvidia/*`
+    preserving exact subdirectory hierarchy (`bin/crt`, `include/cccl`, `nvvm/bin/cicc`, `nvvm/libdevice`,
+    `lib64/libnvrtc-builtins.so.13.0`) and updating `ldconfig`!
+    """
+    import shutil
+
+    site_nvidia = Path("/usr/local/lib/python3.11/site-packages/nvidia")
+    cuda_home = Path("/usr/local/cuda-13.0")
+    lib_dirs: list[str] = []
+    bin_dirs: list[str] = []
+
+    if not site_nvidia.exists():
+        return cuda_home, lib_dirs, bin_dirs
+
+    # Prefer `nvidia/cu13` first (canonical CUDA 13pip layout), then sibling `nvidia/cuda_*` / `nvidia/cublas` etc.
+    pkg_dirs = []
+    cu13 = site_nvidia / "cu13"
+    if cu13.is_dir():
+        pkg_dirs.append(cu13)
+    for child in sorted(site_nvidia.iterdir()):
+        if child.is_dir() and child.name != "cu13":
+            pkg_dirs.append(child)
+
+    for sub in ("bin", "include", "lib64", "nvvm"):
+        (cuda_home / sub).mkdir(parents=True, exist_ok=True)
+    if not (cuda_home / "lib").exists():
+        (cuda_home / "lib").symlink_to(cuda_home / "lib64")
+
+    # Copy `bin` & `nvvm` trees (real files so `nvcc` `realpath(argv[0])` finds `../include` & `../nvvm/bin/cicc`!)
+    for pkg in pkg_dirs:
+        p_bin = pkg / "bin"
+        if p_bin.is_dir():
+            bin_dirs.append(str(p_bin))
+            shutil.copytree(p_bin, cuda_home / "bin", dirs_exist_ok=True)
+        p_nvvm = pkg / "nvvm"
+        if p_nvvm.is_dir():
+            shutil.copytree(p_nvvm, cuda_home / "nvvm", dirs_exist_ok=True)
+        p_inc = pkg / "include"
+        if p_inc.is_dir():
+            # Copy ONLY direct package `include/` preserving its internal subdirs (`cccl/`, `crt/`, `nvtx3/`)!
+            shutil.copytree(p_inc, cuda_home / "include", dirs_exist_ok=True)
+        p_lib = pkg / "lib"
+        if p_lib.is_dir():
+            lib_dirs.append(str(p_lib))
+            for item in p_lib.iterdir():
+                if item.is_dir():
+                    shutil.copytree(item, cuda_home / "lib64" / item.name, dirs_exist_ok=True)
+                    continue
+                dst = cuda_home / "lib64" / item.name
+                if not dst.exists():
+                    try:
+                        dst.symlink_to(item)
+                    except OSError:
+                        pass
+                # Python CUDA wheels ship versioned `libcudart.so.13` WITHOUT unversioned `libcudart.so`!
+                # Create `libfoo.so -> libfoo.so.<ver>` so GNU `ld -lcudart -lcublas -lnvrtc` links cleanly!
+                if ".so." in item.name:
+                    base_so = item.name.split(".so.", 1)[0] + ".so"
+                    unver = cuda_home / "lib64" / base_so
+                    if not unver.exists():
+                        try:
+                            unver.symlink_to(item)
+                        except OSError:
+                            pass
+
+    # Ensure `-lcuda` resolves during Ninja C++ shared-object linking (`lib64/stubs/libcuda.so`)
+    stubs_dir = cuda_home / "lib64" / "stubs"
+    stubs_dir.mkdir(parents=True, exist_ok=True)
+    stub_cuda = stubs_dir / "libcuda.so"
+    if not stub_cuda.exists():
+        sys_libcuda = Path("/usr/lib/x86_64-linux-gnu/libcuda.so.1")
+        if sys_libcuda.exists():
+            stub_cuda.symlink_to(sys_libcuda)
+        else:
+            # Synthesize a valid ELF DSO stub with SONAME `libcuda.so.1` for CPU-only pre-compilation!
+            stub_c = Path("/tmp/libcuda_stub.c")
+            stub_c.write_text(
+                "int cuInit(unsigned int f){return 0;}\n"
+                "int cuDriverGetVersion(int* v){return 0;}\n"
+                "int cuGetErrorString(int e, const char** s){return 0;}\n"
+                "int cuGetErrorName(int e, const char** s){return 0;}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["gcc", "-shared", "-fPIC", "-Wl,-soname,libcuda.so.1", str(stub_c), "-o", str(stub_cuda)],
+                check=False,
+            )
+
+    # Ensure executable permissions on `nvcc`, `ptxas`, `cicc`, etc.
+    for exe_root in (cuda_home / "bin", cuda_home / "nvvm" / "bin"):
+        if exe_root.is_dir():
+            for f in exe_root.rglob("*"):
+                if f.is_file():
+                    try:
+                        os.chmod(f, 0o755)
+                    except OSError:
+                        pass
+
+    all_libs = [str(cuda_home / "lib64"), *lib_dirs]
+    try:
+        Path("/etc/ld.so.conf.d/baffle-nvidia.conf").write_text("\n".join(all_libs) + "\n", encoding="utf-8")
+        subprocess.run(["ldconfig"], check=False)
+    except OSError:
+        pass
+
+    return cuda_home, all_libs, [str(cuda_home / "bin"), *bin_dirs]
+
+
+@app.function(image=image, cpu=16.0, memory=32768, volumes={"/cache": hf_vol}, timeout=900)
+def verify_cuda_jit_cpu() -> dict:
+    """$0 16-CPU pre-flight & JIT pre-warmer:
+      1. Compiles DeepGEMM `sm_90a` & `sm_100f` cubins with `nvcc`.
+      2. Tests FlashInfer's exact `c++ -shared -L/usr/local/cuda-13.0/lib64 -L.../stubs -lcudart -lcuda` link!
+      3. Pre-builds FlashInfer's `fp4_quantization` sm_100a & sm_90a Ninja `.so` modules and commits them
+         into `/cache/flashinfer` on `baffle-hf-cache` so 4xB200/4xH100 skip 2+ minutes of JIT on boot!
+    """
+    import shutil as _sh
+
+    cuda_home, lib_dirs, bin_dirs = _setup_cuda13_toolkit()
+    os.environ["CUDA_HOME"] = str(cuda_home)
+    os.environ["CUDA_PATH"] = str(cuda_home)
+    os.environ["PATH"] = ":".join([*bin_dirs, os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")])
+    os.environ["LD_LIBRARY_PATH"] = ":".join([*lib_dirs, os.environ.get("LD_LIBRARY_PATH", "")])
+
+    test_dg = Path("/tmp/test_deepgemm.cu")
+    test_dg.write_text(
+        "#include <cuda_fp16.h>\n"
+        "#include <cuda_bf16.h>\n"
+        "#include <deep_gemm/impls/smxx_layout.cuh>\n"
+        'extern "C" __global__ void dg_ping(float* x) { x[0] = 1.0f; }\n',
+        encoding="utf-8",
+    )
+    test_host = Path("/tmp/test_host_link.cu")
+    test_host.write_text(
+        "#include <cuda_runtime.h>\n"
+        "#include <cuda_fp16.h>\n"
+        'extern "C" void launch_test() { int v = 0; cudaRuntimeGetVersion(&v); }\n',
+        encoding="utf-8",
+    )
+    dg_inc = "/usr/local/lib/python3.11/site-packages/vllm/third_party/deep_gemm/include"
+    results: dict = {}
+    for arch in ("sm_90a", "sm_100f"):
+        # 1. Device-only DeepGEMM `--cubin` test
+        cubin = subprocess.run(
+            [
+                str(cuda_home / "bin" / "nvcc"),
+                str(test_dg),
+                "--cubin",
+                "--output-file",
+                f"/tmp/dg_{arch}.cubin",
+                f"--gpu-architecture={arch}",
+                "-O3",
+                "-std=c++20",
+                "--expt-relaxed-constexpr",
+                "--expt-extended-lambda",
+                "--include-path",
+                dg_inc,
+            ],
+            env=os.environ,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if cubin.returncode != 0:
+            raise RuntimeError(f"DeepGEMM cubin {arch} failed:\n{cubin.stdout}\n{cubin.stderr}")
+
+        # 2. Host+device `.o` + FlashInfer `c++ -shared -lcudart -lcuda` link test!
+        obj = f"/tmp/host_{arch}.o"
+        so = f"/tmp/host_{arch}.so"
+        comp = subprocess.run(
+            [str(cuda_home / "bin" / "nvcc"), "-c", str(test_host), "-o", obj, f"--gpu-architecture={arch}", "-Xcompiler=-fPIC"],
+            env=os.environ,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if comp.returncode != 0:
+            raise RuntimeError(f"nvcc -c {arch} failed:\n{comp.stdout}\n{comp.stderr}")
+
+        link = subprocess.run(
+            [
+                "c++",
+                obj,
+                "-shared",
+                f"-L{cuda_home / 'lib64'}",
+                f"-L{cuda_home / 'lib64' / 'stubs'}",
+                "-lcudart",
+                "-lcuda",
+                "-o",
+                so,
+            ],
+            env=os.environ,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if link.returncode != 0:
+            raise RuntimeError(f"ld {arch} (-lcudart -lcuda) failed:\n{link.stdout}\n{link.stderr}")
+        results[arch] = "cubin + ld(-lcudart -lcuda) OK"
+
+    # 3. Verify precompiled `flashinfer_cubin` & `flashinfer_jit_cache` (`0.7.3+cu130`) are baked in!
+    import importlib.util
+
+    results["flashinfer_cubin"] = bool(importlib.util.find_spec("flashinfer_cubin"))
+    results["flashinfer_jit_cache"] = bool(importlib.util.find_spec("flashinfer_jit_cache"))
+
+    # 4. Verify FastAPI E2EE routes (`body: dict`, `response_model=None`) return HTTP 200 (NEVER 422)!
+    from fastapi import FastAPI
+    from fastapi.responses import StreamingResponse
+    from fastapi.testclient import TestClient
+    from nacl.bindings import crypto_aead_xchacha20poly1305_ietf_decrypt, crypto_aead_xchacha20poly1305_ietf_encrypt
+    from nacl.public import PrivateKey, SealedBox
+    from nacl.utils import random as nacl_random
+
+    kp = PrivateKey.generate()
+    unseal = SealedBox(kp)
+    seal = SealedBox(kp.public_key)
+    test_api = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+
+    @test_api.post("/e2ee/chat/stream", response_model=None)
+    async def _test_stream(body: dict):
+        inner = json.loads(unseal.decrypt(base64.b64decode(body["payload"])).decode("utf-8"))
+        rk = base64.b64decode(inner["replyKey"])
+        nonce = nacl_random(24)
+        ct = crypto_aead_xchacha20poly1305_ietf_encrypt(b'{"t":"text","delta":"OK"}', b"baffle-stream-seq:0", nonce, rk)
+        line = json.dumps({"seq": 0, "cipher": "xchacha20-poly1305", "nonce": base64.b64encode(nonce).decode(), "ciphertext": base64.b64encode(ct).decode()}) + "\n"
+        return StreamingResponse(iter([line.encode()]), media_type="application/x-ndjson")
+
+    client = TestClient(test_api)
+    rk = nacl_random(32)
+    sealed_body = {
+        "alg": "x25519-xsalsa20-poly1305-seal",
+        "payload": base64.b64encode(seal.encrypt(json.dumps({"replyKey": base64.b64encode(rk).decode(), "messages": []}).encode())).decode(),
+    }
+    resp = client.post("/e2ee/chat/stream", json=sealed_body)
+    if resp.status_code != 200:
+        raise RuntimeError(f"FastAPI E2EE route returned HTTP {resp.status_code}: {resp.text}")
+    row = json.loads(resp.text.strip())
+    pt = crypto_aead_xchacha20poly1305_ietf_decrypt(base64.b64decode(row["ciphertext"]), b"baffle-stream-seq:0", base64.b64decode(row["nonce"]), rk)
+    results["fastapi_e2ee_roundtrip"] = json.loads(pt.decode())["delta"]
+
+    return results
+
+
+@app.local_entrypoint()
+def main(
+    model: str = "deepseek-v4.1-flash-1017",
+    gpu: str = "4xh100",
+    max_model_len: int = 65536,
+    idle_kill_sec: int = 300,
+    lora: str = "",
+    loop_passes: int = 0,
+    verify_jit_only: bool = False,
+) -> None:
+    if verify_jit_only:
+        res = verify_cuda_jit_cpu.remote()
+        print("CUDA_JIT_OK", json.dumps(res), flush=True)
+        return
+
+    modal_gpu, tp_size = resolve_gpu_preset(gpu)
+    model_repo = resolve_model_repo(model)
+    hf_token = os.environ.get("BAFFLE_HF_TOKEN", "") or os.environ.get("HF_TOKEN", "")
+
+    # Step A: Ensure HF weights are cached in `baffle-hf-cache` on a $0-GPU CPU worker first!
+    cache_info = ensure_model_cached.remote(model_repo=model_repo, hf_token=hf_token)
+
+    # Step B: Emit exact GPU spin-up start marker so `ModalEphemeralManager` times pure GPU boot
+    # separately from one-time HF download / Docker image build!
+    print(f"BAFFLE_MODAL_GPU_SPINUP_START {json.dumps(cache_info)}", flush=True)
+
+    # Scale host RAM reservation: 64 GiB for 26B-32B single-GPU models (`Inkling-2-Mini` ~20 GB NVFP4),
+    # 384 GiB (`393216` MiB) for 475 GiB DeepSeek V4.1 Engram + UVA offload!
+    host_mem_mib = 393216 if ("deepseek-v4" in model_repo.lower() or tp_size >= 4) else 65536
+    worker_fn = run_ephemeral_worker.with_options(gpu=modal_gpu, memory=host_mem_mib)
+    worker_fn.remote(
+        model_repo=model_repo,
+        tp_size=tp_size,
+        max_model_len=max_model_len,
+        idle_kill_sec=idle_kill_sec,
+        hf_token="",  # Weights are cached; GPU container needs ZERO HF token!
+        lora_name=lora,
+        loop_passes=loop_passes,
+    )

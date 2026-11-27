@@ -1,0 +1,266 @@
+/**
+ * `bf_ops` Fenced-Block & Out-of-Band `--baffle:NAME--` Payload Parser (`src/harness/parser.js`).
+ *
+ * Adapted from `davai/src/agent/parser.js` with two critical `baffle` upgrades:
+ *   1. Primary fence is `bf_ops` with `--baffle:NAME--` ... `--baffle:end--` payload blocks
+ *      (also accepts `da_ops` / `--davai:NAME--` as a compatibility alias so models never stall).
+ *   2. `@vault:<slug>` and `@sym:<TOKEN>` sentinel strings are NEVER treated as missing payload
+ *      references — they pass straight through the parser untouched so `executor.js` can hydrate
+ *      them in RAM *after* the policy gate!
+ */
+
+const FENCE = /^([ \t]*)(`{3,}|~{3,})[ \t]*([^\s`]*)[ \t]*$/;
+const INLINE_BF_OPS_FENCE = /^(.*\S)[ \t]*(`{3,}|~{3,})[ \t]*(bf_ops|da_ops)[ \t]*$/i;
+const PAYLOAD_OPEN = /^--(?:baffle|davai):([A-Za-z0-9_-]+)--[ \t]*$/;
+const PAYLOAD_CLOSE = /^--(?:baffle|davai):end--[ \t]*$/;
+
+export class ParseError extends Error {
+  constructor(message, detail) {
+    super(message);
+    this.name = 'ParseError';
+    this.detail = detail;
+  }
+}
+
+export function scanBlocks(text) {
+  const lines = String(text || '').split('\n');
+  const blocks = [];
+  const prose = [];
+
+  let i = 0;
+  while (i < lines.length) {
+    let m = lines[i].match(FENCE);
+    let inlineFence = false;
+    if (!m) {
+      const inline = lines[i].match(INLINE_BF_OPS_FENCE);
+      if (inline) {
+        prose.push(inline[1]);
+        m = [lines[i], '', inline[2], inline[3]];
+        inlineFence = true;
+      } else {
+        prose.push(lines[i]);
+        i++;
+        continue;
+      }
+    }
+    const [, indent, fence, lang] = m;
+    const closer = new RegExp(`^[ \\t]*${fence[0]}{${fence.length},}[ \\t]*$`);
+    const inlineOpsCloser = new RegExp(`^[ \\t]*(${fence[0]}{${fence.length},})[ \\t]*(\\S.*)$`);
+    const lowerLang = lang.toLowerCase();
+    const isOps = lowerLang === 'bf_ops' || lowerLang === 'da_ops';
+    const start = i;
+    const body = [];
+    i++;
+    let closed = false;
+    let inlineCloseFence = false;
+    let inPayload = false;
+
+    while (i < lines.length) {
+      const line = lines[i].startsWith(indent) ? lines[i].slice(indent.length) : lines[i];
+      if (isOps) {
+        if (!inPayload && PAYLOAD_OPEN.test(line)) inPayload = true;
+        else if (inPayload && PAYLOAD_CLOSE.test(line)) inPayload = false;
+      }
+      if (closer.test(lines[i])) {
+        // If `inPayload` is still true ONLY because the model truncated `--baffle:end--` right at the
+        // very end of the `bf_ops` block (`i === lines.length - 1` or followed only by prose), treat
+        // this fence as closing the `bf_ops` block rather than swallowing the closing ``` into payload!
+        if (!inPayload || (isOps && i === lines.length - 1)) {
+          closed = true;
+          i++;
+          break;
+        }
+      }
+      if (isOps && !inPayload && body.length > 0) {
+        const inlineClose = lines[i].match(inlineOpsCloser);
+        if (inlineClose) {
+          const prevTrim = body[body.length - 1].trim();
+          if (PAYLOAD_CLOSE.test(prevTrim) || prevTrim.endsWith('}') || prevTrim.endsWith(']')) {
+            closed = true;
+            inlineCloseFence = true;
+            lines[i] = inlineClose[2];
+            break;
+          }
+        }
+      }
+      body.push(line);
+      i++;
+    }
+
+    blocks.push({
+      kind: isOps ? 'bf_ops' : 'artifact',
+      lang: lang || 'text',
+      body: body.join('\n'),
+      start,
+      unterminated: !closed,
+      ...(inlineFence ? { inlineFence: true } : {}),
+      ...(inlineCloseFence ? { inlineCloseFence: true } : {}),
+    });
+  }
+
+  return { blocks, prose: prose.join('\n').trim() };
+}
+
+function splitPayloads(body) {
+  const lines = body.split('\n');
+  const envelope = [];
+  const payloads = new Map();
+
+  let i = 0;
+  while (i < lines.length) {
+    const open = lines[i].match(PAYLOAD_OPEN);
+    if (!open) {
+      envelope.push(lines[i]);
+      i++;
+      continue;
+    }
+    const id = open[1];
+    const content = [];
+    i++;
+    let closed = false;
+    while (i < lines.length) {
+      if (PAYLOAD_CLOSE.test(lines[i])) {
+        closed = true;
+        i++;
+        break;
+      }
+      content.push(lines[i]);
+      i++;
+    }
+    if (!closed) {
+      // Auto-heal benign small-model truncation when `--baffle:ID--` is the final payload right before fence close!
+      if (content.length > 0 && i >= lines.length) {
+        payloads.set(id, content.join('\n'));
+        return { envelope: envelope.join('\n').trim(), payloads, autoClosedPayload: id };
+      }
+      throw new ParseError(`payload block --baffle:${id}-- is never closed with --baffle:end--`);
+    }
+    payloads.set(id, content.join('\n'));
+  }
+
+  return { envelope: envelope.join('\n').trim(), payloads, autoClosedPayload: null };
+}
+
+function parseEnvelope(text) {
+  try {
+    return JSON.parse(text);
+  } catch (first) {
+    const relaxed = text
+      .replace(/^[ \t]*<\/?[A-Za-z][A-Za-z0-9_.:-]*(?:[ \t][^\n<>]*)?\/?>[ \t]*$/gm, '')
+      .replace(/^\s*```[a-z_]*\s*$/gim, '')
+      .replace(/\/\/[^\n"]*$/gm, '')
+      .replace(/,(\s*[}\]])/g, '$1');
+    try {
+      return JSON.parse(relaxed);
+    } catch {
+      throw new ParseError(`bf_ops envelope is not valid JSON: ${first.message}`);
+    }
+  }
+}
+
+function resolveRefs(value, payloads, seen) {
+  if (typeof value === 'string') {
+    // Preserve `@vault:...` and `@sym:...` sentinels untouched for post-policy hydration!
+    if (value.startsWith('@vault:') || value.startsWith('@sym:')) {
+      return value;
+    }
+    const m = value.match(/^@([A-Za-z0-9_-]+)$/);
+    if (m) {
+      if (!payloads.has(m[1])) {
+        throw new ParseError(
+          `op references payload "@${m[1]}" but no --baffle:${m[1]}-- block is present`,
+        );
+      }
+      seen.add(m[1]);
+      return payloads.get(m[1]);
+    }
+    return value;
+  }
+  if (Array.isArray(value)) return value.map((v) => resolveRefs(v, payloads, seen));
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value).map(([k, v]) => [k, resolveRefs(v, payloads, seen)]),
+    );
+  }
+  return value;
+}
+
+export function parseBfOps(body, recoveryNotes = null) {
+  const { envelope, payloads, autoClosedPayload } = splitPayloads(body);
+  if (autoClosedPayload && Array.isArray(recoveryNotes)) {
+    recoveryNotes.push(`auto-closed --baffle:${autoClosedPayload}--`);
+  }
+  if (!envelope) throw new ParseError('bf_ops block is empty');
+
+  const parsed = parseEnvelope(envelope);
+  let rawOps;
+  if (Array.isArray(parsed)) rawOps = parsed;
+  else if (parsed && Array.isArray(parsed.ops)) rawOps = parsed.ops;
+  else {
+    throw new ParseError('bf_ops envelope must be {"ops": [...]} or a bare [...] array');
+  }
+
+  if (!rawOps.length) throw new ParseError('bf_ops contains no operations');
+
+  const seen = new Set();
+  const resolved = rawOps.map((o) => resolveRefs(o, payloads, seen));
+
+  const unused = [...payloads.keys()].filter((k) => !seen.has(k));
+  if (unused.length) {
+    throw new ParseError(
+      `payload block(s) --baffle:${unused.join('--, --baffle:')}-- are never referenced. ` +
+        `Reference one with "@${unused[0]}" as a field value.`,
+    );
+  }
+
+  return resolved;
+}
+
+export function extractBfOps(text) {
+  const { blocks, prose } = scanBlocks(text);
+  const opBlocks = blocks.filter((b) => b.kind === 'bf_ops');
+  const artifacts = blocks.filter((b) => b.kind === 'artifact');
+
+  if (!opBlocks.length) {
+    return { ops: null, parseError: null, artifacts, prose, recovered: null };
+  }
+
+  const reasons = [];
+  const merged = [];
+  try {
+    for (const b of opBlocks) merged.push(...parseBfOps(b.body, reasons));
+  } catch (err) {
+    const cut = opBlocks.some((b) => b.unterminated);
+    return {
+      ops: null,
+      parseError: cut
+        ? 'a bf_ops block was never closed — resend the complete block.'
+        : err.message,
+      artifacts,
+      prose,
+      recovered: null,
+    };
+  }
+
+  const deduped = [];
+  for (const b of opBlocks) {
+    const prev = deduped[deduped.length - 1];
+    if (prev && prev.body.trim() === b.body.trim()) continue;
+    deduped.push(b);
+  }
+  const finalOps = deduped.length < opBlocks.length
+    ? deduped.flatMap((b) => parseBfOps(b.body))
+    : merged;
+
+  if (opBlocks.some((b) => b.inlineFence)) reasons.push('inline opening fence');
+  if (opBlocks.some((b) => b.inlineCloseFence)) reasons.push('inline closing fence');
+  if (opBlocks.some((b) => b.unterminated)) reasons.push('no closing fence');
+
+  return {
+    ops: finalOps,
+    parseError: null,
+    artifacts,
+    prose,
+    recovered: reasons.length ? reasons.join(', ') : null,
+  };
+}

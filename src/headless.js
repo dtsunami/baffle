@@ -1,0 +1,61 @@
+/**
+ * Headless `--print` & `--json` Runner (`src/headless.js`).
+ */
+import { createBaffleSession } from './session/bootstrap.js';
+
+export async function runBaffleHeadless(input, opts = {}) {
+  const session = await createBaffleSession(opts);
+  const { agent, sanitizer } = session;
+
+  const emitJson = (obj) => {
+    if (opts.json) process.stdout.write(JSON.stringify(obj) + '\n');
+  };
+
+  let failed = false;
+
+  agent.on('thinking', (delta) => {
+    emitJson({ type: 'thinking', delta });
+  });
+  agent.on('text', (delta) => {
+    emitJson({ type: 'text', delta });
+    if (!opts.json) {
+      process.stdout.write(sanitizer.hydrate(delta, { includeVault: false }));
+    }
+  });
+  agent.on('usage', (u) => {
+    emitJson({ type: 'usage', ...u });
+  });
+  agent.on('turn-end', () => {
+    if (!opts.json) process.stdout.write('\n');
+  });
+  agent.on('ops-parsed', (ops) => {
+    emitJson({ type: 'ops', ops });
+  });
+  agent.on('ops-result', (outcome) => {
+    emitJson({ type: 'ops-result', status: outcome.status, errors: outcome.errors });
+  });
+  agent.on('approval-request', ({ op, respond }) => {
+    if (opts.yes || session.cfg.yolo) {
+      respond({ allow: true });
+    } else {
+      respond({ allow: false, reason: 'headless mode without --yes' });
+    }
+  });
+  agent.on('error', (err) => {
+    failed = true;
+    emitJson({ type: 'error', ...err });
+    if (!opts.json) process.stderr.write(`error: ${err.message}\n`);
+  });
+
+  try {
+    if (opts.modalGpu) {
+      await session.modalManager.spawn({ gpu: opts.modalGpu });
+    }
+    await agent.run(input);
+  } finally {
+    await session.teardown(failed ? 'error' : 'headless-done');
+  }
+
+  emitJson({ type: 'done', session: session.id, stats: agent.stats });
+  return failed ? 1 : 0;
+}

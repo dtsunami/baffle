@@ -1,0 +1,675 @@
+/**
+ * Baffle Pocket — Offline iPhone Safari PWA Runtime (`src/ui/pocket/pocket.js`).
+ *
+ * Shares the EXACT pure-JS `dsss_chirp.js` (PSK-seeded Direct-Sequence Spread Spectrum +
+ * Audio-LoRa Chirp Spread Spectrum) and `fountain_qr.js` (Luby-Transform rateless Fountain-QR)
+ * modules with the desktop/Pi `baffle` CLI!
+ *
+ * Hardware hooks on iOS Safari:
+ *   - Raw unprocessed microphone capture (`echoCancellation: false, noiseSuppression: false, autoGainControl: false`)
+ *     so iOS DSP never strips DSSS chip noise or CSS chirps.
+ *   - `AudioContext` 16 kHz / 48 kHz Float32 playback for acoustic key beaming.
+ *   - `BarcodeDetector` (iOS 17+ WebKit native QR scanner) with canvas constellation renderer.
+ *   - `crypto.subtle` (`PBKDF2-SHA256` 210,000 iterations + `AES-256-GCM`) local encrypted vault in `IndexedDB`.
+ */
+import { modulateDsss, demodulateDsss, modulateCss, demodulateCss } from '/shared/dsss_chirp.js';
+import { FountainEncoder, FountainDecoder, encodeQrMatrix } from '/shared/fountain_qr.js';
+
+// Register offline-forever Service Worker
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch(() => {});
+}
+
+// ============================================================================
+// 1. IndexedDB + WebCrypto Encrypted Pocket Store
+// ============================================================================
+const DB_NAME = 'baffle_pocket_db';
+const DB_VER = 1;
+
+function openDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, DB_VER);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbGet(key) {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('kv', 'readonly');
+    const req = tx.objectStore('kv').get(key);
+    req.onsuccess = () => resolve(req.result ?? null);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbSet(key, val) {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('kv', 'readwrite');
+    tx.objectStore('kv').put(val, key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function deriveAesKey(passphrase, saltBytes) {
+  const baseKey = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(passphrase),
+    'PBKDF2',
+    false,
+    ['deriveKey'],
+  );
+  return crypto.subtle.deriveKey(
+    { name: 'PBKDF2', salt: saltBytes, iterations: 210_000, hash: 'SHA-256' },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt'],
+  );
+}
+
+let ramKey = null;
+let ramVaultEntries = {}; // slug -> secret
+let carriedSessions = []; // [{sessionId, turns, symbols, rawBytesB64, importedAt}]
+
+const logEl = document.getElementById('acousticLog');
+function log(msg) {
+  const ts = new Date().toLocaleTimeString();
+  logEl.textContent = `[${ts}] ${msg}\n` + logEl.textContent.slice(0, 2400);
+}
+
+// ============================================================================
+// 2. Tab Navigation & Apple-Style Particle / Spectrum Ring Renderer
+// ============================================================================
+document.querySelectorAll('nav.tabbar button').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('nav.tabbar button').forEach((b) => b.classList.remove('active'));
+    document.querySelectorAll('.tab-pane').forEach((p) => p.classList.remove('active'));
+    btn.classList.add('active');
+    document.getElementById(btn.dataset.tab).classList.add('active');
+  });
+});
+
+const specCanvas = document.getElementById('spectrumCanvas');
+const specCtx = specCanvas.getContext('2d');
+let ringPhase = 0;
+let activeEnergy = 0.08;
+
+function drawConstellationRing() {
+  const w = specCanvas.width;
+  const h = specCanvas.height;
+  const cx = w / 2;
+  const cy = h / 2;
+  specCtx.fillStyle = '#05080d';
+  specCtx.fillRect(0, 0, w, h);
+
+  ringPhase += 0.025 + activeEnergy * 0.12;
+  const dots = 96;
+  for (let i = 0; i < dots; i++) {
+    const a = (i / dots) * Math.PI * 2 + ringPhase * (i % 2 === 0 ? 1 : -0.7);
+    const wave = Math.sin(a * 6 + ringPhase * 3) * (8 + activeEnergy * 28);
+    const r = (i % 3 === 0 ? 96 : i % 3 === 1 ? 76 : 112) + wave;
+    const x = cx + Math.cos(a) * r;
+    const y = cy + Math.sin(a) * r;
+    specCtx.fillStyle = i % 2 === 0 ? 'rgba(34,211,238,0.85)' : 'rgba(168,85,247,0.8)';
+    specCtx.beginPath();
+    specCtx.arc(x, y, i % 4 === 0 ? 2.6 : 1.7, 0, Math.PI * 2);
+    specCtx.fill();
+  }
+
+  specCtx.fillStyle = '#e2e8f0';
+  specCtx.font = '600 12px -apple-system, sans-serif';
+  specCtx.textAlign = 'center';
+  specCtx.fillText(activeEnergy > 0.2 ? 'TRANSCEIVING SPREAD SPECTRUM' : 'READY · AIR-GAP COUPLER', cx, cy + 4);
+  activeEnergy = Math.max(0.08, activeEnergy * 0.95);
+  requestAnimationFrame(drawConstellationRing);
+}
+requestAnimationFrame(drawConstellationRing);
+
+// ============================================================================
+// 3. Vault Unlock / Save / Wipe
+// ============================================================================
+const badge = document.getElementById('vaultBadge');
+const vaultControls = document.getElementById('vaultControls');
+const vaultList = document.getElementById('vaultList');
+const sessionList = document.getElementById('sessionList');
+
+function renderVaultList() {
+  vaultList.innerHTML = '';
+  for (const [slug, val] of Object.entries(ramVaultEntries)) {
+    const li = document.createElement('li');
+    li.innerHTML = `<span>@vault:${slug}</span><span style="color:var(--muted)">•••• (${val.length}c)</span>`;
+    vaultList.appendChild(li);
+  }
+}
+
+function renderSessionList() {
+  sessionList.innerHTML = '';
+  if (!carriedSessions.length) {
+    sessionList.innerHTML = `<li style="color:var(--muted)">No carried sessions yet — scan a TUI Fountain-QR!</li>`;
+    return;
+  }
+  for (const s of carriedSessions) {
+    const li = document.createElement('li');
+    const extra = s.sessionCount ? `${s.sessionCount} sess · ` : '';
+    li.innerHTML = `<span>${s.tag}</span><span style="color:var(--cyan)">${extra}${s.bytes} B · ${s.importedAt}</span>`;
+    sessionList.appendChild(li);
+  }
+  const cStat = document.getElementById('couplerStat');
+  if (cStat) {
+    const armed = carriedSessions.find((s) => s.oneTimeKeyHex);
+    cStat.textContent = armed ? `Armed (${armed.sessionCount || 1} sess + Key)` : 'Idle';
+  }
+}
+
+async function persistVault() {
+  if (!ramKey) return;
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const pt = new TextEncoder().encode(JSON.stringify(ramVaultEntries));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, ramKey.key, pt);
+  await idbSet('vault_v1', {
+    salt: Array.from(ramKey.salt),
+    iv: Array.from(iv),
+    ct: Array.from(new Uint8Array(ct)),
+  });
+}
+
+document.getElementById('btnUnlockVault').addEventListener('click', async () => {
+  const pass = document.getElementById('vaultPass').value;
+  if (!pass) return alert('Enter a passphrase');
+  try {
+    const existing = await idbGet('vault_v1');
+    if (!existing) {
+      const salt = crypto.getRandomValues(new Uint8Array(16));
+      const key = await deriveAesKey(pass, salt);
+      ramKey = { key, salt };
+      ramVaultEntries = {};
+      await persistVault();
+      log('Initialized new encrypted Pocket Vault (AES-256-GCM + PBKDF2).');
+    } else {
+      const salt = new Uint8Array(existing.salt);
+      const key = await deriveAesKey(pass, salt);
+      const pt = await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: new Uint8Array(existing.iv) },
+        key,
+        new Uint8Array(existing.ct),
+      );
+      ramKey = { key, salt };
+      ramVaultEntries = JSON.parse(new TextDecoder().decode(pt));
+      log(`Unlocked Pocket Vault (${Object.keys(ramVaultEntries).length} entries).`);
+    }
+    carriedSessions = (await idbGet('sessions_v1')) || [];
+    badge.textContent = 'Vault Unlocked';
+    badge.classList.remove('locked');
+    vaultControls.style.display = 'block';
+    document.getElementById('vaultPass').value = '';
+    renderVaultList();
+    renderSessionList();
+  } catch {
+    alert('Wrong passphrase or corrupted vault');
+  }
+});
+
+document.getElementById('btnSaveSecret').addEventListener('click', async () => {
+  const slug = document.getElementById('newSlug').value.trim().replace(/^@vault:/, '');
+  const secret = document.getElementById('newSecret').value;
+  if (!slug || !secret) return;
+  ramVaultEntries[slug] = secret;
+  await persistVault();
+  document.getElementById('newSlug').value = '';
+  document.getElementById('newSecret').value = '';
+  renderVaultList();
+  log(`Saved @vault:${slug} to encrypted OPFS/IndexedDB store.`);
+});
+
+document.getElementById('btnLockVault').addEventListener('click', () => {
+  ramKey = null;
+  ramVaultEntries = {};
+  badge.textContent = 'Vault Locked';
+  badge.classList.add('locked');
+  vaultControls.style.display = 'none';
+  vaultList.innerHTML = '';
+  log('Wiped decrypted keys from iPhone RAM.');
+});
+
+// ============================================================================
+// 4. Acoustic Spread-Spectrum TX & RX + Two-Stage Walk-Across Coupler (`0xBF59`)
+// ============================================================================
+async function sha256PskBytes(pskText) {
+  const txt = pskText.trim();
+  if (/^[0-9a-fA-F]{64}$/.test(txt)) {
+    const out = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) out[i] = parseInt(txt.slice(i * 2, i * 2 + 2), 16);
+    return out;
+  }
+  const enc = new TextEncoder().encode(`baffle-modem-psk-v1:${txt}`);
+  const hash = await crypto.subtle.digest('SHA-256', enc);
+  return new Uint8Array(hash);
+}
+
+function bytesToHex(u8) {
+  return Array.from(u8, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function hexToBytes(hex) {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+function bytesToBase64(u8) {
+  let bin = '';
+  const step = 0x8000;
+  for (let i = 0; i < u8.length; i += step) {
+    bin += String.fromCharCode(...u8.subarray(i, i + step));
+  }
+  return btoa(bin);
+}
+
+function base64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function hmacSha256Trunc11(pskBytes, dataBytes) {
+  const key = await crypto.subtle.importKey('raw', pskBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, dataBytes));
+  return sig.subarray(0, 11);
+}
+
+async function unpackCouplerTicketWeb(buf, pskBytes) {
+  if (buf.length !== 62 || buf[0] !== 0xbf || buf[1] !== 0x59) return null;
+  const expected = await hmacSha256Trunc11(pskBytes, buf.subarray(0, 51));
+  for (let i = 0; i < 11; i++) {
+    if (expected[i] !== buf[51 + i]) throw new Error('Coupler Ticket HMAC mismatch (wrong PSK)');
+  }
+  const direction = buf[2];
+  const port = (buf[3] << 8) | buf[4];
+  const ip = `${buf[5]}.${buf[6]}.${buf[7]}.${buf[8]}`;
+  const dropIdHex = bytesToHex(buf.subarray(9, 17));
+  const oneTimeKey = buf.subarray(17, 49);
+  const sessionCount = (buf[49] << 8) | buf[50];
+  return {
+    direction,
+    ip,
+    port,
+    dropIdHex,
+    url: `http://${ip}:${port}/api/coupler/${dropIdHex}`,
+    oneTimeKey,
+    sessionCount,
+  };
+}
+
+async function packCouplerTicketWeb({ direction = 2, ip = '0.0.0.0', port = 0, dropIdHex, oneTimeKey, sessionCount = 0, pskBytes }) {
+  const out = new Uint8Array(62);
+  out[0] = 0xbf;
+  out[1] = 0x59;
+  out[2] = direction & 0xff;
+  out[3] = (port >> 8) & 0xff;
+  out[4] = port & 0xff;
+  const octs = ip.split('.').map((x) => Number(x) & 0xff);
+  out[5] = octs[0] || 0;
+  out[6] = octs[1] || 0;
+  out[7] = octs[2] || 0;
+  out[8] = octs[3] || 0;
+  out.set(hexToBytes(dropIdHex), 9);
+  out.set(oneTimeKey, 17);
+  out[49] = (sessionCount >> 8) & 0xff;
+  out[50] = sessionCount & 0xff;
+  const mac = await hmacSha256Trunc11(pskBytes, out.subarray(0, 51));
+  out.set(mac, 51);
+  return out;
+}
+
+async function playAcousticPayload(payloadBytes, mode, pskBytes) {
+  const mod =
+    mode === 'dsss'
+      ? modulateDsss(payloadBytes, { psk: pskBytes, sampleRate: 16000, amplitude: 18000 })
+      : modulateCss(payloadBytes, { sampleRate: 16000 });
+  const ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+  const buf = ctx.createBuffer(1, mod.pcm.length, 16000);
+  const ch = buf.getChannelData(0);
+  for (let i = 0; i < mod.pcm.length; i++) ch[i] = mod.pcm[i] / 32768;
+  const src = ctx.createBufferSource();
+  src.buffer = buf;
+  src.connect(ctx.destination);
+  activeEnergy = 0.95;
+  await new Promise((resolve) => {
+    src.onended = () => {
+      ctx.close().catch(() => {});
+      resolve();
+    };
+    src.start();
+  });
+  return mod;
+}
+
+async function listenAcousticWindow(durationMs, mode, pskBytes) {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: {
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+      channelCount: 1,
+    },
+  });
+  const ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+  const source = ctx.createMediaStreamSource(stream);
+  const proc = ctx.createScriptProcessor(4096, 1, 1);
+  const chunks = [];
+  activeEnergy = 0.85;
+
+  proc.onaudioprocess = (e) => {
+    const input = e.inputBuffer.getChannelData(0);
+    const pcm = new Int16Array(input.length);
+    for (let i = 0; i < input.length; i++) {
+      pcm[i] = Math.max(-32768, Math.min(32767, Math.round(input[i] * 32767)));
+    }
+    chunks.push(pcm);
+    activeEnergy = 0.7;
+  };
+
+  source.connect(proc);
+  proc.connect(ctx.destination);
+  await new Promise((r) => setTimeout(r, durationMs));
+
+  proc.disconnect();
+  source.disconnect();
+  stream.getTracks().forEach((t) => t.stop());
+  await ctx.close();
+
+  const total = chunks.reduce((s, c) => s + c.length, 0);
+  const fullPcm = new Int16Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    fullPcm.set(c, off);
+    off += c.length;
+  }
+
+  return mode === 'dsss'
+    ? demodulateDsss(fullPcm, { psk: pskBytes, sampleRate: 16000 })
+    : demodulateCss(fullPcm, { sampleRate: 16000 });
+}
+
+document.getElementById('btnChirpTx').addEventListener('click', async () => {
+  try {
+    const mode = document.getElementById('acousticMode').value;
+    const pskStr = document.getElementById('acousticPsk').value || 'baffle-pocket-sync';
+    const pskBytes = await sha256PskBytes(pskStr);
+
+    const payloadObj = {
+      t: 'pocket_keyring',
+      ts: Math.floor(Date.now() / 1000),
+      vault: ramVaultEntries,
+    };
+    const payloadBytes = new TextEncoder().encode(JSON.stringify(payloadObj));
+    log(`Beaming ${payloadBytes.length}B keyring via ${mode.toUpperCase()}…`);
+    const mod = await playAcousticPayload(payloadBytes, mode, pskBytes);
+    log(`✓ Keyring beamed (${mod.durationMs}ms).`);
+  } catch (err) {
+    log(`TX error: ${err.message}`);
+  }
+});
+
+// Step 1 on Rig A: Listen for `0xBF59` Acoustic Coupler Pickup Ticket -> store 256-bit key in Phone + pull encrypted archive!
+document.getElementById('btnListenRx').addEventListener('click', async () => {
+  try {
+    const mode = document.getElementById('acousticMode').value;
+    const pskStr = document.getElementById('acousticPsk').value || 'baffle-pocket-sync';
+    const pskBytes = await sha256PskBytes(pskStr);
+
+    log(`Listening 5.5s for ${mode.toUpperCase()} Coupler Ticket / Keyring (raw mic, DSP off)…`);
+    const res = await listenAcousticWindow(5500, mode, pskBytes);
+
+    // Check if this is a 62-byte `0xBF59` Two-Stage Acoustic Coupler Ticket!
+    if (res.payload.length === 62 && res.payload[0] === 0xbf && res.payload[1] === 0x59) {
+      const ticket = await unpackCouplerTicketWeb(res.payload, pskBytes);
+      if (ticket.direction === 1) {
+        log(`✓ Acoustic Key Captured! Pulling encrypted fleet archive (${ticket.sessionCount} sessions) from ${ticket.ip}:${ticket.port}…`);
+        const httpRes = await fetch(ticket.url);
+        if (!httpRes.ok) throw new Error(`Coupler HTTP ${httpRes.status}`);
+        const encBuf = new Uint8Array(await httpRes.arrayBuffer());
+        const entry = {
+          tag: `fleet-${ticket.dropIdHex.slice(0, 8)}`,
+          bytes: encBuf.length,
+          sessionCount: ticket.sessionCount,
+          dropIdHex: ticket.dropIdHex,
+          oneTimeKeyHex: bytesToHex(ticket.oneTimeKey),
+          rawBytesB64: bytesToBase64(encBuf),
+          importedAt: new Date().toLocaleTimeString(),
+        };
+        carriedSessions = [entry, ...carriedSessions.slice(0, 9)];
+        await idbSet('sessions_v1', carriedSessions);
+        renderSessionList();
+        log(`✓ ARMED! Stored ${ticket.sessionCount} encrypted sessions (${encBuf.length} B) + 256-bit key in iPhone. Walk to Rig B & tap "Acoustic Dropoff"!`);
+        return;
+      }
+    }
+
+    const text = new TextDecoder().decode(res.payload);
+    log(`DECODED (${res.payload.length}B, CRC OK): ${text.slice(0, 180)}`);
+  } catch (err) {
+    log(`Acoustic Sync RX note: ${err.message}`);
+  }
+});
+
+// Step 2 on Rig B: Walk up to Rig B running `/sync dropoff`, tap once:
+//   1. Listens 5.0s for Rig B's `0xBF59` beacon (`ip:port` + `dropIdHex`).
+//   2. POSTs the carried AES-256-GCM ciphertext (`0xBF5A`) to Rig B's coupler over LAN/WireGuard in <100ms.
+//   3. Chirps the stored 256-bit `oneTimeKey` over room audio into Rig B's mic so the key NEVER crosses Wi-Fi!
+document.getElementById('btnDropoffSync').addEventListener('click', async () => {
+  try {
+    const armed = carriedSessions.find((s) => s.oneTimeKeyHex && s.rawBytesB64);
+    if (!armed) {
+      log('No armed fleet bundle in Pocket — run Acoustic Sync (Pickup) at Rig A first!');
+      return;
+    }
+    const mode = document.getElementById('acousticMode').value;
+    const pskStr = document.getElementById('acousticPsk').value || 'baffle-pocket-sync';
+    const pskBytes = await sha256PskBytes(pskStr);
+
+    log(`Listening 5.0s for Rig B's /sync dropoff beacon (${mode.toUpperCase()})…`);
+    const rx = await listenAcousticWindow(5000, mode, pskBytes);
+    const beacon = await unpackCouplerTicketWeb(rx.payload, pskBytes);
+    if (!beacon || beacon.direction !== 2) {
+      throw new Error('Did not hear a Rig B dropoff beacon (run `/sync dropoff` on Rig B)');
+    }
+
+    const encBytes = base64ToBytes(armed.rawBytesB64);
+    log(`Heard Rig B (${beacon.ip}:${beacon.port})! Uploading ${encBytes.length}B ciphertext…`);
+    const upRes = await fetch(beacon.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream' },
+      body: encBytes,
+    });
+    if (!upRes.ok) throw new Error(`Upload HTTP ${upRes.status}`);
+
+    await new Promise((r) => setTimeout(r, 350)); // Let Rig B open its mic recorder cleanly
+    const keyTicket = await packCouplerTicketWeb({
+      direction: 2,
+      ip: beacon.ip,
+      port: beacon.port,
+      dropIdHex: beacon.dropIdHex,
+      oneTimeKey: hexToBytes(armed.oneTimeKeyHex),
+      sessionCount: armed.sessionCount || 1,
+      pskBytes,
+    });
+    log(`Chirping 256-bit decryption key over room audio to Rig B…`);
+    await playAcousticPayload(keyTicket, mode, pskBytes);
+    log(`✓ DROPOFF COMPLETE! ${armed.sessionCount || 1} sessions unlocked on Rig B.`);
+  } catch (err) {
+    log(`Dropoff error: ${err.message}`);
+  }
+});
+
+// ============================================================================
+// 5. Fountain-QR Camera Scanner & Animated Emitter
+// ============================================================================
+const fountainDecoder = new FountainDecoder();
+let scanStream = null;
+let scanRaf = null;
+
+const videoEl = document.getElementById('qrVideo');
+const statEl = document.getElementById('fountainStat');
+const progEl = document.getElementById('fountainProgress');
+
+async function handleScannedDroplet(text) {
+  try {
+    const status = fountainDecoder.ingest(text);
+    statEl.textContent = `${status.solved} / ${status.total} slices`;
+    progEl.style.width = `${Math.round(status.progress * 100)}%`;
+
+    if (status.done && status.data) {
+      stopCameraScan();
+      const b64 = btoa(String.fromCharCode(...status.data));
+      const entry = {
+        tag: `session-${fountainDecoder.tag}`,
+        bytes: status.data.length,
+        rawBytesB64: b64,
+        importedAt: new Date().toLocaleTimeString(),
+      };
+      carriedSessions = [entry, ...carriedSessions.slice(0, 19)];
+      await idbSet('sessions_v1', carriedSessions);
+      renderSessionList();
+      log(`Fountain-QR transfer 100% COMPLETE (${status.data.length} encrypted bytes stored)!`);
+      fountainDecoder.reset();
+    }
+  } catch (err) {
+    log(`QR frame note: ${err.message}`);
+  }
+}
+
+document.getElementById('btnIngestDroplet').addEventListener('click', () => {
+  const val = document.getElementById('manualDroplet').value.trim();
+  if (val) {
+    handleScannedDroplet(val);
+    document.getElementById('manualDroplet').value = '';
+  }
+});
+
+function stopCameraScan() {
+  if (scanRaf) cancelAnimationFrame(scanRaf);
+  scanRaf = null;
+  if (scanStream) {
+    scanStream.getTracks().forEach((t) => t.stop());
+    scanStream = null;
+  }
+  videoEl.style.display = 'none';
+}
+
+document.getElementById('btnScanStop').addEventListener('click', stopCameraScan);
+
+document.getElementById('btnScanStart').addEventListener('click', async () => {
+  try {
+    fountainDecoder.reset();
+    scanStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'environment' },
+    });
+    videoEl.srcObject = scanStream;
+    videoEl.style.display = 'block';
+    await videoEl.play();
+
+    const detector =
+      'BarcodeDetector' in window ? new window.BarcodeDetector({ formats: ['qr_code'] }) : null;
+    if (!detector) {
+      log('Note: Enable BarcodeDetector in iOS Safari or paste BF1 droplet string.');
+      return;
+    }
+
+    const tick = async () => {
+      if (!scanStream) return;
+      try {
+        const codes = await detector.detect(videoEl);
+        for (const c of codes) {
+          if (c.rawValue?.startsWith('BF1:')) {
+            await handleScannedDroplet(c.rawValue);
+          }
+        }
+      } catch {
+        /* next frame */
+      }
+      if (scanStream) scanRaf = requestAnimationFrame(tick);
+    };
+    scanRaf = requestAnimationFrame(tick);
+  } catch (err) {
+    log(`Camera error: ${err.message}`);
+  }
+});
+
+// Animated Fountain-QR + Radial Sync Ring Emitter on `#opticalCanvas`
+const optCanvas = document.getElementById('opticalCanvas');
+const optCtx = optCanvas.getContext('2d');
+let emitTimer = null;
+
+function drawQrAndConstellation(qr, ringStep) {
+  const w = optCanvas.width;
+  const h = optCanvas.height;
+  optCtx.fillStyle = '#05080d';
+  optCtx.fillRect(0, 0, w, h);
+
+  // Outer Apple-style radial color sync ring
+  const cx = w / 2;
+  const cy = h / 2;
+  for (let i = 0; i < 64; i++) {
+    const ang = (i / 64) * Math.PI * 2 + ringStep * 0.08;
+    optCtx.fillStyle = i % 2 === 0 ? '#22d3ee' : '#a855f7';
+    optCtx.beginPath();
+    optCtx.arc(cx + Math.cos(ang) * 146, cy + Math.sin(ang) * 146, 2.2, 0, Math.PI * 2);
+    optCtx.fill();
+  }
+
+  // Crisp centered ISO 18004 QR matrix inside white quiet zone
+  const quiet = 3;
+  const totalMods = qr.size + quiet * 2;
+  const boxPx = 216;
+  const cell = boxPx / totalMods;
+  const x0 = (w - boxPx) / 2;
+  const y0 = (h - boxPx) / 2;
+
+  optCtx.fillStyle = '#ffffff';
+  optCtx.fillRect(x0, y0, boxPx, boxPx);
+  optCtx.fillStyle = '#000000';
+  for (let r = 0; r < qr.size; r++) {
+    for (let c = 0; c < qr.size; c++) {
+      if (qr.modules[r][c] === 1) {
+        optCtx.fillRect(x0 + (c + quiet) * cell, y0 + (r + quiet) * cell, Math.ceil(cell), Math.ceil(cell));
+      }
+    }
+  }
+}
+
+document.getElementById('btnEmitFountain').addEventListener('click', () => {
+  if (emitTimer) clearInterval(emitTimer);
+  const latest = carriedSessions[0];
+  const bytes = latest
+    ? Uint8Array.from(atob(latest.rawBytesB64), (c) => c.charCodeAt(0))
+    : new TextEncoder().encode(JSON.stringify({ t: 'pocket_vault_export', vault: ramVaultEntries }));
+
+  const enc = new FountainEncoder(bytes, { sliceBytes: 110 });
+  let step = 0;
+  emitTimer = setInterval(() => {
+    const droplet = enc.nextDroplet();
+    const qr = encodeQrMatrix(droplet);
+    drawQrAndConstellation(qr, step++);
+  }, 90);
+});
+
+document.getElementById('btnStopEmit').addEventListener('click', () => {
+  if (emitTimer) clearInterval(emitTimer);
+  emitTimer = null;
+});
+
+// Initial load of carried sessions metadata
+idbGet('sessions_v1').then((list) => {
+  carriedSessions = list || [];
+  renderSessionList();
+});

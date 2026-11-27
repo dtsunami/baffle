@@ -1,0 +1,270 @@
+#!/usr/bin/env node
+/**
+ * `baffle` Cross-Platform CLI & Interactive REPL Entry Point (`bin/baffle.js`).
+ *
+ * Works identically on Windows (`win32`), macOS (`darwin`), and Linux / Raspberry Pi (`arm64`)!
+ */
+import process from 'node:process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const pkg = JSON.parse(fs.readFileSync(path.join(HERE, '..', 'package.json'), 'utf8'));
+
+export const HELP_TEXT = `baffle ${pkg.version} — ephemeral sentinel REPL, spread-spectrum modem & SIP switchboard
+
+USAGE
+  baffle                           launch interactive Ink TUI REPL
+  baffle "audit this repo"         start REPL with initial prompt
+  baffle -p "summarize README.md"  one-shot headless print mode (wipes keys on exit)
+  baffle --pocket                  serve Baffle Pocket iOS PWA + print terminal QR to install offline!
+  baffle --resume [id]             resume sentinel-redacted session (hydrates w/ vault unlock)
+  baffle forge <profiles|dataset|eval>  Section 9 Inkling-2-Mini / Qwen3.8-27B tuning & ablation CLI
+
+OPTIONS
+  -p, --print              headless stdout mode (no TUI)
+      --json               newline-delimited JSON event stream
+  -y, --yes                auto-approve irreversible ops in headless mode
+      --yolo               auto-approve irreversible ops in REPL too
+  -m, --model <id>         override model id (e.g. inkling-2-mini | deepseek-v4.1-flash-1017)
+      --provider <name>    anthropic | openrouter | gemini | openai | grok | ollama | llamacpp
+      --modal [gpu]        spawn ephemeral E2EE Modal cluster (1xb200 | 4xh100 | 4xb200) on launch!
+      --sovereign          block all 3rd-party cloud APIs (allow ONLY local or E2EE Modal)
+      --obfuscate <level>  off | pii | full-ast (default: pii)
+      --shard              rotate turns across uncorrelated ZDR providers
+      --chaff <0..4>       dispatch k synthetic decoy queries per turn
+      --pocket             start ephemeral LAN server + QR for offline iPhone PWA install
+      --sessions           list local sentinel-redacted sessions
+      --resume [id]        reopen prior session
+  -C, --cwd <dir>          set workspace directory
+  -h, --help               show help
+  -v, --version            show version
+`;
+
+export class UsageError extends Error {}
+
+export function parseBaffleArgs(argv) {
+  const out = { overrides: {}, words: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    const next = () => argv[++i];
+    switch (a) {
+      case '-h':
+      case '--help':
+        out.help = true;
+        break;
+      case '-v':
+      case '--version':
+        out.version = true;
+        break;
+      case '-p':
+      case '--print':
+        out.print = true;
+        break;
+      case '--json':
+        out.json = true;
+        out.print = true;
+        break;
+      case '-y':
+      case '--yes':
+        out.yes = true;
+        break;
+      case '--yolo':
+        out.yes = true;
+        out.overrides.BAFFLE_YOLO = 'true';
+        break;
+      case '-m':
+      case '--model': {
+        const m = next();
+        out.overrides.BAFFLE_MODEL = m;
+        out.overrides.BAFFLE_MODAL_MODEL = m;
+        break;
+      }
+      case '--provider':
+        out.overrides.BAFFLE_PROVIDER = next();
+        break;
+      case '--modal': {
+        const maybeGpu = argv[i + 1] && !argv[i + 1].startsWith('-') ? next() : '4xh100';
+        out.modalGpu = maybeGpu;
+        out.overrides.BAFFLE_MODAL_GPU = maybeGpu;
+        break;
+      }
+      case '--obfuscate':
+        out.overrides.BAFFLE_OBFUSCATE = next();
+        break;
+      case '--shard':
+        out.overrides.BAFFLE_SHARD = 'true';
+        break;
+      case '--sovereign':
+        out.overrides.BAFFLE_SOVEREIGN_ONLY = 'true';
+        break;
+      case '--chaff':
+        out.overrides.BAFFLE_CHAFF = next();
+        break;
+      case '--pocket':
+        out.pocket = true;
+        break;
+      case '--sessions':
+        out.sessions = true;
+        break;
+      case '--resume':
+        out.resume = argv[i + 1] && !argv[i + 1].startsWith('-') ? next() : true;
+        break;
+      case '-C':
+      case '--cwd':
+        out.cwd = next();
+        break;
+      default:
+        if (a.startsWith('-')) throw new UsageError(`Unknown flag: ${a}\n\n${HELP_TEXT}`);
+        out.words.push(a);
+    }
+  }
+  out.input = out.words.join(' ').trim();
+  return out;
+}
+
+async function main() {
+  const rawArgv = process.argv.slice(2);
+  if (rawArgv[0] === 'forge') {
+    const sub = (rawArgv[1] || 'profiles').toLowerCase();
+    const { SOVEREIGN_MODEL_PROFILES, buildForgeDataset, runForgeEval } = await import('../src/forge/index.js');
+    const { resolveBaffleHome, createBaffleSession } = await import('../src/session/bootstrap.js');
+    if (sub === 'profiles') {
+      for (const [k, p] of Object.entries(SOVEREIGN_MODEL_PROFILES)) {
+        process.stdout.write(`${k.padEnd(20)} ${p.id} [${p.license || 'open'}] — ${p.architecture}\n`);
+        process.stdout.write(`  GPU/Local: ${p.recommendedGpu} · Active: ${p.activeParams || '-'}\n`);
+      }
+      return 0;
+    }
+    if (sub === 'dataset') {
+      const home = resolveBaffleHome();
+      const positional = rawArgv.slice(2).filter((a) => !a.startsWith('-'));
+      const outDir = positional[0] || path.join(home, 'forge_data');
+      const baffleOnly = rawArgv.includes('--baffle-only');
+      const ds = buildForgeDataset({
+        sessionsDir: path.join(home, 'sessions'),
+        importedRootDir: path.join(home, 'imported_sessions'),
+        includeSiblingHarnesses: !baffleOnly,
+        outDir,
+      });
+      const byH = Object.entries(ds.byHarness || {})
+        .map(([h, n]) => `${h}=${n}`)
+        .join(', ');
+      process.stdout.write(
+        `✓ Baffle Forge dataset written to ${outDir} (${ds.scannedSessions} sessions -> ${ds.sftCount} SFT rows [${byH || 'seeds'}], ${ds.dpoCount} DPO pairs, ${ds.skippedRawSecretTurns} raw-secret turns skipped)\n`,
+      );
+      return 0;
+    }
+    if (sub === 'eval') {
+      const arm = (rawArgv[2] || 'A1').toUpperCase() === 'A0' ? 'A0' : 'A1';
+      const s = await createBaffleSession({ overrides: parseBaffleArgs(rawArgv.slice(3)).overrides });
+      try {
+        const rep = await runForgeEval({ adapter: s.router, arm });
+        process.stdout.write(JSON.stringify(rep, null, 2) + '\n');
+      } finally {
+        await s.teardown('forge-eval');
+      }
+      return 0;
+    }
+    process.stderr.write('Usage: baffle forge <profiles | dataset [outDir] | eval [A0|A1]>\n');
+    return 2;
+  }
+
+  const args = parseBaffleArgs(rawArgv);
+  if (args.help) {
+    process.stdout.write(HELP_TEXT);
+    return 0;
+  }
+  if (args.version) {
+    process.stdout.write(`${pkg.version}\n`);
+    return 0;
+  }
+
+  if (args.sessions) {
+    const { listBaffleSessions } = await import('../src/session/bootstrap.js');
+    const rows = listBaffleSessions();
+    if (!rows.length) {
+      process.stdout.write('No baffle sessions yet.\n');
+      return 0;
+    }
+    for (const s of rows) {
+      process.stdout.write(
+        `${s.id}  ${s.startedAt}  ${s.provider}/${s.model}  obf=${s.obfuscate}(${s.symbolCount ?? 0} @sym)  ${s.cwd}\n`,
+      );
+    }
+    return 0;
+  }
+
+  if (args.pocket) {
+    const { startPocketServer } = await import('../src/server/pocket_server.js');
+    const { encodeQrMatrix, renderQrUnicodeHalfBlocks } = await import('../src/channels/modem/fountain_qr.js');
+    const srv = await startPocketServer();
+    const qr = encodeQrMatrix(srv.url);
+    process.stdout.write(
+      `\n  Baffle Pocket Offline iPhone PWA Installer\n` +
+        `  URL: ${srv.url}\n` +
+        `  1. Scan QR below with iPhone Camera\n` +
+        `  2. Tap Share -> "Add to Home Screen" (Service Worker caches 100% offline forever!)\n` +
+        `  3. Press Ctrl+C here once installed.\n\n` +
+        renderQrUnicodeHalfBlocks(qr, { quiet: 4, ansiHighContrast: true }) +
+        '\n\n',
+    );
+    await new Promise((resolve) => {
+      process.once('SIGINT', resolve);
+      process.once('SIGTERM', resolve);
+    });
+    await srv.close();
+    return 0;
+  }
+
+  const interactive = !args.print && process.stdout.isTTY && process.stdin.isTTY;
+  if (!interactive) {
+    if (!args.input) {
+      process.stderr.write('Pass a prompt or run interactively in a terminal.\n');
+      return 2;
+    }
+    const { runBaffleHeadless } = await import('../src/headless.js');
+    return runBaffleHeadless(args.input, {
+      json: args.json,
+      yes: args.yes,
+      cwd: args.cwd,
+      overrides: args.overrides,
+      resume: args.resume,
+      modalGpu: args.modalGpu,
+    });
+  }
+
+  const { startBaffleTui } = await import('../src/ui/start.js');
+  return startBaffleTui({
+    input: args.input,
+    cwd: args.cwd,
+    overrides: args.overrides,
+    resume: args.resume,
+    modalGpu: args.modalGpu,
+  });
+}
+
+function normExecPath(p) {
+  const resolved = path.resolve(p);
+  let real = resolved;
+  try {
+    real = fs.realpathSync(resolved);
+  } catch {
+    /* keep resolved */
+  }
+  return process.platform === 'win32' ? real.toLowerCase() : real;
+}
+
+const isMain =
+  Boolean(process.argv[1]) &&
+  normExecPath(process.argv[1]) === normExecPath(fileURLToPath(import.meta.url));
+
+if (isMain) {
+  main()
+    .then((code) => process.exit(code ?? 0))
+    .catch((err) => {
+      process.stderr.write(`${err?.message || err}\n`);
+      process.exit(err instanceof UsageError ? 2 : 1);
+    });
+}

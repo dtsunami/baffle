@@ -1,0 +1,362 @@
+/**
+ * `baffle` Interactive Ink REPL App (`src/ui/App.js`).
+ *
+ * OpenRouter-equivalent live streaming UX across ALL providers AND `modal-e2ee(4xh100|4xb200)`:
+ *   - Live Thinking / Reasoning Stream Box (`💭 thinking…`, auto-collapsing to summary line on turn end)
+ *   - Live Token Streaming + Real-Time `TTFT` & `tok/s` Telemetry
+ *   - Live Sentinel Hydration (`@sym:*` hydrated locally for operator; `@vault:*` never shown)
+ *   - Irreversible Op Approval Gate + Animated Luby-Transform Fountain-QR Pane
+ */
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { Box, Text, Static, useApp, useInput } from 'ink';
+import Spinner from 'ink-spinner';
+import TextInput from 'ink-text-input';
+import { handleSlashCommand } from './commands.js';
+import { FountainQrPane } from './FountainQrPane.js';
+
+const h = React.createElement;
+let nextId = 1;
+
+function ApprovalGate({ request, onRespond }) {
+  useInput((input, key) => {
+    if (input === 'y' || key.return) onRespond({ allow: true });
+    else if (input === 'n' || key.escape) onRespond({ allow: false, reason: 'denied by operator' });
+  });
+
+  return h(
+    Box,
+    { flexDirection: 'column', borderStyle: 'round', borderColor: 'yellow', paddingX: 1, marginTop: 1 },
+    h(Text, { bold: true, color: 'yellow' }, `▲ Irreversible Op Approval Required [${request.op.op}]`),
+    h(Text, { color: 'white' }, JSON.stringify(request.hydratedPreview || request.op, null, 2)),
+    h(Text, { color: 'gray' }, 'Press [y / Enter] to approve · [n / Esc] to deny'),
+  );
+}
+
+export function App({ session, initialInput, modalAutoSpawn }) {
+  const { exit } = useApp();
+  const { agent, sanitizer, vault, router, voice, modalManager } = session;
+
+  const [history, setHistory] = useState([]);
+  const [input, setInput] = useState('');
+  const [liveThinking, setLiveThinking] = useState('');
+  const [liveText, setLiveText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [approval, setApproval] = useState(null);
+  const [fountainState, setFountainState] = useState(null);
+  const [perfSnap, setPerfSnap] = useState({ ttftMs: null, tps: 0 });
+  const [, forceTick] = useState(0);
+
+  const liveRef = useRef('');
+  const thinkRef = useRef('');
+  const timingRef = useRef({ t0: 0, firstByteAt: 0, streamedChars: 0, lastTps: 0, lastTtft: null });
+
+  const push = useCallback((entry) => {
+    setHistory((prev) => [...prev, { id: nextId++, ...entry }]);
+  }, []);
+
+  useEffect(() => {
+    const onTurnStart = ({ turn, route, model }) => {
+      liveRef.current = '';
+      thinkRef.current = '';
+      timingRef.current = {
+        t0: performance.now(),
+        firstByteAt: 0,
+        streamedChars: 0,
+        lastTps: timingRef.current.lastTps,
+        lastTtft: timingRef.current.lastTtft,
+      };
+      setLiveThinking('');
+      setLiveText('');
+      push({ role: 'dim', text: `── turn ${turn} · ${route}/${model} ──` });
+    };
+
+    const recordDeltaPerf = (len) => {
+      const now = performance.now();
+      const tm = timingRef.current;
+      if (!tm.firstByteAt) tm.firstByteAt = now;
+      tm.streamedChars += len;
+      const genSec = Math.max(0.05, (now - tm.firstByteAt) / 1000);
+      const estTokens = tm.streamedChars / 3.8;
+      tm.lastTps = estTokens / genSec;
+      tm.lastTtft = Math.round(tm.firstByteAt - tm.t0);
+      setPerfSnap({ ttftMs: tm.lastTtft, tps: tm.lastTps });
+    };
+
+    const onThinking = (delta) => {
+      thinkRef.current += delta;
+      recordDeltaPerf(delta.length);
+      setLiveThinking(thinkRef.current);
+    };
+
+    const onText = (delta) => {
+      liveRef.current += delta;
+      recordDeltaPerf(delta.length);
+      setLiveText(liveRef.current);
+    };
+
+    const onUsage = (u) => {
+      const tm = timingRef.current;
+      if (u.out && tm.firstByteAt) {
+        const genSec = Math.max(0.05, (performance.now() - tm.firstByteAt) / 1000);
+        tm.lastTps = u.out / genSec;
+        setPerfSnap({ ttftMs: tm.lastTtft, tps: tm.lastTps });
+      }
+    };
+
+    const onTurnEnd = ({ text, thinking }) => {
+      liveRef.current = '';
+      thinkRef.current = '';
+      setLiveThinking('');
+      setLiveText('');
+      if (thinking && thinking.trim()) {
+        const preview = sanitizer
+          .hydrate(thinking.trim(), { includeVault: false })
+          .split('\n')
+          .slice(-4)
+          .join('\n  ');
+        push({
+          role: 'thinking',
+          text: `💭 thought (${thinking.length} chars):\n  ${preview}`,
+        });
+      }
+      if (text.trim()) {
+        const display = sanitizer.hydrate(text, { includeVault: false });
+        push({ role: 'assistant', text: display });
+      }
+    };
+
+    const onOpsParsed = (ops) => {
+      push({
+        role: 'op',
+        text: ops.map((o) => `  · ${o.op} ${o.path || o.to || o.cmd || o.profile || ''}`).join('\n'),
+      });
+    };
+    const onOpsResult = (outcome) => {
+      if (outcome.status !== 'ok') {
+        for (const e of outcome.errors || []) {
+          push({ role: 'error', text: `  ✗ [${e.index}] ${e.op}: ${e.message}` });
+        }
+      }
+      forceTick((t) => t + 1);
+    };
+    const onApproval = (req) => setApproval(req);
+    const onError = ({ message }) => push({ role: 'error', text: `Error: ${message}` });
+    const onCancelled = () => {
+      liveRef.current = '';
+      thinkRef.current = '';
+      setLiveThinking('');
+      setLiveText('');
+      push({ role: 'dim', text: '  [cancelled]' });
+    };
+
+    agent.on('turn-start', onTurnStart);
+    agent.on('thinking', onThinking);
+    agent.on('text', onText);
+    agent.on('usage', onUsage);
+    agent.on('turn-end', onTurnEnd);
+    agent.on('ops-parsed', onOpsParsed);
+    agent.on('ops-result', onOpsResult);
+    agent.on('approval-request', onApproval);
+    agent.on('error', onError);
+    agent.on('cancelled', onCancelled);
+
+    return () => {
+      agent.off('turn-start', onTurnStart);
+      agent.off('thinking', onThinking);
+      agent.off('text', onText);
+      agent.off('usage', onUsage);
+      agent.off('turn-end', onTurnEnd);
+      agent.off('ops-parsed', onOpsParsed);
+      agent.off('ops-result', onOpsResult);
+      agent.off('approval-request', onApproval);
+      agent.off('error', onError);
+      agent.off('cancelled', onCancelled);
+    };
+  }, [agent, push, sanitizer]);
+
+  useInput((ch, key) => {
+    if (key.escape && busy && !approval && !fountainState) {
+      agent.cancel();
+    }
+    if (key.ctrl && ch === 'c' && !busy && !input) {
+      session.teardown('ctrl-c').finally(() => exit());
+    }
+  });
+
+  const submitLine = useCallback(
+    async (line) => {
+      const text = line.trim();
+      if (!text) return;
+      setInput('');
+
+      if (text.startsWith('/')) {
+        await handleSlashCommand(text, {
+          session,
+          push,
+          openFountainPane: (st) => setFountainState(st),
+          exit,
+        });
+        forceTick((t) => t + 1);
+        return;
+      }
+
+      if (busy) {
+        agent.steer(text);
+        push({ role: 'user', text: `[steer] ${sanitizer.scrub(text)}` });
+        return;
+      }
+
+      const scrubbed = sanitizer.scrub(text);
+      push({
+        role: 'user',
+        text: scrubbed !== text ? `${text}\n  ↳ [cloud/log sentinel view]: ${scrubbed}` : text,
+      });
+
+      setBusy(true);
+      try {
+        await agent.run(text);
+      } finally {
+        setBusy(false);
+        forceTick((t) => t + 1);
+      }
+    },
+    [agent, busy, exit, push, sanitizer, session],
+  );
+
+  const ranInit = useRef(false);
+  useEffect(() => {
+    if (ranInit.current) return;
+    ranInit.current = true;
+    (async () => {
+      if (modalAutoSpawn) {
+        await submitLine(`/modal spawn ${modalAutoSpawn}`);
+      }
+      if (initialInput) {
+        await submitLine(initialInput);
+      }
+    })();
+  }, [initialInput, modalAutoSpawn, submitLine]);
+
+  const vStatus = voice.status();
+  const mStatus = modalManager.status();
+  const roleColors = {
+    user: 'cyan',
+    assistant: 'white',
+    thinking: 'gray',
+    system: 'green',
+    op: 'magenta',
+    error: 'red',
+    info: 'yellow',
+    dim: 'gray',
+  };
+
+  // Show tail 8 lines of live reasoning stream so huge DeepSeek thought chains stay crisp in TUI
+  const thinkingTail = liveThinking
+    ? sanitizer
+        .hydrate(liveThinking, { includeVault: false })
+        .split('\n')
+        .slice(-8)
+        .join('\n')
+    : '';
+
+  return h(
+    Box,
+    { flexDirection: 'column' },
+    h(Static, { items: history }, (item) =>
+      h(
+        Box,
+        { key: item.id, paddingX: 1 },
+        h(
+          Text,
+          { color: roleColors[item.role] || 'white' },
+          item.role === 'user' ? `❯ ${item.text}` : item.text,
+        ),
+      ),
+    ),
+    thinkingTail
+      ? h(
+          Box,
+          {
+            flexDirection: 'column',
+            borderStyle: 'single',
+            borderColor: 'gray',
+            paddingX: 1,
+            marginTop: 1,
+          },
+          h(Text, { color: 'magenta' }, `💭 thinking (${liveThinking.length} chars)…`),
+          h(Text, { color: 'gray' }, thinkingTail),
+        )
+      : null,
+    liveText
+      ? h(
+          Box,
+          { paddingX: 1, marginTop: 1 },
+          h(Text, { color: 'white' }, sanitizer.hydrate(liveText, { includeVault: false })),
+        )
+      : null,
+    busy && !approval
+      ? h(
+          Box,
+          { paddingX: 1, marginTop: 1 },
+          h(
+            Text,
+            { color: 'cyan' },
+            h(Spinner, { type: 'dots' }),
+            ` streaming via ${router.name}`,
+            perfSnap.tps > 0
+              ? ` · ${perfSnap.tps.toFixed(1)} tok/s · TTFT ${perfSnap.ttftMs}ms`
+              : '',
+            ' (Esc to cancel)…',
+          ),
+        )
+      : null,
+    approval
+      ? h(ApprovalGate, {
+          request: approval,
+          onRespond: (decision) => {
+            const cb = approval.respond;
+            setApproval(null);
+            cb(decision);
+          },
+        })
+      : null,
+    fountainState
+      ? h(FountainQrPane, {
+          fountainState,
+          onClose: () => {
+            fountainState.onCleanup?.();
+            setFountainState(null);
+          },
+        })
+      : null,
+    !approval && !fountainState
+      ? h(
+          Box,
+          { paddingX: 1, marginTop: 1 },
+          h(Text, { color: busy ? 'yellow' : 'cyan', bold: true }, busy ? 'steer❯ ' : 'baffle❯ '),
+          h(TextInput, { value: input, onChange: setInput, onSubmit: submitLine }),
+        )
+      : null,
+    h(
+      Box,
+      { paddingX: 1, marginTop: 1 },
+      h(
+        Text,
+        { wrap: 'truncate-end' },
+        h(Text, { color: vault.unlocked ? 'green' : 'yellow' }, vault.unlocked ? '🔓vault' : '🔒vault'),
+        h(Text, { color: 'gray' }, ' · '),
+        h(Text, { color: 'cyan' }, `obf:${sanitizer.level}(${sanitizer.symbolCount} @sym)`),
+        h(Text, { color: 'gray' }, ' · '),
+        h(Text, { color: 'white' }, `${router.name}/${router.model}`),
+        router.chaffCount > 0 ? h(Text, { color: 'magenta' }, ` +${router.chaffCount}chaff`) : null,
+        mStatus.state === 'ready'
+          ? h(Text, { color: 'green' }, ` · modal:${mStatus.gpu.toUpperCase()}[E2EE]`)
+          : null,
+        vStatus.registered ? h(Text, { color: 'green' }, ' · sip:REG') : null,
+        session.p2pSession ? h(Text, { color: 'green' }, ` · P2P[${session.p2pSession.sas}]`) : null,
+        perfSnap.tps > 0 ? h(Text, { color: 'cyan' }, ` · ${perfSnap.tps.toFixed(0)} tok/s`) : null,
+        h(Text, { color: 'gray' }, ` · ${agent.stats.turns}t ${agent.stats.ops}ops`),
+      ),
+    ),
+  );
+}

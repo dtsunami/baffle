@@ -1,0 +1,41 @@
+{
+  "name": "baffle",
+  "version": "0.1.0",
+  "description": "Cross-platform ephemeral security-focused agentic harness, sentinel vault, E2EE open-weight router, and zero-friction SIP/modem runtime (bf_ops).",
+  "type": "module",
+  "bin": {
+    "baffle": "./bin/baffle.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "baffle_modal"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "start": "node ./bin/baffle.js",
+    "pocket": "node ./bin/baffle.js --pocket",
+    "bench:modal": "node ./src/baffle/modal_bench_cli.js"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.71.0",
+    "@google/genai": "^1.30.0",
+    "cli-highlight": "^2.1.11",
+    "dotenv": "^17.2.3",
+    "ink": "^6.4.0",
+    "ink-spinner": "^5.0.0",
+    "ink-text-input": "^6.0.0",
+    "libsodium-wrappers-sumo": "^0.7.15",
+    "openai": "^6.10.0",
+    "picomatch": "^4.0.3",
+    "react": "^19.2.0"
+  },
+  "devDependencies": {
+    "jsqr": "^1.4.0",
+    "vitest": "^3.2.4"
+  }
+}

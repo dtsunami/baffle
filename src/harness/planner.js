@@ -1,0 +1,351 @@
+/**
+ * Phase 1 Two-Phase Atomic Planner & Schema Validator (`src/harness/planner.js`).
+ *
+ * Covers ALL `bf_ops` across:
+ *   - Filesystem & Shell (`read`, `list`, `grep`, `glob`, `write`, `replace`, `delete`, `move`, `shell`)
+ *   - Voice Switchboard (`voice.status`, `voice.call`, `voice.say`, `voice.dtmf`, `voice.listen`, `voice.hangup`)
+ *   - Encrypted Modem, Spread-Spectrum & Sync (`modem.devices`, `modem.send`, `modem.decode`, `sync.fountain`)
+ *
+ * Enforces `baffle.md` §1.1 / §6 rules BEFORE touching disk, network, or PSTN:
+ *   - NANP / premium-rate toll-fraud guard on `voice.call` (`validateDialDestination`).
+ *   - Sequential splitting at the FIRST irreversible op (no out-of-order `partition()`!).
+ */
+import fs from 'node:fs';
+import { classifyOp, validateDialDestination } from './policy.js';
+import { scanForRawSecrets } from '../baffle/leak_guard.js';
+
+function scanWriteForExposedCredentials(text) {
+  const res = scanForRawSecrets(text);
+  if (res.clean) return null;
+  const f = res.findings[0];
+  return (
+    `Blocked raw credential write (${f.label}: ${f.preview}) — ` +
+    `store secrets in \`/vault set <slug> <secret>\` and reference \`@vault:<slug>\` so coding agents never commit credentials (Together AI xorl guard).`
+  );
+}
+
+export const BF_OPS_SPEC = {
+  read: { required: ['path'], optional: ['lines'] },
+  list: { required: ['path'], optional: ['max'] },
+  grep: { required: ['path', 'pattern'], optional: ['regex', 'max', 'out'] },
+  glob: { required: ['path', 'pattern'], optional: ['max'] },
+  write: { required: ['path', 'text'], optional: ['overwrite'] },
+  replace: { required: ['path'], optional: ['old', 'new', 'all', 'regex', 'edits'] },
+  delete: { required: ['path'], optional: ['recursive'] },
+  move: { required: ['from', 'to'], optional: ['overwrite'] },
+  shell: { required: ['cmd'], optional: ['cwd'] },
+
+  // Voice switchboard ops
+  'voice.status': { required: [], optional: [] },
+  'voice.call': { required: ['to'], optional: ['mandate', 'skipDisclosure'] },
+  'voice.say': { required: ['text'], optional: [] },
+  'voice.dtmf': { required: ['digits'], optional: [] },
+  'voice.listen': { required: [], optional: ['durationMs'] },
+  'voice.hangup': { required: [], optional: [] },
+
+  // Encrypted Modem, Spread-Spectrum & Sync ops
+  'modem.devices': { required: [], optional: [] },
+  'modem.send': { required: ['payload'], optional: ['dest', 'profile', 'psk', 'keySlot', 'wavPath'] },
+  'modem.decode': { required: ['wavPath'], optional: ['profile', 'psk'] },
+  'sync.fountain': { required: [], optional: ['psk', 'compactOnly'] },
+};
+
+const FIELD_ALIASES = {
+  text: 'pattern',
+  command: 'cmd',
+  src: 'from',
+  destination: 'to',
+};
+
+export function normalizeBfBatch(rawOps) {
+  const ops = [];
+  const errors = [];
+
+  rawOps.forEach((raw, i) => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      errors.push({ index: i, op: 'unknown', message: 'each op must be a JSON object' });
+      return;
+    }
+    const opName = raw.op;
+    if (!opName || !BF_OPS_SPEC[opName]) {
+      errors.push({
+        index: i,
+        op: String(opName || 'missing'),
+        message: `unknown op "${opName}". Allowed: ${Object.keys(BF_OPS_SPEC).join(', ')}`,
+      });
+      return;
+    }
+
+    const spec = BF_OPS_SPEC[opName];
+    const allowed = new Set([...spec.required, ...spec.optional]);
+    const norm = { op: opName };
+
+    for (const [k, v] of Object.entries(raw)) {
+      if (k === 'op') continue;
+      const key = allowed.has(k)
+        ? k
+        : FIELD_ALIASES[k] && allowed.has(FIELD_ALIASES[k])
+          ? FIELD_ALIASES[k]
+          : k;
+      if (!allowed.has(key)) {
+        errors.push({
+          index: i,
+          op: opName,
+          message: `op "${opName}" has unknown field "${k}". Allowed: ${[...allowed].join(', ')}`,
+        });
+        return;
+      }
+      norm[key] = v;
+    }
+
+    for (const req of spec.required) {
+      if (norm[req] === undefined || norm[req] === null || norm[req] === '') {
+        errors.push({ index: i, op: opName, message: `op "${opName}" requires "${req}"` });
+        return;
+      }
+    }
+
+    if (opName === 'replace') {
+      const hasEdits = Array.isArray(norm.edits) && norm.edits.length > 0;
+      const hasPair = typeof norm.old === 'string' && norm.old.length > 0 && typeof norm.new === 'string';
+      if (!hasEdits && !hasPair) {
+        errors.push({
+          index: i,
+          op: 'replace',
+          message: 'replace requires non-empty "old" & "new" strings, or non-empty "edits" array',
+        });
+        return;
+      }
+    }
+
+    ops.push(norm);
+  });
+
+  return { ops, errors };
+}
+
+export function alignNewlines(haystack, needle) {
+  if (!needle || !needle.includes('\n')) return needle;
+  if (haystack.includes(needle)) return needle;
+  const crlf = needle.replace(/\r?\n/g, '\r\n');
+  if (haystack.includes(crlf)) return crlf;
+  const lf = needle.replace(/\r\n/g, '\n');
+  if (haystack.includes(lf)) return lf;
+  return needle;
+}
+
+export function simulateReplaceContent(content, op, relPath) {
+  const hunks = Array.isArray(op.edits)
+    ? op.edits.map((h) => ({ old: h.old, new: h.new, all: Boolean(h.all ?? op.all), regex: Boolean(h.regex ?? op.regex) }))
+    : [{ old: op.old, new: op.new, all: Boolean(op.all), regex: Boolean(op.regex) }];
+
+  let cur = content;
+  let total = 0;
+  for (let i = 0; i < hunks.length; i++) {
+    const h = hunks[i];
+    if (h.regex) {
+      const reG = new RegExp(h.old, 'gm');
+      const matches = [...cur.matchAll(reG)];
+      if (matches.length === 0) throw new Error(`regex pattern not found in ${relPath}`);
+      if (matches.length > 1 && !h.all) {
+        throw new Error(`regex matches ${matches.length} times in ${relPath} — set "all": true or narrow it`);
+      }
+      cur = h.all ? cur.replace(reG, h.new) : cur.replace(new RegExp(h.old, 'm'), h.new);
+      total += h.all ? matches.length : 1;
+    } else {
+      const alignedOld = alignNewlines(cur, h.old);
+      const addedCr = alignedOld !== h.old && alignedOld.includes('\r\n');
+      const rep = addedCr ? String(h.new).replace(/\r?\n/g, '\r\n') : String(h.new);
+      let count = 0;
+      let idx = 0;
+      for (;;) {
+        const at = cur.indexOf(alignedOld, idx);
+        if (at === -1) break;
+        count++;
+        idx = at + alignedOld.length;
+      }
+      if (count === 0) {
+        throw new Error(`"old" text not found in ${relPath}. Read the file first and match exact lines.`);
+      }
+      if (count > 1 && !h.all) {
+        throw new Error(`"old" text occurs ${count} times in ${relPath} — include surrounding context or set "all": true`);
+      }
+      cur = h.all ? cur.split(alignedOld).join(rep) : cur.replace(alignedOld, () => rep);
+      total += h.all ? count : 1;
+    }
+  }
+  return { updated: cur, occurrences: total };
+}
+
+/**
+ * Validate a normalized batch in memory before touching disk or channels.
+ * Hydrates `@sym:*` (and checks `@vault:*` existence without exposing secrets) when
+ * checking paths or phone numbers!
+ */
+export function planBfBatch(ops, ctx) {
+  const errors = [];
+  const softErrors = new Map();
+  const hasMutating = ops.some((o) => classifyOp(o) !== 'read');
+  const canSoftFailReads = !hasMutating && ops.length > 1;
+
+  const pending = new Map();
+  const overlay = new Map();
+
+  const hydrateForPlan = (val) =>
+    ctx.sanitizer ? ctx.sanitizer.hydrate(String(val || ''), { includeVault: Boolean(ctx.vault?.unlocked) }) : String(val || '');
+
+  const fail = (i, op, msg) => errors.push({ index: i, op: op.op, message: msg });
+  const failReader = (i, op, msg) => (canSoftFailReads ? softErrors.set(i, msg) : fail(i, op, msg));
+
+  const readVirtual = (abs) => {
+    if (overlay.has(abs)) return overlay.get(abs);
+    const t = fs.readFileSync(abs, 'utf8');
+    overlay.set(abs, t);
+    return t;
+  };
+
+  ops.forEach((op, i) => {
+    try {
+      // Check that any referenced `@vault:slug` is actually unlocked & present!
+      const rawJson = JSON.stringify(op);
+      const vaultMatches = rawJson.matchAll(/@vault:([A-Za-z0-9_./-]+)/g);
+      for (const m of vaultMatches) {
+        const slug = m[1];
+        if (!ctx.vault || !ctx.vault.unlocked) {
+          return fail(i, op, `Vault is locked (op requires @vault:${slug}) — unlock with \`/vault unlock\``);
+        }
+        if (!ctx.vault.has(slug)) {
+          return fail(i, op, `Vault entry "@vault:${slug}" does not exist — set it with \`/vault set ${slug} <secret>\``);
+        }
+      }
+
+      switch (op.op) {
+        case 'read':
+        case 'list':
+        case 'grep':
+        case 'glob': {
+          const abs = ctx.sandbox.resolveForRead(hydrateForPlan(op.path));
+          if (pending.get(abs) === 'deleted') {
+            return fail(i, op, `${ctx.sandbox.rel(abs)} is deleted earlier in this batch`);
+          }
+          const created = pending.get(abs) === 'written';
+          if (!created && !fs.existsSync(abs)) {
+            return failReader(i, op, `${ctx.sandbox.rel(abs)} does not exist`);
+          }
+          const isDir = !created && fs.statSync(abs).isDirectory();
+          if (op.op === 'read' && isDir) return failReader(i, op, `${ctx.sandbox.rel(abs)} is a directory — use "list"`);
+          if ((op.op === 'list' || op.op === 'glob') && !isDir) {
+            return failReader(i, op, `${ctx.sandbox.rel(abs)} is not a directory`);
+          }
+          return;
+        }
+
+        case 'write': {
+          const abs = ctx.sandbox.resolveForWrite(hydrateForPlan(op.path));
+          const exists = (fs.existsSync(abs) && pending.get(abs) !== 'deleted') || pending.get(abs) === 'written';
+          if (exists && !op.overwrite) {
+            return fail(i, op, `${ctx.sandbox.rel(abs)} already exists — set "overwrite": true`);
+          }
+          // Anti-`xorl` guard: block un-vaulted live credentials (`AKIA...`, `hf_...`, `ghp_...`, `sk-...`)
+          // from being hardcoded into source files unless explicitly permitted (`ctx.cfg.allowSecretWrite`).
+          if (!ctx.cfg?.allowSecretWrite) {
+            const rawWriteCheck = scanWriteForExposedCredentials(op.text);
+            if (rawWriteCheck) {
+              return fail(i, op, rawWriteCheck);
+            }
+          }
+          pending.set(abs, 'written');
+          overlay.set(abs, hydrateForPlan(op.text));
+          return;
+        }
+
+        case 'replace': {
+          const abs = ctx.sandbox.resolveForWrite(hydrateForPlan(op.path));
+          const rel = ctx.sandbox.rel(abs);
+          const created = pending.get(abs) === 'written';
+          if (!created && !fs.existsSync(abs)) return fail(i, op, `${rel} does not exist`);
+          if (!ctx.cfg?.allowSecretWrite) {
+            const candidateNew = Array.isArray(op.edits)
+              ? op.edits.map((e) => e.new || '').join('\n')
+              : op.new || '';
+            const rawRepCheck = scanWriteForExposedCredentials(candidateNew);
+            if (rawRepCheck) {
+              return fail(i, op, rawRepCheck);
+            }
+          }
+          const content = readVirtual(abs);
+          const hydratedOp = ctx.sanitizer ? ctx.sanitizer.hydrateOp(op, { includeVault: true }) : op;
+          const { updated } = simulateReplaceContent(content, hydratedOp, rel);
+          overlay.set(abs, updated);
+          pending.set(abs, 'written');
+          return;
+        }
+
+        case 'delete': {
+          const abs = ctx.sandbox.resolveForWrite(hydrateForPlan(op.path));
+          if (abs === ctx.sandbox.writeRoot) return fail(i, op, 'refusing to delete working directory');
+          if (!fs.existsSync(abs) && pending.get(abs) !== 'written') {
+            return fail(i, op, `${ctx.sandbox.rel(abs)} does not exist`);
+          }
+          if (fs.existsSync(abs) && fs.statSync(abs).isDirectory() && !op.recursive) {
+            return fail(i, op, `${ctx.sandbox.rel(abs)} is a directory — set "recursive": true`);
+          }
+          pending.set(abs, 'deleted');
+          overlay.delete(abs);
+          return;
+        }
+
+        case 'move': {
+          const from = ctx.sandbox.resolveForWrite(hydrateForPlan(op.from));
+          const to = ctx.sandbox.resolveForWrite(hydrateForPlan(op.to));
+          if (!fs.existsSync(from) && pending.get(from) !== 'written') {
+            return fail(i, op, `${ctx.sandbox.rel(from)} does not exist`);
+          }
+          if (fs.existsSync(to) && !op.overwrite) {
+            return fail(i, op, `${ctx.sandbox.rel(to)} already exists — set "overwrite": true`);
+          }
+          pending.set(from, 'deleted');
+          pending.set(to, 'written');
+          return;
+        }
+
+        case 'shell': {
+          if (op.cwd) ctx.sandbox.resolveForWrite(hydrateForPlan(op.cwd));
+          if (!String(op.cmd).trim()) return fail(i, op, 'empty shell command');
+          return;
+        }
+
+        case 'voice.call': {
+          const hydratedDest = hydrateForPlan(op.to);
+          const check = validateDialDestination(hydratedDest, {
+            nanpOnly: ctx.mandate?.nanpOnly !== false,
+            allowlist: ctx.cfg?.dialAllowlist || [],
+          });
+          if (!check.ok) {
+            return fail(i, op, `Policy blocked dial destination: ${check.reason}`);
+          }
+          return;
+        }
+
+        case 'modem.send': {
+          if (op.wavPath) ctx.sandbox.resolveForWrite(hydrateForPlan(op.wavPath));
+          return;
+        }
+
+        case 'modem.decode': {
+          const abs = ctx.sandbox.resolveForRead(hydrateForPlan(op.wavPath));
+          if (!fs.existsSync(abs)) return fail(i, op, `${ctx.sandbox.rel(abs)} does not exist`);
+          return;
+        }
+
+        default:
+          return;
+      }
+    } catch (err) {
+      if (canSoftFailReads && err?.name === 'SandboxError') failReader(i, op, err.message);
+      else fail(i, op, err.message);
+    }
+  });
+
+  return { errors, softErrors };
+}

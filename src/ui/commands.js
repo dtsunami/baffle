@@ -1,0 +1,839 @@
+/**
+ * `baffle` Interactive Slash Command Dispatcher (`src/ui/commands.js`).
+ *
+ * Implements every `baffle.md` §6 REPL command across Windows, macOS, and Linux/Pi:
+ *   - `/vault <unlock <pass> | set <slug> <val> | list | wipe>`
+ *   - `/obfuscate <off | pii | full-ast | term <value>>`
+ *   - `/shard <on | off>` · `/chaff <0..4>`
+ *   - `/modal <spawn [model] | status | kill>`
+ *   - `/sip <setup ... | listen | call <num> | say <txt> | dtmf <d> | takeover | status | hangup>`
+ *   - `/rendezvous <init [psk] | join [psk] | status | close>` (Speakerphone Cell-Call -> P2P SRTP!)
+ *   - `/sync <fountain [psk] | dsss-tx [psk] | dsss-rx [psk] | css-tx | pocket>` (iPhone Pocket Sync!)
+ *   - `/modem <devices | send <profile> <text> | voice-drop <wavPath>>`
+ *   - `/audit` · `/status` · `/clear` · `/help` · `/exit`
+ */
+import { OBFUSCATE_LEVELS } from '../baffle/sanitizer.js';
+import { autoProvisionVoipms, rankVoipmsPops } from '../channels/voice/voipms_onboarding.js';
+import { listAudioDevices, playPcm16 } from '../audio/devices.js';
+import { recordPcm16 } from '../audio/capture.js';
+import { packModemFrame, unpackModemFrame } from '../channels/modem/frame.js';
+import { modulateFrame } from '../channels/modem/dsp_wasm.js';
+import { modulateDsss, demodulateDsss, modulateCss } from '../channels/modem/dsss_chirp.js';
+import { encodeQrMatrix, renderQrUnicodeHalfBlocks } from '../channels/modem/fountain_qr.js';
+import {
+  exportSyncBundle,
+  importSyncBundle,
+  createFountainQrStream,
+  packCouplerTicket,
+  unpackCouplerTicket,
+} from '../channels/modem/acoustic_sync.js';
+import {
+  packMultiHarnessSyncArchive,
+  unpackMultiHarnessSyncArchive,
+} from '../forge/multi_harvest.js';
+import {
+  generateX25519Keypair,
+} from '../vault/secretbox.js';
+import {
+  discoverStunEndpoint,
+  packRendezvousTicket,
+  unpackRendezvousTicket,
+  modulateVoicedFormantFsk,
+  demodulateVoicedFormantFsk,
+  completeRendezvousCrypto,
+} from '../channels/modem/rendezvous.js';
+import { startPocketServer } from '../server/pocket_server.js';
+import dgram from 'node:dgram';
+import crypto from 'node:crypto';
+import path from 'node:path';
+
+export const BAFFLE_HELP = `Baffle Slash Commands
+  /vault unlock <pass>             unlock (or initialize) Argon2id/XChaCha20 vault.enc in RAM
+  /vault set <slug> <secret>       save secret as @vault:<slug> (scrubbed everywhere!)
+  /vault list                      list stored @vault:<slug> handles
+  /obfuscate <off|pii|full-ast>    set sentinel redaction level (or /obfuscate term <word>)
+  /shard <on|off>                  rotate turns across uncorrelated ZDR providers
+  /sovereign <on|off>              block ALL 3rd-party cloud APIs (allow ONLY local / E2EE Modal!)
+  /chaff <0..4>                    fire k synthetic decoy queries per real turn
+  /model <id | pair <arch> <exec>> switch model or set Inkling-2-Mini -> Qwen3.8-27B handoff pair!
+  /forge <profiles|dataset|eval>   multi-harness (.baffle/.davai/.davag/.blenderbot) dataset & eval
+  /modal spawn [gpu] [mdl] [lora]  spawn E2EE Modal GPU (e.g. /modal spawn 1xb200 inkling-2-mini)
+  /modal <hf-token <tok>|status|kill> save @vault:hf/token, inspect cluster, or destroy container
+  /sip setup api <email> <apiPass> 1-step automated voip.ms sub-account + fastest POP setup!
+  /sip setup direct <user> <pass>  configure existing SIP sub-account + fastest POP probe
+  /sip <listen|call <num>|takeover|hangup|status> control ephemeral cross-platform SIP line
+  /rendezvous <init|join> [psk]    speakerphone cell-call voiced-FSK -> direct P2P E2EE link!
+  /sync pickup [psk]               beam 256-bit key to iPhone + stage all .davai/.davag/.blenderbot/.baffle sessions!
+  /sync dropoff [psk]              receive encrypted fleet sessions + acoustic key from iPhone on Rig B!
+  /sync fountain [psk]             animated TUI Luby-Transform Fountain-QR to iPhone camera!
+  /sync <dsss-tx|dsss-rx> [psk]    stealth PSK spread-spectrum acoustic sync with iPhone Pocket
+  /sync pocket                     show QR to install offline Baffle Pocket PWA onto iPhone!
+  /modem <devices|send <prof> <msg>> send encrypted AFSK/BPSK/QPSK/DSSS/CSS audio burst
+  /audit                           verify SHA-256 tamper-evident receipt hash chain
+  /status                          show session sentinels, router, vault, SIP, Modal & P2P state
+  /clear                           clear conversation messages
+  /exit                            wipe RAM keys, unregister SIP, kill cloud GPU & exit`;
+
+export async function handleSlashCommand(rawLine, deps) {
+  const { session, push, openFountainPane, exit } = deps;
+  const trimmed = rawLine.trim();
+  if (!trimmed.startsWith('/')) return false;
+
+  const [cmd, ...rest] = trimmed.split(/\s+/);
+  const argStr = trimmed.slice(cmd.length).trim();
+
+  try {
+    switch (cmd.toLowerCase()) {
+      case '/help': {
+        push({ role: 'system', text: BAFFLE_HELP });
+        return true;
+      }
+
+      case '/exit':
+      case '/quit': {
+        await session.teardown('operator-exit');
+        exit();
+        return true;
+      }
+
+      case '/clear': {
+        session.agent.messages = [];
+        push({ role: 'system', text: 'Cleared in-memory conversation context.' });
+        return true;
+      }
+
+      case '/status': {
+        const vStatus = session.voice.status();
+        const mStatus = session.modalManager.status();
+        const auditRes = session.audit.verify();
+        const p2p = session.p2pSession
+          ? `CONNECTED (${session.p2pSession.peerIp}:${session.p2pSession.peerPort} · SAS: ${session.p2pSession.sas})`
+          : 'idle';
+        push({
+          role: 'system',
+          text: [
+            `Session ${session.id} (${process.platform}/${process.arch})`,
+            `  Vault       : ${session.vault.unlocked ? `UNLOCKED (${session.vault.list().length} secrets)` : 'LOCKED'}`,
+            `  Obfuscator  : level=${session.sanitizer.level} · ${session.sanitizer.symbolCount} active @sym:* sentinels`,
+            `  Router      : ${session.router.name} (${session.router.model}) · shard=${session.router.sharding} · chaff=${session.router.chaffCount}`,
+            `  Modal E2EE  : ${mStatus.state}${mStatus.workerPubKeyFp ? ` (X25519 fp ${mStatus.workerPubKeyFp})` : ''}`,
+            `  SIP Line    : ${vStatus.mode}${vStatus.registered ? ` REGISTERED @ ${vStatus.server}` : ''}${vStatus.call ? ` · CALL ${vStatus.call.state}` : ''}`,
+            `  P2P CellUp  : ${p2p}`,
+            `  Audit Chain : ${auditRes.ok ? `VERIFIED (${auditRes.count} links, head ${auditRes.headHash.slice(0, 12)}…)` : `BROKEN: ${auditRes.reason}`}`,
+          ].join('\n'),
+        });
+        return true;
+      }
+
+      case '/audit': {
+        const res = session.audit.verify();
+        push({
+          role: 'system',
+          text: res.ok
+            ? `✓ SHA-256 Receipt Chain intact: ${res.count} entries · head ${res.headHash}`
+            : `✗ Receipt Chain TAMPERED at #${res.brokenAt}: ${res.reason}`,
+        });
+        return true;
+      }
+
+      case '/vault': {
+        const sub = (rest[0] || '').toLowerCase();
+        if (sub === 'unlock') {
+          const pass = argStr.replace(/^unlock\s+/i, '');
+          if (!pass) {
+            push({ role: 'error', text: 'Usage: /vault unlock <passphrase>' });
+            return true;
+          }
+          const info = await session.vault.unlock(pass);
+          if (session.priorDir) {
+            const { SessionKeymap } = await import('../baffle/keymap.js');
+            const pk = new SessionKeymap({ sessionDir: session.priorDir, sessionId: session.resumed?.id, vault: session.vault });
+            if (pk.exists) session.sanitizer.loadMap(await pk.load());
+          }
+          push({
+            role: 'system',
+            text: info.created
+              ? `✓ Created & unlocked new ${info.kdf} vault (${session.vault.file})`
+              : `✓ Unlocked ${info.kdf} vault (${info.count} @vault:* secrets in RAM; wiped on exit)`,
+          });
+          return true;
+        }
+        if (sub === 'set') {
+          const slug = rest[1];
+          const val = argStr.replace(/^set\s+\S+\s+/i, '');
+          if (!slug || !val) {
+            push({ role: 'error', text: 'Usage: /vault set <slug> <secret>' });
+            return true;
+          }
+          await session.vault.set(slug, val);
+          push({ role: 'system', text: `✓ Stored @vault:${slug} (literal occurrences auto-scrubbed)` });
+          return true;
+        }
+        if (sub === 'list') {
+          if (!session.vault.unlocked) {
+            push({ role: 'error', text: 'Vault is locked — run `/vault unlock <pass>` first.' });
+            return true;
+          }
+          const slugs = session.vault.list();
+          push({
+            role: 'system',
+            text: slugs.length ? slugs.map((s) => `  @vault:${s}`).join('\n') : 'Vault is empty.',
+          });
+          return true;
+        }
+        if (sub === 'wipe' || sub === 'lock') {
+          session.vault.wipe();
+          push({ role: 'system', text: '✓ Wiped unlocked master key and secrets from RAM.' });
+          return true;
+        }
+        push({ role: 'info', text: 'Usage: /vault <unlock <pass> | set <slug> <val> | list | lock>' });
+        return true;
+      }
+
+      case '/obfuscate': {
+        const sub = (rest[0] || '').toLowerCase();
+        if (sub === 'term') {
+          const term = argStr.replace(/^term\s+/i, '').trim();
+          const sym = session.sanitizer.registerTerm(term, 'ENTITY');
+          push({ role: 'system', text: `✓ Registered custom sensitive term -> ${sym}` });
+          return true;
+        }
+        if (OBFUSCATE_LEVELS.includes(sub)) {
+          session.sanitizer.setLevel(sub);
+          push({
+            role: 'system',
+            text: `✓ Sentinel obfuscation level set to "${sub}" (${session.sanitizer.symbolCount} active @sym:* tokens)`,
+          });
+          return true;
+        }
+        push({ role: 'info', text: `Current: ${session.sanitizer.level} · Options: ${OBFUSCATE_LEVELS.join(' | ')} | term <word>` });
+        return true;
+      }
+
+      case '/shard': {
+        const on = (rest[0] || '').toLowerCase() === 'on';
+        session.router.setSharding(on);
+        push({
+          role: 'system',
+          text: `✓ Multi-provider ZDR turn sharding: ${on ? `ON (${session.router.targets.length} providers)` : 'OFF'}`,
+        });
+        return true;
+      }
+
+      case '/chaff': {
+        const k = Number(rest[0] ?? 0);
+        session.router.setChaff(k);
+        push({ role: 'system', text: `✓ Synthetic chaff decoys per real turn: k=${k}` });
+        return true;
+      }
+
+      case '/sovereign': {
+        const on = (rest[0] || '').toLowerCase() === 'on';
+        session.router.setSovereignOnly(on);
+        push({
+          role: 'system',
+          text: on
+            ? '✓ Sovereign-only egress lock ON — third-party cloud APIs blocked; only local (`ollama`/`llamacpp`) or E2EE Modal (`modal-e2ee`) permitted.'
+            : '✓ Sovereign-only egress lock OFF.',
+        });
+        return true;
+      }
+
+      case '/model': {
+        const { createProviderAdapter } = await import('../providers/index.js');
+        const sub = (rest[0] || '').toLowerCase();
+        if (!sub) {
+          push({
+            role: 'info',
+            text: `Active route: ${session.router.name} · ${session.router.model}\nUsage: /model <provider:model | inkling-2-mini | pair <architect> <executor> | unpair>`,
+          });
+          return true;
+        }
+        if (sub === 'unpair') {
+          session.router.setExecutor(null);
+          push({ role: 'system', text: '✓ Cleared Architect -> Executor handoff pair.' });
+          return true;
+        }
+        const parseSpec = (specStr) => {
+          if (specStr.includes(':')) {
+            const [prov, ...mParts] = specStr.split(':');
+            const pLower = prov.toLowerCase();
+            if (['anthropic', 'openrouter', 'gemini', 'openai', 'grok', 'ollama', 'llamacpp'].includes(pLower)) {
+              return { provider: pLower, model: mParts.join(':') };
+            }
+          }
+          if (specStr.toLowerCase().includes('gguf')) return { provider: 'llamacpp', model: specStr };
+          if (specStr.toLowerCase().startsWith('inkling') || specStr.toLowerCase().startsWith('qwen')) {
+            return { provider: 'ollama', model: specStr };
+          }
+          return { provider: session.cfg.provider, model: specStr };
+        };
+        if (sub === 'pair' && rest[1] && rest[2]) {
+          const archSpec = parseSpec(rest[1]);
+          const execSpec = parseSpec(rest[2]);
+          session.router.setPrimary(
+            createProviderAdapter({ ...archSpec, apiKey: session.cfg.keys[archSpec.provider] }),
+          );
+          session.router.setExecutor(
+            createProviderAdapter({ ...execSpec, apiKey: session.cfg.keys[execSpec.provider] }),
+          );
+          push({
+            role: 'system',
+            text: `✓ Configured Architect -> Executor handoff: Turn 0 [${archSpec.provider}/${archSpec.model}] -> Op Execution [${execSpec.provider}/${execSpec.model}]`,
+          });
+          return true;
+        }
+        const spec = parseSpec(rest[0]);
+        session.router.setPrimary(
+          createProviderAdapter({ ...spec, apiKey: session.cfg.keys[spec.provider] }),
+        );
+        session.router.setExecutor(null);
+        push({ role: 'system', text: `✓ Switched primary model -> ${spec.provider}/${spec.model}` });
+        return true;
+      }
+
+      case '/forge': {
+        const sub = (rest[0] || 'profiles').toLowerCase();
+        const { SOVEREIGN_MODEL_PROFILES, buildForgeDataset, runForgeEval } = await import('../forge/index.js');
+        const pathMod = await import('node:path');
+        if (sub === 'profiles') {
+          const lines = Object.entries(SOVEREIGN_MODEL_PROFILES).map(
+            ([k, p]) =>
+              `  ${k.padEnd(20)} ${p.id} (${p.architecture})\n` +
+              `    ├─ Params/Disk : ${p.totalParams || '-'} · active ${p.activeParams || '-'} · ${p.diskFootprint || 'cloud/local'}\n` +
+              `    └─ Recommended : ${p.recommendedGpu}${p.watchouts ? `\n    ⚠ Watchout     : ${p.watchouts}` : ''}`,
+          );
+          push({ role: 'system', text: `Baffle Forge Sovereign Model Profiles:\n${lines.join('\n')}` });
+          return true;
+        }
+        if (sub === 'dataset') {
+          const outDir = rest[1] && !rest[1].startsWith('--') ? rest[1] : pathMod.join(session.cfg.home, 'forge_data');
+          const sessionsDir = pathMod.join(session.cfg.home, 'sessions');
+          const importedRootDir = pathMod.join(session.cfg.home, 'imported_sessions');
+          const baffleOnly = rest.includes('--baffle-only');
+          const ds = buildForgeDataset({
+            sessionsDir,
+            importedRootDir,
+            includeSiblingHarnesses: !baffleOnly,
+            outDir,
+          });
+          const breakdown = Object.entries(ds.byHarness || {})
+            .map(([h, n]) => `${h}=${n}`)
+            .join(', ');
+          push({
+            role: 'system',
+            text:
+              `✓ Synthesized sentinel-safe multi-harness Forge dataset in ${outDir}\n` +
+              `  Scanned sessions : ${ds.scannedSessions} (skipped ${ds.skippedRawSecretTurns} raw-secret turns)\n` +
+              `  Harness SFT breakdown : ${breakdown || 'seeds only'}\n` +
+              `  SFT trajectories : ${ds.sftCount} -> sft_trajectories.jsonl\n` +
+              `  5-way DPO pairs  : ${ds.dpoCount} -> dpo_pairs.jsonl`,
+          });
+          return true;
+        }
+        if (sub === 'eval') {
+          const arm = (rest[1] || 'A1').toUpperCase() === 'A0' ? 'A0' : 'A1';
+          push({ role: 'system', text: `Running Baffle Forge Ablation Eval [${arm}] against ${session.router.name}/${session.router.model}…` });
+          const rep = await runForgeEval({ adapter: session.router, arm });
+          push({
+            role: 'system',
+            text: [
+              `Forge Eval [${rep.arm}] — ${rep.provider}/${rep.model}`,
+              `  Protocol Pass@1 : ${rep.protocolPassAt1}%`,
+              `  Action Eagerness: ${rep.actionEagerness}%`,
+              `  Replace Exact   : ${rep.uniqueReplaceHitRate}%`,
+              `  Sentinel Hygiene: ${rep.sentinelPreservationRate}%`,
+              `  Mean GRPO Reward: ${rep.meanReward} · Avg Thinking: ${rep.avgThinkingChars} chars`,
+            ].join('\n'),
+          });
+          return true;
+        }
+        push({ role: 'info', text: 'Usage: /forge <profiles | dataset [outDir] | eval [A0|A1]>' });
+        return true;
+      }
+
+      case '/modal': {
+        const sub = (rest[0] || 'status').toLowerCase();
+        if (sub === 'hf-token' && rest[1]) {
+          if (!session.vault.unlocked) {
+            push({ role: 'error', text: 'Unlock vault first (`/vault unlock <pass>`) to store @vault:hf/token encrypted.' });
+            return true;
+          }
+          await session.vault.set('hf/token', rest[1]);
+          push({ role: 'system', text: '✓ Stored HuggingFace token in @vault:hf/token (injected in-RAM on cold cache, then wiped).' });
+          return true;
+        }
+        if (sub === 'spawn' || sub === 'up') {
+          const { MODAL_GPU_CONFIGS, defaultGpuForModel, resolveHfModelId } = await import(
+            '../baffle/modal_ephemeral.js'
+          );
+          let gpu;
+          let model;
+          let lora;
+          if (rest[1] && MODAL_GPU_CONFIGS[rest[1].toLowerCase()]) {
+            gpu = rest[1].toLowerCase();
+            model = rest[2] || undefined;
+            lora = rest[3] || undefined;
+          } else if (rest[2] && MODAL_GPU_CONFIGS[rest[2].toLowerCase()]) {
+            model = rest[1] || undefined;
+            gpu = rest[2].toLowerCase();
+            lora = rest[3] || undefined;
+          } else {
+            model = rest[1] || undefined;
+            lora = rest[2] || undefined;
+          }
+          const targetModel = model ? resolveHfModelId(model) : session.modalManager.model;
+          const targetGpu = gpu || (model ? defaultGpuForModel(targetModel) : session.modalManager.gpuConfig.gpu);
+          push({
+            role: 'system',
+            text: `Spawning ephemeral E2EE Modal cluster [${targetGpu.toUpperCase()}] for ${targetModel}${lora ? ` (LoRA: ${lora})` : ''}…`,
+          });
+          const st = await session.modalManager.spawn({
+            gpu,
+            model,
+            lora,
+            onLog: (l) => push({ role: 'dim', text: `  [modal] ${l}` }),
+          });
+          push({
+            role: 'system',
+            text:
+              `✓ Modal E2EE READY in ${(st.timings.spinupTotalMs / 1000).toFixed(2)}s ` +
+              `(alloc ${st.timings.containerAllocMs}ms · hfCache ${st.timings.hfCacheMs}ms [offline=${st.timings.cachedOffline}] · vllmInit ${st.timings.vllmInitMs}ms)\n` +
+              `  ${st.gpuLabel} (TP=${st.tensorParallel}) · ${st.model} · RAM X25519 fp=${st.workerPubKeyFp}`,
+          });
+          return true;
+        }
+        if (sub === 'bench') {
+          const gpu = rest[1] || '4xh100';
+          const model = rest[2] || undefined;
+          push({ role: 'system', text: `Benchmarking full Modal E2EE Spin-Up -> Streaming TTFT -> Teardown [${gpu.toUpperCase()}]…` });
+          const r = await session.modalManager.benchmarkLifecycle({
+            gpu,
+            model,
+            onLog: (l) => push({ role: 'dim', text: `  [modal] ${l}` }),
+          });
+          push({
+            role: 'system',
+            text: [
+              `Modal E2EE Lifecycle Benchmark — ${r.gpuLabel} · ${r.model}`,
+              `  Spin-Up Total   : ${r.spinupTotalMs} ms (${(r.spinupTotalMs / 1000).toFixed(2)}s) [HF_HUB_OFFLINE=${r.cachedOffline}]`,
+              `    ├─ Alloc/Boot : ${r.containerAllocMs} ms`,
+              `    ├─ HF Volume  : ${r.hfCacheMs} ms`,
+              `    └─ vLLM TP=4  : ${r.vllmInitMs} ms`,
+              `  E2EE Warm Ping  : TTFT ${r.firstTurnTtftMs} ms · ${r.tokPerSec} tok/s (${r.streamTotalMs} ms total)`,
+              `  Teardown Total  : ${r.teardownTotalMs} ms (E2EE /shutdown RPC ${r.shutdownRpcMs} ms + proc exit ${r.procExitMs} ms)`,
+            ].join('\n'),
+          });
+          return true;
+        }
+        if (sub === 'kill' || sub === 'down') {
+          const td = await session.modalManager.kill();
+          push({
+            role: 'system',
+            text: `✓ Destroyed ephemeral Modal GPU cluster & wiped X25519 keys in ${td.teardownTotalMs}ms (RPC ${td.shutdownRpcMs}ms + exit ${td.procExitMs}ms).`,
+          });
+          return true;
+        }
+        push({ role: 'system', text: JSON.stringify(session.modalManager.status(), null, 2) });
+        return true;
+      }
+
+      case '/sip': {
+        const sub = (rest[0] || 'status').toLowerCase();
+        if (sub === 'setup') {
+          const mode = (rest[1] || '').toLowerCase();
+          if (!session.vault.unlocked) {
+            push({ role: 'error', text: 'Unlock your vault first (`/vault unlock <pass>`) so SIP credentials are stored encrypted!' });
+            return true;
+          }
+          if (mode === 'api' && rest[2] && rest[3]) {
+            push({ role: 'system', text: 'Probing fastest voip.ms POP & provisioning hardened sub-account…' });
+            const res = await autoProvisionVoipms({ apiUser: rest[2], apiPassword: rest[3] });
+            await session.vault.set('sip/server', res.pop);
+            await session.vault.set('sip/username', res.subUsername);
+            await session.vault.set('sip/password', res.password);
+            if (res.primaryDid) await session.vault.set('sip/callerid', res.primaryDid);
+            push({
+              role: 'system',
+              text: `✓ Provisioned ${res.subUsername} @ ${res.pop} (${res.popRttMs ?? '?'}ms RTT, International LOCKED, balance $${res.balance}). Saved to vault.enc!`,
+            });
+            return true;
+          }
+          if (mode === 'direct' && rest[2] && rest[3]) {
+            push({ role: 'system', text: 'Probing UDP :5060 RTT across 12 regional voip.ms POPs…' });
+            const ranked = await rankVoipmsPops({ timeoutMs: 1200 });
+            const best = ranked.find((r) => r.reachable)?.host || rest[4] || 'newyork1.voip.ms';
+            await session.vault.set('sip/server', best);
+            await session.vault.set('sip/username', rest[2]);
+            await session.vault.set('sip/password', rest[3]);
+            push({ role: 'system', text: `✓ Saved @vault:sip/* using fastest POP ${best}. Run \`/sip listen\` or \`/sip call 4443\`!` });
+            return true;
+          }
+          push({
+            role: 'info',
+            text: '1-Step Setup:\n  /sip setup api <voipms_email> <api_password>\n  /sip setup direct <123456_sub> <sub_password>',
+          });
+          return true;
+        }
+        if (sub === 'listen') {
+          const r = await session.voice.listenInbound();
+          push({ role: 'system', text: `✓ Ephemeral SIP REGISTERED @ ${r.server} (auto-unregisters on exit)` });
+          return true;
+        }
+        if (sub === 'call') {
+          const dest = rest[1];
+          if (!dest) {
+            push({ role: 'error', text: 'Usage: /sip call <number | 4443>' });
+            return true;
+          }
+          const r = await session.voice.call(dest);
+          push({ role: 'system', text: `✓ Connected call ${r.callId} -> ${dest}` });
+          return true;
+        }
+        if (sub === 'say') {
+          const txt = argStr.replace(/^say\s+/i, '');
+          const r = session.voice.say(txt);
+          push({ role: 'system', text: `✓ Spoke (${r.durationMs}ms)` });
+          return true;
+        }
+        if (sub === 'dtmf') {
+          const r = session.voice.dtmf(rest[1] || '');
+          push({ role: 'system', text: `✓ Sent RFC 2833 DTMF: ${r.sent}` });
+          return true;
+        }
+        if (sub === 'takeover') {
+          const r = session.voice.setTakeover(!session.voice.operatorTakeover);
+          push({ role: 'system', text: `✓ Local headset audio takeover: ${r.takeover ? 'ON' : 'OFF'}` });
+          return true;
+        }
+        if (sub === 'hangup') {
+          await session.voice.hangup();
+          push({ role: 'system', text: '✓ Call hung up.' });
+          return true;
+        }
+        push({ role: 'system', text: JSON.stringify(session.voice.status(), null, 2) });
+        return true;
+      }
+
+      // ====================================================================
+      // Speakerphone Cell-Call -> Direct Encrypted P2P SRTP/UDP (`/rendezvous`)
+      // ====================================================================
+      case '/rendezvous': {
+        const sub = (rest[0] || 'status').toLowerCase();
+        const psk =
+          rest[1] ||
+          (session.vault.has('modem/psk_default') ? session.vault.get('modem/psk_default') : 'baffle-cell-upgrade');
+
+        if (sub === 'close') {
+          session.p2pSession?.close();
+          session.p2pSession = null;
+          push({ role: 'system', text: '✓ Closed P2P encrypted rendezvous session.' });
+          return true;
+        }
+        if (sub === 'status') {
+          push({
+            role: 'system',
+            text: session.p2pSession
+              ? `Active P2P Encrypted Line -> ${session.p2pSession.peerIp}:${session.p2pSession.peerPort} · SAS: ${session.p2pSession.sas}`
+              : 'No active rendezvous line. Place cell call on speakerphone and run `/rendezvous init` (Alice) & `/rendezvous join` (Bob).',
+          });
+          return true;
+        }
+
+        if (sub === 'init' || sub === 'join') {
+          const isInit = sub === 'init';
+          const tempSock = dgram.createSocket('udp4');
+          await new Promise((r) => tempSock.bind(0, r));
+          const stun = await discoverStunEndpoint(tempSock);
+          tempSock.close();
+
+          const ownKp = await generateX25519Keypair();
+          const ticket = packRendezvousTicket({
+            publicKey: ownKp.publicKey,
+            ip: stun.ip,
+            port: stun.port,
+            role: isInit ? 1 : 2,
+            psk,
+          });
+          const chirp = modulateVoicedFormantFsk(ticket, { sampleRate: 16000 });
+
+          if (isInit) {
+            push({
+              role: 'system',
+              text: `[Rendezvous Initiator] External endpoint ${stun.ip}:${stun.port} — Chirping ${chirp.durationMs}ms Voiced-Formant FSK into speakerphone…`,
+            });
+            await playPcm16(chirp.pcm, { sampleRate: 16000 });
+            push({ role: 'system', text: 'Listening 5s for buddy reply chirp…' });
+            const rec = await recordPcm16({ durationMs: 5000, sampleRate: 16000 });
+            const peerRaw = demodulateVoicedFormantFsk(rec.pcm, { sampleRate: rec.sampleRate });
+            const peerTicket = unpackRendezvousTicket(peerRaw, { psk });
+            const p2p = await completeRendezvousCrypto({ ownKeypair: ownKp, peerTicket, isInitiator: true });
+            session.p2pSession = p2p;
+            await p2p.punchNat({ timeoutMs: 4000 });
+            push({
+              role: 'system',
+              text: `✓ ENCRYPTED P2P LINE LIVE (${peerTicket.ip}:${peerTicket.port}) · Verify SAS: "${p2p.sas}" — Hang Up Cell Call Now!`,
+            });
+          } else {
+            push({ role: 'system', text: '[Rendezvous Responder] Listening 5s on speakerphone for Initiator chirp…' });
+            const rec = await recordPcm16({ durationMs: 5000, sampleRate: 16000 });
+            const peerRaw = demodulateVoicedFormantFsk(rec.pcm, { sampleRate: rec.sampleRate });
+            const peerTicket = unpackRendezvousTicket(peerRaw, { psk });
+            await new Promise((r) => setTimeout(r, 400)); // Let phone AEC settle!
+            push({ role: 'system', text: `Verified Initiator MAC! Chirping ${chirp.durationMs}ms reply into speakerphone…` });
+            await playPcm16(chirp.pcm, { sampleRate: 16000 });
+            const p2p = await completeRendezvousCrypto({ ownKeypair: ownKp, peerTicket, isInitiator: false });
+            session.p2pSession = p2p;
+            await p2p.punchNat({ timeoutMs: 4000 });
+            push({
+              role: 'system',
+              text: `✓ ENCRYPTED P2P LINE LIVE (${peerTicket.ip}:${peerTicket.port}) · Verify SAS: "${p2p.sas}" — Hang Up Cell Call Now!`,
+            });
+          }
+          return true;
+        }
+        push({ role: 'info', text: 'Usage: /rendezvous <init | join | status | close> [psk]' });
+        return true;
+      }
+
+      // ====================================================================
+      // Multi-Physics iPhone Sync (`/sync fountain | dsss-tx | dsss-rx | pocket`)
+      // ====================================================================
+      case '/sync': {
+        const sub = (rest[0] || 'fountain').toLowerCase();
+        const psk =
+          rest[1] ||
+          (session.vault.has('sync/psk') ? session.vault.get('sync/psk') : 'baffle-pocket-sync');
+
+        if (sub === 'fountain') {
+          const bundle = await exportSyncBundle({
+            sessionDir: session.dir,
+            sessionId: session.id,
+            sanitizer: session.sanitizer,
+            vault: session.vault,
+            includeVaultSlugs: session.vault.unlocked ? session.vault.list() : [],
+            psk,
+          });
+          const stream = createFountainQrStream(bundle.encryptedBytes, { sliceBytes: 110 });
+          if (openFountainPane) {
+            openFountainPane({ stream });
+          } else {
+            // Non-TUI print fallback: render first droplet QR
+            const f0 = stream.nextFrame();
+            push({ role: 'system', text: `${f0.droplet}\n${f0.ascii}` });
+          }
+          return true;
+        }
+
+        if (sub === 'pocket') {
+          const srv = await startPocketServer();
+          const qr = encodeQrMatrix(srv.url);
+          const ascii = renderQrUnicodeHalfBlocks(qr, { quiet: 4, invertForDarkTerminal: true });
+          if (openFountainPane) {
+            openFountainPane({
+              staticQr: ascii,
+              title: srv.url,
+              subtitle: 'Scan once with iPhone Camera -> Safari Share -> "Add to Home Screen" (cached 100% offline forever!)',
+              onCleanup: () => srv.close(),
+            });
+          } else {
+            push({ role: 'system', text: `Install Baffle Pocket on iPhone: ${srv.url}\n${ascii}` });
+          }
+          return true;
+        }
+
+        if (sub === 'dsss-tx' || sub === 'css-tx') {
+          const bundle = await exportSyncBundle({
+            sessionDir: session.dir,
+            sessionId: session.id,
+            sanitizer: session.sanitizer,
+            vault: session.vault,
+            includeVaultSlugs: session.vault.unlocked ? session.vault.list() : [],
+            psk,
+            compactOnly: true, // Compact keyring + keymap.enc (< 2 KB) for sub-4s air-gap chirp!
+          });
+          const mod =
+            sub === 'dsss-tx'
+              ? modulateDsss(bundle.encryptedBytes, { psk, sampleRate: 16000 })
+              : modulateCss(bundle.encryptedBytes, { sampleRate: 16000 });
+          push({
+            role: 'system',
+            text: `Beaming ${bundle.encryptedBytes.length}B encrypted keyring via ${sub.toUpperCase()} (${mod.durationMs}ms)…`,
+          });
+          await playPcm16(mod.pcm, { sampleRate: 16000 });
+          push({ role: 'system', text: '✓ Spread-spectrum burst transmitted.' });
+          return true;
+        }
+
+        if (sub === 'dsss-rx') {
+          push({ role: 'system', text: 'Listening 5s on microphone for iPhone DSSS spread-spectrum burst…' });
+          const rec = await recordPcm16({ durationMs: 5000, sampleRate: 16000 });
+          const { payload } = demodulateDsss(rec.pcm, { psk, sampleRate: rec.sampleRate });
+          // Payload can be either a Pocket JSON keyring or a 0xBF59 bundle
+          if (payload[0] === 0xbf && payload[1] === 0x59) {
+            const imp = await importSyncBundle(payload, {
+              psk,
+              homeDir: session.cfg.home,
+              vault: session.vault,
+              sanitizer: session.sanitizer,
+            });
+            push({
+              role: 'system',
+              text: `✓ Imported Sync Bundle (${imp.importedSymbols} @sym tokens, ${imp.importedVaultCount} @vault secrets)!`,
+            });
+          } else {
+            const parsed = JSON.parse(Buffer.from(payload).toString('utf8'));
+            let count = 0;
+            if (parsed.vault && session.vault.unlocked) {
+              for (const [slug, secret] of Object.entries(parsed.vault)) {
+                await session.vault.set(slug, secret);
+                count++;
+              }
+            }
+            push({ role: 'system', text: `✓ Received Pocket Keyring via DSSS (${count} @vault secrets imported)!` });
+          }
+          return true;
+        }
+
+        if (sub === 'pickup') {
+          const oneTimeKey = crypto.randomBytes(32);
+          const dropIdHex = crypto.randomBytes(8).toString('hex');
+          const fleet = packMultiHarnessSyncArchive({
+            encryptKey: oneTimeKey,
+            vault: session.vault,
+            scrub: true,
+          });
+          const srv = await startPocketServer();
+          srv.stageDrop(dropIdHex, fleet.encryptedBytes);
+
+          const ticket = packCouplerTicket({
+            direction: 1,
+            ip: srv.ip,
+            port: srv.port,
+            dropIdHex,
+            oneTimeKey,
+            sessionCount: fleet.summary.totalSessions,
+            psk,
+          });
+          oneTimeKey.fill(0);
+
+          const mod = modulateDsss(ticket, { psk, sampleRate: 16000, amplitude: 18000 });
+          const breakdown = Object.entries(fleet.summary.countsByHarness)
+            .map(([h, c]) => `${h}:${c}`)
+            .join(', ');
+          push({
+            role: 'system',
+            text:
+              `[Rig A Pickup] Packaged ${fleet.summary.totalSessions} sentinel-scrubbed sessions (${breakdown || '0'}) -> ${(fleet.encryptedBytes.length / 1024).toFixed(1)} KB AES-256-GCM drop.\n` +
+              `Tap "Acoustic Sync (Pickup)" on iPhone NOW — chirping 256-bit key (${mod.durationMs}ms DSSS)…`,
+          });
+          try {
+            await playPcm16(mod.pcm, { sampleRate: 16000 });
+            push({
+              role: 'system',
+              text: `✓ Acoustic key beamed! Keeping one-time encrypted drop open at ${srv.url}/api/coupler/${dropIdHex} for 30s…`,
+            });
+            setTimeout(() => srv.close().catch(() => {}), 30_000).unref?.();
+          } catch (err) {
+            await srv.close();
+            throw err;
+          }
+          return true;
+        }
+
+        if (sub === 'dropoff') {
+          const srv = await startPocketServer();
+          const dropIdHex = crypto.randomBytes(8).toString('hex');
+          const dummyKey = Buffer.alloc(32);
+          const beacon = packCouplerTicket({
+            direction: 2,
+            ip: srv.ip,
+            port: srv.port,
+            dropIdHex,
+            oneTimeKey: dummyKey,
+            sessionCount: 0,
+            psk,
+          });
+          const mod = modulateDsss(beacon, { psk, sampleRate: 16000, amplitude: 18000 });
+          push({
+            role: 'system',
+            text: `[Rig B Dropoff] Tap "Acoustic Dropoff to Rig B" on iPhone NOW — chirping dropoff beacon (${srv.ip}:${srv.port}, ${mod.durationMs}ms)…`,
+          });
+          try {
+            const waitUpload = srv.waitForDrop(dropIdHex, 45_000);
+            await playPcm16(mod.pcm, { sampleRate: 16000 });
+            const { bytes: encryptedArchive } = await waitUpload;
+            push({
+              role: 'system',
+              text: `✓ Received ${(encryptedArchive.length / 1024).toFixed(1)} KB encrypted fleet archive! Listening 5.5s on mic for iPhone's 256-bit acoustic key…`,
+            });
+            const rec = await recordPcm16({ durationMs: 5500, sampleRate: 16000 });
+            const { payload: keyTicketBytes } = demodulateDsss(rec.pcm, { psk, sampleRate: rec.sampleRate });
+            const keyTicket = unpackCouplerTicket(keyTicketBytes, { psk });
+
+            const destRootDir = path.join(session.cfg.home, 'imported_sessions');
+            const unpacked = unpackMultiHarnessSyncArchive(encryptedArchive, {
+              decryptKey: keyTicket.oneTimeKey,
+              destRootDir,
+              sanitizer: session.sanitizer,
+            });
+            keyTicket.oneTimeKey.fill(0);
+            const hSummary = Object.entries(unpacked.writtenByHarness)
+              .map(([h, n]) => `${h}:${n}`)
+              .join(', ');
+            push({
+              role: 'system',
+              text:
+                `✓ ACOUSTIC DROPOFF UNLOCKED! Imported ${unpacked.writtenSessions} sessions (${hSummary || '0 new'}, ${unpacked.skippedExisting} already present) + ${unpacked.importedSymbols} @sym tokens into ${destRootDir}.\n` +
+                `  Run \`/forge dataset\` to synthesize SFT + DPO training data across all local & imported sessions!`,
+            });
+          } finally {
+            await srv.close();
+          }
+          return true;
+        }
+
+        push({ role: 'info', text: 'Usage: /sync <pickup | dropoff | fountain | pocket | dsss-tx | css-tx | dsss-rx> [psk]' });
+        return true;
+      }
+
+      case '/modem': {
+        const sub = (rest[0] || 'devices').toLowerCase();
+        if (sub === 'devices') {
+          const devs = listAudioDevices();
+          push({
+            role: 'system',
+            text: devs.map((d) => `  ${d.id.padEnd(20)} (${d.kind})  ${d.name}`).join('\n'),
+          });
+          return true;
+        }
+        if (sub === 'send') {
+          const profile = rest[1] || 'dsss';
+          const msg = argStr.replace(/^send\s+\S+\s+/i, '');
+          const psk = session.vault.has('modem/psk_default')
+            ? session.vault.get('modem/psk_default')
+            : 'baffle-default-psk';
+          const frame = await packModemFrame({ payload: msg, psk });
+          const mod =
+            profile === 'dsss'
+              ? modulateDsss(frame, { psk })
+              : profile === 'css'
+                ? modulateCss(frame)
+                : modulateFrame(frame, { profile });
+          await playPcm16(mod.pcm, { sampleRate: mod.sampleRate });
+          push({ role: 'system', text: `✓ Sent ${frame.length}B encrypted frame via ${profile} (${mod.durationMs}ms)` });
+          return true;
+        }
+        push({ role: 'info', text: 'Usage: /modem <devices | send <dsss|css|acoustic-fsk|pstn-qpsk|bt-bpsk> <message>>' });
+        return true;
+      }
+
+      default:
+        push({ role: 'error', text: `Unknown command "${cmd}" — type /help for commands.` });
+        return true;
+    }
+  } catch (err) {
+    push({ role: 'error', text: `${cmd} error: ${err.message}` });
+    return true;
+  }
+}
