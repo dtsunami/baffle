@@ -97,16 +97,39 @@ function log(msg) {
 }
 
 // ============================================================================
-// 2. Tab Navigation & Apple-Style Particle / Spectrum Ring Renderer
+// 2. Tab Navigation, Deep-Link Mode (`?mode=...`) & Host Connection Beacon
 // ============================================================================
-document.querySelectorAll('nav.tabbar button').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    document.querySelectorAll('nav.tabbar button').forEach((b) => b.classList.remove('active'));
-    document.querySelectorAll('.tab-pane').forEach((p) => p.classList.remove('active'));
-    btn.classList.add('active');
-    document.getElementById(btn.dataset.tab).classList.add('active');
+function activateTab(tabId) {
+  document.querySelectorAll('nav.tabbar button').forEach((b) => {
+    b.classList.toggle('active', b.dataset.tab === tabId);
   });
+  document.querySelectorAll('.tab-pane').forEach((p) => {
+    p.classList.toggle('active', p.id === tabId);
+  });
+}
+
+document.querySelectorAll('nav.tabbar button').forEach((btn) => {
+  btn.addEventListener('click', () => activateTab(btn.dataset.tab));
 });
+
+const urlMode = (new URLSearchParams(window.location.search).get('mode') || '').toLowerCase();
+if (urlMode === 'fountain' || urlMode === 'qr') {
+  activateTab('tab-optical');
+} else if (urlMode === 'vault') {
+  activateTab('tab-vault');
+}
+
+// Notify host `baffle` TUI that Pocket is open on the phone so `/sync` auto-transitions from
+// the onboarding QR straight into the Fountain stream or Acoustic chirp! (No-op when offline.)
+fetch('/api/client-ready', {
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({
+    mode: urlMode || 'default',
+    secure: Boolean(window.isSecureContext),
+    ua: navigator.userAgent || '',
+  }),
+}).catch(() => {});
 
 const specCanvas = document.getElementById('spectrumCanvas');
 const specCtx = specCanvas.getContext('2d');
@@ -535,26 +558,48 @@ let scanRaf = null;
 const videoEl = document.getElementById('qrVideo');
 const statEl = document.getElementById('fountainStat');
 const progEl = document.getElementById('fountainProgress');
+const diagEl = document.getElementById('fountainScanDiag');
+
+// Wire `x-safari-http://<host>/ca.crt` so tapping from Chrome on iOS launches Safari's profile installer!
+const safariCaEl = document.getElementById('linkSafariCa');
+if (safariCaEl && window.location?.host) {
+  safariCaEl.href = `x-safari-http://${window.location.host}/ca.crt`;
+}
+
+let scannedFrames = 0;
+let matchedDroplets = 0;
 
 async function handleScannedDroplet(text) {
   try {
+    matchedDroplets++;
     const status = fountainDecoder.ingest(text);
-    statEl.textContent = `${status.solved} / ${status.total} slices`;
-    progEl.style.width = `${Math.round(status.progress * 100)}%`;
+    const pct = Math.round(status.progress * 100);
+    statEl.textContent = `${status.solved} / ${status.total} slices (${pct}%)`;
+    progEl.style.width = `${pct}%`;
 
     if (status.done && status.data) {
+      const doneTag = fountainDecoder.tag;
+      const doneLen = status.data.length;
       stopCameraScan();
+      if (diagEl) {
+        diagEl.textContent = `✓ 100% COMPLETE — ${doneLen} encrypted bytes reassembled & saved!`;
+      }
       const b64 = btoa(String.fromCharCode(...status.data));
       const entry = {
-        tag: `session-${fountainDecoder.tag}`,
-        bytes: status.data.length,
+        tag: `session-${doneTag}`,
+        bytes: doneLen,
         rawBytesB64: b64,
         importedAt: new Date().toLocaleTimeString(),
       };
       carriedSessions = [entry, ...carriedSessions.slice(0, 19)];
       await idbSet('sessions_v1', carriedSessions);
       renderSessionList();
-      log(`Fountain-QR transfer 100% COMPLETE (${status.data.length} encrypted bytes stored)!`);
+      log(`Fountain-QR transfer 100% COMPLETE (${doneLen} encrypted bytes stored)!`);
+      fetch('/api/fountain-complete', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ tag: doneTag, bytes: doneLen }),
+      }).catch(() => {});
       fountainDecoder.reset();
     }
   } catch (err) {
@@ -598,17 +643,32 @@ async function resolveNativeQrDetector() {
 const qrFrameCanvas = document.createElement('canvas');
 const qrFrameCtx = qrFrameCanvas.getContext('2d', { willReadFrequently: true });
 
-function decodeSourceWithJsQr(sourceEl, srcW, srcH) {
+/**
+ * Draw either a crisp center crop (high pixels-per-QR-module at normal desk distance) or full
+ * frame onto `qrFrameCanvas` and decode with `jsQR`.
+ */
+function decodeSourceWithJsQr(sourceEl, srcW, srcH, centerCrop = false) {
   if (!srcW || !srcH || typeof jsQR !== 'function') return null;
-  const maxDim = 480;
-  const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
-  const w = Math.max(1, Math.round(srcW * scale));
-  const h = Math.max(1, Math.round(srcH * scale));
+  let sx = 0;
+  let sy = 0;
+  let sw = srcW;
+  let sh = srcH;
+  if (centerCrop) {
+    const side = Math.round(Math.min(srcW, srcH) * 0.78);
+    sx = Math.round((srcW - side) / 2);
+    sy = Math.round((srcH - side) / 2);
+    sw = side;
+    sh = side;
+  }
+  const maxDim = 800;
+  const scale = Math.min(1, maxDim / Math.max(sw, sh));
+  const w = Math.max(1, Math.round(sw * scale));
+  const h = Math.max(1, Math.round(sh * scale));
   if (qrFrameCanvas.width !== w || qrFrameCanvas.height !== h) {
     qrFrameCanvas.width = w;
     qrFrameCanvas.height = h;
   }
-  qrFrameCtx.drawImage(sourceEl, 0, 0, w, h);
+  qrFrameCtx.drawImage(sourceEl, sx, sy, sw, sh, 0, 0, w, h);
   const img = qrFrameCtx.getImageData(0, 0, w, h);
   const hit = jsQR(img.data, w, h, { inversionAttempts: 'attemptBoth' });
   return hit?.data || null;
@@ -617,42 +677,73 @@ function decodeSourceWithJsQr(sourceEl, srcW, srcH) {
 document.getElementById('btnScanStart').addEventListener('click', async () => {
   try {
     if (!navigator.mediaDevices?.getUserMedia) {
-      throw new Error('Camera API unavailable — tap "Open HTTPS Now" above so iOS Safari enables camera access.');
+      throw new Error('Camera API unavailable — tap "Open HTTPS Now" above so iOS enables camera access.');
     }
     fountainDecoder.reset();
+    scannedFrames = 0;
+    matchedDroplets = 0;
+    progEl.style.width = '0%';
+    statEl.textContent = '0 / ? slices';
+
     scanStream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: 'environment' }, width: { ideal: 720 }, height: { ideal: 720 } },
+      video: {
+        facingMode: { ideal: 'environment' },
+        width: { ideal: 1280 },
+        height: { ideal: 960 },
+      },
     });
     videoEl.srcObject = scanStream;
     videoEl.style.display = 'block';
     await videoEl.play();
 
-    const detector = await resolveNativeQrDetector();
-    log(`Scanning Fountain-QR (${detector ? 'native BarcodeDetector' : 'pure-JS jsQR — zero Safari flags needed'})…`);
+    let detector = await resolveNativeQrDetector();
+    log(`Camera active — scanning Fountain-QR via jsQR${detector ? ' + BarcodeDetector' : ''}…`);
 
+    let busyTick = false;
     const tick = async () => {
       if (!scanStream) return;
-      try {
-        if (detector) {
-          const codes = await detector.detect(videoEl);
-          for (const c of codes) {
-            if (c.rawValue?.startsWith('BF1:')) {
-              await handleScannedDroplet(c.rawValue);
+      if (!busyTick && videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
+        busyTick = true;
+        scannedFrames++;
+        try {
+          let found = null;
+          // Alternate sharp center-square crop (2/3 of frames) & full-frame (1/3 of frames)
+          const useCenter = scannedFrames % 3 !== 0;
+          const jsHit = decodeSourceWithJsQr(videoEl, videoEl.videoWidth, videoEl.videoHeight, useCenter);
+          if (jsHit?.startsWith('BF1:')) {
+            found = jsHit;
+          } else if (detector) {
+            try {
+              const codes = await detector.detect(qrFrameCanvas);
+              for (const c of codes) {
+                if (c.rawValue?.startsWith('BF1:')) {
+                  found = c.rawValue;
+                  break;
+                }
+              }
+            } catch {
+              detector = null; // Disable broken WebKit BarcodeDetector instead of starving loop
             }
           }
-        } else if (videoEl.readyState >= 2) {
-          const raw = decodeSourceWithJsQr(videoEl, videoEl.videoWidth, videoEl.videoHeight);
-          if (raw?.startsWith('BF1:')) {
-            await handleScannedDroplet(raw);
+          if (found) {
+            await handleScannedDroplet(found);
           }
+          if (diagEl && scanStream) {
+            diagEl.textContent =
+              `Cam ${videoEl.videoWidth}×${videoEl.videoHeight} · frames:${scannedFrames} · hits:${matchedDroplets}` +
+              (fountainDecoder.K ? ` · solved:${fountainDecoder.solved.size}/${fountainDecoder.K}` : '');
+          }
+        } catch {
+          /* next frame */
+        } finally {
+          busyTick = false;
         }
-      } catch {
-        /* next frame */
       }
       if (scanStream) scanRaf = requestAnimationFrame(tick);
     };
     scanRaf = requestAnimationFrame(tick);
   } catch (err) {
+    if (diagEl) diagEl.textContent = `Camera error: ${err.message}`;
     log(`Camera error: ${err.message}`);
   }
 });

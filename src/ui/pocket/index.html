@@ -24,6 +24,12 @@
     <span id="vaultBadge" class="pill locked">Vault Locked</span>
   </header>
 
+  <nav class="tabbar">
+    <button data-tab="tab-acoustic" class="active">Acoustic DSSS</button>
+    <button data-tab="tab-optical">Fountain QR</button>
+    <button data-tab="tab-vault">Pocket Vault</button>
+  </nav>
+
   <!-- Shown automatically on iPhone if opened over plain http:// instead of https:// -->
   <div id="iosSecureBanner" class="card" style="display:none;margin:10px 12px 0;border-color:rgba(250,204,21,0.55)">
     <h2 style="color:#facc15"><span>iPhone Secure Context Needed (Mic, Camera &amp; Vault)</span></h2>
@@ -95,13 +101,26 @@
         Run <code>/sync fountain</code> in your Windows, macOS, or SSH Pi terminal and point the iPhone camera
         at the animated Unicode QR. Rateless Luby-Transform codes reassemble frames in any order!
       </p>
-      <video id="qrVideo" playsinline muted></video>
+      <video id="qrVideo" playsinline muted autoplay></video>
+      <div id="fountainScanDiag" style="font-family:ui-monospace,monospace;font-size:11px;color:var(--cyan);margin:6px 0 4px">
+        Idle — tap Start Camera Scan and hold 20–35 cm from terminal QR.
+      </div>
       <div class="progress-track"><div id="fountainProgress" class="progress-fill"></div></div>
       <div class="row">
         <button id="btnScanStart" class="btn">Start Camera Scan</button>
         <button id="btnScanPhoto" class="btn secondary">Photo Frame</button>
         <button id="btnScanStop" class="btn secondary">Stop</button>
       </div>
+      <details style="margin-top:8px;font-size:11.5px;color:var(--muted)">
+        <summary style="cursor:pointer;color:var(--amber)">Why did Chrome still ask for "Advanced &rarr; Proceed"?</summary>
+        <div style="margin-top:6px;line-height:1.45">
+          1. Chrome on iOS cannot install system certificates (it just downloads a dead file). Tap
+          <a id="linkSafariCa" href="/ca.crt" style="color:var(--cyan);font-weight:600">Open CA Installer in Safari</a>
+          &rarr; <b>Allow</b> &rarr; iOS <b>Settings &rarr; Profile Downloaded &rarr; Install</b>.<br/>
+          2. <b>Apple's hidden 2nd toggle:</b> Go to <b>Settings &rarr; General &rarr; About &rarr; Certificate Trust Settings</b>
+          (very bottom) &rarr; turn <b>ON</b> <i>Baffle Pocket Local Root CA</i>, then restart Chrome!
+        </div>
+      </details>
       <input id="qrPhotoInput" type="file" accept="image/*" capture="environment" style="display:none" />
       <div class="row" style="margin-top:6px">
         <input id="manualDroplet" type="text" placeholder="Or paste BF1:... droplet string" />
@@ -156,12 +175,6 @@
       <ul id="sessionList" class="kv-list"></ul>
     </div>
   </section>
-
-  <nav class="tabbar">
-    <button data-tab="tab-acoustic" class="active">Acoustic DSSS</button>
-    <button data-tab="tab-optical">Fountain QR</button>
-    <button data-tab="tab-vault">Pocket Vault</button>
-  </nav>
 
   <script type="module" src="/pocket.js"></script>
 </body>

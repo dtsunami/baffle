@@ -90,6 +90,36 @@ export function startPocketServer({ host = '0.0.0.0', port = 0, preferHttps, per
 
   /** @type {Set<(id: string, bytes: Uint8Array) => void>} */
   const dropListeners = new Set();
+  /** @type {Set<(info: {mode: string, secure: boolean, ua: string, at: number}) => void>} */
+  const clientListeners = new Set();
+  /** @type {Set<(info: {tag: string, bytes: number, at: number}) => void>} */
+  const fountainDoneListeners = new Set();
+  /** @type {Array<{mode: string, secure: boolean, ua: string, at: number}>} */
+  const connectedClients = [];
+
+  let lastNotifyAt = 0;
+  const notifyClientReady = (info) => {
+    const now = Date.now();
+    // Deduplicate back-to-back `/pocket.js` script load + `/api/client-ready` beacon from the same open
+    if (now - lastNotifyAt < 1200 && connectedClients.length > 0 && info?.source === 'script') {
+      return;
+    }
+    lastNotifyAt = now;
+    const entry = {
+      mode: String(info?.mode || ''),
+      secure: Boolean(info?.secure),
+      ua: String(info?.ua || ''),
+      at: now,
+    };
+    connectedClients.push(entry);
+    for (const fn of clientListeners) {
+      try {
+        fn(entry);
+      } catch {
+        /* ignore listener error */
+      }
+    }
+  };
 
   const corsHeaders = {
     'access-control-allow-origin': '*',
@@ -119,6 +149,54 @@ export function startPocketServer({ host = '0.0.0.0', port = 0, preferHttps, per
         'cache-control': 'no-store',
       });
       res.end(tls.caCertDer);
+      return;
+    }
+
+    // Live phone connection beacon (fired by `pocket.js` as soon as the app loads on the phone,
+    // even if index.html/pocket.js came from Service Worker cache, and ONLY after any TLS warning!)
+    if (pathname === '/api/client-ready') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        let body = {};
+        try {
+          body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+        } catch {
+          body = {};
+        }
+        notifyClientReady({
+          mode: body.mode || url.searchParams.get('mode') || '',
+          secure: body.secure ?? req.socket.encrypted,
+          ua: body.ua || req.headers['user-agent'] || '',
+        });
+        res.writeHead(200, { ...corsHeaders, 'content-type': 'application/json', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+      return;
+    }
+
+    // Optional Fountain-QR 100% completion ack from phone so TUI can auto-close the QR stream
+    if (pathname === '/api/fountain-complete' && req.method === 'POST') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        let body = {};
+        try {
+          body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+        } catch {
+          body = {};
+        }
+        const info = { tag: String(body.tag || ''), bytes: Number(body.bytes || 0), at: Date.now() };
+        for (const fn of fountainDoneListeners) {
+          try {
+            fn(info);
+          } catch {
+            /* ignore */
+          }
+        }
+        res.writeHead(200, { ...corsHeaders, 'content-type': 'application/json', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ ok: true }));
+      });
       return;
     }
 
@@ -199,6 +277,22 @@ export function startPocketServer({ host = '0.0.0.0', port = 0, preferHttps, per
       return;
     }
 
+    // Fallback connection trigger as soon as the phone browser fetches `/pocket.js`
+    if (rel === 'pocket.js') {
+      let refMode = '';
+      try {
+        refMode = new URL(req.headers.referer || 'http://localhost').searchParams.get('mode') || '';
+      } catch {
+        refMode = '';
+      }
+      notifyClientReady({
+        mode: refMode,
+        secure: Boolean(req.socket.encrypted),
+        ua: req.headers['user-agent'] || '',
+        source: 'script',
+      });
+    }
+
     const ext = path.extname(target).toLowerCase();
     res.writeHead(200, {
       'content-type': MIME[ext] || 'application/octet-stream',
@@ -251,6 +345,34 @@ export function startPocketServer({ host = '0.0.0.0', port = 0, preferHttps, per
         caUrl: `${httpUrl}/ca.crt`,
         caCertPem: tls.caCertPem,
         caCertFile: tls.caCertFile,
+        get clientCount() {
+          return connectedClients.length;
+        },
+        onClientReady(fn) {
+          clientListeners.add(fn);
+          return () => clientListeners.delete(fn);
+        },
+        onFountainComplete(fn) {
+          fountainDoneListeners.add(fn);
+          return () => fountainDoneListeners.delete(fn);
+        },
+        waitForClient(timeoutMs = 120_000) {
+          if (connectedClients.length > 0) {
+            return Promise.resolve(connectedClients[connectedClients.length - 1]);
+          }
+          return new Promise((resWait, rejWait) => {
+            const timer = setTimeout(() => {
+              clientListeners.delete(onReady);
+              rejWait(new Error(`Timed out after ${timeoutMs}ms waiting for phone to open Baffle Pocket`));
+            }, timeoutMs);
+            const onReady = (info) => {
+              clearTimeout(timer);
+              clientListeners.delete(onReady);
+              resWait(info);
+            };
+            clientListeners.add(onReady);
+          });
+        },
         stageDrop(id, encryptedBytes) {
           couplerDrops.set(id, new Uint8Array(encryptedBytes));
         },
@@ -281,6 +403,8 @@ export function startPocketServer({ host = '0.0.0.0', port = 0, preferHttps, per
           });
         },
         close() {
+          clientListeners.clear();
+          fountainDoneListeners.clear();
           dropListeners.clear();
           couplerDrops.clear();
           for (const s of activeSockets) {

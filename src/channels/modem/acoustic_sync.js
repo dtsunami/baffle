@@ -141,11 +141,10 @@ export async function exportSyncBundle(opts) {
   if (!opts.compactOnly && opts.sessionDir) {
     const tf = path.join(opts.sessionDir, 'transcript.jsonl');
     if (fs.existsSync(tf)) {
-      transcriptLines = fs
-        .readFileSync(tf, 'utf8')
-        .split('\n')
-        .filter(Boolean)
-        .map((l) => JSON.parse(l));
+      const allLines = fs.readFileSync(tf, 'utf8').split('\n').filter(Boolean);
+      const maxTurns = opts.maxTranscriptTurns || 0;
+      const selected = maxTurns > 0 ? allLines.slice(-maxTurns) : allLines;
+      transcriptLines = selected.map((l) => JSON.parse(l));
     }
   }
 
@@ -288,7 +287,7 @@ export async function importSyncBundle(encryptedBytes, { psk, homeDir = null, va
 /**
  * Create a TUI Fountain-QR frame generator for an encrypted sync bundle.
  */
-export function createFountainQrStream(encryptedBytes, { sliceBytes = 120, invertForDarkTerminal = true } = {}) {
+export function createFountainQrStream(encryptedBytes, { sliceBytes = 54, invertForDarkTerminal = false } = {}) {
   const encoder = new FountainEncoder(encryptedBytes, { sliceBytes });
   return {
     K: encoder.K,

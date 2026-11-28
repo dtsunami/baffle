@@ -626,44 +626,61 @@ export async function handleSlashCommand(rawLine, deps) {
           rest[1] ||
           (session.vault.has('sync/psk') ? session.vault.get('sync/psk') : 'baffle-pocket-sync');
 
-        if (sub === 'fountain') {
+        if (sub === 'fountain' || sub === 'pocket') {
           const bundle = await exportSyncBundle({
             sessionDir: session.dir,
             sessionId: session.id,
             sanitizer: session.sanitizer,
             vault: session.vault,
             includeVaultSlugs: session.vault.unlocked ? session.vault.list() : [],
+            maxTranscriptTurns: 24,
             psk,
           });
-          const stream = createFountainQrStream(bundle.encryptedBytes, { sliceBytes: 110 });
+          const stream = createFountainQrStream(bundle.encryptedBytes, {
+            sliceBytes: 54,
+            invertForDarkTerminal: false,
+          });
           if (openFountainPane) {
-            openFountainPane({ stream });
+            const { renderDualQrPair } = await import('../channels/modem/fountain_qr.js');
+            const srv = await openServer();
+            const appUrl = `${srv.httpsUrl}/?mode=fountain`;
+            const dualQr = renderDualQrPair(
+              { title: '[1] Open Baffle Pocket (HTTPS)', subtitle: appUrl, data: appUrl },
+              { title: '[2] Optional iOS Root CA (.crt)', subtitle: srv.caUrl, data: srv.caUrl },
+              { quiet: 3, invertForDarkTerminal: false, columns: (process.stdout.columns || 100) - 6 },
+            );
+            openFountainPane({
+              title: 'Step 1/2 · Connect Phone to Baffle Pocket (auto-starts Fountain QR on connect!)',
+              subtitle: `Scan [1] with Phone Camera (Chrome: Advanced -> Proceed · Safari: Details -> Visit Website). Scan [2] in Safari only for CA trust.`,
+              dualQr,
+              awaitClient: true,
+              srv,
+              stream,
+              onFountainDone: ({ bytes }) => {
+                push({ role: 'system', text: `✓ Phone confirmed 100% Fountain-QR bundle receipt (${bytes} B)!` });
+                setTimeout(() => {
+                  openFountainPane(null);
+                  srv.close().catch(() => {});
+                }, 1200).unref?.();
+              },
+              onCleanup: () => srv.close(),
+            });
+          } else if (sub === 'pocket') {
+            const { renderDualQrPair } = await import('../channels/modem/fountain_qr.js');
+            const srv = await openServer();
+            const dualQr = renderDualQrPair(
+              { title: '[1] Open Baffle Pocket (HTTPS)', subtitle: srv.httpsUrl, data: srv.httpsUrl },
+              { title: '[2] Optional iOS Root CA (.crt)', subtitle: srv.caUrl, data: srv.caUrl },
+              { quiet: 3, invertForDarkTerminal: true, columns: (process.stdout.columns || 100) - 6 },
+            );
+            push({
+              role: 'system',
+              text: `Install Baffle Pocket on iPhone: ${srv.httpsUrl}\nOptional iOS Root CA: ${srv.caUrl}\n${dualQr}`,
+            });
           } else {
             // Non-TUI print fallback: render first droplet QR
             const f0 = stream.nextFrame();
             push({ role: 'system', text: `${f0.droplet}\n${f0.ascii}` });
-          }
-          return true;
-        }
-
-        if (sub === 'pocket') {
-          const srv = await startPocketServer();
-          const qr = encodeQrMatrix(srv.httpsUrl);
-          const ascii = renderQrUnicodeHalfBlocks(qr, { quiet: 4, invertForDarkTerminal: true });
-          const subtitle =
-            `Quick test: Safari "Show Details -> Visit Website" · Offline PWA CA: ${srv.caUrl}`;
-          if (openFountainPane) {
-            openFountainPane({
-              staticQr: ascii,
-              title: srv.httpsUrl,
-              subtitle,
-              onCleanup: () => srv.close(),
-            });
-          } else {
-            push({
-              role: 'system',
-              text: `Install Baffle Pocket on iPhone: ${srv.httpsUrl}\nOptional iOS Root CA: ${srv.caUrl}\n${ascii}`,
-            });
           }
           return true;
         }
@@ -721,6 +738,32 @@ export async function handleSlashCommand(rawLine, deps) {
           return true;
         }
 
+        // Interactive TUI helper: show Pocket QR until phone connects (or operator hits Space/Enter)
+        const awaitPhoneInTui = async (srv, modeName, title) => {
+          if (!openFountainPane || srv.clientCount > 0) return true;
+          const { renderDualQrPair } = await import('../channels/modem/fountain_qr.js');
+          const appUrl = `${srv.httpsUrl}/?mode=${modeName}`;
+          const dualQr = renderDualQrPair(
+            { title: '[1] Open Baffle Pocket (HTTPS)', subtitle: appUrl, data: appUrl },
+            { title: '[2] Optional iOS Root CA (.crt)', subtitle: srv.caUrl, data: srv.caUrl },
+            { quiet: 3, invertForDarkTerminal: true, columns: (process.stdout.columns || 100) - 6 },
+          );
+          return new Promise((resolve) => {
+            openFountainPane({
+              title,
+              subtitle: `Scan [1] with Phone Camera (or press Space/Enter if Pocket is already open).`,
+              dualQr,
+              awaitClient: true,
+              srv,
+              onConnectedProceed: () => {
+                openFountainPane(null);
+                resolve(true);
+              },
+              onCancel: () => resolve(false),
+            });
+          });
+        };
+
         if (sub === 'pickup') {
           const oneTimeKey = crypto.randomBytes(32);
           const dropIdHex = crypto.randomBytes(8).toString('hex');
@@ -746,6 +789,17 @@ export async function handleSlashCommand(rawLine, deps) {
           });
           oneTimeKey.fill(0);
 
+          const connected = await awaitPhoneInTui(
+            srv,
+            'pickup',
+            'Step 1/2 · Connect Phone to Baffle Pocket for Acoustic Pickup',
+          );
+          if (!connected) {
+            await srv.close();
+            push({ role: 'dim', text: 'Cancelled /sync pickup.' });
+            return true;
+          }
+
           const mod = modulateDsss(ticket, { psk, sampleRate: 16000, amplitude: 18000 });
           const breakdown = Object.entries(fleet.summary.countsByHarness)
             .map(([h, c]) => `${h}:${c}`)
@@ -754,8 +808,9 @@ export async function handleSlashCommand(rawLine, deps) {
             role: 'system',
             text:
               `[Rig A Pickup] Packaged ${fleet.summary.totalSessions} sentinel-scrubbed sessions (${breakdown || '0'}) -> ${(fleet.encryptedBytes.length / 1024).toFixed(1)} KB AES-256-GCM drop.\n` +
-              `Tap "Acoustic Sync (Pickup)" on iPhone NOW — chirping 256-bit key (${mod.durationMs}ms DSSS)…`,
+              `Tap "Acoustic Sync (Pickup)" on Phone NOW — chirping 256-bit key (${mod.durationMs}ms DSSS)…`,
           });
+          if (openFountainPane) await new Promise((r) => setTimeout(r, 1200));
           try {
             await playAudio(mod.pcm, { sampleRate: 16000 });
             push({
@@ -775,6 +830,18 @@ export async function handleSlashCommand(rawLine, deps) {
           const dropIdHex = crypto.randomBytes(8).toString('hex');
           const dummyKey = Buffer.alloc(32);
           deps.onDropoffReady?.({ srv, dropIdHex });
+
+          const connected = await awaitPhoneInTui(
+            srv,
+            'dropoff',
+            'Step 1/2 · Connect Phone to Baffle Pocket for Acoustic Dropoff',
+          );
+          if (!connected) {
+            await srv.close();
+            push({ role: 'dim', text: 'Cancelled /sync dropoff.' });
+            return true;
+          }
+
           const beacon = packCouplerTicket({
             direction: 2,
             ip: srv.ip,
@@ -787,10 +854,11 @@ export async function handleSlashCommand(rawLine, deps) {
           const mod = modulateDsss(beacon, { psk, sampleRate: 16000, amplitude: 18000 });
           push({
             role: 'system',
-            text: `[Rig B Dropoff] Tap "Acoustic Dropoff to Rig B" on iPhone NOW — chirping dropoff beacon (${srv.ip}:${srv.port}, ${mod.durationMs}ms)…`,
+            text: `[Rig B Dropoff] Tap "Acoustic Dropoff to Rig B" on Phone NOW — chirping dropoff beacon (${srv.ip}:${srv.port}, ${mod.durationMs}ms)…`,
           });
           try {
             const waitUpload = srv.waitForDrop(dropIdHex, 45_000);
+            if (openFountainPane) await new Promise((r) => setTimeout(r, 1200));
             await playAudio(mod.pcm, { sampleRate: 16000 });
             const { bytes: encryptedArchive } = await waitUpload;
             push({

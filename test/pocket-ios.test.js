@@ -132,6 +132,47 @@ describe('pocket_server: single-port HTTPS + HTTP mux & /shared/jsqr.js fallback
       }
       const decoded = jsQR(rgba, dim, dim, { inversionAttempts: 'attemptBoth' });
       expect(decoded?.data).toBe(droplet);
+
+      // 5. Phone `/api/client-ready` & `/api/fountain-complete` beacons notify TUI listeners
+      const readyPromise = srv.waitForClient(3000);
+      let donePayload = null;
+      srv.onFountainComplete((d) => {
+        donePayload = d;
+      });
+      await fetch(`${srv.httpUrl}/api/client-ready`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ mode: 'fountain', secure: true, ua: 'CriOS/iPhone' }),
+      });
+      const ready = await readyPromise;
+      expect(ready.mode).toBe('fountain');
+      expect(ready.secure).toBe(true);
+      expect(srv.clientCount).toBe(1);
+
+      await fetch(`${srv.httpUrl}/api/fountain-complete`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ tag: 'deadbeef', bytes: 512 }),
+      });
+      expect(donePayload).toMatchObject({ tag: 'deadbeef', bytes: 512 });
+
+      // 6. Dual QR renderer puts both QRs side-by-side on wide terminals and stacks on narrow ones
+      const { renderDualQrPair } = await import('../src/channels/modem/fountain_qr.js');
+      const wide = renderDualQrPair(
+        { title: '[1] Pocket', data: srv.httpsUrl },
+        { title: '[2] CA', data: srv.caUrl },
+        { columns: 120 },
+      );
+      expect(wide.split('\n')[0]).toContain('[1] Pocket');
+      expect(wide.split('\n')[0]).toContain('[2] CA');
+
+      const narrow = renderDualQrPair(
+        { title: '[1] Pocket', data: srv.httpsUrl },
+        { title: '[2] CA', data: srv.caUrl },
+        { columns: 50 },
+      );
+      expect(narrow.split('\n')[0]).not.toContain('[2] CA');
+      expect(narrow).toContain('[2] CA');
     } finally {
       await srv.close();
       iso.dispose();

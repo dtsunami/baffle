@@ -620,3 +620,62 @@ export function renderQrUnicodeHalfBlocks(qr, opts = {}) {
   }
   return lines.join('\n');
 }
+
+function visibleLength(str) {
+  return String(str || '').replace(/\x1b\[[0-9;]*m/g, '').length;
+}
+
+function padVisibleEnd(str, targetWidth) {
+  const vis = visibleLength(str);
+  return vis >= targetWidth ? str : str + ' '.repeat(targetWidth - vis);
+}
+
+/**
+ * Render two QR codes side-by-side when terminal width permits (`>= left + gap + right`),
+ * automatically falling back to stacked layout on narrow terminals.
+ *
+ * @param {{title: string, subtitle?: string, data: string}} left
+ * @param {{title: string, subtitle?: string, data: string}} right
+ * @param {{quiet?: number, ansiHighContrast?: boolean, invertForDarkTerminal?: boolean, columns?: number, gap?: number}} [opts]
+ */
+export function renderDualQrPair(left, right, opts = {}) {
+  const qrOpts = {
+    quiet: opts.quiet ?? 4,
+    ansiHighContrast: Boolean(opts.ansiHighContrast),
+    invertForDarkTerminal: opts.invertForDarkTerminal,
+  };
+  const leftLines = renderQrUnicodeHalfBlocks(encodeQrMatrix(left.data), qrOpts).split('\n');
+  const rightLines = renderQrUnicodeHalfBlocks(encodeQrMatrix(right.data), qrOpts).split('\n');
+
+  const leftQrW = Math.max(...leftLines.map(visibleLength));
+  const rightQrW = Math.max(...rightLines.map(visibleLength));
+  const colW = Math.max(leftQrW, visibleLength(left.title), visibleLength(left.subtitle || ''));
+  const gap = opts.gap ?? 5;
+  const cols = opts.columns ?? 100;
+
+  if (colW + gap + rightQrW > cols) {
+    return [
+      `  ${left.title}`,
+      ...(left.subtitle ? [`  ${left.subtitle}`] : []),
+      ...leftLines,
+      '',
+      `  ${right.title}`,
+      ...(right.subtitle ? [`  ${right.subtitle}`] : []),
+      ...rightLines,
+    ].join('\n');
+  }
+
+  const sep = ' '.repeat(gap);
+  const out = [];
+  out.push(padVisibleEnd(`  ${left.title}`, colW) + sep + right.title);
+  if (left.subtitle || right.subtitle) {
+    out.push(padVisibleEnd(`  ${left.subtitle || ''}`, colW) + sep + (right.subtitle || ''));
+  }
+  const rows = Math.max(leftLines.length, rightLines.length);
+  for (let i = 0; i < rows; i++) {
+    const l = leftLines[i] || '';
+    const r = rightLines[i] || '';
+    out.push(padVisibleEnd(l, colW) + sep + r);
+  }
+  return out.join('\n');
+}

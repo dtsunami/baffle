@@ -278,26 +278,91 @@ async function main() {
 
   if (args.pocket) {
     const { startPocketServer } = await import('../src/server/pocket_server.js');
-    const { encodeQrMatrix, renderQrUnicodeHalfBlocks } = await import('../src/channels/modem/fountain_qr.js');
+    const {
+      encodeQrMatrix,
+      renderQrUnicodeHalfBlocks,
+      renderDualQrPair,
+    } = await import('../src/channels/modem/fountain_qr.js');
+    const { exportSyncBundle, createFountainQrStream } = await import('../src/channels/modem/acoustic_sync.js');
+    const { listBaffleSessions } = await import('../src/session/bootstrap.js');
+
     const srv = await startPocketServer();
-    const qr = encodeQrMatrix(srv.httpsUrl);
-    process.stdout.write(
-      `\n  Baffle Pocket Offline iPhone PWA Installer (HTTPS + HTTP single-port mux)\n` +
-        `  iPhone HTTPS URL : ${srv.httpsUrl}  (Camera, Raw Mic, jsQR & WebCrypto enabled!)\n` +
-        `  iOS Root CA (.crt): ${srv.caUrl}\n` +
-        `  Local PC Loopback : http://127.0.0.1:${srv.port}\n\n` +
-        `  Quick Test (0 settings): Scan QR -> Safari "Show Details -> Visit This Website"\n` +
-        `  Full Offline Home-Screen PWA: Open ${srv.caUrl} once -> Settings -> Profile Downloaded ->\n` +
-        `    Install, then Settings -> General -> About -> Certificate Trust Settings -> enable CA,\n` +
-        `    then open ${srv.httpsUrl} -> Share -> "Add to Home Screen".\n` +
-        `  Press Ctrl+C here when done.\n\n` +
-        renderQrUnicodeHalfBlocks(qr, { quiet: 4, ansiHighContrast: true }) +
-        '\n\n',
+    const appUrl = `${srv.httpsUrl}/?mode=fountain`;
+    const dual = renderDualQrPair(
+      { title: '[1] Open Baffle Pocket (HTTPS)', subtitle: appUrl, data: appUrl },
+      { title: '[2] Optional iOS Root CA (.crt)', subtitle: srv.caUrl, data: srv.caUrl },
+      { quiet: 3, ansiHighContrast: true, columns: process.stdout.columns || 100 },
     );
+
+    const latest = listBaffleSessions()[0] || null;
+    const bundle = await exportSyncBundle({
+      sessionDir: latest?.dir || null,
+      sessionId: latest?.id || 'pocket-cli',
+      maxTranscriptTurns: 24,
+      psk: 'baffle-pocket-sync',
+    });
+    const stream = createFountainQrStream(bundle.encryptedBytes, { sliceBytes: 54 });
+
+    process.stdout.write(
+      `\n  Baffle Pocket iPhone Onboarding + Auto-Fountain Sync (HTTPS + HTTP single-port mux)\n` +
+        `  · Scan [1] to open Pocket now (Chrome: Advanced -> Proceed · Safari: Show Details -> Visit Website)\n` +
+        `  · Note on iOS Root CA [2]: Chrome cannot install iOS profiles! Open ${srv.caUrl} in SAFARI,\n` +
+        `    install under Settings -> Profile Downloaded, THEN enable Settings -> General -> About ->\n` +
+        `    Certificate Trust Settings -> "Baffle Pocket Local Root CA" (both steps required by Apple!).\n` +
+        `  · PC Loopback: http://127.0.0.1:${srv.port}  (Press Ctrl+C to stop)\n\n` +
+        dual +
+        '\n\n  Waiting for phone connection (Fountain-QR stream starts automatically on connect)…\n',
+    );
+
+    let animTimer = null;
+    let drawnLines = 0;
+
+    const stopAnim = () => {
+      if (animTimer) {
+        clearInterval(animTimer);
+        animTimer = null;
+      }
+      process.stdout.write('\x1b[?25h'); // restore cursor
+    };
+
+    srv.onClientReady?.((info) => {
+      if (animTimer) return;
+      process.stdout.write(
+        `\n  ✓ Phone connected (${info.secure ? 'HTTPS' : 'HTTP'})! Tap "Start Camera Scan" on phone (${stream.totalBytes} B = ${stream.K} slices):\n\n` +
+          '\x1b[?25l',
+      );
+      const drawNext = () => {
+        const f = stream.nextFrame();
+        const hiQr = renderQrUnicodeHalfBlocks(encodeQrMatrix(f.droplet), {
+          quiet: 4,
+          ansiHighContrast: true,
+        });
+        const qrRows = hiQr.split('\n');
+        // Keep header < 54 chars with \x1b[K so it NEVER wraps and shifts cursor-up count!
+        const header = `  Frame #${String(f.seq).padEnd(4)} · ${stream.K} slices · QR ${f.qrSize}x${f.qrSize}\x1b[K`;
+        const allRows = [header, ...qrRows];
+        if (drawnLines > 0) {
+          process.stdout.write(`\x1b[${drawnLines}A\r`);
+        }
+        process.stdout.write(allRows.join('\n') + '\n');
+        drawnLines = allRows.length;
+      };
+      drawNext();
+      animTimer = setInterval(drawNext, 240);
+    });
+
     await new Promise((resolve) => {
+      srv.onFountainComplete?.((done) => {
+        stopAnim();
+        process.stdout.write(
+          `\n  ✓ Fountain-QR Sync 100% COMPLETE on Phone (${done.bytes} B stored in Pocket)! Closing server.\n`,
+        );
+        resolve();
+      });
       process.once('SIGINT', resolve);
       process.once('SIGTERM', resolve);
     });
+    stopAnim();
     await srv.close();
     return 0;
   }
