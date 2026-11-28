@@ -648,17 +648,22 @@ export async function handleSlashCommand(rawLine, deps) {
 
         if (sub === 'pocket') {
           const srv = await startPocketServer();
-          const qr = encodeQrMatrix(srv.url);
+          const qr = encodeQrMatrix(srv.httpsUrl);
           const ascii = renderQrUnicodeHalfBlocks(qr, { quiet: 4, invertForDarkTerminal: true });
+          const subtitle =
+            `Quick test: Safari "Show Details -> Visit Website" · Offline PWA CA: ${srv.caUrl}`;
           if (openFountainPane) {
             openFountainPane({
               staticQr: ascii,
-              title: srv.url,
-              subtitle: 'Scan once with iPhone Camera -> Safari Share -> "Add to Home Screen" (cached 100% offline forever!)',
+              title: srv.httpsUrl,
+              subtitle,
               onCleanup: () => srv.close(),
             });
           } else {
-            push({ role: 'system', text: `Install Baffle Pocket on iPhone: ${srv.url}\n${ascii}` });
+            push({
+              role: 'system',
+              text: `Install Baffle Pocket on iPhone: ${srv.httpsUrl}\nOptional iOS Root CA: ${srv.caUrl}\n${ascii}`,
+            });
           }
           return true;
         }

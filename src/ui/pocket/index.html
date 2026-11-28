@@ -24,6 +24,20 @@
     <span id="vaultBadge" class="pill locked">Vault Locked</span>
   </header>
 
+  <!-- Shown automatically on iPhone if opened over plain http:// instead of https:// -->
+  <div id="iosSecureBanner" class="card" style="display:none;margin:10px 12px 0;border-color:rgba(250,204,21,0.55)">
+    <h2 style="color:#facc15"><span>iPhone Secure Context Needed (Mic, Camera &amp; Vault)</span></h2>
+    <p class="hint">
+      iOS Safari requires <code>https://</code> for raw microphone, QR camera, and WebCrypto.
+      Either tap <b>Open HTTPS Now</b> (and tap <i>Show Details &rarr; Visit This Website</i>), or install
+      <a href="/ca.crt" style="color:var(--cyan)">Local Root CA (/ca.crt)</a> once in iOS Settings for permanent offline PWA trust.
+    </p>
+    <div class="row">
+      <a id="btnOpenHttps" href="#" class="btn" style="text-align:center;text-decoration:none">Open HTTPS Now</a>
+      <a href="/ca.crt" class="btn secondary" style="text-align:center;text-decoration:none">Install iOS CA (.crt)</a>
+    </div>
+  </div>
+
   <!-- TAB 1: ACOUSTIC SPREAD-SPECTRUM TRANSCEIVER -->
   <section id="tab-acoustic" class="tab-pane active">
     <div class="card">
@@ -85,8 +99,10 @@
       <div class="progress-track"><div id="fountainProgress" class="progress-fill"></div></div>
       <div class="row">
         <button id="btnScanStart" class="btn">Start Camera Scan</button>
+        <button id="btnScanPhoto" class="btn secondary">Photo Frame</button>
         <button id="btnScanStop" class="btn secondary">Stop</button>
       </div>
+      <input id="qrPhotoInput" type="file" accept="image/*" capture="environment" style="display:none" />
       <div class="row" style="margin-top:6px">
         <input id="manualDroplet" type="text" placeholder="Or paste BF1:... droplet string" />
         <button id="btnIngestDroplet" class="btn secondary" style="flex:0 0 90px">Ingest</button>

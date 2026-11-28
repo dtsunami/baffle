@@ -14,10 +14,21 @@
  */
 import { modulateDsss, demodulateDsss, modulateCss, demodulateCss } from '/shared/dsss_chirp.js';
 import { FountainEncoder, FountainDecoder, encodeQrMatrix } from '/shared/fountain_qr.js';
+import jsQR from '/shared/jsqr.js';
 
-// Register offline-forever Service Worker
-if ('serviceWorker' in navigator) {
+// Register offline-forever Service Worker when running in a Secure Context (`https:` or `localhost`)
+if ('serviceWorker' in navigator && window.isSecureContext) {
   navigator.serviceWorker.register('/sw.js').catch(() => {});
+}
+
+// Surface 1-tap HTTPS upgrade + iOS CA helper if opened over plain LAN `http://`
+if (!window.isSecureContext) {
+  const banner = document.getElementById('iosSecureBanner');
+  const httpsBtn = document.getElementById('btnOpenHttps');
+  if (banner && httpsBtn) {
+    httpsBtn.href = `https://${window.location.host}${window.location.pathname}`;
+    banner.style.display = 'block';
+  }
 }
 
 // ============================================================================
@@ -298,12 +309,15 @@ async function unpackCouplerTicketWeb(buf, pskBytes) {
   const dropIdHex = bytesToHex(buf.subarray(9, 17));
   const oneTimeKey = buf.subarray(17, 49);
   const sessionCount = (buf[49] << 8) | buf[50];
+  // Match current page scheme (`https:` on iPhone PWA vs `http:` on localhost) so Safari never
+  // blocks LAN coupler pulls/pushes as Mixed Content — `pocket_server.js` speaks both on the same port!
+  const scheme = window.location?.protocol === 'https:' ? 'https' : 'http';
   return {
     direction,
     ip,
     port,
     dropIdHex,
-    url: `http://${ip}:${port}/api/coupler/${dropIdHex}`,
+    url: `${scheme}://${ip}:${port}/api/coupler/${dropIdHex}`,
     oneTimeKey,
     sessionCount,
   };
@@ -568,30 +582,68 @@ function stopCameraScan() {
 
 document.getElementById('btnScanStop').addEventListener('click', stopCameraScan);
 
+async function resolveNativeQrDetector() {
+  if (!('BarcodeDetector' in window)) return null;
+  try {
+    if (typeof window.BarcodeDetector.getSupportedFormats === 'function') {
+      const fmts = await window.BarcodeDetector.getSupportedFormats();
+      if (!fmts.includes('qr_code')) return null;
+    }
+    return new window.BarcodeDetector({ formats: ['qr_code'] });
+  } catch {
+    return null;
+  }
+}
+
+const qrFrameCanvas = document.createElement('canvas');
+const qrFrameCtx = qrFrameCanvas.getContext('2d', { willReadFrequently: true });
+
+function decodeSourceWithJsQr(sourceEl, srcW, srcH) {
+  if (!srcW || !srcH || typeof jsQR !== 'function') return null;
+  const maxDim = 480;
+  const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+  const w = Math.max(1, Math.round(srcW * scale));
+  const h = Math.max(1, Math.round(srcH * scale));
+  if (qrFrameCanvas.width !== w || qrFrameCanvas.height !== h) {
+    qrFrameCanvas.width = w;
+    qrFrameCanvas.height = h;
+  }
+  qrFrameCtx.drawImage(sourceEl, 0, 0, w, h);
+  const img = qrFrameCtx.getImageData(0, 0, w, h);
+  const hit = jsQR(img.data, w, h, { inversionAttempts: 'attemptBoth' });
+  return hit?.data || null;
+}
+
 document.getElementById('btnScanStart').addEventListener('click', async () => {
   try {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error('Camera API unavailable — tap "Open HTTPS Now" above so iOS Safari enables camera access.');
+    }
     fountainDecoder.reset();
     scanStream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: 'environment' },
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 720 }, height: { ideal: 720 } },
     });
     videoEl.srcObject = scanStream;
     videoEl.style.display = 'block';
     await videoEl.play();
 
-    const detector =
-      'BarcodeDetector' in window ? new window.BarcodeDetector({ formats: ['qr_code'] }) : null;
-    if (!detector) {
-      log('Note: Enable BarcodeDetector in iOS Safari or paste BF1 droplet string.');
-      return;
-    }
+    const detector = await resolveNativeQrDetector();
+    log(`Scanning Fountain-QR (${detector ? 'native BarcodeDetector' : 'pure-JS jsQR — zero Safari flags needed'})…`);
 
     const tick = async () => {
       if (!scanStream) return;
       try {
-        const codes = await detector.detect(videoEl);
-        for (const c of codes) {
-          if (c.rawValue?.startsWith('BF1:')) {
-            await handleScannedDroplet(c.rawValue);
+        if (detector) {
+          const codes = await detector.detect(videoEl);
+          for (const c of codes) {
+            if (c.rawValue?.startsWith('BF1:')) {
+              await handleScannedDroplet(c.rawValue);
+            }
+          }
+        } else if (videoEl.readyState >= 2) {
+          const raw = decodeSourceWithJsQr(videoEl, videoEl.videoWidth, videoEl.videoHeight);
+          if (raw?.startsWith('BF1:')) {
+            await handleScannedDroplet(raw);
           }
         }
       } catch {
@@ -603,6 +655,27 @@ document.getElementById('btnScanStart').addEventListener('click', async () => {
   } catch (err) {
     log(`Camera error: ${err.message}`);
   }
+});
+
+// Single-shot photo QR fallback (works even without live getUserMedia stream!)
+const qrPhotoInput = document.getElementById('qrPhotoInput');
+document.getElementById('btnScanPhoto')?.addEventListener('click', () => qrPhotoInput?.click());
+qrPhotoInput?.addEventListener('change', (ev) => {
+  const file = ev.target.files?.[0];
+  if (!file) return;
+  const img = new Image();
+  const objUrl = URL.createObjectURL(file);
+  img.onload = async () => {
+    URL.revokeObjectURL(objUrl);
+    const raw = decodeSourceWithJsQr(img, img.naturalWidth, img.naturalHeight);
+    if (raw?.startsWith('BF1:')) {
+      await handleScannedDroplet(raw);
+    } else {
+      log(raw ? `Decoded non-BF1 QR: ${raw.slice(0, 80)}` : 'No QR found in photo — move closer to terminal.');
+    }
+    qrPhotoInput.value = '';
+  };
+  img.src = objUrl;
 });
 
 // Animated Fountain-QR + Radial Sync Ring Emitter on `#opticalCanvas`

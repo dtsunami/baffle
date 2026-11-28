@@ -280,13 +280,17 @@ async function main() {
     const { startPocketServer } = await import('../src/server/pocket_server.js');
     const { encodeQrMatrix, renderQrUnicodeHalfBlocks } = await import('../src/channels/modem/fountain_qr.js');
     const srv = await startPocketServer();
-    const qr = encodeQrMatrix(srv.url);
+    const qr = encodeQrMatrix(srv.httpsUrl);
     process.stdout.write(
-      `\n  Baffle Pocket Offline iPhone PWA Installer\n` +
-        `  URL: ${srv.url}\n` +
-        `  1. Scan QR below with iPhone Camera\n` +
-        `  2. Tap Share -> "Add to Home Screen" (Service Worker caches 100% offline forever!)\n` +
-        `  3. Press Ctrl+C here once installed.\n\n` +
+      `\n  Baffle Pocket Offline iPhone PWA Installer (HTTPS + HTTP single-port mux)\n` +
+        `  iPhone HTTPS URL : ${srv.httpsUrl}  (Camera, Raw Mic, jsQR & WebCrypto enabled!)\n` +
+        `  iOS Root CA (.crt): ${srv.caUrl}\n` +
+        `  Local PC Loopback : http://127.0.0.1:${srv.port}\n\n` +
+        `  Quick Test (0 settings): Scan QR -> Safari "Show Details -> Visit This Website"\n` +
+        `  Full Offline Home-Screen PWA: Open ${srv.caUrl} once -> Settings -> Profile Downloaded ->\n` +
+        `    Install, then Settings -> General -> About -> Certificate Trust Settings -> enable CA,\n` +
+        `    then open ${srv.httpsUrl} -> Share -> "Add to Home Screen".\n` +
+        `  Press Ctrl+C here when done.\n\n` +
         renderQrUnicodeHalfBlocks(qr, { quiet: 4, ansiHighContrast: true }) +
         '\n\n',
     );

@@ -29,13 +29,13 @@
     "ink": "^6.4.0",
     "ink-spinner": "^5.0.0",
     "ink-text-input": "^6.0.0",
+    "jsqr": "^1.4.0",
     "libsodium-wrappers-sumo": "^0.7.15",
     "openai": "^6.10.0",
     "picomatch": "^4.0.3",
     "react": "^19.2.0"
   },
   "devDependencies": {
-    "jsqr": "^1.4.0",
     "vitest": "^3.2.4"
   }
 }

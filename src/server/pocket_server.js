@@ -15,14 +15,19 @@
  *      when you want 200ms Wi-Fi bulk transfer encrypted under an acoustically beamed key.
  */
 import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { ensurePocketTls } from './pocket_tls.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const POCKET_DIR = path.resolve(HERE, '..', 'ui', 'pocket');
 const MODEM_DIR = path.resolve(HERE, '..', 'channels', 'modem');
+const requireCjs = createRequire(import.meta.url);
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -44,19 +49,43 @@ export function detectLanIpv4() {
   return '127.0.0.1';
 }
 
+let _cachedJsQrEsm = null;
+function getJsQrEsmSource() {
+  if (_cachedJsQrEsm) return _cachedJsQrEsm;
+  const entry = requireCjs.resolve('jsqr');
+  const umd = fs.readFileSync(entry, 'utf8');
+  _cachedJsQrEsm =
+    `// ESM wrapper around pure-JS jsQR so iOS Safari scans Fountain-QR with zero feature flags\n` +
+    `const __cjs = { exports: {} };\n` +
+    `(function(module, exports) {\n${umd}\n})(__cjs, __cjs.exports);\n` +
+    `const jsQR = __cjs.exports.default || __cjs.exports;\n` +
+    `export default jsQR;\n`;
+  return _cachedJsQrEsm;
+}
+
 /**
- * Start the ephemeral Pocket PWA + One-Time Encrypted Coupler HTTP server.
+ * Start the ephemeral Pocket PWA + One-Time Encrypted Coupler server.
+ *
+ * Speaks BOTH HTTPS (TLS 1.3 / ECDSA P-256) and HTTP on the same port via first-byte TLS
+ * `ClientHello` (`0x16`) detection:
+ *   - iPhone Safari over LAN (`https://<lan-ip>:<port>`) gets a Secure Context for Camera
+ *     Fountain-QR (`jsQR` + `BarcodeDetector`), Raw Mic DSSS, WebCrypto Vault, and Service Worker.
+ *   - `/ca.crt` works over plain `http://<lan-ip>:<port>/ca.crt` for 1-tap iOS Root CA install.
+ *   - Loopback `http://127.0.0.1:<port>` & `https://127.0.0.1:<port>` both work transparently.
  */
-export function startPocketServer({ host = '0.0.0.0', port = 0 } = {}) {
+export function startPocketServer({ host = '0.0.0.0', port = 0, preferHttps, persistCa } = {}) {
   /** @type {Map<string, Uint8Array>} ticketId -> AEAD-encrypted sync bundle */
   const couplerDrops = new Map();
+  const lanIp = detectLanIpv4();
+  const advertisedIp = host === '127.0.0.1' ? '127.0.0.1' : lanIp;
+  const tls = ensurePocketTls({ hosts: [advertisedIp, '127.0.0.1', 'localhost'], persistCa });
 
-  // Serve shared pure-JS DSP & Fountain-QR modules directly to the iPhone PWA so browser & CLI
-  // share 100% byte-identical modulation, framing, and Luby-Transform Fountain math!
+  // Serve shared pure-JS DSP, Fountain-QR, and jsQR computer-vision decoder directly to the PWA!
   const sharedModules = new Map([
     ['/shared/dsss_chirp.js', path.join(MODEM_DIR, 'dsss_chirp.js')],
     ['/shared/fountain_qr.js', path.join(MODEM_DIR, 'fountain_qr.js')],
-    ['/shared/dsp_crc.js', null], // lightweight browser-safe crc16 shim for dsss_chirp/fountain_qr
+    ['/shared/dsp_crc.js', null],
+    ['/shared/jsqr.js', null],
   ]);
 
   /** @type {Set<(id: string, bytes: Uint8Array) => void>} */
@@ -66,10 +95,12 @@ export function startPocketServer({ host = '0.0.0.0', port = 0 } = {}) {
     'access-control-allow-origin': '*',
     'access-control-allow-methods': 'GET, POST, OPTIONS',
     'access-control-allow-headers': 'content-type',
+    'access-control-allow-private-network': 'true',
   };
 
-  const server = http.createServer((req, res) => {
-    const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+  const handleRequest = (req, res) => {
+    const proto = req.socket.encrypted ? 'https' : 'http';
+    const url = new URL(req.url || '/', `${proto}://${req.headers.host || 'localhost'}`);
     const pathname = url.pathname;
 
     if (req.method === 'OPTIONS') {
@@ -78,9 +109,20 @@ export function startPocketServer({ host = '0.0.0.0', port = 0 } = {}) {
       return;
     }
 
+    // 1-tap iOS Root CA download (`http://<ip>:<port>/ca.crt`) so iPhone Safari trusts both the
+    // offline Home-Screen Service Worker and future ephemeral coupler ports across machines!
+    if (pathname === '/ca.crt' || pathname === '/baffle-pocket-ca.crt') {
+      res.writeHead(200, {
+        ...corsHeaders,
+        'content-type': 'application/x-x509-ca-cert',
+        'content-disposition': 'attachment; filename="baffle-pocket-ca.crt"',
+        'cache-control': 'no-store',
+      });
+      res.end(tls.caCertDer);
+      return;
+    }
+
     // One-time encrypted coupler drop (ciphertext only; key is beamed acoustically/optically!)
-    // CORS-enabled so an offline Home-Screen iPhone PWA installed from Machine A can seamlessly
-    // pull/push encrypted drops against Machine B's ephemeral coupler port!
     if (pathname.startsWith('/api/coupler/')) {
       const id = pathname.slice('/api/coupler/'.length);
       if (req.method === 'GET') {
@@ -119,7 +161,7 @@ export function startPocketServer({ host = '0.0.0.0', port = 0 } = {}) {
       }
     }
 
-    // Serve shared DSP / Fountain modules (rewriting `./dsp_wasm.js` import to browser-pure `./dsp_crc.js`)
+    // Serve shared DSP / Fountain / jsQR modules
     if (sharedModules.has(pathname)) {
       if (pathname === '/shared/dsp_crc.js') {
         res.writeHead(200, { 'content-type': MIME['.js'], 'cache-control': 'no-cache' });
@@ -133,6 +175,11 @@ export function startPocketServer({ host = '0.0.0.0', port = 0 } = {}) {
             `  return crc;\n` +
             `}\n`,
         );
+        return;
+      }
+      if (pathname === '/shared/jsqr.js') {
+        res.writeHead(200, { 'content-type': MIME['.js'], 'cache-control': 'no-cache' });
+        res.end(getJsQrEsmSource());
         return;
       }
       const file = sharedModules.get(pathname);
@@ -159,18 +206,51 @@ export function startPocketServer({ host = '0.0.0.0', port = 0 } = {}) {
       'cache-control': 'no-cache',
     });
     res.end(fs.readFileSync(target));
+  };
+
+  const httpServer = http.createServer(handleRequest);
+  const httpsServer = https.createServer({ key: tls.keyPem, cert: tls.certPem }, handleRequest);
+  // Ignore expected iOS Safari first-probe TLS alert before the user taps "Visit Website" or trusts CA
+  httpsServer.on('tlsClientError', () => {});
+  httpServer.on('clientError', () => {});
+
+  const activeSockets = new Set();
+  const muxServer = net.createServer((socket) => {
+    activeSockets.add(socket);
+    socket.on('close', () => activeSockets.delete(socket));
+    socket.on('error', () => {});
+
+    const onReadable = () => {
+      const first = socket.read(1);
+      if (!first) return;
+      socket.off('readable', onReadable);
+      socket.unshift(first);
+      if (first[0] === 0x16) {
+        httpsServer.emit('connection', socket);
+      } else {
+        httpServer.emit('connection', socket);
+      }
+    };
+    socket.on('readable', onReadable);
   });
 
   return new Promise((resolve, reject) => {
-    server.on('error', reject);
-    server.listen(port, host, () => {
-      const addr = server.address();
-      const lanIp = detectLanIpv4();
-      const url = `http://${host === '127.0.0.1' ? '127.0.0.1' : lanIp}:${addr.port}`;
+    muxServer.on('error', reject);
+    muxServer.listen(port, host, () => {
+      const addr = muxServer.address();
+      const useHttps = preferHttps ?? host !== '127.0.0.1';
+      const httpUrl = `http://${advertisedIp}:${addr.port}`;
+      const httpsUrl = `https://${advertisedIp}:${addr.port}`;
+      const url = useHttps ? httpsUrl : httpUrl;
       resolve({
-        ip: host === '127.0.0.1' ? '127.0.0.1' : lanIp,
+        ip: advertisedIp,
         port: addr.port,
         url,
+        httpUrl,
+        httpsUrl,
+        caUrl: `${httpUrl}/ca.crt`,
+        caCertPem: tls.caCertPem,
+        caCertFile: tls.caCertFile,
         stageDrop(id, encryptedBytes) {
           couplerDrops.set(id, new Uint8Array(encryptedBytes));
         },
@@ -203,7 +283,14 @@ export function startPocketServer({ host = '0.0.0.0', port = 0 } = {}) {
         close() {
           dropListeners.clear();
           couplerDrops.clear();
-          return new Promise((r) => server.close(() => r()));
+          for (const s of activeSockets) {
+            try {
+              s.destroy();
+            } catch {
+              /* ignore */
+            }
+          }
+          return new Promise((r) => muxServer.close(() => r()));
         },
       });
     });
