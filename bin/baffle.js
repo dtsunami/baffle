@@ -20,6 +20,8 @@ USAGE
   baffle -p "summarize README.md"  one-shot headless print mode (wipes keys on exit)
   baffle --pocket                  serve Baffle Pocket iOS PWA + print terminal QR to install offline!
   baffle --resume [id]             resume sentinel-redacted session (hydrates w/ vault unlock)
+  baffle doctor [--json]           check environment, keys, vault, sandbox, audit chain & audio (also /doctor)
+      --fix [-y]                   print a fix command for each failing check and run it only on explicit "y"
   baffle forge <profiles|dataset|eval>  Section 9 Inkling-2-Mini / Qwen3.8-27B tuning & ablation CLI
 
 OPTIONS
@@ -43,6 +45,74 @@ OPTIONS
 `;
 
 export class UsageError extends Error {}
+
+/**
+ * `baffle doctor [--json] [-C <dir>]` — same report as the REPL `/doctor` command.
+ * Read-only: never unlocks the vault, never writes a session, never spawns a GPU.
+ */
+export async function runDoctorCli(argv = [], { stdout = process.stdout, stdin = process.stdin } = {}) {
+  const { runDoctor, formatDoctorReport, applyFixes } = await import('../src/doctor.js');
+  let json = false;
+  let fix = false;
+  let yes = false;
+  let cwd = process.cwd();
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--json') json = true;
+    else if (a === '--fix') fix = true;
+    else if (a === '-y' || a === '--yes') yes = true;
+    else if (a === '-C' || a === '--cwd') cwd = argv[++i] || cwd;
+    else if (a.startsWith('-')) throw new UsageError(`Unknown flag for \`baffle doctor\`: ${a}`);
+  }
+  // `--json` promises machine-readable stdout, so an interactive prompt would corrupt it.
+  if (json && (fix || yes)) {
+    throw new UsageError('`--json` cannot be combined with `--fix`/`--yes` (prompts corrupt the JSON stream)');
+  }
+  let report;
+  try {
+    report = await runDoctor({ cwd });
+  } catch (err) {
+    if (!json) throw err;
+    stdout.write(JSON.stringify({ ok: false, error: String(err?.message || err) }) + '\n');
+    return 1;
+  }
+  if (json) {
+    stdout.write(JSON.stringify(report, null, 2) + '\n');
+    return report.ok ? 0 : 1;
+  }
+  stdout.write(formatDoctorReport(report, { color: Boolean(stdout.isTTY) }) + '\n');
+
+  if (!fix) return report.ok ? 0 : 1;
+
+  const fixable = report.checks.filter((c) => c.fix);
+  if (!fixable.length) {
+    stdout.write('\nNothing to fix — no check offered an install command.\n');
+    return report.ok ? 0 : 1;
+  }
+
+  stdout.write(`\n${fixable.length} fix(es) available. Nothing runs without an explicit "y".\n\n`);
+  const results = await applyFixes(fixable, {
+    stdout,
+    stdin,
+    interactive: Boolean(stdin.isTTY && stdout.isTTY),
+    assumeYes: yes,
+  });
+
+  const ran = results.filter((r) => r.ran);
+  const skipped = results.filter((r) => !r.ran);
+  const failed = ran.filter((r) => r.exitCode !== 0);
+  stdout.write(
+    `\nfixed-proposal summary: ${ran.length} run · ${skipped.length} skipped · ${failed.length} failed\n`,
+  );
+  if (failed.length) return 1;
+  // Re-evaluate health if any fix ran; otherwise preserve the initial blocking-failure verdict
+  // so declining/skipping a warning fix on a broken workspace still exits non-zero.
+  if (ran.length) {
+    const after = await runDoctor({ cwd });
+    return after.ok ? 0 : 1;
+  }
+  return report.ok ? 0 : 1;
+}
 
 export function parseBaffleArgs(argv) {
   const out = { overrides: {}, words: [] };
@@ -108,6 +178,9 @@ export function parseBaffleArgs(argv) {
       case '--sessions':
         out.sessions = true;
         break;
+      case '--doctor':
+        out.doctor = true;
+        break;
       case '--resume':
         out.resume = argv[i + 1] && !argv[i + 1].startsWith('-') ? next() : true;
         break;
@@ -126,6 +199,9 @@ export function parseBaffleArgs(argv) {
 
 async function main() {
   const rawArgv = process.argv.slice(2);
+  if (rawArgv[0] === 'doctor') {
+    return runDoctorCli(rawArgv.slice(1));
+  }
   if (rawArgv[0] === 'forge') {
     const sub = (rawArgv[1] || 'profiles').toLowerCase();
     const { SOVEREIGN_MODEL_PROFILES, buildForgeDataset, runForgeEval } = await import('../src/forge/index.js');
@@ -179,6 +255,10 @@ async function main() {
   if (args.version) {
     process.stdout.write(`${pkg.version}\n`);
     return 0;
+  }
+
+  if (args.doctor) {
+    return runDoctorCli(rawArgv.filter((a) => a !== '--doctor'));
   }
 
   if (args.sessions) {

@@ -12,13 +12,27 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
-export function hasBinary(bin) {
-  try {
-    execFileSync(bin, ['-version'], { stdio: 'ignore', timeout: 3000, windowsHide: true });
-    return true;
-  } catch {
-    return false;
+/**
+ * Probe whether an executable is runnable, retrying once on timeout.
+ *
+ * Why the retry: a cold FIRST spawn on Windows (Defender scanning a fresh WinGet package)
+ * can exceed the 3 s budget while every subsequent spawn finishes in ~40 ms. That produced a
+ * false `ffplay=no` from `baffle doctor` on a machine where playback worked perfectly, so a
+ * timeout is now treated as "unknown, try again" rather than as "absent".
+ */
+export function hasBinary(bin, { args = ['-version'], timeoutMs = 3000 } = {}) {
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      execFileSync(bin, args, { stdio: 'ignore', timeout: timeoutMs, windowsHide: true });
+      return true;
+    } catch (err) {
+      // ENOENT / EACCES: genuinely not present — no point retrying.
+      if (err?.code !== 'ETIMEDOUT' && err?.signal !== 'SIGTERM') return false;
+      // Timeout on the last attempt: report absent rather than hanging a doctor run.
+      if (attempt === 2) return false;
+    }
   }
+  return false;
 }
 
 /**

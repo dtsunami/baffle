@@ -70,12 +70,19 @@ export const BAFFLE_HELP = `Baffle Slash Commands
   /sync pocket                     show QR to install offline Baffle Pocket PWA onto iPhone!
   /modem <devices|send <prof> <msg>> send encrypted AFSK/BPSK/QPSK/DSSS/CSS audio burst
   /audit                           verify SHA-256 tamper-evident receipt hash chain
+  /doctor                          same environment check as the baffle doctor CLI + live state
   /status                          show session sentinels, router, vault, SIP, Modal & P2P state
   /clear                           clear conversation messages
   /exit                            wipe RAM keys, unregister SIP, kill cloud GPU & exit`;
 
 export async function handleSlashCommand(rawLine, deps) {
   const { session, push, openFountainPane, exit } = deps;
+  // Test seams. Production callers pass none of these and get the real hardware/LAN
+  // implementations, so behaviour is unchanged; tests drive the real handlers without
+  // needing a mic, a speaker, or the operator's actual `~/.davai` session tree.
+  const playAudio = deps.playAudio || playPcm16;
+  const recordAudio = deps.recordAudio || recordPcm16;
+  const openServer = deps.startPocketServer || startPocketServer;
   const trimmed = rawLine.trim();
   if (!trimmed.startsWith('/')) return false;
 
@@ -99,6 +106,20 @@ export async function handleSlashCommand(rawLine, deps) {
       case '/clear': {
         session.agent.messages = [];
         push({ role: 'system', text: 'Cleared in-memory conversation context.' });
+        return true;
+      }
+
+      case '/doctor': {
+        const { runDoctor, formatDoctorReport } = await import('../doctor.js');
+        const report = await runDoctor({ cwd: session.sandbox.writeRoot, home: session.cfg.home });
+        const live = [
+          '',
+          'live session',
+          `  ${session.id} · provider=${session.router.name}/${session.router.model}`,
+          `  vault=${session.vault.unlocked ? 'UNLOCKED' : 'locked'} · obfuscate=${session.sanitizer.level} · ${session.sanitizer.symbolCount} @sym sentinels`,
+          `  sip=${session.voice.status().mode} · modal=${session.modalManager.status().state} · p2p=${session.p2pSession ? 'CONNECTED' : 'idle'}`,
+        ].join('\n');
+        push({ role: 'system', text: formatDoctorReport(report) + live });
         return true;
       }
 
@@ -702,9 +723,12 @@ export async function handleSlashCommand(rawLine, deps) {
             encryptKey: oneTimeKey,
             vault: session.vault,
             scrub: true,
+            // Unset in production -> os.homedir(), so sibling harness sessions are found as before.
+            ...(deps.fleetHomeRoot ? { homeRoot: deps.fleetHomeRoot } : {}),
           });
-          const srv = await startPocketServer();
+          const srv = await openServer();
           srv.stageDrop(dropIdHex, fleet.encryptedBytes);
+          deps.onPickupReady?.({ srv, dropIdHex, sessionCount: fleet.summary.totalSessions });
 
           const ticket = packCouplerTicket({
             direction: 1,
@@ -728,7 +752,7 @@ export async function handleSlashCommand(rawLine, deps) {
               `Tap "Acoustic Sync (Pickup)" on iPhone NOW — chirping 256-bit key (${mod.durationMs}ms DSSS)…`,
           });
           try {
-            await playPcm16(mod.pcm, { sampleRate: 16000 });
+            await playAudio(mod.pcm, { sampleRate: 16000 });
             push({
               role: 'system',
               text: `✓ Acoustic key beamed! Keeping one-time encrypted drop open at ${srv.url}/api/coupler/${dropIdHex} for 30s…`,
@@ -742,9 +766,10 @@ export async function handleSlashCommand(rawLine, deps) {
         }
 
         if (sub === 'dropoff') {
-          const srv = await startPocketServer();
+          const srv = await openServer();
           const dropIdHex = crypto.randomBytes(8).toString('hex');
           const dummyKey = Buffer.alloc(32);
+          deps.onDropoffReady?.({ srv, dropIdHex });
           const beacon = packCouplerTicket({
             direction: 2,
             ip: srv.ip,
@@ -761,13 +786,13 @@ export async function handleSlashCommand(rawLine, deps) {
           });
           try {
             const waitUpload = srv.waitForDrop(dropIdHex, 45_000);
-            await playPcm16(mod.pcm, { sampleRate: 16000 });
+            await playAudio(mod.pcm, { sampleRate: 16000 });
             const { bytes: encryptedArchive } = await waitUpload;
             push({
               role: 'system',
               text: `✓ Received ${(encryptedArchive.length / 1024).toFixed(1)} KB encrypted fleet archive! Listening 5.5s on mic for iPhone's 256-bit acoustic key…`,
             });
-            const rec = await recordPcm16({ durationMs: 5500, sampleRate: 16000 });
+            const rec = await recordAudio({ durationMs: 5500, sampleRate: 16000 });
             const { payload: keyTicketBytes } = demodulateDsss(rec.pcm, { psk, sampleRate: rec.sampleRate });
             const keyTicket = unpackCouplerTicket(keyTicketBytes, { psk });
 

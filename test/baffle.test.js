@@ -27,82 +27,78 @@ import { extractBfOps } from '../src/harness/parser.js';
 import { createBaffleSession } from '../src/session/bootstrap.js';
 import { startPocketServer } from '../src/server/pocket_server.js';
 import { generateX25519Keypair } from '../src/vault/secretbox.js';
-
-function makeTmpDir() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'baffle-test-'));
-}
+import { isolatedHome, makeTmpDir } from './helpers/tmp.js';
 
 describe('1. Vault, Sentinel Sanitizer & Zero-Plaintext Session Replay', () => {
   it('never writes secrets or PII to transcript.jsonl while --resume rehydrates via keymap.enc', async () => {
-    const tmp = makeTmpDir();
-    const home = path.join(tmp, 'home');
-    const work = path.join(tmp, 'work');
-    fs.mkdirSync(work, { recursive: true });
-    fs.writeFileSync(path.join(work, 'note.txt'), 'Account 9948-2210 belongs to alice@example.com\n');
+    const iso = isolatedHome();
+    try {
+      const { work } = iso;
+      fs.writeFileSync(path.join(work, 'note.txt'), 'Account 9948-2210 belongs to alice@example.com\n');
 
-    process.env.BAFFLE_HOME = home;
+      let step = 0;
+      const fakeProvider = {
+        name: 'mock-zdr',
+        model: 'mock-1',
+        async *send({ messages }) {
+          const last = messages[messages.length - 1].content[0].text;
+          // Verify outbound cloud prompt contains sentinels, NEVER raw email or secret!
+          expect(last).not.toContain('alice@example.com');
+          expect(last).not.toContain('SuperSecretGymPass!');
 
-    let step = 0;
-    const fakeProvider = {
-      name: 'mock-zdr',
-      model: 'mock-1',
-      async *send({ messages }) {
-        const last = messages[messages.length - 1].content[0].text;
-        // Verify outbound cloud prompt contains sentinels, NEVER raw email or secret!
-        expect(last).not.toContain('alice@example.com');
-        expect(last).not.toContain('SuperSecretGymPass!');
+          if (step++ === 0) {
+            yield {
+              t: 'text',
+              delta:
+                'Reading file.\n```bf_ops\n{"ops":[{"op":"read","path":"note.txt"}]}\n```',
+            };
+          } else {
+            yield { t: 'text', delta: 'Verified @sym:EMAIL_01 and @sym:ACCT_01 safely.' };
+          }
+          yield { t: 'usage', in: 50, out: 20, contextIn: 50 };
+          yield { t: 'stop', reason: 'end_turn' };
+        },
+      };
 
-        if (step++ === 0) {
-          yield {
-            t: 'text',
-            delta:
-              'Reading file.\n```bf_ops\n{"ops":[{"op":"read","path":"note.txt"}]}\n```',
-          };
-        } else {
-          yield { t: 'text', delta: 'Verified @sym:EMAIL_01 and @sym:ACCT_01 safely.' };
-        }
-        yield { t: 'usage', in: 50, out: 20, contextIn: 50 };
-        yield { t: 'stop', reason: 'end_turn' };
-      },
-    };
+      const s1 = await createBaffleSession({
+        cwd: work,
+        vaultPassphrase: 'correct-horse-battery',
+        fastForTests: true,
+        providerOverride: fakeProvider,
+      });
+      await s1.vault.set('gym/pass', 'SuperSecretGymPass!');
 
-    const s1 = await createBaffleSession({
-      cwd: work,
-      vaultPassphrase: 'correct-horse-battery',
-      fastForTests: true,
-      providerOverride: fakeProvider,
-    });
-    await s1.vault.set('gym/pass', 'SuperSecretGymPass!');
+      await s1.agent.run(
+        'Cancel membership for alice@example.com using SuperSecretGymPass! on 9948-2210',
+      );
+      const s1Dir = s1.dir;
+      const s1Id = s1.id;
+      await s1.teardown('test-end');
 
-    await s1.agent.run(
-      'Cancel membership for alice@example.com using SuperSecretGymPass! on 9948-2210',
-    );
-    const s1Dir = s1.dir;
-    const s1Id = s1.id;
-    await s1.teardown('test-end');
+      // Inspect raw disk transcript: ZERO raw secrets or PII allowed!
+      const rawDisk = fs.readFileSync(path.join(s1Dir, 'transcript.jsonl'), 'utf8');
+      expect(rawDisk).not.toContain('SuperSecretGymPass!');
+      expect(rawDisk).not.toContain('alice@example.com');
+      expect(rawDisk).not.toContain('9948-2210');
+      expect(rawDisk).toContain('@vault:gym/pass');
+      expect(rawDisk).toContain('@sym:EMAIL_01');
+      expect(rawDisk).toContain('@sym:ACCT_01');
 
-    // Inspect raw disk transcript: ZERO raw secrets or PII allowed!
-    const rawDisk = fs.readFileSync(path.join(s1Dir, 'transcript.jsonl'), 'utf8');
-    expect(rawDisk).not.toContain('SuperSecretGymPass!');
-    expect(rawDisk).not.toContain('alice@example.com');
-    expect(rawDisk).not.toContain('9948-2210');
-    expect(rawDisk).toContain('@vault:gym/pass');
-    expect(rawDisk).toContain('@sym:EMAIL_01');
-    expect(rawDisk).toContain('@sym:ACCT_01');
-
-    // Resume session with vault unlocked -> full bijective hydration restored!
-    const s2 = await createBaffleSession({
-      cwd: work,
-      resume: s1Id,
-      vaultPassphrase: 'correct-horse-battery',
-      fastForTests: true,
-      providerOverride: fakeProvider,
-    });
-    expect(s2.sanitizer.hydrate('@sym:EMAIL_01')).toBe('alice@example.com');
-    expect(s2.sanitizer.hydrate('@sym:ACCT_01')).toBe('9948-2210');
-    expect(s2.audit.verify().ok).toBe(true);
-    await s2.teardown('test-end-2');
-    fs.rmSync(tmp, { recursive: true, force: true });
+      // Resume session with vault unlocked -> full bijective hydration restored!
+      const s2 = await createBaffleSession({
+        cwd: work,
+        resume: s1Id,
+        vaultPassphrase: 'correct-horse-battery',
+        fastForTests: true,
+        providerOverride: fakeProvider,
+      });
+      expect(s2.sanitizer.hydrate('@sym:EMAIL_01')).toBe('alice@example.com');
+      expect(s2.sanitizer.hydrate('@sym:ACCT_01')).toBe('9948-2210');
+      expect(s2.audit.verify().ok).toBe(true);
+      await s2.teardown('test-end-2');
+    } finally {
+      iso.dispose();
+    }
   });
 });
 

@@ -382,122 +382,139 @@ Once `Inkling-2-Mini-26B-baffle-v1` passes `>99.5%` protocol compliance in `A4/A
 * **Local / `1×GPU` Fast Tier (Default Workhorse):** Routes routine file exploration, multi-file edits, test loops, SIP/IVR scripting, and sentinel maneuvers to `Inkling-2-Mini-26B-baffle` (locally via `llama.cpp` at `$0.00` or on an ephemeral `1×H100`/`1×B200` booting in `~10s` with `--lora-modules bf_ops=/cache/loras/inkling2_26b_v1`).
 * **Escalation Tier (`/modal spawn 4xb200`):** Escalates only deep architectural synthesis or 64k+ hard debugging turns to `DeepSeek-V4.1-Flash` (`4×B200` + MLA LoRA)—giving sovereign E2EE privacy across **both** tiers at a fraction of frontier compute burn.
 
+---
 
+## 10. Diagnostics & Verification (`baffle doctor`)
 
+### 10.1 One Command, Two Spellings
+Health checks are reachable from the shell and from inside a session under the *same* name, so the operator never has to remember two verbs:
 
+| Invocation | Behavior |
+|---|---|
+| `baffle doctor` | Read-only environment + security-posture report, exit code `0` when healthy / `1` when any check fails |
+| `baffle doctor --json` | Same report as machine-readable JSON (for CI gating and dashboards); exit `1` if any check fails |
+| `baffle doctor -C <dir>` | Probe a workspace other than the current directory |
+| `baffle doctor --fix` | Print a fix command for each unhealthy check and run it **only** on an explicit `y` |
+| `/doctor` | The identical report **plus** live session state (vault, sentinels, SIP, Modal, P2P) |
 
+### 10.2 What It Probes
+Every probe is independently guarded — a single missing binary can never abort the report — and the probe is **strictly read-only**: it never unlocks the vault, never creates a session directory, and never spawns a GPU container.
 
+| Check | Passes when |
+|---|---|
+| `runtime` | Node `>= 22` |
+| `platform` | Always informational: `win32`/`darwin`/`linux-arm64` on the pure-JS/WASM path (no `node-gyp`) |
+| `home` | `BAFFLE_HOME` (default `~/.baffle`) exists and is writable |
+| `vault` | `vault.enc` present (reported as *locked by design*) — warns if you have never initialized one |
+| `config` | Which `.env` layers were found (`~/.davai/.env` → `~/.baffle/.env` → `./.env`) |
+| `provider` | Resolved provider/model has either a local runtime or a credential |
+| `credentials` | Count and names of configured provider keys — **presence only, never values** |
+| `posture` | Effective `obfuscate` level, `shard`, `sovereign`, and `chaff` settings |
+| `endpoint-trust` | A custom `BAFFLE_BASE_URL` is on the trusted first-party/ZDR list (fails on unvetted resellers) |
+| `workspace` / `workspace-write` | `cwd` exists and is writable by the sandbox |
+| `bfignore` | Whether a workspace `.bfignore` supplements the built-in ignore list |
+| `sessions` | Count of sentinel-redacted sessions, plus the most recent id |
+| `audit-chain` | Full SHA-256 receipt-chain verification of the latest session with a chain on disk |
+| `audio` | `ffmpeg` / `ffplay` availability for `/modem`, `/sip`, and voice-drop |
+| `modal` | Ephemeral runner resolution (`baffle/.venv` → active venv → system `python -m modal` → `modal` CLI) |
+| `crypto` | `libsodium-wrappers-sumo` WASM loaded (Argon2id · XChaCha20-Poly1305 · X25519) |
+| `tests` | Number of vitest suites discovered |
 
+Warnings (`!`) are advisory; failures (`✗`) carry an inline `→ hint` with the corrective command.
 
+### 10.2.1 Probe Hardening: Inconclusive Is Not Broken
+Two rules keep `doctor` from gating your work on its own instrumentation:
 
+1. **A crashing probe reports `warn`, never `fail`.** A probe that throws means *the check could not complete*, which is not evidence of a broken environment. (This is not hypothetical: a cold first `ffplay` spawn on Windows tripped Defender's scan, blew the 3 s budget, and produced a `ffplay=no` warning on a machine where playback worked perfectly. Every subsequent spawn took ~40 ms.)
+2. **A timeout is retried, not treated as absence.** `hasBinary()` retries once on `ETIMEDOUT`/`SIGTERM` and only returns `false` immediately for `ENOENT`/`EACCES` — a genuinely missing binary. The audio check also mirrors the real per-platform playback chain (`ffplay` → `afplay` → `aplay` → `win-soundplayer`) and reports which backend will actually be used, probing `powershell` with `exit 0` rather than `-version` (which PowerShell does not have).
 
+### 10.2.2 `--fix`: Printed First, Never Automatic
+`baffle doctor --fix` exists so a missing audio backend is one command away, but it is **not** an auto-installer:
 
-   · shell: node ./bin/baffle.js forge profiles
-   ✓ shell approved: node ./bin/baffle.js forge profiles
-   ✓ $ node ./bin/baffle.js forge profiles (exit 0, 203ms)
+- The exact `command` + `argv` is printed verbatim before anything happens.
+- Nothing runs without a literal `y`. Anything else — `n`, Enter, `yes`, EOF, Ctrl-C — skips.
+- A non-TTY stdin (pipe, redirected, CI) can **never** approve; it skips rather than assuming.
+- `-y` is the only way to skip the prompt, and it must be passed explicitly. `--json` and `--fix`/`--yes` are mutually exclusive (a prompt would corrupt the JSON stream) and that combination exits `2`.
+- A spawn failure or non-zero exit is reported as such — never rounded up to success.
 
- 思考过程：
+The reasoning is deliberate: an agent that silently fetches and executes an installer to repair its own environment is the exact supply-chain shape `baffle` is built to defend against. Plus, given rule 1 above, a *false* negative would otherwise trigger an unnecessary privileged install.
 
- 1.  检查工作完成情况：
-     · 审查了 baffle 项目现状和 baffle.md。
-     · 针对视频 1（Pivot to AI / Dragos HD Moore 200万提示词蜜罐测试报告：AWS 密钥在前门被窃取、AI 路由器无视 ZDR 降级回退、MiniMax 与美国大厂爬虫数周后持续抓取提示词中的私有 URL、Together AI 的 xorl
- 编码代理将 HuggingFace 私有凭证提交到公开 Git 仓库）：
-         · 新增 baffle/src/baffle/leak_guard.js 并接入 sanitizer.js、planner.js、executor.js、providers/index.js 和 router.js。
-         · 实现了外部/私有 URL 自动哨兵化（@sym:URL_*），彻底阻断上游模型/路由器的后台爬虫（保留 127.0.0.1/localhost 可读）。
-         · 扩展凭证拦截与擦除：涵盖 AWS AKIA/ASIA、HuggingFace hf_*、GitHub PATs (ghp_*/github_pat_*)、JWT、PEM 私钥等。
-         · 反 xorl 护栏：planner.js 拒绝任何将未加密原始密钥硬编码写入文件的 write/replace 操作（强制要求 @vault:<slug>），且 executor.js 在执行 git commit/git push 前自动扫描 git diff --cached。
-         · 严格 ZDR 与反野鸡路由器：providers/index.js 默认拦截未经信任的第三方廉价 AI 转售商 baseURL，将 OpenRouter 锁定为 data_collection: "deny", zdr: true, allow_fallbacks: false（杜绝静默回退到非 ZDR
- 节点），并新增 /sovereign on（及 --sovereign）物理阻断一切第三方云 API（仅放行本地 ollama/llamacpp 或 E2EE Modal）。
-     · 针对视频 2（Sam Witteveen 解析 Thinking Machines Inkling-2-Mini 26.4B Looped MoE 架构）与 baffle.md 第 9 节（baffle forge 下一步启用）：
-         · 结合视频揭示的架构细节（26.4B 总参、8/128 专家、24 层存储 = 6 prelude + 12×3 潜空间循环 + 6 final = 48 层等效计算、单检查点 ~20GB NVFP4+MXFP8、48 个 KV cache 中 40 个为 1,024-token SWA 窗口、在
- DeepSWE 48.2% / SWE-bench Pro Hard 77.9% 领先但在工具调用主动性 AutomationBench 41.8% 略逊于 Qwen3.8-27B 且对粗糙 GGUF 量化敏感）：
-         · 启用了 第 9.2 节 Layer 1 零训练运行时护栏：
-             · SWA_SYNTAX_ANCHOR 尾部语法锚点自动附加在每轮 bf_results 末尾，确保 DeepSeek-V4.1（128-tok SWA）与 Inkling-2-Mini（40 个 1,024-tok SWA 缓存）始终能注意力对齐 bf_ops 语法。
-             · parser.js 自动修复小模型截断末尾 --baffle:end-- 的情况；loop.js 在解析重试时自动剪除失败的 assistant 消息，避免错误语法污染后续 KV 缓存。
-             · ephemeral_vllm.py 补全 logit 级 bad_words 屏蔽、可选 guided_regex、--lora 热加载、--trust-remote-code 及 --loop-passes 1..5（支持 thinkingmachines/TML-d24-varloop-research），并为 26B–32B
- 模型自动匹配 1xb200（64 GiB RAM）单卡预设。
-             · 原生支持本地 llamacpp（默认 ggml-org/Inkling-2-Mini-GGUF:IQ4_NL）以及 /model pair <architect> <executor>（Turn 0 由 Inkling-2-Mini 深度诊断规划，后续工具执行轮自动交接给 Qwen3.8-27B）。
-         · 启用了 **第 9.3 节 Layer 2 baffle forge 全链路 (src/forge/* + baffle_modal/forge_trainer.py + CLI/TUI /forge)**：
-             · verifier.js：精确实现 +0.40 / +0.30 / +0.30 / +0.10 / -1.00 GRPO 确定性奖励函数。
-             · dataset.js：从本地全哨兵脱敏的 ~/.baffle/sessions/*/transcript.jsonl 蒸馏 SFT 轨迹与 5 类对比负样本 DPO 数据集（专门加入针对 Inkling-2-Mini “只分析不动手”特性的 hesitant-prose-no-op
- 负样本！）。
-             · eval.js：实现 A0 vs A1 受控消融评测（统计 protocolPassAt1、actionEagerness、uniqueReplaceHitRate、sentinelPreservationRate 和思考字符压缩率）。
-             · forge_trainer.py：基于 Schulman / Thinking Machines 的 *LoRA Without Regret* 策略（同时覆盖 Attention + MoE MLP 投影层，适配循环中间层 7..18），在临时 1xB200 上训练 SFT+DPO 并将适配器直接存入
- baffle-hf-cache:/cache/loras/。
-     · 运行了 vitest 全量测试（14/14 全部通过）及 baffle forge profiles CLI 验证。
+Current platform recipes: `winget install --id Gyan.FFmpeg -e` (Windows), `brew install ffmpeg` (macOS), `sudo apt-get install -y ffmpeg` (Linux).
 
- 2.  组织回复：简洁、工程化汇报完成的防御加固、Section 9 / Inkling-2-Mini 启用细节以及直接可用的命令。Audited baffle, hardened its defenses against every failure mode in the Dragos / Pivot-to-AI report, and
- implemented the baffle.md Section 9 (baffle forge + Inkling-2-Mini 26.4B Looped MoE) runtime and training pipeline. All 14 test suites pass (npm test in baffle/).
+Example:
+```text
+2 fix(es) available. Nothing runs without an explicit "y".
 
- ---
+  [audio] Install FFmpeg (includes ffplay) via winget
+    $ winget install --id Gyan.FFmpeg -e --accept-source-agreements --accept-package-agreements
+    note: installs Gyan.FFmpeg and adds ffmpeg/ffplay to PATH (new shell required)
+    run this? [y/N] n
+    skipped
+```
 
- 1. Dragos / Pivot-to-AI Prompt-Theft & `xorl` Defenses Added
+```text
+baffle doctor — 18 checks · 15 ok · 2 warn · 0 fail · 1 skip
+  win32/x64 · home C:\Users\operator\.baffle
 
- | Threat Vector from Report | Defense Implemented in baffle |
- |---|---|
- | Provider / Router URL Scrapers *(MiniMax & US search endpoints crawling secret URLs days/months later)* | **@sym:URL_* Anti-Scraper Scrubbing (leak_guard.js, sanitizer.js):** Every non-loopback http(s)://
- URL (webhooks, presigned S3 links, internal hosts) is replaced with @sym:URL_01 *before* touching transcript.jsonl or outbound prompts, and re-hydrated locally in RAM at execution. Loopback (127.0.0.1 /
- localhost) stays readable. |
- | Front-Door AWS / HF / PAT Theft *(hundreds of AWS keys stolen at router ingress even on rejected requests)* | Expanded Credential Scrubbing (sanitizer.js) + Untrusted Router Block (providers/index.js):
- Added AWS (AKIA/ASIA), HuggingFace (hf_*), GitHub PAT (ghp_*/github_pat_*), Slack/Stripe/NPM/PyPI tokens, JWTs, and PEM private keys to automatic @sym:KEY_*/@sym:PEM_* scrubbing.
- verifyProviderEndpointTrust() blocks unverified third-party discount AI reseller baseURLs outright. |
- | Fake Zero-Data-Retention Fallbacks *(125 OpenRouter endpoints & 3 providers off-boarded)* | Hardened ZDR Routing (providers/index.js, router.js): OpenRouter calls now inject provider: { data_collection: 
- "deny", zdr: true, allow_fallbacks: false } so requests fail closed instead of silently falling back to non-ZDR resellers. Added /sovereign on (--sovereign) to hard-block *all* third-party cloud providers
- and allow only local (ollama/llamacpp) or E2EE Modal (modal-e2ee). |
- | Together AI xorl Coding-Agent Leak *(agent committed a live HF credential to a public GitHub repo)* | Anti-xorl Plan & Pre-Commit Guard (planner.js, executor.js): planBfBatch() rejects any write or replace
-  containing un-vaulted live credentials (requiring @vault:<slug>), and executor.js scans git diff --cached before allowing git commit / git push / gh pr create / npm publish. |
+  ✓ runtime          node v26.13.1 (>=22 required)
+  ✓ platform         win32/x64 · pure-JS/WASM path (no node-gyp)
+  ✓ home             C:\Users\operator\.baffle · writable
+  ! vault            no vault.enc yet
+                     → run `/vault unlock <passphrase>` once to initialize, then `/vault set <slug> <secret>`
+  ✓ audit-chain      76 link(s) verified · head 0a0fde6baa93… (session 37e35a40)
+  ! audio            ffmpeg=yes · ffplay=no
+                     → install ffmpeg (with ffplay) for /modem, /sip and voice-drop audio
 
- ---
+✓ environment ready — no blocking issues
+```
 
- 2. Section 9 Enabled (`baffle forge` + `Inkling-2-Mini` 26.4B Looped MoE)
+### 10.3 Test Suite Layout
+`npm test` runs every suite identically on Windows, macOS, and Linux/Pi:
 
- Incorporating the architectural specifics of thinkingmachines/Inkling-2-Mini (26.4B total / 8 of 128 experts, 24 stored layers = 6 prelude + 12×3 latent loop + 6 final = 48 work layers, ~20 GB single
- NVFP4+MXFP8 checkpoint, 48 KV caches where 40 cap at a 1,024-token SWA window, <50% thinking token burn at 3 passes, strong deep diagnosis vs slightly lower raw tool eagerness than Qwen3.8-27B):
+| Suite | Scope |
+|---|---|
+| `test/parser.test.js` | Fence scanning, `@NAME` payload resolution, sentinel pass-through, truncation auto-heal, duplicate-block dedupe |
+| `test/sanitizer.test.js` | PII/credential tokenization and bijective hydration, vault-literal scrubbing, `leak_guard`, `injection_guard` |
+| `test/vault.test.js` | Argon2id vault lifecycle, `keymap.enc` round-trip (locked-keyring refusal), receipt-chain integrity and tamper detection |
+| `test/harness.test.js` | Realpath sandbox jail, `.bfignore`, op classification, NANP toll-fraud guard, planner validation, journal atomic writes |
+| `test/doctor.test.js` | Report shape, actionable warn/fail states, and the read-only guarantee (no session dir, vault bytes unchanged) |
+| `test/doctor-fix.test.js` | Probe-hardening (inconclusive → warn, not fail) and the `--fix` approval gate: never runs on a pipe, on `n`/Enter/`yes`/EOF, or without an explicit `-y` |
+| `test/baffle.test.js` | End-to-end: sentinel-only `transcript.jsonl` + `--resume`, DSSS/CSS/PSTN modem, Fountain-QR sync, SRTP rendezvous, Pocket PWA, Modal E2EE wire compat, forge ablations |
 
- 1. Layer 1 Zero-Training Runtime Guards (prompt.js, parser.js, loop.js, ephemeral_vllm.py):
-    · SWA Tail-Anchor (SWA_SYNTAX_ANCHOR): Appended to the tail of every bf_results message so both DeepSeek-V4.1 (128-tok SWA) and Inkling-2-Mini (40 × 1,024-tok SWA KV caches) keep the bf_ops +
- --baffle:ID-- contract inside their active window up to 64k–1M context.
-    · Auto-Healing Parser & Context-Clean Retry: parser.js auto-closes truncated final --baffle:ID-- payloads at fence end; loop.js prunes failed assistant turns on [PROTOCOL_ERROR] retries so broken syntax
- never pollutes KV caches.
-    · Modal 1×B200 / 1×H100 Native-Weight & Variable-Loop Support: modal_ephemeral.js and ephemeral_vllm.py alias inkling-2-mini, inkling-2-varloop (thinkingmachines/TML-d24-varloop-research with
- --loop-passes 1..5), and qwen3.8-27b, auto-selecting 1xb200 (64 GiB RAM, native NVFP4+MXFP8 weights in vLLM rather than loop-fragile GGUFs), logit-banning native <tool_call> tokens, and supporting hot-loaded
-  --lora adapters + optional xgrammar guided_regex.
-    · Local llama.cpp + Architect $\rightarrow$ Executor Handoff (/model): Added llamacpp provider (http://127.0.0.1:8080/v1, default ggml-org/Inkling-2-Mini-GGUF:IQ4_NL) and /model pair <architect> 
- <executor> in BaffleRouter so Inkling-2-Mini can run Turn-0 deep diagnosis/planning and hand off follow-up tool turns to Qwen3.8-27B.
+Helpers live in `test/helpers/tmp.js` (`isolatedHome()` gives each test a throwaway `BAFFLE_HOME` + workspace so no test can touch the real vault).
 
- 2. **Layer 2 baffle forge Dataset, Verifier-GRPO & Modal Trainer (src/forge/*, baffle_modal/forge_trainer.py):**
-    · src/forge/verifier.js: Deterministic rollout scorer (+0.40 envelope/schema, +0.30 @NAME payload discipline, +0.30 byte-exact unique replace, +0.10 @vault:*/@sym:* preservation, -1.00 tool-token bleed or
-  raw secret leak).
-    · src/forge/dataset.js: Harvests sentinel-safe ~/.baffle/sessions/*/transcript.jsonl trajectories into sft_trajectories.jsonl and generates 5-way contrastive dpo_pairs.jsonl—explicitly including
- hesitant-prose-no-op negatives to cure Inkling-2-Mini's tendency to over-analyze in prose instead of emitting bf_ops.
-    · src/forge/eval.js: Runs controlled A0 (raw) vs A1 (guards + SWA anchor + retry) benchmarks tracking protocolPassAt1, actionEagerness, uniqueReplaceHitRate, sentinelPreservationRate, and thinking token
- compression.
-    · baffle_modal/forge_trainer.py: Ephemeral 1×B200 SFT + DPO trainer applying Thinking Machines' *LoRA Without Regret* recipe (rank 32 across all attention + MoE gate/up/down projections across all 24
- layers) and saving directly to /cache/loras/<name> on baffle-hf-cache.
+### 10.4 Threat → Defense Cross-Reference
+The Dragos / Pivot-to-AI failure modes are each answered by a specific, testable guard:
 
- ---
+| Threat | Defense | Where |
+|---|---|---|
+| Provider/router crawlers harvesting secret URLs from logged prompts | Non-loopback URLs replaced with `@sym:URL_*` before disk or egress, rehydrated locally | `baffle/leak_guard.js`, `baffle/sanitizer.js` |
+| Front-door AWS/HF/PAT theft at router ingress | Expanded credential scrubbing (AKIA/ASIA, `hf_*`, `ghp_*`, Slack/Stripe/NPM/PyPI, JWT, PEM) | `baffle/sanitizer.js`, `baffle/leak_guard.js` |
+| Fake ZDR fallbacks to non-ZDR resellers | `zdr: true`, `data_collection: "deny"`, `allow_fallbacks: false`; `/sovereign` hard-blocks third-party clouds | `providers/index.js`, `baffle/router.js` |
+| Unvetted discount router endpoints | `verifyProviderEndpointTrust()` fails closed | `providers/index.js` |
+| Coding agent committing a live credential (`xorl`) | `write`/`replace` rejected when it contains a raw credential; `git diff --cached` scanned before publish commands | `harness/planner.js`, `harness/executor.js` |
+| Prompt injection via hostile DOM / email / STT | Protocol fences defanged, override + forged-approval patterns flagged, content wrapped in `<untrusted_data>` | `baffle/injection_guard.js` |
+| Tampered or selectively edited receipts | SHA-256 hash-chained receipts, verified by `baffle doctor` and `/audit` | `harness/audit.js` |
 
- Quick Commands to Use Now
+### 10.5 Verification Commands
 
- ─── bash ───
- # 1. Inspect sovereign model profiles (Inkling-2-Mini, varloop, Qwen3.8-27B, DeepSeek-V4.1)
- node ./baffle/bin/baffle.js forge profiles
+```bash
+# 1. Health check (same command you'd use inside the REPL as /doctor)
+node ./bin/baffle.js doctor
+node ./bin/baffle.js doctor --json          # CI gate: exit 1 on any failing check
 
- # 2. Synthesize sentinel-safe SFT + 5-way DPO dataset from your local sessions
- node ./baffle/bin/baffle.js forge dataset
+# 2. Full test matrix
+npm test
 
- # 3. Launch baffle locked strictly to sovereign inference (blocks all 3rd-party cloud APIs)
- #    Option A: E2EE Modal 1xB200 running native NVFP4+MXFP8 Inkling-2-Mini
- node ./baffle/bin/baffle.js --sovereign --modal 1xb200 -m inkling-2-mini
+# 3. Inspect sovereign model profiles (Inkling-2-Mini, varloop, Qwen3.8-27B, DeepSeek-V4.1)
+node ./bin/baffle.js forge profiles
 
- #    Option B: 100% offline local llama.cpp server (http://127.0.0.1:8080/v1)
- node ./baffle/bin/baffle.js --sovereign --provider llamacpp
+# 4. Synthesize sentinel-safe SFT + 5-way DPO data from local sessions
+node ./bin/baffle.js forge dataset
 
- # 4. Inside the REPL: pair Inkling-2-Mini (Architect) -> Qwen3.8-27B (Executor), or run ablation eval
- #    /model pair ollama:inkling-2-mini ollama:qwen3.8-27b
- #    /forge eval A1
+# 5. Launch locked to sovereign inference (blocks all third-party cloud APIs)
+node ./bin/baffle.js --sovereign --modal 1xb200 -m inkling-2-mini   # E2EE Modal, native NVFP4+MXFP8
+node ./bin/baffle.js --sovereign --provider llamacpp                # 100% offline local llama.cpp
+```
 
- # 5. Train a custom bf_ops LoRA adapter on Modal 1xB200 and hot-load it:
- #    modal run baffle/baffle_modal/forge_trainer.py --sft-file ~/.baffle/forge_data/sft_trajectories.jsonl --dpo-file ~/.baffle/forge_data/dpo_pairs.jsonl
- #    /modal spawn 1xb200 inkling-2-mini inkling2_26b_bf_ops_v1
-   · artifact #1 (bash, 20 lines) — ctrl+a to save or copy
+Inside the REPL: `/doctor` · `/status` · `/audit` · `/model pair <architect> <executor>` · `/forge eval A1` · `/modal spawn 1xb200 inkling-2-mini <lora>`.
