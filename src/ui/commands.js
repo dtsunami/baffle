@@ -738,9 +738,18 @@ export async function handleSlashCommand(rawLine, deps) {
           return true;
         }
 
-        // Interactive TUI helper: show Pocket QR until phone connects (or operator hits Space/Enter)
-        const awaitPhoneInTui = async (srv, modeName, title) => {
-          if (!openFountainPane || srv.clientCount > 0) return true;
+        // Interactive TUI helper: show Pocket QR until phone connects AND (when `awaitMic: true`)
+        // until the operator taps the Listen button & grants Mic permission (`/api/mic-listening`),
+        // or hits Space/Enter manually for offline/Airplane-mode Pocket.
+        const awaitPhoneInTui = async (
+          srv,
+          modeName,
+          title,
+          { awaitMic = false, micButtonLabel = 'Acoustic Sync' } = {},
+        ) => {
+          if (!openFountainPane) return { skipped: true };
+          if (!awaitMic && srv.clientCount > 0) return { connected: true };
+          if (awaitMic && srv.micListeningCount > 0) return { micLive: true };
           const { renderDualQrPair } = await import('../channels/modem/fountain_qr.js');
           const appUrl = `${srv.httpsUrl}/?mode=${modeName}`;
           const dualQr = renderDualQrPair(
@@ -751,13 +760,17 @@ export async function handleSlashCommand(rawLine, deps) {
           return new Promise((resolve) => {
             openFountainPane({
               title,
-              subtitle: `Scan [1] with Phone Camera (or press Space/Enter if Pocket is already open).`,
+              subtitle: awaitMic
+                ? `Scan [1] with Phone Camera, then tap "${micButtonLabel}" (& Allow Mic) — auto-chirps when mic is live!`
+                : `Scan [1] with Phone Camera (or press Space/Enter if Pocket is already open).`,
               dualQr,
               awaitClient: true,
+              awaitMic,
+              micButtonLabel,
               srv,
-              onConnectedProceed: () => {
+              onConnectedProceed: (info) => {
                 openFountainPane(null);
-                resolve(true);
+                resolve(info || { connected: true });
               },
               onCancel: () => resolve(false),
             });
@@ -793,6 +806,7 @@ export async function handleSlashCommand(rawLine, deps) {
             srv,
             'pickup',
             'Step 1/2 · Connect Phone to Baffle Pocket for Acoustic Pickup',
+            { awaitMic: true, micButtonLabel: 'Acoustic Sync (Pickup / Listen)' },
           );
           if (!connected) {
             await srv.close();
@@ -808,16 +822,46 @@ export async function handleSlashCommand(rawLine, deps) {
             role: 'system',
             text:
               `[Rig A Pickup] Packaged ${fleet.summary.totalSessions} sentinel-scrubbed sessions (${breakdown || '0'}) -> ${(fleet.encryptedBytes.length / 1024).toFixed(1)} KB AES-256-GCM drop.\n` +
-              `Tap "Acoustic Sync (Pickup)" on Phone NOW — chirping 256-bit key (${mod.durationMs}ms DSSS)…`,
+              (connected.micLive
+                ? `Phone mic is LIVE — chirping 256-bit key (${mod.durationMs}ms DSSS)…`
+                : `Chirping 256-bit key (${mod.durationMs}ms DSSS)…`),
           });
-          if (openFountainPane) await new Promise((r) => setTimeout(r, 1200));
+          if (openFountainPane) {
+            await new Promise((r) => setTimeout(r, connected.micLive ? 200 : 600));
+          }
           try {
+            let playing = true;
             await playAudio(mod.pcm, { sampleRate: 16000 });
+            playing = false;
+
+            // If room noise spoiled try #1 and the operator taps "Acoustic Sync (Pickup)" again within 30s,
+            // re-chirp automatically as long as the one-time drop hasn't been consumed yet!
+            const offRetry = srv.onMicListening?.(async () => {
+              if (playing || !srv.hasDrop?.(dropIdHex)) return;
+              playing = true;
+              try {
+                await new Promise((r) => setTimeout(r, 200));
+                if (!srv.hasDrop?.(dropIdHex)) return;
+                push({
+                  role: 'system',
+                  text: `[Rig A Pickup] Phone mic re-armed — re-chirping 256-bit key (${mod.durationMs}ms DSSS)…`,
+                });
+                await playAudio(mod.pcm, { sampleRate: 16000 });
+              } catch {
+                /* ignore retry playback error */
+              } finally {
+                playing = false;
+              }
+            });
+
             push({
               role: 'system',
-              text: `✓ Acoustic key beamed! Keeping one-time encrypted drop open at ${srv.url}/api/coupler/${dropIdHex} for 30s…`,
+              text: `✓ Acoustic key beamed! Keeping one-time encrypted drop open at ${srv.url}/api/coupler/${dropIdHex} for 30s (tap Listen again on phone to re-chirp if needed)…`,
             });
-            setTimeout(() => srv.close().catch(() => {}), 30_000).unref?.();
+            setTimeout(() => {
+              offRetry?.();
+              srv.close().catch(() => {});
+            }, 30_000).unref?.();
           } catch (err) {
             await srv.close();
             throw err;
@@ -835,6 +879,7 @@ export async function handleSlashCommand(rawLine, deps) {
             srv,
             'dropoff',
             'Step 1/2 · Connect Phone to Baffle Pocket for Acoustic Dropoff',
+            { awaitMic: true, micButtonLabel: 'Acoustic Dropoff to Rig B' },
           );
           if (!connected) {
             await srv.close();
@@ -854,18 +899,47 @@ export async function handleSlashCommand(rawLine, deps) {
           const mod = modulateDsss(beacon, { psk, sampleRate: 16000, amplitude: 18000 });
           push({
             role: 'system',
-            text: `[Rig B Dropoff] Tap "Acoustic Dropoff to Rig B" on Phone NOW — chirping dropoff beacon (${srv.ip}:${srv.port}, ${mod.durationMs}ms)…`,
+            text: `[Rig B Dropoff] ${connected.micLive ? 'Phone mic is LIVE — chirping' : 'Chirping'} dropoff beacon (${srv.ip}:${srv.port}, ${mod.durationMs}ms)…`,
           });
+          let offRetry = null;
           try {
-            const waitUpload = srv.waitForDrop(dropIdHex, 45_000);
-            if (openFountainPane) await new Promise((r) => setTimeout(r, 1200));
+            let uploaded = false;
+            let playing = true;
+            const waitUpload = srv.waitForDrop(dropIdHex, 60_000).then((res) => {
+              uploaded = true;
+              return res;
+            });
+            offRetry = srv.onMicListening?.(async () => {
+              if (playing || uploaded) return;
+              playing = true;
+              try {
+                await new Promise((r) => setTimeout(r, 200));
+                if (uploaded) return;
+                push({
+                  role: 'system',
+                  text: `[Rig B Dropoff] Phone mic re-armed — re-chirping dropoff beacon (${mod.durationMs}ms)…`,
+                });
+                await playAudio(mod.pcm, { sampleRate: 16000 });
+              } catch {
+                /* ignore */
+              } finally {
+                playing = false;
+              }
+            });
+
+            if (openFountainPane) {
+              await new Promise((r) => setTimeout(r, connected.micLive ? 200 : 600));
+            }
             await playAudio(mod.pcm, { sampleRate: 16000 });
+            playing = false;
+
             const { bytes: encryptedArchive } = await waitUpload;
+            offRetry?.();
             push({
               role: 'system',
-              text: `✓ Received ${(encryptedArchive.length / 1024).toFixed(1)} KB encrypted fleet archive! Listening 5.5s on mic for iPhone's 256-bit acoustic key…`,
+              text: `✓ Received ${(encryptedArchive.length / 1024).toFixed(1)} KB encrypted fleet archive! Listening 6.5s on mic for Phone's 256-bit acoustic key…`,
             });
-            const rec = await recordAudio({ durationMs: 5500, sampleRate: 16000 });
+            const rec = await recordAudio({ durationMs: 6500, sampleRate: 16000 });
             const { payload: keyTicketBytes } = demodulateDsss(rec.pcm, { psk, sampleRate: rec.sampleRate });
             const keyTicket = unpackCouplerTicket(keyTicketBytes, { psk });
 

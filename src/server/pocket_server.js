@@ -94,8 +94,12 @@ export function startPocketServer({ host = '0.0.0.0', port = 0, preferHttps, per
   const clientListeners = new Set();
   /** @type {Set<(info: {tag: string, bytes: number, at: number}) => void>} */
   const fountainDoneListeners = new Set();
+  /** @type {Set<(info: {role: string, sampleRate: number, at: number}) => void>} */
+  const micListeners = new Set();
   /** @type {Array<{mode: string, secure: boolean, ua: string, at: number}>} */
   const connectedClients = [];
+  /** @type {Array<{role: string, sampleRate: number, at: number}>} */
+  const micListeningEvents = [];
 
   let lastNotifyAt = 0;
   const notifyClientReady = (info) => {
@@ -169,6 +173,37 @@ export function startPocketServer({ host = '0.0.0.0', port = 0, preferHttps, per
           secure: body.secure ?? req.socket.encrypted,
           ua: body.ua || req.headers['user-agent'] || '',
         });
+        res.writeHead(200, { ...corsHeaders, 'content-type': 'application/json', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+      return;
+    }
+
+    // Phone microphone armed & actively capturing PCM frames (`onaudioprocess` live!).
+    // Ensures `/sync pickup` & `/sync dropoff` never chirp before the user taps the listen button & grants Mic permission!
+    if (pathname === '/api/mic-listening' && req.method === 'POST') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        let body = {};
+        try {
+          body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+        } catch {
+          body = {};
+        }
+        const info = {
+          role: String(body.role || ''),
+          sampleRate: Number(body.sampleRate || 16000),
+          at: Date.now(),
+        };
+        micListeningEvents.push(info);
+        for (const fn of micListeners) {
+          try {
+            fn(info);
+          } catch {
+            /* ignore */
+          }
+        }
         res.writeHead(200, { ...corsHeaders, 'content-type': 'application/json', 'cache-control': 'no-store' });
         res.end(JSON.stringify({ ok: true }));
       });
@@ -348,9 +383,16 @@ export function startPocketServer({ host = '0.0.0.0', port = 0, preferHttps, per
         get clientCount() {
           return connectedClients.length;
         },
+        get micListeningCount() {
+          return micListeningEvents.length;
+        },
         onClientReady(fn) {
           clientListeners.add(fn);
           return () => clientListeners.delete(fn);
+        },
+        onMicListening(fn) {
+          micListeners.add(fn);
+          return () => micListeners.delete(fn);
         },
         onFountainComplete(fn) {
           fountainDoneListeners.add(fn);
@@ -372,6 +414,26 @@ export function startPocketServer({ host = '0.0.0.0', port = 0, preferHttps, per
             };
             clientListeners.add(onReady);
           });
+        },
+        waitForMicListening(timeoutMs = 120_000) {
+          if (micListeningEvents.length > 0) {
+            return Promise.resolve(micListeningEvents[micListeningEvents.length - 1]);
+          }
+          return new Promise((resWait, rejWait) => {
+            const timer = setTimeout(() => {
+              micListeners.delete(onMic);
+              rejWait(new Error(`Timed out after ${timeoutMs}ms waiting for phone mic to start listening`));
+            }, timeoutMs);
+            const onMic = (info) => {
+              clearTimeout(timer);
+              micListeners.delete(onMic);
+              resWait(info);
+            };
+            micListeners.add(onMic);
+          });
+        },
+        hasDrop(id) {
+          return couplerDrops.has(id);
         },
         stageDrop(id, encryptedBytes) {
           couplerDrops.set(id, new Uint8Array(encryptedBytes));
@@ -404,6 +466,7 @@ export function startPocketServer({ host = '0.0.0.0', port = 0, preferHttps, per
         },
         close() {
           clientListeners.clear();
+          micListeners.clear();
           fountainDoneListeners.clear();
           dropListeners.clear();
           couplerDrops.clear();

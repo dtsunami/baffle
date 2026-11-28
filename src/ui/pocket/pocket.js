@@ -117,6 +117,16 @@ if (urlMode === 'fountain' || urlMode === 'qr') {
   activateTab('tab-optical');
 } else if (urlMode === 'vault') {
   activateTab('tab-vault');
+} else if (urlMode === 'pickup') {
+  activateTab('tab-acoustic');
+  const btn = document.getElementById('btnListenRx');
+  btn?.focus?.();
+  log('Connected to Rig A — tap "Acoustic Sync (Pickup / Listen)" above (& Allow Mic); Rig A will chirp as soon as your mic is live!');
+} else if (urlMode === 'dropoff') {
+  activateTab('tab-acoustic');
+  const btn = document.getElementById('btnDropoffSync');
+  btn?.focus?.();
+  log('Connected to Rig B — tap "Acoustic Dropoff to Rig B" above (& Allow Mic); Rig B will chirp as soon as your mic is live!');
 }
 
 // Notify host `baffle` TUI that Pocket is open on the phone so `/sync` auto-transitions from
@@ -367,12 +377,36 @@ async function packCouplerTicketWeb({ direction = 2, ip = '0.0.0.0', port = 0, d
   return out;
 }
 
-async function playAcousticPayload(payloadBytes, mode, pskBytes) {
+function resampleTo16k(pcm, srcRate) {
+  if (!srcRate || srcRate === 16000) return pcm;
+  const ratio = srcRate / 16000;
+  const outLen = Math.max(1, Math.round(pcm.length / ratio));
+  const out = new Int16Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const a = pcm[idx] || 0;
+    const b = pcm[Math.min(pcm.length - 1, idx + 1)] || 0;
+    out[i] = Math.round(a + (b - a) * frac);
+  }
+  return out;
+}
+
+async function playAcousticPayload(payloadBytes, mode, pskStr) {
+  const cleanPsk = String(pskStr || 'baffle-pocket-sync').trim();
   const mod =
     mode === 'dsss'
-      ? modulateDsss(payloadBytes, { psk: pskBytes, sampleRate: 16000, amplitude: 18000 })
+      ? modulateDsss(payloadBytes, { psk: cleanPsk, sampleRate: 16000, amplitude: 18000 })
       : modulateCss(payloadBytes, { sampleRate: 16000 });
-  const ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  let ctx;
+  try {
+    ctx = new AudioCtx({ sampleRate: 16000 });
+  } catch {
+    ctx = new AudioCtx();
+  }
+  if (ctx.state === 'suspended') await ctx.resume();
   const buf = ctx.createBuffer(1, mod.pcm.length, 16000);
   const ch = buf.getChannelData(0);
   for (let i = 0; i < mod.pcm.length; i++) ch[i] = mod.pcm[i] / 32768;
@@ -390,7 +424,11 @@ async function playAcousticPayload(payloadBytes, mode, pskBytes) {
   return mod;
 }
 
-async function listenAcousticWindow(durationMs, mode, pskBytes) {
+async function listenAcousticWindow(durationMs, mode, pskStr, { role = 'rx' } = {}) {
+  const cleanPsk = String(pskStr || 'baffle-pocket-sync').trim();
+  const couplerStatEl = document.getElementById('couplerStat');
+  if (couplerStatEl) couplerStatEl.textContent = 'Requesting Mic…';
+
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: {
       echoCancellation: false,
@@ -399,11 +437,27 @@ async function listenAcousticWindow(durationMs, mode, pskBytes) {
       channelCount: 1,
     },
   });
-  const ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  let ctx;
+  try {
+    ctx = new AudioCtx({ sampleRate: 16000 });
+  } catch {
+    ctx = new AudioCtx();
+  }
+  if (ctx.state === 'suspended') await ctx.resume();
+
+  const actualRate = ctx.sampleRate || 16000;
   const source = ctx.createMediaStreamSource(stream);
   const proc = ctx.createScriptProcessor(4096, 1, 1);
   const chunks = [];
   activeEnergy = 0.85;
+
+  let resolveFirstChunk;
+  const firstChunkReady = new Promise((r) => {
+    resolveFirstChunk = r;
+    setTimeout(r, 1200); // Safety fallback if browser delays first callback
+  });
+  let sawFirst = false;
 
   proc.onaudioprocess = (e) => {
     const input = e.inputBuffer.getChannelData(0);
@@ -413,16 +467,32 @@ async function listenAcousticWindow(durationMs, mode, pskBytes) {
     }
     chunks.push(pcm);
     activeEnergy = 0.7;
+    if (!sawFirst) {
+      sawFirst = true;
+      resolveFirstChunk();
+    }
   };
 
   source.connect(proc);
   proc.connect(ctx.destination);
+
+  // Wait until hardware ADC is genuinely streaming PCM frames (post-permission modal!),
+  // THEN signal the host TUI (`/api/mic-listening`) to fire the chirp AND start our window timer!
+  await firstChunkReady;
+  if (couplerStatEl) couplerStatEl.textContent = `Listening (${(durationMs / 1000).toFixed(1)}s)…`;
+  fetch('/api/mic-listening', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ role, sampleRate: actualRate }),
+  }).catch(() => {});
+
   await new Promise((r) => setTimeout(r, durationMs));
 
   proc.disconnect();
   source.disconnect();
   stream.getTracks().forEach((t) => t.stop());
   await ctx.close();
+  if (couplerStatEl) couplerStatEl.textContent = 'Decoding…';
 
   const total = chunks.reduce((s, c) => s + c.length, 0);
   const fullPcm = new Int16Array(total);
@@ -431,17 +501,17 @@ async function listenAcousticWindow(durationMs, mode, pskBytes) {
     fullPcm.set(c, off);
     off += c.length;
   }
+  const pcm16k = resampleTo16k(fullPcm, actualRate);
 
   return mode === 'dsss'
-    ? demodulateDsss(fullPcm, { psk: pskBytes, sampleRate: 16000 })
-    : demodulateCss(fullPcm, { sampleRate: 16000 });
+    ? demodulateDsss(pcm16k, { psk: cleanPsk, sampleRate: 16000 })
+    : demodulateCss(pcm16k, { sampleRate: 16000 });
 }
 
 document.getElementById('btnChirpTx').addEventListener('click', async () => {
   try {
     const mode = document.getElementById('acousticMode').value;
     const pskStr = document.getElementById('acousticPsk').value || 'baffle-pocket-sync';
-    const pskBytes = await sha256PskBytes(pskStr);
 
     const payloadObj = {
       t: 'pocket_keyring',
@@ -450,7 +520,7 @@ document.getElementById('btnChirpTx').addEventListener('click', async () => {
     };
     const payloadBytes = new TextEncoder().encode(JSON.stringify(payloadObj));
     log(`Beaming ${payloadBytes.length}B keyring via ${mode.toUpperCase()}…`);
-    const mod = await playAcousticPayload(payloadBytes, mode, pskBytes);
+    const mod = await playAcousticPayload(payloadBytes, mode, pskStr);
     log(`✓ Keyring beamed (${mod.durationMs}ms).`);
   } catch (err) {
     log(`TX error: ${err.message}`);
@@ -459,13 +529,14 @@ document.getElementById('btnChirpTx').addEventListener('click', async () => {
 
 // Step 1 on Rig A: Listen for `0xBF59` Acoustic Coupler Pickup Ticket -> store 256-bit key in Phone + pull encrypted archive!
 document.getElementById('btnListenRx').addEventListener('click', async () => {
+  const couplerStatEl = document.getElementById('couplerStat');
   try {
     const mode = document.getElementById('acousticMode').value;
     const pskStr = document.getElementById('acousticPsk').value || 'baffle-pocket-sync';
     const pskBytes = await sha256PskBytes(pskStr);
 
-    log(`Listening 5.5s for ${mode.toUpperCase()} Coupler Ticket / Keyring (raw mic, DSP off)…`);
-    const res = await listenAcousticWindow(5500, mode, pskBytes);
+    log(`Opening mic (allow permission if prompted) — Rig A will chirp once mic is live (7.5s window)…`);
+    const res = await listenAcousticWindow(7500, mode, pskStr, { role: 'pickup' });
 
     // Check if this is a 62-byte `0xBF59` Two-Stage Acoustic Coupler Ticket!
     if (res.payload.length === 62 && res.payload[0] === 0xbf && res.payload[1] === 0x59) {
@@ -487,23 +558,27 @@ document.getElementById('btnListenRx').addEventListener('click', async () => {
         carriedSessions = [entry, ...carriedSessions.slice(0, 9)];
         await idbSet('sessions_v1', carriedSessions);
         renderSessionList();
-        log(`✓ ARMED! Stored ${ticket.sessionCount} encrypted sessions (${encBuf.length} B) + 256-bit key in iPhone. Walk to Rig B & tap "Acoustic Dropoff"!`);
+        if (couplerStatEl) couplerStatEl.textContent = `Armed (${ticket.sessionCount} sessions)`;
+        log(`✓ ARMED! Stored ${ticket.sessionCount} encrypted sessions (${encBuf.length} B) + 256-bit key in Phone. Walk to Rig B & tap "Acoustic Dropoff"!`);
         return;
       }
     }
 
+    if (couplerStatEl) couplerStatEl.textContent = 'Decoded';
     const text = new TextDecoder().decode(res.payload);
     log(`DECODED (${res.payload.length}B, CRC OK): ${text.slice(0, 180)}`);
   } catch (err) {
-    log(`Acoustic Sync RX note: ${err.message}`);
+    if (couplerStatEl) couplerStatEl.textContent = 'Retry Listen';
+    log(`Acoustic Sync RX note: ${err.message} (Tap "Acoustic Sync (Pickup / Listen)" again to trigger re-chirp)`);
   }
 });
 
 // Step 2 on Rig B: Walk up to Rig B running `/sync dropoff`, tap once:
-//   1. Listens 5.0s for Rig B's `0xBF59` beacon (`ip:port` + `dropIdHex`).
+//   1. Opens mic -> notifies `/api/mic-listening` -> listens 7.5s for Rig B's `0xBF59` beacon (`ip:port` + `dropIdHex`).
 //   2. POSTs the carried AES-256-GCM ciphertext (`0xBF5A`) to Rig B's coupler over LAN/WireGuard in <100ms.
 //   3. Chirps the stored 256-bit `oneTimeKey` over room audio into Rig B's mic so the key NEVER crosses Wi-Fi!
 document.getElementById('btnDropoffSync').addEventListener('click', async () => {
+  const couplerStatEl = document.getElementById('couplerStat');
   try {
     const armed = carriedSessions.find((s) => s.oneTimeKeyHex && s.rawBytesB64);
     if (!armed) {
@@ -514,8 +589,8 @@ document.getElementById('btnDropoffSync').addEventListener('click', async () => 
     const pskStr = document.getElementById('acousticPsk').value || 'baffle-pocket-sync';
     const pskBytes = await sha256PskBytes(pskStr);
 
-    log(`Listening 5.0s for Rig B's /sync dropoff beacon (${mode.toUpperCase()})…`);
-    const rx = await listenAcousticWindow(5000, mode, pskBytes);
+    log(`Opening mic — Rig B will chirp dropoff beacon once mic is live (7.5s window)…`);
+    const rx = await listenAcousticWindow(7500, mode, pskStr, { role: 'dropoff' });
     const beacon = await unpackCouplerTicketWeb(rx.payload, pskBytes);
     if (!beacon || beacon.direction !== 2) {
       throw new Error('Did not hear a Rig B dropoff beacon (run `/sync dropoff` on Rig B)');
@@ -530,7 +605,7 @@ document.getElementById('btnDropoffSync').addEventListener('click', async () => 
     });
     if (!upRes.ok) throw new Error(`Upload HTTP ${upRes.status}`);
 
-    await new Promise((r) => setTimeout(r, 350)); // Let Rig B open its mic recorder cleanly
+    await new Promise((r) => setTimeout(r, 450)); // Let Rig B open its mic recorder cleanly
     const keyTicket = await packCouplerTicketWeb({
       direction: 2,
       ip: beacon.ip,
@@ -540,10 +615,13 @@ document.getElementById('btnDropoffSync').addEventListener('click', async () => 
       sessionCount: armed.sessionCount || 1,
       pskBytes,
     });
+    if (couplerStatEl) couplerStatEl.textContent = 'Chirping Key…';
     log(`Chirping 256-bit decryption key over room audio to Rig B…`);
-    await playAcousticPayload(keyTicket, mode, pskBytes);
+    await playAcousticPayload(keyTicket, mode, pskStr);
+    if (couplerStatEl) couplerStatEl.textContent = 'Dropoff Complete';
     log(`✓ DROPOFF COMPLETE! ${armed.sessionCount || 1} sessions unlocked on Rig B.`);
   } catch (err) {
+    if (couplerStatEl) couplerStatEl.textContent = 'Retry Dropoff';
     log(`Dropoff error: ${err.message}`);
   }
 });

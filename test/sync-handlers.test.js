@@ -277,4 +277,84 @@ describe('/sync dropoff: failure paths', () => {
       rigA.dispose();
     }
   }, 30_000);
+
+  it('waits for /api/mic-listening in TUI mode instead of chirping prematurely on page load', async () => {
+    const rigA = isolatedHome();
+    const rigAHome = path.join(rigA.home, '.baffle');
+    fs.mkdirSync(rigAHome, { recursive: true });
+    seedFleet(rigAHome, 'davai', 'm1', 'mic sync regression');
+
+    let srv = null;
+    try {
+      const sessionA = await makeSession(rigAHome);
+      const outA = collector();
+      let playCount = 0;
+      let lastPaneState = null;
+
+      // Simulate TUI `openFountainPane` wiring: page load (`/api/client-ready`) alone must NOT fire `onConnectedProceed`
+      // when `awaitMic: true`; only `/api/mic-listening` advances to playback!
+      const openFountainPane = (st) => {
+        lastPaneState = st;
+        if (st && st.awaitMic && st.srv) {
+          st.srv.onMicListening((info) => {
+            st.onConnectedProceed({ ...info, micLive: true });
+          });
+        }
+      };
+
+      const cmdPromise = handleSlashCommand(`/sync pickup ${PSK}`, {
+        session: sessionA,
+        push: outA.push,
+        openFountainPane,
+        fleetHomeRoot: rigAHome,
+        startPocketServer: () => startPocketServer({ host: '127.0.0.1' }),
+        playAudio: async () => {
+          playCount++;
+          return { played: true };
+        },
+        onPickupReady: ({ srv: s }) => {
+          srv = s;
+        },
+      });
+
+      // Wait until server is up and pane is mounted
+      for (let i = 0; i < 40 && !lastPaneState; i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(srv).toBeTruthy();
+      expect(lastPaneState?.awaitMic).toBe(true);
+
+      // 1. Phone loads the web page (`/api/client-ready`), user hasn't tapped Listen or Allowed Mic yet:
+      await fetch(`${srv.httpUrl}/api/client-ready`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ mode: 'pickup', secure: true }),
+      });
+      await new Promise((r) => setTimeout(r, 350));
+      expect(playCount).toBe(0); // Must NOT chirp while page is just sitting open!
+
+      // 2. User taps "Acoustic Sync (Pickup / Listen)" & grants Mic -> `pocket.js` posts `/api/mic-listening`:
+      await fetch(`${srv.httpUrl}/api/mic-listening`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ role: 'pickup', sampleRate: 48000 }),
+      });
+      await cmdPromise;
+      expect(playCount).toBe(1);
+
+      // 3. Tapping Listen a second time while the drop is still unconsumed triggers an automatic re-chirp:
+      await fetch(`${srv.httpUrl}/api/mic-listening`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ role: 'pickup', sampleRate: 48000 }),
+      });
+      await new Promise((r) => setTimeout(r, 350));
+      expect(playCount).toBe(2);
+
+      sessionA.vault.wipe();
+    } finally {
+      await srv?.close();
+      rigA.dispose();
+    }
+  }, 30_000);
 });

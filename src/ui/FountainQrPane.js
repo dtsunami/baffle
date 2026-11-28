@@ -20,22 +20,39 @@ const h = React.createElement;
 
 export function FountainQrPane({ fountainState, onClose }) {
   const needsConnect = Boolean(fountainState.awaitClient && fountainState.srv);
-  const [phase, setPhase] = useState(() => (needsConnect ? 'await-client' : fountainState.stream ? 'streaming' : 'static'));
-  const [clientInfo, setClientInfo] = useState(null);
+  const needsMic = Boolean(fountainState.awaitMic && fountainState.srv);
+  const [phase, setPhase] = useState(() => {
+    if (needsConnect) {
+      return fountainState.srv.clientCount > 0 && needsMic ? 'await-mic' : 'await-client';
+    }
+    if (needsMic) return 'await-mic';
+    return fountainState.stream ? 'streaming' : 'static';
+  });
+  const [clientInfo, setClientInfo] = useState(() =>
+    fountainState.srv?.clientCount > 0 ? { mode: 'connected', secure: true, ua: '' } : null,
+  );
   const [completedInfo, setCompletedInfo] = useState(null);
   const [frame, setFrame] = useState(() => (fountainState.stream ? fountainState.stream.nextFrame() : null));
 
-  // Subscribe to phone connection (`/api/client-ready`) & Fountain 100% completion (`/api/fountain-complete`)
+  // Subscribe to phone connection (`/api/client-ready`), live mic capture (`/api/mic-listening`),
+  // and Fountain 100% completion (`/api/fountain-complete`)
   useEffect(() => {
     const srv = fountainState.srv;
     if (!srv) return undefined;
+    let proceeded = false;
+    const fireProceed = (payload) => {
+      if (proceeded || !fountainState.onConnectedProceed) return;
+      proceeded = true;
+      setTimeout(() => fountainState.onConnectedProceed(payload), 0);
+    };
 
     const advanceOnConnect = (info) => {
       setClientInfo(info);
       setPhase((cur) => {
         if (cur !== 'await-client') return cur;
+        if (needsMic) return 'await-mic';
         if (fountainState.onConnectedProceed) {
-          setTimeout(() => fountainState.onConnectedProceed(info), 0);
+          fireProceed(info);
           return cur;
         }
         return fountainState.stream ? 'streaming' : cur;
@@ -45,8 +62,16 @@ export function FountainQrPane({ fountainState, onClose }) {
     if (srv.clientCount > 0) {
       advanceOnConnect({ mode: 'connected', secure: true, ua: '' });
     }
+    if (needsMic && srv.micListeningCount > 0) {
+      fireProceed({ micLive: true });
+    }
 
     const offClient = srv.onClientReady?.(advanceOnConnect);
+    const offMic = needsMic
+      ? srv.onMicListening?.((micInfo) => {
+          fireProceed({ ...micInfo, micLive: true });
+        })
+      : null;
 
     const offDone = srv.onFountainComplete?.((done) => {
       setCompletedInfo(done);
@@ -55,9 +80,10 @@ export function FountainQrPane({ fountainState, onClose }) {
 
     return () => {
       offClient?.();
+      offMic?.();
       offDone?.();
     };
-  }, [fountainState, phase]);
+  }, [fountainState, needsMic, phase]);
 
   // Animate Fountain-QR frames at ~4.2 fps (`240ms`) so phone camera rolling shutter never catches torn frames
   useEffect(() => {
@@ -74,8 +100,8 @@ export function FountainQrPane({ fountainState, onClose }) {
       onClose();
       return;
     }
-    // Allow skipping the onboarding QR wait if Pocket is already open offline on the phone
-    if (phase === 'await-client' && (input === ' ' || key.return)) {
+    // Allow skipping the onboarding QR / mic beacon wait if Pocket is running in offline/Airplane mode
+    if ((phase === 'await-client' || phase === 'await-mic') && (input === ' ' || key.return)) {
       if (fountainState.onConnectedProceed) {
         fountainState.onConnectedProceed({ skipped: true });
       } else if (fountainState.stream) {
@@ -84,39 +110,50 @@ export function FountainQrPane({ fountainState, onClose }) {
     }
   });
 
-  // 1. Waiting for phone to scan Pocket QR before starting sync (or static `/sync pocket` dual-QR)
-  if (phase === 'await-client' || phase === 'static') {
+  // 1. Waiting for phone to scan Pocket QR & (for acoustic coupler) arm its microphone
+  if (phase === 'await-client' || phase === 'await-mic' || phase === 'static') {
     const qrText = fountainState.dualQr || fountainState.staticQr || '';
-    const borderColor = clientInfo ? 'green' : 'cyan';
+    const borderColor = phase === 'await-mic' || clientInfo ? 'green' : 'cyan';
+    const btnName = fountainState.micButtonLabel || 'Acoustic Sync';
     return h(
       Box,
       { flexDirection: 'column', borderStyle: 'round', borderColor, paddingX: 1, marginTop: 1 },
       h(
         Text,
         { bold: true, color: borderColor },
-        fountainState.title || 'Baffle Pocket — Scan QR with Phone Camera',
+        phase === 'await-mic'
+          ? `Step 2/2 · Phone Connected — Tap "${btnName}" on Phone Now!`
+          : fountainState.title || 'Baffle Pocket — Scan QR with Phone Camera',
       ),
       fountainState.subtitle ? h(Text, { color: 'gray' }, fountainState.subtitle) : null,
-      clientInfo
+      phase === 'await-mic'
         ? h(
             Text,
             { bold: true, color: 'green' },
-            `✓ Phone connected (${clientInfo.secure ? 'HTTPS Secure Context' : 'HTTP — tap Open HTTPS on phone'})!`,
+            `✓ Page loaded (${clientInfo?.secure !== false ? 'HTTPS Secure Context' : 'HTTP — tap Open HTTPS on phone first!'}) · Waiting for you to tap "${btnName}" (& Allow Mic) — Rig will chirp the instant mic starts listening!`,
           )
-        : phase === 'await-client'
+        : clientInfo
           ? h(
               Text,
-              { color: 'yellow' },
-              '⏳ Waiting for phone to open Baffle Pocket… (auto-continues on connect!)',
+              { bold: true, color: 'green' },
+              `✓ Phone connected (${clientInfo.secure ? 'HTTPS Secure Context' : 'HTTP — tap Open HTTPS on phone'})!`,
             )
-          : null,
+          : phase === 'await-client'
+            ? h(
+                Text,
+                { color: 'yellow' },
+                '⏳ Waiting for phone to open Baffle Pocket…',
+              )
+            : null,
       h(Box, { marginY: 1 }, h(Text, { color: 'black', backgroundColor: 'white' }, qrText)),
       h(
         Text,
         { color: 'yellow' },
-        phase === 'await-client'
-          ? 'Already open on phone? Press [Space / Enter] to start now · [Esc / q] to cancel'
-          : 'Press [Esc / q] to close server',
+        phase === 'await-mic'
+          ? `Offline / Airplane Mode on phone? Tap "${btnName}" first, then press [Space / Enter] to chirp · [Esc / q] to cancel`
+          : phase === 'await-client'
+            ? 'Already open offline on phone? Tap Listen on phone, then press [Space / Enter] to chirp · [Esc / q] to cancel'
+            : 'Press [Esc / q] to close server',
       ),
     );
   }
