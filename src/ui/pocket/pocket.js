@@ -16,9 +16,36 @@ import { modulateDsss, demodulateDsss, modulateCss, demodulateCss, inspectPcmSig
 import { FountainEncoder, FountainDecoder, encodeQrMatrix } from '/shared/fountain_qr.js';
 import jsQR from '/shared/jsqr.js';
 
-// Register offline-forever Service Worker when running in a Secure Context (`https:` or `localhost`)
+// Evict stale v6..v10 Service Workers if WebKit's `swcd` daemon cannot update (e.g. before Root CA
+// trust is enabled), then register the offline-forever Service Worker in Secure Contexts.
 if ('serviceWorker' in navigator && window.isSecureContext) {
-  navigator.serviceWorker.register('/sw.js').catch(() => {});
+  (async () => {
+    try {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      for (const r of regs) {
+        try {
+          await r.update();
+        } catch {
+          await r.unregister().catch(() => {});
+        }
+      }
+      await navigator.serviceWorker.register('/sw.js');
+    } catch {
+      /* Service Worker activates once Local Root CA is trusted on iOS */
+    }
+  })();
+}
+
+// Rewrite every `/ca.crt` anchor to plain `http://<host>/ca.crt` (or `x-safari-http://` on Chrome iOS)
+// so tapping "Install iOS CA (.crt)" bypasses `https:` Service Workers and untrusted TLS completely!
+if (window.location?.host) {
+  const isIosChrome = /CriOS/i.test(navigator.userAgent || '');
+  const caHref = isIosChrome
+    ? `x-safari-http://${window.location.host}/ca.crt`
+    : `http://${window.location.host}/ca.crt`;
+  document.querySelectorAll('a[href="/ca.crt"], #linkSafariCa, #btnInstallCaAcoustic').forEach((el) => {
+    el.setAttribute('href', caHref);
+  });
 }
 
 // Surface 1-tap HTTPS upgrade + iOS CA helper if opened over plain LAN `http://`
@@ -960,11 +987,7 @@ const statEl = document.getElementById('fountainStat');
 const progEl = document.getElementById('fountainProgress');
 const diagEl = document.getElementById('fountainScanDiag');
 
-// Wire `x-safari-http://<host>/ca.crt` so tapping from Chrome on iOS launches Safari's profile installer!
-const safariCaEl = document.getElementById('linkSafariCa');
-if (safariCaEl && window.location?.host) {
-  safariCaEl.href = `x-safari-http://${window.location.host}/ca.crt`;
-}
+// (`/ca.crt` anchors including `#linkSafariCa` and `#btnInstallCaAcoustic` are rewritten at startup above.)
 
 let scannedFrames = 0;
 let matchedDroplets = 0;

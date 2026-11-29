@@ -79,6 +79,7 @@
       <div class="row" style="margin-top:4px">
         <button id="btnSaveCarryFile" class="btn secondary" style="display:none;font-size:12px">Save .bfpocket</button>
         <button id="btnLoadCarryFile" class="btn secondary" style="font-size:12px">Load .bfpocket (Cross-Tab)</button>
+        <a id="btnInstallCaAcoustic" href="/ca.crt" class="btn secondary" style="font-size:12px;text-align:center;text-decoration:none">Install iOS CA (.crt)</a>
         <input id="carryFileInput" type="file" accept=".bfpocket,application/octet-stream" style="display:none" />
       </div>
     </div>
@@ -124,7 +125,7 @@
           <a id="linkSafariCa" href="/ca.crt" style="color:var(--cyan);font-weight:600">Open CA Installer in Safari</a>
           &rarr; <b>Allow</b> &rarr; iOS <b>Settings &rarr; Profile Downloaded &rarr; Install</b>.<br/>
           2. <b>Apple's hidden 2nd toggle:</b> Go to <b>Settings &rarr; General &rarr; About &rarr; Certificate Trust Settings</b>
-          (very bottom) &rarr; turn <b>ON</b> <i>Baffle Pocket Local Root CA</i>, then restart Chrome!
+          (very bottom) &rarr; turn <b>ON</b> <i>Baffle Pocket Root CA (&lt;rig-name&gt;)</i>, then restart Chrome!
         </div>
       </details>
       <input id="qrPhotoInput" type="file" accept="image/*" capture="environment" style="display:none" />

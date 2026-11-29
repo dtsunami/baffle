@@ -86,6 +86,11 @@ export function startPocketServer({
   const lanIp = detectLanIpv4();
   const advertisedIp = host === '127.0.0.1' ? '127.0.0.1' : lanIp;
   const tls = ensurePocketTls({ hosts: [advertisedIp, '127.0.0.1', 'localhost'], persistCa });
+  const safeRigSlug = String(tls.rigName || 'local')
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'local';
+  const caFilename = `baffle-pocket-${safeRigSlug}-ca.crt`;
 
   // Serve shared pure-JS DSP, Fountain-QR, and jsQR computer-vision decoder directly to the PWA!
   const sharedModules = new Map([
@@ -158,13 +163,31 @@ export function startPocketServer({
       return;
     }
 
-    // 1-tap iOS Root CA download (`http://<ip>:<port>/ca.crt`) so iPhone Safari trusts both the
-    // offline Home-Screen Service Worker and future ephemeral coupler ports across machines!
+    // 1-tap iOS Root CA download (`http://<ip>:<port>/ca.crt`) so iPhone Safari triggers the native
+    // "Allow Configuration Profile" installer (`inline`, never `attachment`) and trusts both the
+    // offline Home-Screen Service Worker and future coupler sessions!
     if (pathname === '/ca.crt' || pathname === '/baffle-pocket-ca.crt') {
+      const caEv = {
+        event: 'ca_downloaded',
+        caCommonName: tls.caCommonName,
+        rigName: tls.rigName,
+        ua: String(req.headers['user-agent'] || ''),
+        secure: Boolean(req.socket.encrypted),
+        at: Date.now(),
+      };
+      diagEvents.push(caEv);
+      for (const fn of diagListeners) {
+        try {
+          fn(caEv);
+        } catch {
+          /* ignore */
+        }
+      }
       res.writeHead(200, {
         ...corsHeaders,
         'content-type': 'application/x-x509-ca-cert',
-        'content-disposition': 'attachment; filename="baffle-pocket-ca.crt"',
+        'content-disposition': `inline; filename="${caFilename}"`,
+        'content-length': String(tls.caCertDer.length),
         'cache-control': 'no-store',
       });
       res.end(tls.caCertDer);
@@ -473,6 +496,8 @@ export function startPocketServer({
         caUrl: `${httpUrl}/ca.crt`,
         caCertPem: tls.caCertPem,
         caCertFile: tls.caCertFile,
+        caCommonName: tls.caCommonName,
+        rigName: tls.rigName,
         get clientCount() {
           return connectedClients.length;
         },

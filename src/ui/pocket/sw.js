@@ -5,7 +5,7 @@
  * Fountain-QR modules on first load so once added to the iPhone Home Screen, Baffle Pocket
  * boots and operates 100% offline with Airplane Mode ON!
  */
-const CACHE_NAME = 'baffle-pocket-v9';
+const CACHE_NAME = 'baffle-pocket-v11';
 const ASSETS = [
   '/',
   '/index.html',
@@ -36,9 +36,33 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
+  if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
-  if (url.pathname.startsWith('/api/')) return; // Never cache one-time coupler drops
+  if (url.origin !== self.location.origin) return;
+  // Never intercept coupler/telemetry API calls or iOS Configuration Profile (.crt) downloads:
+  // iOS Safari blocks profile installation via FetchEvent.respondWith, and WebKit's swcd daemon
+  // rejects untrusted TLS fetches with "FetchEvent.respondWith received an error, load failed".
+  if (url.pathname.startsWith('/api/') || url.pathname.endsWith('.crt')) return;
+
   event.respondWith(
-    caches.match(event.request).then((cached) => cached || fetch(event.request)),
+    (async () => {
+      const cached =
+        (await caches.match(event.request, { ignoreSearch: true })) ||
+        (event.request.mode === 'navigate' ? await caches.match('/index.html') : null);
+      try {
+        const fresh = await fetch(event.request);
+        if (fresh && fresh.ok) {
+          const cache = await caches.open(CACHE_NAME);
+          cache.put(event.request, fresh.clone()).catch(() => {});
+        }
+        return fresh;
+      } catch {
+        if (cached) return cached;
+        return new Response('Offline', {
+          status: 503,
+          headers: { 'content-type': 'text/plain; charset=utf-8' },
+        });
+      }
+    })(),
   );
 });

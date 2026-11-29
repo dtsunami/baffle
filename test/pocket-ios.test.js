@@ -35,19 +35,29 @@ function httpsGetBuffer(urlStr, caPem) {
 }
 
 describe('pocket_tls: Apple iOS-compliant X.509v3 Root CA & SAN leaf', () => {
-  it('mints a reusable Root CA and a <=31-day ECDSA P-256 SAN leaf verified by OpenSSL', () => {
+  it('embeds the rig hostname in Root CA + leaf Subject/SAN and verifies under OpenSSL', () => {
     const iso = isolatedHome();
     try {
-      const tls1 = ensurePocketTls({ hosts: ['192.168.88.84', '127.0.0.1', 'localhost'] });
+      const tls1 = ensurePocketTls({
+        hosts: ['192.168.88.84', '127.0.0.1', 'localhost'],
+        rigName: 'Rig-Alpha',
+      });
       const ca = new crypto.X509Certificate(tls1.caCertPem);
       const leaf = new crypto.X509Certificate(tls1.certPem);
 
       expect(ca.ca).toBe(true);
       expect(leaf.ca).toBe(false);
+      expect(tls1.rigName).toBe('Rig-Alpha');
+      expect(tls1.caCommonName).toBe('Baffle Pocket Root CA (Rig-Alpha)');
+      expect(ca.subject).toContain('CN=Baffle Pocket Root CA (Rig-Alpha)');
+      expect(ca.subject).toContain('O=Baffle Local Pocket (Rig-Alpha)');
+      expect(leaf.subject).toContain('CN=Rig-Alpha (192.168.88.84)');
+      expect(leaf.issuer).toBe(ca.subject);
       expect(leaf.verify(ca.publicKey)).toBe(true);
       expect(leaf.checkIP('192.168.88.84')).toBe('192.168.88.84');
       expect(leaf.checkIP('127.0.0.1')).toBe('127.0.0.1');
       expect(leaf.checkHost('localhost')).toBe('localhost');
+      expect(leaf.checkHost('rig-alpha.local')).toBe('rig-alpha.local');
 
       // Leaf validity must stay well under Apple/CA-B Forum 47-day TLS cap
       const validDays =
@@ -56,7 +66,7 @@ describe('pocket_tls: Apple iOS-compliant X.509v3 Root CA & SAN leaf', () => {
       expect(validDays).toBeLessThan(35);
 
       // Subsequent server launches reuse the same Root CA so iPhone only trusts `/ca.crt` once!
-      const tls2 = ensurePocketTls({ hosts: ['10.0.0.12'] });
+      const tls2 = ensurePocketTls({ hosts: ['10.0.0.12'], rigName: 'Rig-Alpha' });
       expect(tls2.caCertPem).toBe(tls1.caCertPem);
       const leaf2 = new crypto.X509Certificate(tls2.certPem);
       expect(leaf2.verify(ca.publicKey)).toBe(true);
@@ -72,11 +82,19 @@ describe('pocket_server: single-port HTTPS + HTTP mux & /shared/jsqr.js fallback
     const iso = isolatedHome();
     const srv = await startPocketServer({ host: '127.0.0.1', port: 0 });
     try {
-      // 1. Plain HTTP `/ca.crt` works on the port for 1-tap iOS Root CA install
+      // 1. Plain HTTP `/ca.crt` serves inline DER with content-length + emits `ca_downloaded`
+      let caDiagEvent = null;
+      const offCaDiag = srv.onAcousticDiag((ev) => {
+        if (ev.event === 'ca_downloaded') caDiagEvent = ev;
+      });
       const caRes = await fetch(srv.caUrl);
+      offCaDiag();
       expect(caRes.status).toBe(200);
       expect(caRes.headers.get('content-type')).toBe('application/x-x509-ca-cert');
+      expect(caRes.headers.get('content-disposition')).toMatch(/^inline; filename="baffle-pocket-[a-z0-9-]+-ca\.crt"$/);
       const caDer = Buffer.from(await caRes.arrayBuffer());
+      expect(caRes.headers.get('content-length')).toBe(String(caDer.length));
+      expect(caDiagEvent?.event).toBe('ca_downloaded');
       const parsedCa = new crypto.X509Certificate(caDer);
       expect(parsedCa.ca).toBe(true);
 
@@ -176,6 +194,87 @@ describe('pocket_server: single-port HTTPS + HTTP mux & /shared/jsqr.js fallback
     } finally {
       await srv.close();
       iso.dispose();
+    }
+  });
+
+  it('bypasses Service Worker FetchEvent.respondWith on .crt profiles, non-GETs, and cross-origin requests while never rejecting offline', async () => {
+    const srv = await startPocketServer({ host: '127.0.0.1', port: 0 });
+    try {
+      const swRes = await fetch(`${srv.httpUrl}/sw.js`);
+      expect(swRes.status).toBe(200);
+      const swSrc = await swRes.text();
+      expect(swSrc).toContain('baffle-pocket-v11');
+
+      // Evaluate `sw.js` in a minimal ServiceWorkerGlobalScope harness to test its `fetch` listener directly
+      const listeners = {};
+      let fetchShouldFail = false;
+      const cacheMap = new Map([
+        ['/index.html', { ok: true, tag: 'cached-index' }],
+        ['/pocket.js', { ok: true, tag: 'cached-pocket-js' }],
+      ]);
+      const fakeSelf = {
+        location: { origin: 'https://192.168.1.50:45959' },
+        skipWaiting: () => {},
+        clients: { claim: () => {} },
+        addEventListener: (type, fn) => {
+          listeners[type] = fn;
+        },
+      };
+      const fakeCaches = {
+        open: async () => ({
+          addAll: async () => {},
+          put: async () => {},
+        }),
+        keys: async () => [],
+        delete: async () => {},
+        match: async (req, opts) => {
+          const u = new URL(typeof req === 'string' ? req : req.url, 'https://192.168.1.50:45959');
+          const key = opts?.ignoreSearch ? u.pathname : u.pathname + u.search;
+          return cacheMap.get(key) || null;
+        },
+      };
+      const fakeFetch = async (req) => {
+        if (fetchShouldFail) throw new TypeError('Load failed');
+        return { ok: true, tag: `net:${req.url}`, clone: () => ({ ok: true }) };
+      };
+
+      const runSw = new Function('self', 'caches', 'fetch', 'Response', swSrc);
+      runSw(fakeSelf, fakeCaches, fakeFetch, Response);
+      expect(typeof listeners.fetch).toBe('function');
+
+      const dispatchFetch = (url, { method = 'GET', mode = 'cors' } = {}) => {
+        let responded = null;
+        listeners.fetch({
+          request: { url, method, mode },
+          respondWith: (p) => {
+            responded = p;
+          },
+        });
+        return responded;
+      };
+
+      // 1. `/ca.crt` and `/baffle-pocket-ca.crt` MUST NOT call `event.respondWith` (prevents iOS WebKit swcd "Load failed")
+      expect(dispatchFetch('https://192.168.1.50:45959/ca.crt')).toBeNull();
+      expect(dispatchFetch('https://192.168.1.50:45959/baffle-pocket-ca.crt')).toBeNull();
+      // 2. `/api/*`, POSTs, and cross-origin requests MUST NOT be intercepted
+      expect(dispatchFetch('https://192.168.1.50:45959/api/coupler/abcd')).toBeNull();
+      expect(dispatchFetch('https://192.168.1.50:45959/pocket.js', { method: 'POST' })).toBeNull();
+      expect(dispatchFetch('http://192.168.1.50:45959/ca.crt')).toBeNull();
+
+      // 3. Offline / Airplane Mode (`fetch` throws TypeError: Load failed) resolves from cache (with `ignoreSearch` on `/?mode=pickup`) instead of rejecting!
+      fetchShouldFail = true;
+      const navOffline = await dispatchFetch('https://192.168.1.50:45959/?mode=pickup', { mode: 'navigate' });
+      expect(navOffline).toEqual({ ok: true, tag: 'cached-index' });
+
+      const uncachedOffline = await dispatchFetch('https://192.168.1.50:45959/missing.txt');
+      expect(uncachedOffline.status).toBe(503);
+
+      // 4. `/pocket.js` rewrites all `/ca.crt` links to plain `http://` (or `x-safari-http://`) and unregisters broken SWs
+      const pocketJs = await (await fetch(`${srv.httpUrl}/pocket.js`)).text();
+      expect(pocketJs).toContain('querySelectorAll(\'a[href="/ca.crt"], #linkSafariCa, #btnInstallCaAcoustic\')');
+      expect(pocketJs).toContain('r.unregister()');
+    } finally {
+      await srv.close();
     }
   });
 });

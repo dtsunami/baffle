@@ -16,6 +16,7 @@
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { resolveBaffleHome } from '../session/bootstrap.js';
 
@@ -121,11 +122,41 @@ function isIpv4(s) {
 
 const ALG_ECDSA_SHA256 = seq(oid(OID_ECDSA_SHA256));
 
-function buildRootCa({ cn = 'Baffle Pocket Local Root CA' } = {}) {
-  const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+/**
+ * Sanitize host/rig label for RFC 5280 UTF8String Common Name (<= 64 bytes total CN).
+ */
+export function resolveRigDisplayName(override) {
+  const raw = String(override || process.env.BAFFLE_RIG_NAME || os.hostname() || 'local')
+    .trim()
+    .replace(/\.local$/i, '')
+    .replace(/[^\w.-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return (raw || 'local').slice(0, 32);
+}
+
+export function formatPocketCaCommonName(rigName) {
+  return `Baffle Pocket Root CA (${resolveRigDisplayName(rigName)})`;
+}
+
+function parseSubjectAttr(subjectStr, key) {
+  const m = new RegExp(`(?:^|\\n)${key}=([^\\n]+)`).exec(String(subjectStr || ''));
+  return m ? m[1].trim() : '';
+}
+
+/**
+ * Sign a 10-year Root CA using `privateKey` (either newly generated or reused so upgrading
+ * a legacy rig-less `ca.crt` preserves the existing ECDSA P-256 keypair!).
+ */
+function buildRootCa({ cn, org, privateKey: existingKey } = {}) {
+  const rig = resolveRigDisplayName();
+  const resolvedCn = cn || formatPocketCaCommonName(rig);
+  const resolvedOrg = org || `Baffle Local Pocket (${rig})`;
+  const privateKey =
+    existingKey || crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).privateKey;
+  const publicKey = crypto.createPublicKey(privateKey);
   const spkiDer = publicKey.export({ type: 'spki', format: 'der' });
   const ski = computeEcSki(publicKey);
-  const name = x509Name(cn);
+  const name = x509Name(resolvedCn, resolvedOrg);
 
   const now = Date.now();
   const notBefore = new Date(now - 3600_000);
@@ -155,26 +186,49 @@ function buildRootCa({ cn = 'Baffle Pocket Local Root CA' } = {}) {
   const certDer = seq(tbs, ALG_ECDSA_SHA256, bitString(sig, 0));
   const certPem = derToPem(certDer, 'CERTIFICATE');
   const keyPem = privateKey.export({ type: 'pkcs8', format: 'pem' });
-  return { certDer, certPem, keyPem, publicKey, privateKey, name, ski };
+  return { certDer, certPem, keyPem, publicKey, privateKey, name, ski, cn: resolvedCn, org: resolvedOrg };
 }
 
-function loadExistingRootCa(certPem, keyPem) {
+function loadExistingRootCa(certPem, keyPem, expectedCn, expectedOrg) {
   const privateKey = crypto.createPrivateKey(keyPem);
   const x509 = new crypto.X509Certificate(certPem);
+  const existingCn = parseSubjectAttr(x509.subject, 'CN') || 'Baffle Pocket Local Root CA';
+  const existingOrg = parseSubjectAttr(x509.subject, 'O') || 'Baffle Local Pocket';
+  // If an older pre-rig-name CA (`CN=Baffle Pocket Local Root CA`) is on disk, re-sign `ca.crt`
+  // with the SAME `ca.key` so the certificate now displays the rig name on iOS!
+  if (expectedCn && existingCn === 'Baffle Pocket Local Root CA' && existingCn !== expectedCn) {
+    return { upgraded: true, ...buildRootCa({ cn: expectedCn, org: expectedOrg, privateKey }) };
+  }
   const publicKey = x509.publicKey;
   const ski = computeEcSki(publicKey);
   const certDer = pemToDer(certPem);
-  const name = x509Name('Baffle Pocket Local Root CA');
-  return { certDer, certPem, keyPem, publicKey, privateKey, name, ski };
+  const name = x509Name(existingCn, existingOrg);
+  return {
+    upgraded: false,
+    certDer,
+    certPem,
+    keyPem,
+    publicKey,
+    privateKey,
+    name,
+    ski,
+    cn: existingCn,
+    org: existingOrg,
+  };
 }
 
-function issueLeafCert(ca, { hosts = ['127.0.0.1', 'localhost'] } = {}) {
+function issueLeafCert(ca, { hosts = ['127.0.0.1', 'localhost'], rigName } = {}) {
+  const rig = resolveRigDisplayName(rigName);
   const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
   const spkiDer = publicKey.export({ type: 'spki', format: 'der' });
   const leafSki = computeEcSki(publicKey);
 
   const ips = new Set(['127.0.0.1']);
   const dns = new Set(['localhost', 'baffle.local']);
+  if (/^[a-zA-Z0-9-]+$/.test(rig)) {
+    dns.add(rig.toLowerCase());
+    dns.add(`${rig.toLowerCase()}.local`);
+  }
   for (const h of hosts) {
     if (!h || h === '0.0.0.0') continue;
     if (isIpv4(h)) ips.add(h);
@@ -186,7 +240,8 @@ function issueLeafCert(ca, { hosts = ['127.0.0.1', 'localhost'] } = {}) {
     ...[...ips].map((ip) => tlv(0x87, Buffer.from(ip.split('.').map((n) => Number(n) & 0xff)))),
   ];
 
-  const primaryCn = [...ips].find((ip) => ip !== '127.0.0.1') || '127.0.0.1';
+  const primaryIp = [...ips].find((ip) => ip !== '127.0.0.1') || '127.0.0.1';
+  const leafCn = `${rig} (${primaryIp})`.slice(0, 64);
   const now = Date.now();
   const notBefore = new Date(now - 3600_000);
   const notAfter = new Date(now + 30 * 86400_000); // 30-day ephemeral leaf (<47d Apple cap)
@@ -209,7 +264,7 @@ function issueLeafCert(ca, { hosts = ['127.0.0.1', 'localhost'] } = {}) {
     ALG_ECDSA_SHA256,
     ca.name,
     seq(asn1Time(notBefore), asn1Time(notAfter)),
-    x509Name(primaryCn),
+    x509Name(leafCn, ca.org || `Baffle Local Pocket (${rig})`),
     spkiDer,
     tlv(0xa3, exts),
   );
@@ -227,9 +282,13 @@ function issueLeafCert(ca, { hosts = ['127.0.0.1', 'localhost'] } = {}) {
  * Honors `BAFFLE_TLS_CERT` / `BAFFLE_TLS_KEY` if provided; otherwise initializes or reuses
  * `<BAFFLE_HOME>/pocket_ca/{ca.crt,ca.key}` and signs a fresh 30-day SAN leaf in RAM.
  *
- * @param {{hosts?: string[], caDir?: string, persistCa?: boolean}} [opts]
+ * @param {{hosts?: string[], caDir?: string, persistCa?: boolean, rigName?: string}} [opts]
  */
 export function ensurePocketTls(opts = {}) {
+  const rigName = resolveRigDisplayName(opts.rigName);
+  const expectedCn = formatPocketCaCommonName(rigName);
+  const expectedOrg = `Baffle Local Pocket (${rigName})`;
+
   const customCert = process.env.BAFFLE_TLS_CERT;
   const customKey = process.env.BAFFLE_TLS_KEY;
   if (customCert && customKey && fs.existsSync(customCert) && fs.existsSync(customKey)) {
@@ -240,6 +299,8 @@ export function ensurePocketTls(opts = {}) {
       keyPem,
       caCertPem: certPem,
       caCertDer: pemToDer(certPem),
+      caCommonName: expectedCn,
+      rigName,
       custom: true,
     };
   }
@@ -254,14 +315,23 @@ export function ensurePocketTls(opts = {}) {
       ca = loadExistingRootCa(
         fs.readFileSync(caCertFile, 'utf8'),
         fs.readFileSync(caKeyFile, 'utf8'),
+        expectedCn,
+        expectedOrg,
       );
+      if (ca.upgraded) {
+        try {
+          fs.writeFileSync(caCertFile, ca.certPem, { mode: 0o644 });
+        } catch {
+          /* ignore unwritable */
+        }
+      }
     } catch {
       ca = null;
     }
   }
 
   if (!ca) {
-    ca = buildRootCa();
+    ca = buildRootCa({ cn: expectedCn, org: expectedOrg });
     if (opts.persistCa !== false) {
       try {
         fs.mkdirSync(caDir, { recursive: true });
@@ -273,13 +343,15 @@ export function ensurePocketTls(opts = {}) {
     }
   }
 
-  const leaf = issueLeafCert(ca, { hosts: opts.hosts });
+  const leaf = issueLeafCert(ca, { hosts: opts.hosts, rigName });
   return {
     certPem: leaf.certPem,
     keyPem: leaf.keyPem,
     caCertPem: ca.certPem,
     caCertDer: ca.certDer,
     caCertFile,
+    caCommonName: ca.cn,
+    rigName,
     custom: false,
   };
 }

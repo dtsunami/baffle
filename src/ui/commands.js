@@ -627,55 +627,80 @@ export async function handleSlashCommand(rawLine, deps) {
           (session.vault.has('sync/psk') ? session.vault.get('sync/psk') : 'baffle-pocket-sync');
 
         if (sub === 'fountain' || sub === 'pocket') {
-          const bundle = await exportSyncBundle({
-            sessionDir: session.dir,
-            sessionId: session.id,
-            sanitizer: session.sanitizer,
-            vault: session.vault,
-            includeVaultSlugs: session.vault.unlocked ? session.vault.list() : [],
-            maxTranscriptTurns: 24,
-            psk,
-          });
-          const stream = createFountainQrStream(bundle.encryptedBytes, {
-            sliceBytes: 54,
-            invertForDarkTerminal: false,
-          });
+          const isPocketOnly = sub === 'pocket';
+          const bundle = isPocketOnly
+            ? null
+            : await exportSyncBundle({
+                sessionDir: session.dir,
+                sessionId: session.id,
+                sanitizer: session.sanitizer,
+                vault: session.vault,
+                includeVaultSlugs: session.vault.unlocked ? session.vault.list() : [],
+                maxTranscriptTurns: 24,
+                psk,
+              });
+          const stream = isPocketOnly
+            ? null
+            : createFountainQrStream(bundle.encryptedBytes, {
+                sliceBytes: 54,
+                invertForDarkTerminal: false,
+              });
           if (openFountainPane) {
             const { renderDualQrPair } = await import('../channels/modem/fountain_qr.js');
             const srv = await openServer();
-            const appUrl = `${srv.httpsUrl}/?mode=fountain`;
+            const appUrl = isPocketOnly ? srv.httpsUrl : `${srv.httpsUrl}/?mode=fountain`;
+            const caLabel = srv.caCommonName || 'Baffle Pocket Root CA';
             const dualQr = renderDualQrPair(
               { title: '[1] Open Baffle Pocket (HTTPS)', subtitle: appUrl, data: appUrl },
-              { title: '[2] Optional iOS Root CA (.crt)', subtitle: srv.caUrl, data: srv.caUrl },
+              { title: `[2] Install iOS CA (${srv.rigName || 'HTTP .crt'})`, subtitle: srv.caUrl, data: srv.caUrl },
               { quiet: 3, invertForDarkTerminal: false, columns: (process.stdout.columns || 100) - 6 },
             );
+            const offCa = srv.onAcousticDiag?.((ev) => {
+              if (ev.event === 'ca_downloaded') {
+                push({
+                  role: 'system',
+                  text:
+                    `✓ iOS Root CA (.crt) downloaded (${ev.secure ? 'HTTPS' : 'HTTP'})! Finish in iPhone Settings:\n` +
+                    `  1. Tap Allow -> Settings -> Profile Downloaded -> Install ("${ev.caCommonName || caLabel}").\n` +
+                    `  2. Settings -> General -> About -> Certificate Trust Settings (bottom) -> toggle ON "${ev.caCommonName || caLabel}"!`,
+                });
+              }
+            });
             openFountainPane({
-              title: 'Step 1/2 · Connect Phone to Baffle Pocket (auto-starts Fountain QR on connect!)',
-              subtitle: `Scan [1] with Phone Camera (Chrome: Advanced -> Proceed · Safari: Details -> Visit Website). Scan [2] in Safari only for CA trust.`,
+              title: isPocketOnly
+                ? 'Baffle Pocket Onboarding & iOS Root CA Installer (server stays open until Esc/q)'
+                : 'Step 1/2 · Connect Phone to Baffle Pocket (auto-starts Fountain QR on connect!)',
+              subtitle: isPocketOnly
+                ? `Scan [2] in iPhone Safari first to install & trust Root CA (${srv.caUrl}), then scan [1] (${appUrl}) -> Share -> Add to Home Screen.`
+                : `Scan [1] with Phone Camera (Chrome: Advanced -> Proceed · Safari: Details -> Visit Website). Scan [2] in Safari for permanent CA trust.`,
               dualQr,
-              awaitClient: true,
+              awaitClient: !isPocketOnly,
               srv,
               stream,
               onFountainDone: ({ bytes }) => {
                 push({ role: 'system', text: `✓ Phone confirmed 100% Fountain-QR bundle receipt (${bytes} B)!` });
                 setTimeout(() => {
                   openFountainPane(null);
+                  offCa?.();
                   srv.close().catch(() => {});
                 }, 1200).unref?.();
               },
-              onCleanup: () => srv.close(),
+              onCleanup: () => {
+                offCa?.();
+                return srv.close();
+              },
             });
           } else if (sub === 'pocket') {
             const { renderDualQrPair } = await import('../channels/modem/fountain_qr.js');
             const srv = await openServer();
             const dualQr = renderDualQrPair(
               { title: '[1] Open Baffle Pocket (HTTPS)', subtitle: srv.httpsUrl, data: srv.httpsUrl },
-              { title: '[2] Optional iOS Root CA (.crt)', subtitle: srv.caUrl, data: srv.caUrl },
+              { title: '[2] Install iOS Root CA (HTTP .crt)', subtitle: srv.caUrl, data: srv.caUrl },
               { quiet: 3, invertForDarkTerminal: true, columns: (process.stdout.columns || 100) - 6 },
             );
             push({
               role: 'system',
-              text: `Install Baffle Pocket on iPhone: ${srv.httpsUrl}\nOptional iOS Root CA: ${srv.caUrl}\n${dualQr}`,
+              text: `Install Baffle Pocket on iPhone: ${srv.httpsUrl}\nInstall iOS Root CA (HTTP): ${srv.caUrl}\n${dualQr}`,
             });
           } else {
             // Non-TUI print fallback: render first droplet QR
@@ -796,7 +821,15 @@ export async function handleSlashCommand(rawLine, deps) {
               ev.pskTag && ev.pskTag !== pskTag4
                 ? ` · ⚠ PSK MISMATCH! Phone psk#${ev.pskTag} != Rig psk#${pskTag4} (${pskSourceLabel})`
                 : '';
-            if (ev.event === 'drop_pulled') {
+            if (ev.event === 'ca_downloaded') {
+              const caName = ev.caCommonName || srv.caCommonName || 'Baffle Pocket Root CA';
+              push({
+                role: 'system',
+                text:
+                  `${prefix} ✓ iOS Root CA (.crt) downloaded! Tap Allow -> Settings -> Profile Downloaded -> Install ("${caName}"), ` +
+                  `then Settings -> General -> About -> Certificate Trust Settings -> toggle ON "${caName}".`,
+              });
+            } else if (ev.event === 'drop_pulled') {
               push({
                 role: 'system',
                 text: `${prefix} ✓ Phone pulled ${(Number(ev.bytes || 0) / 1024).toFixed(1)} KB encrypted fleet archive (drop ${ev.dropIdHex} burned on read)!`,

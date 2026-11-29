@@ -308,7 +308,7 @@ async function main() {
         `  · Scan [1] to open Pocket now (Chrome: Advanced -> Proceed · Safari: Show Details -> Visit Website)\n` +
         `  · Note on iOS Root CA [2]: Chrome cannot install iOS profiles! Open ${srv.caUrl} in SAFARI,\n` +
         `    install under Settings -> Profile Downloaded, THEN enable Settings -> General -> About ->\n` +
-        `    Certificate Trust Settings -> "Baffle Pocket Local Root CA" (both steps required by Apple!).\n` +
+        `    Certificate Trust Settings -> "${srv.caCommonName || 'Baffle Pocket Root CA'}" (both steps required by Apple!).\n` +
         `  · PC Loopback: http://127.0.0.1:${srv.port}  (Press Ctrl+C to stop)\n\n` +
         dual +
         '\n\n  Waiting for phone connection (Fountain-QR stream starts automatically on connect)…\n',
