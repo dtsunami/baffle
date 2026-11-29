@@ -586,7 +586,7 @@ async function listenAcousticWindow(durationMs, mode, pskStr, { role = 'rx' } = 
         : demodulateCss(pcm16k, { sampleRate: 16000 });
     const d = res.diag || {};
     log(
-      `RX DSP lock: lock@${d.lockOffsetMs ?? '?'}ms · corr=${d.peakToMeanDb ?? '?'}dB · skew=${d.skewPpm ?? 0}ppm · mic=${rawStats.dbfs}dBFS (peak=${rawStats.peak})`,
+      `RX DSP lock: lock@${d.lockOffsetMs ?? '?'}ms · corr=${d.peakToMeanDb ?? '?'}dB · skew=${d.skewPpm ?? 0}ppm · fecFixed=${d.rsCorrectedBytes ?? 0}B · mic=${rawStats.dbfs}dBFS (peak=${rawStats.peak})`,
     );
     postAcousticDiag({
       event: 'rx_ok',
@@ -651,8 +651,8 @@ document.getElementById('btnListenRx').addEventListener('click', async () => {
     const pskStr = document.getElementById('acousticPsk').value || 'baffle-pocket-sync';
     const pskBytes = await sha256PskBytes(pskStr);
 
-    log(`Opening mic (allow permission if prompted) — Rig A will chirp once mic is live (9.0s window)…`);
-    const res = await listenAcousticWindow(9000, mode, pskStr, { role: 'pickup' });
+    log(`Opening mic (allow permission if prompted) — Rig A will chirp once mic is live (10.5s window)…`);
+    const res = await listenAcousticWindow(10500, mode, pskStr, { role: 'pickup' });
 
     // Check if this is a 62-byte `0xBF59` Two-Stage Acoustic Coupler Ticket!
     if (res.payload.length === 62 && res.payload[0] === 0xbf && res.payload[1] === 0x59) {
@@ -705,8 +705,8 @@ document.getElementById('btnDropoffSync').addEventListener('click', async () => 
     const pskStr = document.getElementById('acousticPsk').value || 'baffle-pocket-sync';
     const pskBytes = await sha256PskBytes(pskStr);
 
-    log(`Opening mic — Rig B will chirp dropoff beacon once mic is live (9.0s window)…`);
-    const rx = await listenAcousticWindow(9000, mode, pskStr, { role: 'dropoff' });
+    log(`Opening mic — Rig B will chirp dropoff beacon once mic is live (10.5s window)…`);
+    const rx = await listenAcousticWindow(10500, mode, pskStr, { role: 'dropoff' });
     const beacon = await unpackCouplerTicketWeb(rx.payload, pskBytes);
     if (!beacon || beacon.direction !== 2) {
       throw new Error('Did not hear a Rig B dropoff beacon (run `/sync dropoff` on Rig B)');

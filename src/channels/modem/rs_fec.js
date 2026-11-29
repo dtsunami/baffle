@@ -149,12 +149,19 @@ function findErrorLocator(synd) {
   return errLoc;
 }
 
-function findErrors(errLocReversed, nmess) {
-  const errs = errLocReversed.length - 1;
+/**
+ * Chien root search for `errLoc` (`Lambda(x) = 1 + L_1 x + ... + L_v x^v`, stored high-degree first
+ * `[L_v, ..., L_1, 1]`), where error at array index `pos` (`degree d = nmess - 1 - pos`) corresponds
+ * to root `x = X_pos^{-1} = 2^{-d} = 2^{(255 - d) % 255}`.
+ */
+function findErrors(errLoc, nmess) {
+  const errs = errLoc.length - 1;
   const errPos = [];
-  for (let i = 0; i < nmess; i++) {
-    if (polyEval(errLocReversed, gfPow(2, i)) === 0) {
-      errPos.push(nmess - 1 - i);
+  for (let pos = 0; pos < nmess; pos++) {
+    const deg = nmess - 1 - pos;
+    const xInv = gfPow(2, (255 - (deg % 255)) % 255);
+    if (polyEval(errLoc, xInv) === 0) {
+      errPos.push(pos);
     }
   }
   if (errPos.length !== errs) {
@@ -163,37 +170,46 @@ function findErrors(errLocReversed, nmess) {
   return errPos;
 }
 
+/**
+ * Forney error-value formula for generator `g(x) = prod_{i=0}^{NSYM-1} (x - 2^i)` (`fcr = 0`):
+ *   - `S(x) = S_0 + S_1 x + ... + S_{NSYM-1} x^{NSYM-1}`
+ *   - `Lambda(x) = prod_k (1 - X_k x)` where `X_k = 2^{deg_k}` (`deg_k = msg.length - 1 - errPos[k]`)
+ *   - `Omega(x) = (S(x) * Lambda(x)) mod x^{NSYM}`
+ *   - Since `fcr = 0`: `e_k = X_k * Omega(X_k^{-1}) / Lambda'(X_k^{-1})`, and over GF(2^8)
+ *     `X_k^{-1} * Lambda'(X_k^{-1}) = prod_{j != k} (1 + X_j * X_k^{-1})`, so
+ *     `e_k = Omega(X_k^{-1}) / prod_{j != k} (1 ^ (X_j * X_k^{-1}))`!
+ */
 function correctErrata(msgIn, synd, errPos) {
   const msg = new Uint8Array(msgIn);
   const coefPos = errPos.map((p) => msg.length - 1 - p);
 
-  // Errata locator polynomial: prod(1 - X * 2^coefPos[i])
+  // Lambda(x) in high-to-low degree order `[L_v, ..., L_1, 1]`: prod (X_k * x + 1)
   let eLoc = new Uint8Array([1]);
-  for (const pos of coefPos) {
-    const x = gfPow(2, pos);
-    eLoc = polyMul(eLoc, new Uint8Array([x, 1]));
+  for (const deg of coefPos) {
+    const Xk = gfPow(2, deg);
+    eLoc = polyMul(eLoc, new Uint8Array([Xk, 1]));
   }
 
-  // Syndrome polynomial reversed: [synd[NSYM], ..., synd[1]]
-  const syndRev = new Uint8Array(NSYM);
-  for (let i = 0; i < NSYM; i++) syndRev[i] = synd[NSYM - i];
+  // S(x) in high-to-low degree order `[synd[NSYM], ..., synd[1]]` = `S_{NSYM-1} x^{NSYM-1} + ... + S_0`
+  const syndPoly = new Uint8Array(NSYM);
+  for (let i = 0; i < NSYM; i++) syndPoly[i] = synd[NSYM - i];
 
-  // Errata evaluator Omega(X) = (S(X) * Lambda(X)) mod X^(NSYM)
-  const prod = polyMul(syndRev, eLoc);
-  const omega = prod.subarray(prod.length - NSYM);
+  // Omega(x) = (S(x) * Lambda(x)) mod x^{NSYM} -> keep lowest `NSYM` terms (rightmost `NSYM` elements!)
+  const prod = polyMul(syndPoly, eLoc);
+  const omega = prod.length >= NSYM ? prod.subarray(prod.length - NSYM) : prod;
 
-  const X = coefPos.map((c) => gfPow(2, c));
+  const X = coefPos.map((d) => gfPow(2, d));
   for (let i = 0; i < X.length; i++) {
     const XiInv = gfInv(X[i]);
-    let errLocPrime = 1;
+    let denom = 1;
     for (let j = 0; j < X.length; j++) {
       if (j !== i) {
-        errLocPrime = gfMul(errLocPrime, 1 ^ gfMul(XiInv, X[j]));
+        denom = gfMul(denom, 1 ^ gfMul(X[j], XiInv));
       }
     }
-    if (errLocPrime === 0) throw new Error('RS Forney zero denominator');
-    const y = polyEval(omega, XiInv);
-    const magnitude = gfDiv(gfMul(X[i], y), errLocPrime);
+    if (denom === 0) throw new Error('RS Forney zero denominator');
+    const num = polyEval(omega, XiInv);
+    const magnitude = gfDiv(num, denom);
     msg[errPos[i]] ^= magnitude;
   }
   return msg;
@@ -219,10 +235,7 @@ export function rsDecodeBlock(codeword) {
   }
 
   const errLoc = findErrorLocator(synd);
-  const errLocRev = new Uint8Array(errLoc.length);
-  for (let i = 0; i < errLoc.length; i++) errLocRev[i] = errLoc[errLoc.length - 1 - i];
-
-  const errPos = findErrors(errLocRev, codeword.length);
+  const errPos = findErrors(errLoc, codeword.length);
   const fixed = correctErrata(codeword, synd, errPos);
   const check = calcSyndromes(fixed);
   for (let i = 1; i <= NSYM; i++) {
@@ -239,42 +252,62 @@ export function rsDecodeBlock(codeword) {
  * Prepends a 2-byte big-endian length header inside the protected stream.
  */
 export function rsEncode(payload) {
-  const src = Buffer.from(payload);
-  const framed = Buffer.alloc(2 + src.length);
-  framed.writeUInt16BE(src.length, 0);
-  src.copy(framed, 2);
+  const src = payload instanceof Uint8Array ? payload : new Uint8Array(payload);
+  const framed = new Uint8Array(2 + src.length);
+  framed[0] = (src.length >> 8) & 0xff;
+  framed[1] = src.length & 0xff;
+  framed.set(src, 2);
 
-  const chunks = [];
+  const blocks = [];
+  let totalLen = 0;
   for (let off = 0; off < framed.length; off += K) {
     const slice = framed.subarray(off, Math.min(off + K, framed.length));
-    chunks.push(Buffer.from(rsEncodeBlock(slice)));
+    const blk = rsEncodeBlock(slice);
+    blocks.push(blk);
+    totalLen += blk.length;
   }
-  return Buffer.concat(chunks);
+  const out = new Uint8Array(totalLen);
+  let pos = 0;
+  for (const b of blocks) {
+    out.set(b, pos);
+    pos += b.length;
+  }
+  return typeof Buffer !== 'undefined' ? Buffer.from(out.buffer, out.byteOffset, out.byteLength) : out;
 }
 
 /**
- * Multi-block RS(255,223) decode, returning `{data: Buffer, corrected: number}`.
+ * Multi-block RS(255,223) decode, returning `{data: Uint8Array|Buffer, corrected: number}`.
+ * Portable across Node and Browser (no hard `Buffer` dependency).
  */
 export function rsDecode(encoded) {
-  const buf = Buffer.from(encoded);
+  const buf = encoded instanceof Uint8Array ? encoded : new Uint8Array(encoded);
   const chunks = [];
+  let totalLen = 0;
   let totalCorrected = 0;
   let off = 0;
   while (off < buf.length) {
     const blkLen = Math.min(N, buf.length - off);
     const { data, corrected } = rsDecodeBlock(buf.subarray(off, off + blkLen));
-    chunks.push(Buffer.from(data));
+    const copy = new Uint8Array(data);
+    chunks.push(copy);
+    totalLen += copy.length;
     totalCorrected += corrected;
     off += blkLen;
   }
-  const joined = Buffer.concat(chunks);
+  const joined = new Uint8Array(totalLen);
+  let pos = 0;
+  for (const c of chunks) {
+    joined.set(c, pos);
+    pos += c.length;
+  }
   if (joined.length < 2) throw new Error('RS decoded payload too short');
-  const expectedLen = joined.readUInt16BE(0);
+  const expectedLen = (joined[0] << 8) | joined[1];
   if (2 + expectedLen > joined.length) {
     throw new Error(`RS length header mismatch (${expectedLen} > ${joined.length - 2})`);
   }
+  const slice = joined.subarray(2, 2 + expectedLen);
   return {
-    data: joined.subarray(2, 2 + expectedLen),
+    data: typeof Buffer !== 'undefined' ? Buffer.from(slice.buffer, slice.byteOffset, slice.byteLength) : slice,
     corrected: totalCorrected,
   };
 }

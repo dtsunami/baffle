@@ -799,7 +799,7 @@ export async function handleSlashCommand(rawLine, deps) {
             if (ev.event === 'rx_ok') {
               push({
                 role: 'system',
-                text: `${prefix} [Phone RX OK] mic=${rs.dbfs ?? '?'}dBFS (peak=${rs.peak ?? '?'}, ${ev.actualRate || '?'}Hz "${ev.trackLabel || ''}") · lock@${d.lockOffsetMs ?? '?'}ms · corr=${d.peakToMeanDb ?? '?'}dB · skew=${d.skewPpm ?? 0}ppm${pskMismatch}`,
+                text: `${prefix} [Phone RX OK] mic=${rs.dbfs ?? '?'}dBFS (peak=${rs.peak ?? '?'}, ${ev.actualRate || '?'}Hz "${ev.trackLabel || ''}") · lock@${d.lockOffsetMs ?? '?'}ms · corr=${d.peakToMeanDb ?? '?'}dB · skew=${d.skewPpm ?? 0}ppm · fecFixed=${d.rsCorrectedBytes ?? 0}B${pskMismatch}`,
               });
             } else {
               push({
@@ -1006,9 +1006,9 @@ export async function handleSlashCommand(rawLine, deps) {
             offRetry?.();
             push({
               role: 'system',
-              text: `✓ Received ${(encryptedArchive.length / 1024).toFixed(1)} KB encrypted fleet archive! Listening 7.5s on mic for Phone's 256-bit acoustic key…`,
+              text: `✓ Received ${(encryptedArchive.length / 1024).toFixed(1)} KB encrypted fleet archive! Listening 9.5s on mic for Phone's 256-bit acoustic key…`,
             });
-            const rec = await recordAudio({ durationMs: 7500, sampleRate: 16000 });
+            const rec = await recordAudio({ durationMs: 9500, sampleRate: 16000 });
             const recStats = inspectPcmSignal(rec.pcm, rec.sampleRate || 16000);
             let demodRes;
             try {

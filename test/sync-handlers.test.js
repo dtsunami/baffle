@@ -440,4 +440,41 @@ describe('/sync dropoff: failure paths', () => {
     }
     expect(pskErr?.diag?.reason).toBe('weak_or_wrong_psk');
   });
+
+  it('heals severe mid-frame acoustic burst dropouts & -37 dBFS AWGN via RS(255,223) FEC + decision-directed phase tracking', () => {
+    const payload = new Uint8Array(62);
+    payload[0] = 0xbf;
+    payload[1] = 0x59;
+    for (let i = 2; i < 62; i++) payload[i] = (i * 73 + 11) & 0xff;
+
+    const mod = modulateDsss(payload, { psk: PSK, sampleRate: 16000, amplitude: 22000 });
+
+    // Attenuate to real-world -37 dBFS (`peak ~ 2200`), add stronger room AWGN (`+-2600`),
+    // AND zero out an entire 450ms burst (`~56` bits / `~8` bytes!) right in the middle of the payload!
+    const lead = 12000;
+    const rx = new Int16Array(lead + mod.pcm.length + 6000);
+    let prng = 0x12345678;
+    const randSym = () => {
+      prng ^= prng << 13;
+      prng ^= prng >>> 17;
+      prng ^= prng << 5;
+      return ((prng >>> 0) / 0xffffffff) * 2 - 1;
+    };
+
+    const dropoutStart = lead + Math.round(mod.pcm.length * 0.45);
+    const dropoutEnd = dropoutStart + Math.round(16000 * 0.45); // 450ms total signal wipeout!
+
+    for (let i = 0; i < rx.length; i++) {
+      const inSig = i >= lead && i < lead + mod.pcm.length;
+      const inDropout = i >= dropoutStart && i < dropoutEnd;
+      const sig = inSig && !inDropout ? mod.pcm[i - lead] * 0.095 : 0; // ~ -37 dBFS
+      const noise = randSym() * 2600; // SNR < 0 dB in time domain!
+      rx[i] = Math.max(-32768, Math.min(32767, Math.round(sig + noise)));
+    }
+
+    const res = demodulateDsss(rx, { psk: PSK, sampleRate: 16000 });
+    expect(res.crcOk).toBe(true);
+    expect(res.payload).toEqual(payload);
+    expect(res.diag.rsCorrectedBytes).toBeGreaterThan(0);
+  });
 });

@@ -83,6 +83,7 @@ export function startPocketServer({ host = '0.0.0.0', port = 0, preferHttps, per
   // Serve shared pure-JS DSP, Fountain-QR, and jsQR computer-vision decoder directly to the PWA!
   const sharedModules = new Map([
     ['/shared/dsss_chirp.js', path.join(MODEM_DIR, 'dsss_chirp.js')],
+    ['/shared/rs_fec.js', path.join(MODEM_DIR, 'rs_fec.js')],
     ['/shared/fountain_qr.js', path.join(MODEM_DIR, 'fountain_qr.js')],
     ['/shared/dsp_crc.js', null],
     ['/shared/jsqr.js', null],

@@ -20,8 +20,10 @@
  */
 
 import { crc16Ccitt } from './dsp_wasm.js';
+import { rsEncodeBlock, rsDecodeBlock } from './rs_fec.js';
 
 const SYNC_MAGIC = new Uint8Array([0xb4, 0xff, 0x55, 0xaa]);
+const SYNC_MAGIC_FEC = new Uint8Array([0xb4, 0xff, 0x5a, 0xc3]); // Shortened RS(255,223) FEC-protected DSSS frame (`t = 16` byte errors!)
 
 /**
  * Portable SHA-256 / FNV-ish deterministic keystream generator that runs in BOTH Node and
@@ -122,16 +124,34 @@ export function modulateDsss(payloadBytes, opts) {
   const samplesPerChip = Math.max(4, Math.round(sampleRate / 4000)); // 4000 chips/sec
   const carrierHz = 3000; // Centered cleanly in 1..5 kHz laptop/iPhone mic sweet spot
 
-  // Envelope: [SYNC_MAGIC (4B)] [len u16 BE (2B)] [payload] [crc16 u16 BE (2B)]
   const body = new Uint8Array(payloadBytes);
   const crc = crc16Ccitt(body);
-  const frame = new Uint8Array(4 + 2 + body.length + 2);
-  frame.set(SYNC_MAGIC, 0);
-  frame[4] = (body.length >> 8) & 0xff;
-  frame[5] = body.length & 0xff;
-  frame.set(body, 6);
-  frame[6 + body.length] = (crc >> 8) & 0xff;
-  frame[7 + body.length] = crc & 0xff;
+  // Protect `[len u16 BE (2B) | payload | crc16 u16 BE (2B)]` with shortened Reed-Solomon RS(255,223)
+  // (`+32` parity bytes => heals up to 16 corrupted bytes / 128 burst bits across room air!)
+  // whenever `body.length <= 219` (covers all 62B coupler tickets & compact keyrings!).
+  const useFec = opts.fec !== false && body.length <= 219;
+  let frame;
+  if (useFec) {
+    const inner = new Uint8Array(2 + body.length + 2);
+    inner[0] = (body.length >> 8) & 0xff;
+    inner[1] = body.length & 0xff;
+    inner.set(body, 2);
+    inner[2 + body.length] = (crc >> 8) & 0xff;
+    inner[3 + body.length] = crc & 0xff;
+    const rsCodeword = rsEncodeBlock(inner); // inner.length + 32 bytes
+    frame = new Uint8Array(4 + rsCodeword.length);
+    frame.set(SYNC_MAGIC_FEC, 0);
+    frame.set(rsCodeword, 4);
+  } else {
+    // Legacy / multi-KB envelope: [SYNC_MAGIC (4B)] [len u16 BE (2B)] [payload] [crc16 u16 BE (2B)]
+    frame = new Uint8Array(4 + 2 + body.length + 2);
+    frame.set(SYNC_MAGIC, 0);
+    frame[4] = (body.length >> 8) & 0xff;
+    frame[5] = body.length & 0xff;
+    frame.set(body, 6);
+    frame[6 + body.length] = (crc >> 8) & 0xff;
+    frame[7 + body.length] = crc & 0xff;
+  }
 
   const dataBits = bytesToBits(frame);
   // Prepend 16pilot reference bits (`0`s -> no diff transition) so receiver locks chip timing
@@ -264,7 +284,16 @@ export function demodulateDsss(pcm, opts) {
     return { i: accI, q: accQ, mag2: accI * accI + accQ * accQ };
   };
 
-  // Interpolated symbol integrator for crystal clock-skew compensation (+-500 ppm speaker/mic drift)
+  /**
+   * Clock-skew symbol integrator with coupled 3 kHz Carrier Phase Compensation!
+   *
+   * Crucial physics: when TX DAC and RX ADC sample rates differ by `rateScale = f_rx / f_tx`
+   * (e.g. 300 ppm), NOT ONLY do chip boundaries stretch by `rateScale`, the 3 kHz carrier frequency
+   * ALSO shifts by `delta_f = carrierHz * (1 / rateScale - 1)`! Over a 6.5s FEC frame (`104,000` samples),
+   * 300 ppm rotates the baseband carrier phase by `2*pi * 3000 * (-0.0003) * 6.5 = -36.7 radians` (`~6` full 360° turns!).
+   * Derotating each symbol by `-2*pi * carrierHz * (pos / rateScale - pos) / sampleRate` cancels BOTH
+   * chip-timing drift AND carrier-frequency offset simultaneously!
+   */
   const despreadSymbolSkew = (originSample, symIdx, chips, chipOffset, rateScale) => {
     let accI = 0;
     let accQ = 0;
@@ -282,6 +311,18 @@ export function demodulateDsss(pcm, opts) {
         accI += vi * pol;
         accQ += vq * pol;
       }
+    }
+    if (rateScale !== 1.0) {
+      // Mid-symbol sample index relative to `originSample`
+      const relPos = (symIdx + 0.5) * samplesPerBit * rateScale;
+      // Baseband `baseI + j*baseQ` has phase `phi0 + 2*pi*fc*(pos/rateScale - pos)/fs` => derotate by `-theta`
+      const theta = (2 * Math.PI * carrierHz * relPos * (1 / rateScale - 1)) / sampleRate;
+      const cosT = Math.cos(theta);
+      const sinT = Math.sin(theta);
+      const rotI = accI * cosT - accQ * sinT;
+      const rotQ = accI * sinT + accQ * cosT;
+      accI = rotI;
+      accQ = rotQ;
     }
     return { i: accI, q: accQ, mag2: accI * accI + accQ * accQ };
   };
@@ -368,12 +409,121 @@ export function demodulateDsss(pcm, opts) {
     }
   }
 
-  const maxPossibleSyms = Math.floor(N / samplesPerBit) + pilotBits + 4;
+  const maxPossibleSyms = Math.ceil((N / 0.995) / samplesPerBit) + pilotBits + 8;
   const dataChips = generatePnChips(opts.psk, maxPossibleSyms * DSSS_CHIPS_PER_BIT, 1);
 
-  // Clock-skew grid: 0 ppm first (fast integer path), then +-150 ppm, +-300 ppm, +-500 ppm
-  // (at 4.5s frame length = 72,000 samples, 300 ppm speaker/mic drift shifts chips by 21.6 samples > 5 chips!)
-  const skewGrid = [1.0, 1.00015, 0.99985, 1.0003, 0.9997, 1.0005, 0.9995];
+  // Clock-skew & sub-chip fine timing grid:
+  //   - PC WASAPI/Realtek vs iPhone WebKit AudioContext frequently exhibits +-50..1200 ppm sample-rate
+  //     skew (including 44.1kHz<->48kHz driver resampling rounding). Over a ~5s frame (`80,000` samples),
+  //     even 200 ppm shifts chips by 16 samples = 4 full chips!
+  //   - Sub-sample fine phase (`fineOffsets = [0, -1, +1]`) guarantees we sample right on the chip eye peak.
+  // Spacing `<= 60 ppm` in `+-500 ppm` and `<= 120 ppm` out to `+-1500 ppm` so residual chip drift
+  // over a 102,000-sample FEC frame never exceeds `0.5 * 60e-6 * 102000 = 3` samples (`< 0.75` chip!)
+  const skewGrid = [
+    1.0,
+    1.00006, 0.99994,
+    1.00012, 0.99988,
+    1.00018, 0.99982,
+    1.00024, 0.99976,
+    1.0003,  0.9997,
+    1.00036, 0.99964,
+    1.00044, 0.99956,
+    1.00054, 0.99946,
+    1.00066, 0.99934,
+    1.0008,  0.9992,
+    1.001,   0.999,
+    1.00125, 0.99875,
+    1.0015,  0.9985,
+  ];
+  const fineOffsets = [0, -1, 1];
+
+  /**
+   * Decode `nBitsToDecode` data bits in one of two phase modes:
+   *   1. `'dd'` (Decision-Directed Coherent Phase Tracker):
+   *      - Averages the last 4 pilot symbols for a +6 dB low-noise initial phase reference.
+   *      - Weights phase updates by symbol magnitude (`cur * curSign`, NO normalization!), so a
+   *        mid-frame acoustic dropout or noise fade contributes near-zero drift and never spins the
+   *        reference 180° into cycle-slip!
+   *      - Eliminates raw DBPSK's 3 dB noise-times-noise penalty.
+   *   2. `'diff'` (Memoryless 1-symbol Differential DBPSK fallback):
+   *      - Immune to fast Doppler phase rotation (e.g. moving the phone mid-chirp); paired with
+   *        RS(255,223) FEC (`t = 16` bytes!), even rapid phase shifts heal cleanly!
+   */
+  const decodeDataBits = (origin, rateScale, nBitsToDecode, phaseMode = 'dd') => {
+    const useFast = rateScale === 1.0 && Math.floor(origin) === origin;
+    const outBits = new Uint8Array(nBitsToDecode);
+
+    if (phaseMode === 'diff') {
+      let prev = useFast
+        ? despreadSymbol(origin + pilotBits * samplesPerBit, pilotChips, 0)
+        : despreadSymbolSkew(origin, pilotBits, pilotChips, 0, rateScale);
+      for (let b = 0; b < nBitsToDecode; b++) {
+        const symIdx = 1 + pilotBits + b;
+        const cur = useFast
+          ? despreadSymbol(
+              origin + symIdx * samplesPerBit,
+              dataChips,
+              symIdx * DSSS_CHIPS_PER_BIT,
+            )
+          : despreadSymbolSkew(
+              origin,
+              symIdx,
+              dataChips,
+              symIdx * DSSS_CHIPS_PER_BIT,
+              rateScale,
+            );
+        const dot = cur.i * prev.i + cur.q * prev.q;
+        outBits[b] = dot < 0 ? 1 : 0;
+        prev = cur;
+      }
+      return outBits;
+    }
+
+    // Decision-directed amplitude-weighted leaky integrator (`leak = 0.88`)
+    let refI = 0;
+    let refQ = 0;
+    for (let p = Math.max(0, pilotBits - 3); p <= pilotBits; p++) {
+      const ps = useFast
+        ? despreadSymbol(origin + p * samplesPerBit, pilotChips, 0)
+        : despreadSymbolSkew(origin, p, pilotChips, 0, rateScale);
+      refI += ps.i;
+      refQ += ps.q;
+    }
+    refI *= 0.25;
+    refQ *= 0.25;
+
+    let prevSign = 1;
+    for (let b = 0; b < nBitsToDecode; b++) {
+      const symIdx = 1 + pilotBits + b;
+      const cur = useFast
+        ? despreadSymbol(
+            origin + symIdx * samplesPerBit,
+            dataChips,
+            symIdx * DSSS_CHIPS_PER_BIT,
+          )
+        : despreadSymbolSkew(
+            origin,
+            symIdx,
+            dataChips,
+            symIdx * DSSS_CHIPS_PER_BIT,
+            rateScale,
+          );
+      const proj = cur.i * refI + cur.q * refQ;
+      const curSign = proj >= 0 ? 1 : -1;
+      outBits[b] = curSign === prevSign ? 0 : 1;
+      prevSign = curSign;
+
+      // SNR-gated amplitude-weighted update: only let symbols above 45% of reference magnitude steer phase,
+      // so deep multi-hundred-ms dropouts freeze the phase reference rock-steady instead of decaying it into noise!
+      const refMag = Math.hypot(refI, refQ);
+      const curMag = Math.hypot(cur.i, cur.q);
+      if (curMag > refMag * 0.45) {
+        refI = refI * 0.9 + cur.i * curSign * 0.1;
+        refQ = refQ * 0.9 + cur.q * curSign * 0.1;
+      }
+    }
+    return outBits;
+  };
 
   let closestMagicHamming = 32;
   let magicMatchedLen = null;
@@ -382,95 +532,138 @@ export function demodulateDsss(pcm, opts) {
 
   for (const peak of topPeaks) {
     for (let symShift = -pilotBits; symShift <= 4; symShift++) {
-      const candidateOrigin = peak.start + symShift * samplesPerBit;
-      if (candidateOrigin < 0) continue;
-      const availSyms = Math.floor((N - candidateOrigin) / samplesPerBit);
+      const baseOrigin = peak.start + symShift * samplesPerBit;
+      if (baseOrigin < 0) continue;
+      const availSyms = Math.floor((N - baseOrigin) / samplesPerBit);
       if (availSyms < 1 + pilotBits + 64) continue;
+      const nDataBits = availSyms - 1 - pilotBits;
 
-      for (let sk = 0; sk < skewGrid.length; sk++) {
-        const rateScale = skewGrid[sk];
-        const useFast = rateScale === 1.0;
+      // Quick 48-bit header gate at `rateScale = 1.0, fine = 0` first:
+      const quickHdrBits = decodeDataBits(baseOrigin, 1.0, Math.min(nDataBits, 48), 'dd');
+      const quickHdr = bitsToBytes(quickHdrBits.subarray(0, 48), 6);
+      const hamPlain0 =
+        popcountByte(quickHdr[0] ^ SYNC_MAGIC[0]) +
+        popcountByte(quickHdr[1] ^ SYNC_MAGIC[1]) +
+        popcountByte(quickHdr[2] ^ SYNC_MAGIC[2]) +
+        popcountByte(quickHdr[3] ^ SYNC_MAGIC[3]);
+      const hamFec0 =
+        popcountByte(quickHdr[0] ^ SYNC_MAGIC_FEC[0]) +
+        popcountByte(quickHdr[1] ^ SYNC_MAGIC_FEC[1]) +
+        popcountByte(quickHdr[2] ^ SYNC_MAGIC_FEC[2]) +
+        popcountByte(quickHdr[3] ^ SYNC_MAGIC_FEC[3]);
+      const bestQuickHam = Math.min(hamPlain0, hamFec0);
+      if (bestQuickHam < closestMagicHamming) closestMagicHamming = bestQuickHam;
 
-        // Symbol `pilotBits` is the last pilot symbol (differential phase reference for data bit 0!)
-        let prev = useFast
-          ? despreadSymbol(candidateOrigin + pilotBits * samplesPerBit, pilotChips, 0)
-          : despreadSymbolSkew(candidateOrigin, pilotBits, pilotChips, 0, rateScale);
-        const nDataBits = availSyms - 1 - pilotBits;
-        const bits = new Uint8Array(nDataBits);
+      if (bestQuickHam > 5) continue;
 
-        // First decode 48-bit header (`SYNC_MAGIC` + `len`) before spending CPU on full payload under non-zero skews
-        const hdrBitsToDecode = Math.min(nDataBits, 48);
-        for (let b = 0; b < hdrBitsToDecode; b++) {
-          const symIdx = 1 + pilotBits + b;
-          const cur = useFast
-            ? despreadSymbol(
-                candidateOrigin + symIdx * samplesPerBit,
-                dataChips,
-                symIdx * DSSS_CHIPS_PER_BIT,
-              )
-            : despreadSymbolSkew(
-                candidateOrigin,
-                symIdx,
-                dataChips,
-                symIdx * DSSS_CHIPS_PER_BIT,
-                rateScale,
-              );
-          const dot = cur.i * prev.i + cur.q * prev.q;
-          bits[b] = dot < 0 ? 1 : 0;
-          prev = cur;
-        }
+      for (const fine of fineOffsets) {
+        const candidateOrigin = baseOrigin + fine;
+        if (candidateOrigin < 0) continue;
 
-        const hdr = bitsToBytes(bits.subarray(0, 48), 6);
-        const ham =
-          popcountByte(hdr[0] ^ SYNC_MAGIC[0]) +
-          popcountByte(hdr[1] ^ SYNC_MAGIC[1]) +
-          popcountByte(hdr[2] ^ SYNC_MAGIC[2]) +
-          popcountByte(hdr[3] ^ SYNC_MAGIC[3]);
-        if (ham < closestMagicHamming) closestMagicHamming = ham;
+        for (let sk = 0; sk < skewGrid.length; sk++) {
+          const rateScale = skewGrid[sk];
+          const maxSafeSamples = rateScale === 1.0 ? N - candidateOrigin : N - candidateOrigin - 2;
+          const maxScaledBits = Math.floor((maxSafeSamples / rateScale) / samplesPerBit) - 1 - pilotBits;
+          if (maxScaledBits < 64) continue;
 
-        if (ham === 0) {
-          const len = (hdr[4] << 8) | hdr[5];
-          magicMatchedLen = len;
-          magicAvailBits = nDataBits;
-          const neededBits = (8 + len) * 8;
-          if (len > 0 && len <= 4096 && nDataBits >= neededBits) {
-            for (let b = hdrBitsToDecode; b < neededBits; b++) {
-              const symIdx = 1 + pilotBits + b;
-              const cur = useFast
-                ? despreadSymbol(
-                    candidateOrigin + symIdx * samplesPerBit,
-                    dataChips,
-                    symIdx * DSSS_CHIPS_PER_BIT,
-                  )
-                : despreadSymbolSkew(
-                    candidateOrigin,
-                    symIdx,
-                    dataChips,
-                    symIdx * DSSS_CHIPS_PER_BIT,
-                    rateScale,
-                  );
-              const dot = cur.i * prev.i + cur.q * prev.q;
-              bits[b] = dot < 0 ? 1 : 0;
-              prev = cur;
+          for (const phaseMode of ['dd', 'diff']) {
+            const hdrBits = decodeDataBits(candidateOrigin, rateScale, 48, phaseMode);
+            const hdr = bitsToBytes(hdrBits, 6);
+          const hamFec =
+            popcountByte(hdr[0] ^ SYNC_MAGIC_FEC[0]) +
+            popcountByte(hdr[1] ^ SYNC_MAGIC_FEC[1]) +
+            popcountByte(hdr[2] ^ SYNC_MAGIC_FEC[2]) +
+            popcountByte(hdr[3] ^ SYNC_MAGIC_FEC[3]);
+          const hamPlain =
+            popcountByte(hdr[0] ^ SYNC_MAGIC[0]) +
+            popcountByte(hdr[1] ^ SYNC_MAGIC[1]) +
+            popcountByte(hdr[2] ^ SYNC_MAGIC[2]) +
+            popcountByte(hdr[3] ^ SYNC_MAGIC[3]);
+          const minHam = Math.min(hamFec, hamPlain);
+          if (minHam < closestMagicHamming) closestMagicHamming = minHam;
+
+          // Path A: RS(255,223) FEC-protected frame (`SYNC_MAGIC_FEC`, tolerates up to 2 bit errors even in SYNC_MAGIC!)
+          if (hamFec <= 2) {
+            // Even if `hdr[4..5]` (`len` inside the RS codeword!) has a bit error, try both the raw parsed `len`
+            // AND standard 62-byte coupler ticket length (`rsLen = 4 + 62 + 32 = 98` bytes -> `102` total frame bytes)!
+            const rawLen = (hdr[4] << 8) | hdr[5];
+            const candidateBodyLens = [];
+            if (rawLen > 0 && rawLen <= 219) candidateBodyLens.push(rawLen);
+            if (!candidateBodyLens.includes(62)) candidateBodyLens.push(62);
+
+            let decodedBitsCache = null;
+            for (const candLen of candidateBodyLens) {
+              const rsCodewordBytes = 2 + candLen + 2 + 32; // inner(len+body+crc) + 32B RS parity
+              const totalFrameBytes = 4 + rsCodewordBytes;
+              const neededBits = totalFrameBytes * 8;
+              magicMatchedLen = candLen;
+              magicAvailBits = maxScaledBits;
+              if (maxScaledBits < neededBits) continue;
+
+              if (!decodedBitsCache || decodedBitsCache.length < neededBits) {
+                decodedBitsCache = decodeDataBits(candidateOrigin, rateScale, neededBits, phaseMode);
+              }
+              const full = bitsToBytes(decodedBitsCache.subarray(0, neededBits), totalFrameBytes);
+              try {
+                const { data: inner, corrected } = rsDecodeBlock(full.subarray(4, totalFrameBytes));
+                const verifiedLen = (inner[0] << 8) | inner[1];
+                if (verifiedLen === candLen && inner.length === 4 + verifiedLen) {
+                  const payload = new Uint8Array(inner.subarray(2, 2 + verifiedLen));
+                  const rxCrc = (inner[2 + verifiedLen] << 8) | inner[3 + verifiedLen];
+                  if (rxCrc === crc16Ccitt(payload)) {
+                    return {
+                      payload,
+                      crcOk: true,
+                      mode: 'dsss',
+                      diag: {
+                        ...sigStats,
+                        lockOffsetMs: Math.round((candidateOrigin / sampleRate) * 1000),
+                        peakToMeanDb,
+                        pilotCodeMatchPct,
+                        skewPpm: Math.round((rateScale - 1) * 1e6),
+                        rsCorrectedBytes: corrected,
+                        phaseMode,
+                      },
+                    };
+                  }
+                }
+                crcMismatchSeen = true;
+              } catch {
+                crcMismatchSeen = true;
+              }
             }
-            const full = bitsToBytes(bits.subarray(0, neededBits), 8 + len);
-            const payload = full.subarray(6, 6 + len);
-            const rxCrc = (full[6 + len] << 8) | full[7 + len];
-            if (rxCrc === crc16Ccitt(payload)) {
-              return {
-                payload,
-                crcOk: true,
-                mode: 'dsss',
-                diag: {
-                  ...sigStats,
-                  lockOffsetMs: Math.round((candidateOrigin / sampleRate) * 1000),
-                  peakToMeanDb,
-                  pilotCodeMatchPct,
-                  skewPpm: Math.round((rateScale - 1) * 1e6),
-                },
-              };
+          }
+
+          // Path B: Uncoded frame (`SYNC_MAGIC`, payloads > 219B or legacy)
+          if (hamPlain === 0) {
+            const len = (hdr[4] << 8) | hdr[5];
+            magicMatchedLen = len;
+            magicAvailBits = maxScaledBits;
+            const neededBits = (8 + len) * 8;
+            if (len > 0 && len <= 4096 && maxScaledBits >= neededBits) {
+              const fullBits = decodeDataBits(candidateOrigin, rateScale, neededBits, phaseMode);
+              const full = bitsToBytes(fullBits, 8 + len);
+              const payload = full.subarray(6, 6 + len);
+              const rxCrc = (full[6 + len] << 8) | full[7 + len];
+              if (rxCrc === crc16Ccitt(payload)) {
+                return {
+                  payload,
+                  crcOk: true,
+                  mode: 'dsss',
+                  diag: {
+                    ...sigStats,
+                    lockOffsetMs: Math.round((candidateOrigin / sampleRate) * 1000),
+                    peakToMeanDb,
+                    pilotCodeMatchPct,
+                    skewPpm: Math.round((rateScale - 1) * 1e6),
+                    rsCorrectedBytes: 0,
+                    phaseMode,
+                  },
+                };
+              }
+              crcMismatchSeen = true;
             }
-            crcMismatchSeen = true;
+          }
           }
         }
       }
