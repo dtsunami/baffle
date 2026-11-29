@@ -12,7 +12,7 @@
  *   - `BarcodeDetector` (iOS 17+ WebKit native QR scanner) with canvas constellation renderer.
  *   - `crypto.subtle` (`PBKDF2-SHA256` 210,000 iterations + `AES-256-GCM`) local encrypted vault in `IndexedDB`.
  */
-import { modulateDsss, demodulateDsss, modulateCss, demodulateCss } from '/shared/dsss_chirp.js';
+import { modulateDsss, demodulateDsss, modulateCss, demodulateCss, inspectPcmSignal, derivePrngState } from '/shared/dsss_chirp.js';
 import { FountainEncoder, FountainDecoder, encodeQrMatrix } from '/shared/fountain_qr.js';
 import jsQR from '/shared/jsqr.js';
 
@@ -377,18 +377,61 @@ async function packCouplerTicketWeb({ direction = 2, ip = '0.0.0.0', port = 0, d
   return out;
 }
 
+/**
+ * Non-secret 4-hex-char fingerprint of PSK so Rig & Phone logs immediately catch PSK typos
+ * (e.g. Rig unlocked vault has `@vault:sync/psk` while Phone still has default `baffle-pocket-sync`)
+ * without ever revealing or transmitting the PSK!
+ */
+function pskFingerprint4(pskStr) {
+  const st = derivePrngState(String(pskStr || '').trim(), 'baffle-psk-diag-v1');
+  return (st[0] & 0xffff).toString(16).padStart(4, '0');
+}
+
+function postAcousticDiag(payload) {
+  fetch('/api/acoustic-diag', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  }).catch(() => {});
+}
+
+/**
+ * Downsample arbitrary browser `AudioContext` capture rate (48 kHz / 44.1 kHz on iOS Safari)
+ * to 16 kHz WITH an anti-aliasing FIR low-pass prefilter (`fc < 8 kHz`).
+ * Without anti-aliasing, ultrasonic room noise & speaker harmonics in `8..24 kHz` fold directly
+ * onto the 3 kHz DSSS carrier (`16k - 13k = 3k`, `32k - 29k = 3k`) and crush despreading SNR!
+ */
 function resampleTo16k(pcm, srcRate) {
   if (!srcRate || srcRate === 16000) return pcm;
   const ratio = srcRate / 16000;
   const outLen = Math.max(1, Math.round(pcm.length / ratio));
   const out = new Int16Array(outLen);
+  const halfSpan = Math.max(1, Math.ceil(ratio * 0.5));
+
   for (let i = 0; i < outLen; i++) {
-    const pos = i * ratio;
-    const idx = Math.floor(pos);
-    const frac = pos - idx;
-    const a = pcm[idx] || 0;
-    const b = pcm[Math.min(pcm.length - 1, idx + 1)] || 0;
-    out[i] = Math.round(a + (b - a) * frac);
+    const center = i * ratio;
+    if (ratio <= 1.05) {
+      const idx = Math.floor(center);
+      const frac = center - idx;
+      const a = pcm[idx] || 0;
+      const b = pcm[Math.min(pcm.length - 1, idx + 1)] || 0;
+      out[i] = Math.round(a + (b - a) * frac);
+    } else {
+      const cIdx = Math.round(center);
+      let acc = 0;
+      let wSum = 0;
+      const tapRadius = halfSpan * 2;
+      for (let k = -tapRadius; k <= tapRadius; k++) {
+        const j = cIdx + k;
+        if (j < 0 || j >= pcm.length) continue;
+        const dist = Math.abs(j - center) / ratio;
+        if (dist >= 1.5) continue;
+        const w = 1.5 - dist;
+        acc += pcm[j] * w;
+        wSum += w;
+      }
+      out[i] = wSum > 0 ? Math.max(-32768, Math.min(32767, Math.round(acc / wSum))) : 0;
+    }
   }
   return out;
 }
@@ -426,6 +469,7 @@ async function playAcousticPayload(payloadBytes, mode, pskStr) {
 
 async function listenAcousticWindow(durationMs, mode, pskStr, { role = 'rx' } = {}) {
   const cleanPsk = String(pskStr || 'baffle-pocket-sync').trim();
+  const pskTag = pskFingerprint4(cleanPsk);
   const couplerStatEl = document.getElementById('couplerStat');
   if (couplerStatEl) couplerStatEl.textContent = 'Requesting Mic…';
 
@@ -437,6 +481,10 @@ async function listenAcousticWindow(durationMs, mode, pskStr, { role = 'rx' } = 
       channelCount: 1,
     },
   });
+  const track = stream.getAudioTracks()[0];
+  const trackLabel = track?.label || 'default-mic';
+  const trackSettings = track?.getSettings?.() || {};
+
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
   let ctx;
   try {
@@ -449,24 +497,33 @@ async function listenAcousticWindow(durationMs, mode, pskStr, { role = 'rx' } = 
   const actualRate = ctx.sampleRate || 16000;
   const source = ctx.createMediaStreamSource(stream);
   const proc = ctx.createScriptProcessor(4096, 1, 1);
+  // Route ScriptProcessor through a 0-gain sink so live mic samples NEVER feed back out the phone speaker!
+  const muteGain = ctx.createGain();
+  muteGain.gain.value = 0;
+
   const chunks = [];
   activeEnergy = 0.85;
 
   let resolveFirstChunk;
   const firstChunkReady = new Promise((r) => {
     resolveFirstChunk = r;
-    setTimeout(r, 1200); // Safety fallback if browser delays first callback
   });
   let sawFirst = false;
+  let nonZeroCallbacks = 0;
 
   proc.onaudioprocess = (e) => {
     const input = e.inputBuffer.getChannelData(0);
     const pcm = new Int16Array(input.length);
+    let chunkPeak = 0;
     for (let i = 0; i < input.length; i++) {
-      pcm[i] = Math.max(-32768, Math.min(32767, Math.round(input[i] * 32767)));
+      const s = Math.max(-32768, Math.min(32767, Math.round(input[i] * 32767)));
+      pcm[i] = s;
+      const a = s < 0 ? -s : s;
+      if (a > chunkPeak) chunkPeak = a;
     }
+    if (chunkPeak > 2) nonZeroCallbacks++;
     chunks.push(pcm);
-    activeEnergy = 0.7;
+    activeEnergy = Math.min(1, 0.35 + (chunkPeak / 16384) * 0.65);
     if (!sawFirst) {
       sawFirst = true;
       resolveFirstChunk();
@@ -474,21 +531,39 @@ async function listenAcousticWindow(durationMs, mode, pskStr, { role = 'rx' } = 
   };
 
   source.connect(proc);
-  proc.connect(ctx.destination);
+  proc.connect(muteGain);
+  muteGain.connect(ctx.destination);
 
-  // Wait until hardware ADC is genuinely streaming PCM frames (post-permission modal!),
-  // THEN signal the host TUI (`/api/mic-listening`) to fire the chirp AND start our window timer!
-  await firstChunkReady;
+  // Wait up to 2.5s for hardware ADC to stream its first PCM callback (post-permission modal!)
+  await Promise.race([firstChunkReady, new Promise((r) => setTimeout(r, 2500))]);
+  log(
+    `Mic live (${actualRate}Hz, mic="${trackLabel}"${trackSettings.echoCancellation ? ', AEC=ON!' : ''}, psk#${pskTag}) — listening ${(durationMs / 1000).toFixed(1)}s…`,
+  );
   if (couplerStatEl) couplerStatEl.textContent = `Listening (${(durationMs / 1000).toFixed(1)}s)…`;
   fetch('/api/mic-listening', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ role, sampleRate: actualRate }),
+    body: JSON.stringify({ role, sampleRate: actualRate, trackLabel, pskTag }),
   }).catch(() => {});
 
+  const midCheckTimer = setTimeout(() => {
+    let midPeak = 0;
+    for (let i = Math.max(0, chunks.length - 8); i < chunks.length; i++) {
+      const c = chunks[i];
+      for (let j = 0; j < c.length; j++) {
+        const a = c[j] < 0 ? -c[j] : c[j];
+        if (a > midPeak) midPeak = a;
+      }
+    }
+    const midDb = midPeak > 0 ? Math.round(20 * Math.log10(midPeak / 32768) * 10) / 10 : -100;
+    if (couplerStatEl) couplerStatEl.textContent = `Listening (${midDb} dBFS)…`;
+  }, 2500);
+
   await new Promise((r) => setTimeout(r, durationMs));
+  clearTimeout(midCheckTimer);
 
   proc.disconnect();
+  muteGain.disconnect();
   source.disconnect();
   stream.getTracks().forEach((t) => t.stop());
   await ctx.close();
@@ -501,11 +576,52 @@ async function listenAcousticWindow(durationMs, mode, pskStr, { role = 'rx' } = 
     fullPcm.set(c, off);
     off += c.length;
   }
+  const rawStats = inspectPcmSignal(fullPcm, actualRate);
   const pcm16k = resampleTo16k(fullPcm, actualRate);
 
-  return mode === 'dsss'
-    ? demodulateDsss(pcm16k, { psk: cleanPsk, sampleRate: 16000 })
-    : demodulateCss(pcm16k, { sampleRate: 16000 });
+  try {
+    const res =
+      mode === 'dsss'
+        ? demodulateDsss(pcm16k, { psk: cleanPsk, sampleRate: 16000 })
+        : demodulateCss(pcm16k, { sampleRate: 16000 });
+    const d = res.diag || {};
+    log(
+      `RX DSP lock: lock@${d.lockOffsetMs ?? '?'}ms · corr=${d.peakToMeanDb ?? '?'}dB · skew=${d.skewPpm ?? 0}ppm · mic=${rawStats.dbfs}dBFS (peak=${rawStats.peak})`,
+    );
+    postAcousticDiag({
+      event: 'rx_ok',
+      role,
+      mode,
+      pskTag,
+      actualRate,
+      trackLabel,
+      callbacks: chunks.length,
+      nonZeroCallbacks,
+      rawStats,
+      diag: res.diag || null,
+    });
+    return res;
+  } catch (err) {
+    const d = err.diag || {};
+    log(
+      `RX diag: mic=${rawStats.dbfs}dBFS (peak=${rawStats.peak}, dur=${rawStats.durationMs}ms @ ${actualRate}Hz, cb=${chunks.length}) · ` +
+        `codeMatch=${d.pilotCodeMatchPct ?? '?'}% · corr=${d.peakToMeanDb ?? '?'}dB @ ${d.bestStartMs ?? '?'}ms · magicDist=${d.closestMagicHamming ?? '?'}/32 · psk#${pskTag}`,
+    );
+    postAcousticDiag({
+      event: 'rx_fail',
+      role,
+      mode,
+      pskTag,
+      actualRate,
+      trackLabel,
+      callbacks: chunks.length,
+      nonZeroCallbacks,
+      rawStats,
+      error: err.message,
+      diag: err.diag || null,
+    });
+    throw err;
+  }
 }
 
 document.getElementById('btnChirpTx').addEventListener('click', async () => {
@@ -535,8 +651,8 @@ document.getElementById('btnListenRx').addEventListener('click', async () => {
     const pskStr = document.getElementById('acousticPsk').value || 'baffle-pocket-sync';
     const pskBytes = await sha256PskBytes(pskStr);
 
-    log(`Opening mic (allow permission if prompted) — Rig A will chirp once mic is live (7.5s window)…`);
-    const res = await listenAcousticWindow(7500, mode, pskStr, { role: 'pickup' });
+    log(`Opening mic (allow permission if prompted) — Rig A will chirp once mic is live (9.0s window)…`);
+    const res = await listenAcousticWindow(9000, mode, pskStr, { role: 'pickup' });
 
     // Check if this is a 62-byte `0xBF59` Two-Stage Acoustic Coupler Ticket!
     if (res.payload.length === 62 && res.payload[0] === 0xbf && res.payload[1] === 0x59) {
@@ -589,8 +705,8 @@ document.getElementById('btnDropoffSync').addEventListener('click', async () => 
     const pskStr = document.getElementById('acousticPsk').value || 'baffle-pocket-sync';
     const pskBytes = await sha256PskBytes(pskStr);
 
-    log(`Opening mic — Rig B will chirp dropoff beacon once mic is live (7.5s window)…`);
-    const rx = await listenAcousticWindow(7500, mode, pskStr, { role: 'dropoff' });
+    log(`Opening mic — Rig B will chirp dropoff beacon once mic is live (9.0s window)…`);
+    const rx = await listenAcousticWindow(9000, mode, pskStr, { role: 'dropoff' });
     const beacon = await unpackCouplerTicketWeb(rx.payload, pskBytes);
     if (!beacon || beacon.direction !== 2) {
       throw new Error('Did not hear a Rig B dropoff beacon (run `/sync dropoff` on Rig B)');

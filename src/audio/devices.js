@@ -12,18 +12,26 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
+/** @type {Map<string, boolean>} */
+const _binaryProbeCache = new Map();
+
 /**
- * Probe whether an executable is runnable, retrying once on timeout.
+ * Probe whether an executable is runnable, retrying once on timeout, and memoizing positive hits
+ * so `playPcm16` / `recordPcm16` never burn 200-3000ms spawning `ffplay -version` inside a
+ * tight acoustic RX window!
  *
  * Why the retry: a cold FIRST spawn on Windows (Defender scanning a fresh WinGet package)
  * can exceed the 3 s budget while every subsequent spawn finishes in ~40 ms. That produced a
  * false `ffplay=no` from `baffle doctor` on a machine where playback worked perfectly, so a
  * timeout is now treated as "unknown, try again" rather than as "absent".
  */
-export function hasBinary(bin, { args = ['-version'], timeoutMs = 3000 } = {}) {
+export function hasBinary(bin, { args = ['-version'], timeoutMs = 3000, noCache = false } = {}) {
+  const key = `${bin}:${args.join(' ')}`;
+  if (!noCache && _binaryProbeCache.get(key) === true) return true;
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
       execFileSync(bin, args, { stdio: 'ignore', timeout: timeoutMs, windowsHide: true });
+      _binaryProbeCache.set(key, true);
       return true;
     } catch (err) {
       // ENOENT / EACCES: genuinely not present — no point retrying.

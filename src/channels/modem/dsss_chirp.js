@@ -175,9 +175,51 @@ export function modulateDsss(payloadBytes, opts) {
   };
 }
 
+function popcountByte(x) {
+  let v = x & 0xff;
+  let c = 0;
+  while (v) {
+    v &= v - 1;
+    c++;
+  }
+  return c;
+}
+
+/**
+ * Compute capture-level PCM signal diagnostics so operators can immediately distinguish
+ * muted mic / OS input selection (`peak=0`), clipping (`peak=32767`), silence before chirp,
+ * pilot acquisition SNR, SYNC_MAGIC bit errors, or frame truncation / CRC failure.
+ */
+export function inspectPcmSignal(pcm, sampleRate = 16000) {
+  const n = pcm?.length || 0;
+  if (!n) {
+    return { samples: 0, durationMs: 0, peak: 0, rms: 0, dbfs: -100, nonZeroPct: 0 };
+  }
+  let peak = 0;
+  let sumSq = 0;
+  let nonZero = 0;
+  for (let i = 0; i < n; i++) {
+    const s = pcm[i];
+    const a = s < 0 ? -s : s;
+    if (a > peak) peak = a;
+    if (a > 2) nonZero++;
+    sumSq += s * s;
+  }
+  const rms = Math.sqrt(sumSq / n);
+  const dbfs = rms > 0 ? Math.round(20 * Math.log10(rms / 32768) * 10) / 10 : -100;
+  return {
+    samples: n,
+    durationMs: Math.round((n / sampleRate) * 1000),
+    peak,
+    rms: Math.round(rms),
+    dbfs,
+    nonZeroPct: Math.round((nonZero / n) * 1000) / 10,
+  };
+}
+
 /**
  * Despread and demodulate PSK-seeded DSSS audio back into verified `Uint8Array` payload.
- * Fails cleanly if wrong PSK or corrupted beyond CRC.
+ * Fails cleanly if wrong PSK or corrupted beyond CRC, attaching structured `err.diag` telemetry.
  */
 export function demodulateDsss(pcm, opts) {
   if (!opts?.psk) throw new Error('DSSS demodulation requires psk');
@@ -186,21 +228,28 @@ export function demodulateDsss(pcm, opts) {
   const samplesPerBit = DSSS_CHIPS_PER_BIT * samplesPerChip;
   const carrierHz = 3000;
   const pilotBits = 16;
+  const sigStats = inspectPcmSignal(pcm, sampleRate);
 
   const pilotChips = generatePnChips(opts.psk, DSSS_CHIPS_PER_BIT, 0);
 
-  // Mix down to baseband I/Q so arbitrary acoustic carrier phase offset cancels out
+  // Mix down to baseband I/Q so arbitrary acoustic carrier phase offset cancels out,
+  // and build a prefix-sum baseband energy array so candidate pilot correlation can be
+  // normalized by local window energy (`0..1` normalized matched filter!).
   const N = pcm.length;
   const baseI = new Float32Array(N);
   const baseQ = new Float32Array(N);
+  const cumBaseE = new Float64Array(N + 1);
   for (let n = 0; n < N; n++) {
     const v = pcm[n] / 32768;
     const w = (2 * Math.PI * carrierHz * n) / sampleRate;
-    baseI[n] = v * Math.cos(w);
-    baseQ[n] = -v * Math.sin(w);
+    const bi = v * Math.cos(w);
+    const bq = -v * Math.sin(w);
+    baseI[n] = bi;
+    baseQ[n] = bq;
+    cumBaseE[n + 1] = cumBaseE[n] + bi * bi + bq * bq;
   }
 
-  // Integrate each chip slot for a candidate sample offset `tau`
+  // Integrate each chip slot for a candidate sample offset `tau` (with optional fractional sample offset)
   const despreadSymbol = (startSample, chips, chipOffset = 0) => {
     let accI = 0;
     let accQ = 0;
@@ -215,94 +264,251 @@ export function demodulateDsss(pcm, opts) {
     return { i: accI, q: accQ, mag2: accI * accI + accQ * accQ };
   };
 
+  // Interpolated symbol integrator for crystal clock-skew compensation (+-500 ppm speaker/mic drift)
+  const despreadSymbolSkew = (originSample, symIdx, chips, chipOffset, rateScale) => {
+    let accI = 0;
+    let accQ = 0;
+    const symStart = originSample + symIdx * samplesPerBit * rateScale;
+    for (let c = 0; c < DSSS_CHIPS_PER_BIT; c++) {
+      const pol = chips[chipOffset + c];
+      const chipBase = symStart + c * samplesPerChip * rateScale;
+      for (let s = 0; s < samplesPerChip; s++) {
+        const pos = chipBase + s * rateScale;
+        const idx = pos | 0;
+        if (idx < 0 || idx + 1 >= N) continue;
+        const frac = pos - idx;
+        const vi = baseI[idx] + (baseI[idx + 1] - baseI[idx]) * frac;
+        const vq = baseQ[idx] + (baseQ[idx + 1] - baseQ[idx]) * frac;
+        accI += vi * pol;
+        accQ += vq * pol;
+      }
+    }
+    return { i: accI, q: accQ, mag2: accI * accI + accQ * accQ };
+  };
+
   // Coarse search across pilot window (`pilotBits + 1` identical pilot-coded symbols)
   const pilotWindowSamples = (pilotBits + 1) * samplesPerBit;
   if (N < pilotWindowSamples + 64 * samplesPerBit) {
-    throw new Error('DSSS capture too short to contain valid frame');
+    const err = new Error(`DSSS capture too short (${sigStats.durationMs}ms / ${N} samples)`);
+    err.diag = { reason: 'capture_too_short', ...sigStats };
+    throw err;
   }
 
-  let bestStart = -1;
-  let bestScore = -1;
-  const maxSearch = Math.min(N - pilotWindowSamples - 32 * samplesPerBit, sampleRate * 4);
-  const coarseStep = Math.max(1, Math.floor(samplesPerChip / 2));
+  // Search the entire available capture buffer (minus minimum header+payload tail) so a late
+  // speaker spawn on Windows/Linux (e.g. cold PowerShell/ffplay startup > 4s) is still acquired!
+  const maxSearch = N - pilotWindowSamples - 64 * samplesPerBit;
+  const coarseStep = 1; // 1-sample step (chip mainlobe at 4 samples/chip is +-2 samples wide; step=2 can straddle zero!)
+
+  // Track top-3 well-separated correlation peaks (>= 1 symbol apart) so transient mic clicks don't mask the real chirp
+  const topPeaks = [];
+  let sumScore = 0;
+  let countScore = 0;
+  const minPeakSep = samplesPerBit * 2;
 
   for (let start = 0; start <= maxSearch; start += coarseStep) {
-    let score = 0;
-    // Sum coherent correlation across first 6 pilot symbols for fast 25dB acquisition peak
-    for (let p = 0; p < 6; p++) {
-      const sym = despreadSymbol(start + p * samplesPerBit, pilotChips, 0);
-      score += sym.mag2;
-    }
-    if (score > bestScore) {
-      bestScore = score;
-      bestStart = start;
-    }
-  }
-
-  // Fine sample-level peak refinement around `bestStart`
-  for (
-    let start = Math.max(0, bestStart - coarseStep);
-    start <= Math.min(maxSearch, bestStart + coarseStep);
-    start++
-  ) {
-    let score = 0;
+    // Coherent vector sum across 8 consecutive identical pilot symbols (+9 dB over incoherent mag2 sum,
+    // strongly rejecting broadband impulsive clicks that lack consistent 3 kHz phase & PN code!)
+    let cohI = 0;
+    let cohQ = 0;
+    let incMag2 = 0;
     for (let p = 0; p < 8; p++) {
-      score += despreadSymbol(start + p * samplesPerBit, pilotChips, 0).mag2;
+      const sym = despreadSymbol(start + p * samplesPerBit, pilotChips, 0);
+      cohI += sym.i;
+      cohQ += sym.q;
+      incMag2 += sym.mag2;
     }
-    if (score > bestScore) {
-      bestScore = score;
-      bestStart = start;
+    const cohScore = (cohI * cohI + cohQ * cohQ) / 8;
+    const score = cohScore * 0.75 + incMag2 * 0.25;
+    sumScore += score;
+    countScore++;
+
+    // Maintain up to 3 separated peaks
+    let merged = false;
+    for (let k = 0; k < topPeaks.length; k++) {
+      if (Math.abs(start - topPeaks[k].start) < minPeakSep) {
+        if (score > topPeaks[k].score) {
+          topPeaks[k].start = start;
+          topPeaks[k].score = score;
+        }
+        merged = true;
+        break;
+      }
     }
-  }
-
-  // Try symbol-index alignments around `bestStart` in case pilot peak locked 1..pilotBits symbols in
-  const maxPossibleSyms = Math.floor((N - Math.max(0, bestStart - pilotBits * samplesPerBit)) / samplesPerBit) + pilotBits + 2;
-  const dataChips = generatePnChips(opts.psk, maxPossibleSyms * DSSS_CHIPS_PER_BIT, 1);
-
-  for (let symShift = -pilotBits; symShift <= 4; symShift++) {
-    const candidateOrigin = bestStart + symShift * samplesPerBit;
-    if (candidateOrigin < 0) continue;
-    const availSyms = Math.floor((N - candidateOrigin) / samplesPerBit);
-    if (availSyms < 1 + pilotBits + 64) continue;
-
-    // Symbol `pilotBits` is the last pilot symbol (differential phase reference for data bit 0!)
-    let prev = despreadSymbol(candidateOrigin + pilotBits * samplesPerBit, pilotChips, 0);
-    const nDataBits = availSyms - 1 - pilotBits;
-    const bits = new Uint8Array(nDataBits);
-
-    for (let b = 0; b < nDataBits; b++) {
-      const symIdx = 1 + pilotBits + b;
-      const cur = despreadSymbol(
-        candidateOrigin + symIdx * samplesPerBit,
-        dataChips,
-        symIdx * DSSS_CHIPS_PER_BIT,
-      );
-      const dot = cur.i * prev.i + cur.q * prev.q;
-      bits[b] = dot < 0 ? 1 : 0;
-      prev = cur;
-    }
-
-    // Check 32-bit `SYNC_MAGIC` at bit 0
-    const hdr = bitsToBytes(bits.subarray(0, 48), 6);
-    if (
-      hdr[0] === SYNC_MAGIC[0] &&
-      hdr[1] === SYNC_MAGIC[1] &&
-      hdr[2] === SYNC_MAGIC[2] &&
-      hdr[3] === SYNC_MAGIC[3]
-    ) {
-      const len = (hdr[4] << 8) | hdr[5];
-      if (len > 0 && len <= 4096 && nDataBits >= (8 + len) * 8) {
-        const full = bitsToBytes(bits.subarray(0, (8 + len) * 8), 8 + len);
-        const payload = full.subarray(6, 6 + len);
-        const rxCrc = (full[6 + len] << 8) | full[7 + len];
-        if (rxCrc === crc16Ccitt(payload)) {
-          return { payload, crcOk: true, mode: 'dsss' };
+    if (!merged) {
+      if (topPeaks.length < 3) {
+        topPeaks.push({ start, score });
+      } else {
+        let minIdx = 0;
+        for (let k = 1; k < topPeaks.length; k++) {
+          if (topPeaks[k].score < topPeaks[minIdx].score) minIdx = k;
+        }
+        if (score > topPeaks[minIdx].score) {
+          topPeaks[minIdx] = { start, score };
         }
       }
     }
   }
 
-  throw new Error('DSSS despreading failed (wrong PSK or signal below acquisition threshold)');
+  topPeaks.sort((a, b) => b.score - a.score);
+  const meanScore = countScore > 0 ? sumScore / countScore : 0;
+  const bestStart = topPeaks[0]?.start ?? -1;
+  const bestScore = topPeaks[0]?.score ?? 0;
+  const peakToMeanDb =
+    meanScore > 1e-12 && bestScore > 0 ? Math.round(10 * Math.log10(bestScore / meanScore) * 10) / 10 : 0;
+
+  // Normalized pilot processing-gain ratio: for a genuine PSK-matched pilot symbol of `M = N_chips * samplesPerChip`
+  // samples, coherent despreading yields `(sum_{8 syms} |despread|)^2 / (8 * M * E_window) ~= 0.6..0.95`,
+  // whereas an unmatched PSK or room noise averages `~1 / (8 * N_chips) = 0.004` (and stays `< 0.14`)!
+  let pilotCodeMatchPct = 0;
+  if (bestStart >= 0) {
+    const winLen = 8 * samplesPerBit;
+    const winEnergy = cumBaseE[Math.min(N, bestStart + winLen)] - cumBaseE[bestStart];
+    if (winEnergy > 1e-12) {
+      pilotCodeMatchPct = Math.min(100, Math.round((bestScore / (samplesPerBit * winEnergy)) * 1000) / 10);
+    }
+  }
+
+  const maxPossibleSyms = Math.floor(N / samplesPerBit) + pilotBits + 4;
+  const dataChips = generatePnChips(opts.psk, maxPossibleSyms * DSSS_CHIPS_PER_BIT, 1);
+
+  // Clock-skew grid: 0 ppm first (fast integer path), then +-150 ppm, +-300 ppm, +-500 ppm
+  // (at 4.5s frame length = 72,000 samples, 300 ppm speaker/mic drift shifts chips by 21.6 samples > 5 chips!)
+  const skewGrid = [1.0, 1.00015, 0.99985, 1.0003, 0.9997, 1.0005, 0.9995];
+
+  let closestMagicHamming = 32;
+  let magicMatchedLen = null;
+  let magicAvailBits = null;
+  let crcMismatchSeen = false;
+
+  for (const peak of topPeaks) {
+    for (let symShift = -pilotBits; symShift <= 4; symShift++) {
+      const candidateOrigin = peak.start + symShift * samplesPerBit;
+      if (candidateOrigin < 0) continue;
+      const availSyms = Math.floor((N - candidateOrigin) / samplesPerBit);
+      if (availSyms < 1 + pilotBits + 64) continue;
+
+      for (let sk = 0; sk < skewGrid.length; sk++) {
+        const rateScale = skewGrid[sk];
+        const useFast = rateScale === 1.0;
+
+        // Symbol `pilotBits` is the last pilot symbol (differential phase reference for data bit 0!)
+        let prev = useFast
+          ? despreadSymbol(candidateOrigin + pilotBits * samplesPerBit, pilotChips, 0)
+          : despreadSymbolSkew(candidateOrigin, pilotBits, pilotChips, 0, rateScale);
+        const nDataBits = availSyms - 1 - pilotBits;
+        const bits = new Uint8Array(nDataBits);
+
+        // First decode 48-bit header (`SYNC_MAGIC` + `len`) before spending CPU on full payload under non-zero skews
+        const hdrBitsToDecode = Math.min(nDataBits, 48);
+        for (let b = 0; b < hdrBitsToDecode; b++) {
+          const symIdx = 1 + pilotBits + b;
+          const cur = useFast
+            ? despreadSymbol(
+                candidateOrigin + symIdx * samplesPerBit,
+                dataChips,
+                symIdx * DSSS_CHIPS_PER_BIT,
+              )
+            : despreadSymbolSkew(
+                candidateOrigin,
+                symIdx,
+                dataChips,
+                symIdx * DSSS_CHIPS_PER_BIT,
+                rateScale,
+              );
+          const dot = cur.i * prev.i + cur.q * prev.q;
+          bits[b] = dot < 0 ? 1 : 0;
+          prev = cur;
+        }
+
+        const hdr = bitsToBytes(bits.subarray(0, 48), 6);
+        const ham =
+          popcountByte(hdr[0] ^ SYNC_MAGIC[0]) +
+          popcountByte(hdr[1] ^ SYNC_MAGIC[1]) +
+          popcountByte(hdr[2] ^ SYNC_MAGIC[2]) +
+          popcountByte(hdr[3] ^ SYNC_MAGIC[3]);
+        if (ham < closestMagicHamming) closestMagicHamming = ham;
+
+        if (ham === 0) {
+          const len = (hdr[4] << 8) | hdr[5];
+          magicMatchedLen = len;
+          magicAvailBits = nDataBits;
+          const neededBits = (8 + len) * 8;
+          if (len > 0 && len <= 4096 && nDataBits >= neededBits) {
+            for (let b = hdrBitsToDecode; b < neededBits; b++) {
+              const symIdx = 1 + pilotBits + b;
+              const cur = useFast
+                ? despreadSymbol(
+                    candidateOrigin + symIdx * samplesPerBit,
+                    dataChips,
+                    symIdx * DSSS_CHIPS_PER_BIT,
+                  )
+                : despreadSymbolSkew(
+                    candidateOrigin,
+                    symIdx,
+                    dataChips,
+                    symIdx * DSSS_CHIPS_PER_BIT,
+                    rateScale,
+                  );
+              const dot = cur.i * prev.i + cur.q * prev.q;
+              bits[b] = dot < 0 ? 1 : 0;
+              prev = cur;
+            }
+            const full = bitsToBytes(bits.subarray(0, neededBits), 8 + len);
+            const payload = full.subarray(6, 6 + len);
+            const rxCrc = (full[6 + len] << 8) | full[7 + len];
+            if (rxCrc === crc16Ccitt(payload)) {
+              return {
+                payload,
+                crcOk: true,
+                mode: 'dsss',
+                diag: {
+                  ...sigStats,
+                  lockOffsetMs: Math.round((candidateOrigin / sampleRate) * 1000),
+                  peakToMeanDb,
+                  pilotCodeMatchPct,
+                  skewPpm: Math.round((rateScale - 1) * 1e6),
+                },
+              };
+            }
+            crcMismatchSeen = true;
+          }
+        }
+      }
+    }
+  }
+
+  let reason = 'no_pilot_lock';
+  let hint = 'wrong PSK or signal below acquisition threshold';
+  if (sigStats.peak < 40 || sigStats.nonZeroPct < 1) {
+    reason = 'mic_silent';
+    hint = 'mic captured pure silence (check iOS/OS mic mute or permission)';
+  } else if (crcMismatchSeen) {
+    reason = 'crc_mismatch';
+    hint = `pilot+SYNC_MAGIC locked at ~${Math.round((bestStart / sampleRate) * 1000)}ms (codeMatch=${pilotCodeMatchPct}%, ${peakToMeanDb}dB) but payload CRC failed — move phone closer / raise Rig speaker volume`;
+  } else if (magicMatchedLen !== null && magicAvailBits !== null && magicAvailBits < (8 + magicMatchedLen) * 8) {
+    const missingMs = Math.round((((8 + magicMatchedLen) * 8 - magicAvailBits) * samplesPerBit / sampleRate) * 1000);
+    reason = 'frame_truncated';
+    hint = `SYNC_MAGIC locked at ~${Math.round((bestStart / sampleRate) * 1000)}ms (len=${magicMatchedLen}B) but capture ended ~${missingMs}ms before chirp finished (speaker delay!)`;
+  } else if (pilotCodeMatchPct < 15 || peakToMeanDb < 7.5) {
+    reason = 'weak_or_wrong_psk';
+    hint = `no PSK pilot lock (codeMatch=${pilotCodeMatchPct}%, corr=${peakToMeanDb}dB, mic=${sigStats.dbfs}dBFS peak=${sigStats.peak}) — wrong PSK or Rig speaker muted/too quiet`;
+  } else {
+    reason = 'sync_magic_failed';
+    hint = `pilot candidate at ~${Math.round((bestStart / sampleRate) * 1000)}ms (codeMatch=${pilotCodeMatchPct}%, corr=${peakToMeanDb}dB, magicDist=${closestMagicHamming}/32b, mic=${sigStats.dbfs}dBFS) — heavy reverb/distortion`;
+  }
+
+  const err = new Error(`DSSS despreading failed (${hint})`);
+  err.diag = {
+    reason,
+    ...sigStats,
+    bestStartMs: bestStart >= 0 ? Math.round((bestStart / sampleRate) * 1000) : -1,
+    peakToMeanDb,
+    pilotCodeMatchPct,
+    closestMagicHamming,
+    magicMatchedLen,
+    crcMismatchSeen,
+  };
+  throw err;
 }
 
 // ============================================================================

@@ -96,10 +96,14 @@ export function startPocketServer({ host = '0.0.0.0', port = 0, preferHttps, per
   const fountainDoneListeners = new Set();
   /** @type {Set<(info: {role: string, sampleRate: number, at: number}) => void>} */
   const micListeners = new Set();
+  /** @type {Set<(info: object) => void>} */
+  const diagListeners = new Set();
   /** @type {Array<{mode: string, secure: boolean, ua: string, at: number}>} */
   const connectedClients = [];
   /** @type {Array<{role: string, sampleRate: number, at: number}>} */
   const micListeningEvents = [];
+  /** @type {Array<object>} */
+  const diagEvents = [];
 
   let lastNotifyAt = 0;
   const notifyClientReady = (info) => {
@@ -194,12 +198,41 @@ export function startPocketServer({ host = '0.0.0.0', port = 0, preferHttps, per
         const info = {
           role: String(body.role || ''),
           sampleRate: Number(body.sampleRate || 16000),
+          trackLabel: String(body.trackLabel || ''),
+          pskTag: String(body.pskTag || ''),
           at: Date.now(),
         };
         micListeningEvents.push(info);
         for (const fn of micListeners) {
           try {
             fn(info);
+          } catch {
+            /* ignore */
+          }
+        }
+        res.writeHead(200, { ...corsHeaders, 'content-type': 'application/json', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+      return;
+    }
+
+    // Phone RX/TX acoustic telemetry beacon (`/api/acoustic-diag`) so the Rig TUI immediately
+    // prints phone mic dBFS, peak, sampleRate, correlation SNR, PSK tag check, or failure reason!
+    if (pathname === '/api/acoustic-diag' && req.method === 'POST') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        let body = {};
+        try {
+          body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+        } catch {
+          body = {};
+        }
+        const entry = { ...body, at: Date.now() };
+        diagEvents.push(entry);
+        for (const fn of diagListeners) {
+          try {
+            fn(entry);
           } catch {
             /* ignore */
           }
@@ -394,6 +427,10 @@ export function startPocketServer({ host = '0.0.0.0', port = 0, preferHttps, per
           micListeners.add(fn);
           return () => micListeners.delete(fn);
         },
+        onAcousticDiag(fn) {
+          diagListeners.add(fn);
+          return () => diagListeners.delete(fn);
+        },
         onFountainComplete(fn) {
           fountainDoneListeners.add(fn);
           return () => fountainDoneListeners.delete(fn);
@@ -467,6 +504,7 @@ export function startPocketServer({ host = '0.0.0.0', port = 0, preferHttps, per
         close() {
           clientListeners.clear();
           micListeners.clear();
+          diagListeners.clear();
           fountainDoneListeners.clear();
           dropListeners.clear();
           couplerDrops.clear();

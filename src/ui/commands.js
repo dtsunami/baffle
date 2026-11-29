@@ -18,7 +18,7 @@ import { listAudioDevices, playPcm16 } from '../audio/devices.js';
 import { recordPcm16 } from '../audio/capture.js';
 import { packModemFrame, unpackModemFrame } from '../channels/modem/frame.js';
 import { modulateFrame } from '../channels/modem/dsp_wasm.js';
-import { modulateDsss, demodulateDsss, modulateCss } from '../channels/modem/dsss_chirp.js';
+import { modulateDsss, demodulateDsss, modulateCss, inspectPcmSignal, derivePrngState } from '../channels/modem/dsss_chirp.js';
 import { encodeQrMatrix, renderQrUnicodeHalfBlocks } from '../channels/modem/fountain_qr.js';
 import {
   exportSyncBundle,
@@ -777,6 +777,41 @@ export async function handleSlashCommand(rawLine, deps) {
           });
         };
 
+        const pskTag4 = (
+          derivePrngState(String(psk || '').trim(), 'baffle-psk-diag-v1')[0] & 0xffff
+        )
+          .toString(16)
+          .padStart(4, '0');
+        const pskSourceLabel = rest[1]
+          ? 'cli-arg'
+          : session.vault.has('sync/psk')
+            ? '@vault:sync/psk'
+            : 'default(baffle-pocket-sync)';
+
+        const wirePhoneDiagLogger = (srv, prefix) =>
+          srv.onAcousticDiag?.((ev) => {
+            const rs = ev.rawStats || {};
+            const d = ev.diag || {};
+            const pskMismatch =
+              ev.pskTag && ev.pskTag !== pskTag4
+                ? ` · ⚠ PSK MISMATCH! Phone psk#${ev.pskTag} != Rig psk#${pskTag4} (${pskSourceLabel})`
+                : '';
+            if (ev.event === 'rx_ok') {
+              push({
+                role: 'system',
+                text: `${prefix} [Phone RX OK] mic=${rs.dbfs ?? '?'}dBFS (peak=${rs.peak ?? '?'}, ${ev.actualRate || '?'}Hz "${ev.trackLabel || ''}") · lock@${d.lockOffsetMs ?? '?'}ms · corr=${d.peakToMeanDb ?? '?'}dB · skew=${d.skewPpm ?? 0}ppm${pskMismatch}`,
+              });
+            } else {
+              push({
+                role: 'error',
+                text:
+                  `${prefix} [Phone RX FAIL] ${ev.error || d.reason || 'failed'}\n` +
+                  `  Phone mic: ${rs.dbfs ?? '?'}dBFS (peak=${rs.peak ?? '?'}, dur=${rs.durationMs ?? '?'}ms @ ${ev.actualRate || '?'}Hz, cb=${ev.callbacks ?? '?'}, mic="${ev.trackLabel || '?'}")\n` +
+                  `  DSP corr:  codeMatch=${d.pilotCodeMatchPct ?? '?'}% · ${d.peakToMeanDb ?? '?'}dB @ ${d.bestStartMs ?? '?'}ms · magicDist=${d.closestMagicHamming ?? '?'}/32 · psk#${ev.pskTag || '?'}${pskMismatch}`,
+              });
+            }
+          });
+
         if (sub === 'pickup') {
           const oneTimeKey = crypto.randomBytes(32);
           const dropIdHex = crypto.randomBytes(8).toString('hex');
@@ -790,6 +825,7 @@ export async function handleSlashCommand(rawLine, deps) {
           const srv = await openServer();
           srv.stageDrop(dropIdHex, fleet.encryptedBytes);
           deps.onPickupReady?.({ srv, dropIdHex, sessionCount: fleet.summary.totalSessions });
+          const offDiag = wirePhoneDiagLogger(srv, '[Rig A Pickup]');
 
           const ticket = packCouplerTicket({
             direction: 1,
@@ -802,6 +838,10 @@ export async function handleSlashCommand(rawLine, deps) {
           });
           oneTimeKey.fill(0);
 
+          // Pre-synthesize the DSSS waveform BEFORE awaiting the phone's `/api/mic-listening`
+          // so zero CPU ms are wasted after the phone starts its capture window!
+          const mod = modulateDsss(ticket, { psk, sampleRate: 16000, amplitude: 22000 });
+
           const connected = await awaitPhoneInTui(
             srv,
             'pickup',
@@ -809,46 +849,62 @@ export async function handleSlashCommand(rawLine, deps) {
             { awaitMic: true, micButtonLabel: 'Acoustic Sync (Pickup / Listen)' },
           );
           if (!connected) {
+            offDiag?.();
             await srv.close();
             push({ role: 'dim', text: 'Cancelled /sync pickup.' });
             return true;
           }
 
-          const mod = modulateDsss(ticket, { psk, sampleRate: 16000, amplitude: 18000 });
+          const phonePskWarn =
+            connected.pskTag && connected.pskTag !== pskTag4
+              ? `\n  ⚠ PSK MISMATCH DETECTED: Phone psk#${connected.pskTag} != Rig psk#${pskTag4} (${pskSourceLabel}) — match the PSK field on phone!`
+              : '';
           const breakdown = Object.entries(fleet.summary.countsByHarness)
             .map(([h, c]) => `${h}:${c}`)
             .join(', ');
           push({
             role: 'system',
             text:
-              `[Rig A Pickup] Packaged ${fleet.summary.totalSessions} sentinel-scrubbed sessions (${breakdown || '0'}) -> ${(fleet.encryptedBytes.length / 1024).toFixed(1)} KB AES-256-GCM drop.\n` +
+              `[Rig A Pickup] Packaged ${fleet.summary.totalSessions} sentinel-scrubbed sessions (${breakdown || '0'}) -> ${(fleet.encryptedBytes.length / 1024).toFixed(1)} KB AES-256-GCM drop (psk#${pskTag4} via ${pskSourceLabel}).\n` +
               (connected.micLive
-                ? `Phone mic is LIVE — chirping 256-bit key (${mod.durationMs}ms DSSS)…`
-                : `Chirping 256-bit key (${mod.durationMs}ms DSSS)…`),
+                ? `Phone mic is LIVE (${connected.sampleRate || '?'}Hz${connected.trackLabel ? `, "${connected.trackLabel}"` : ''}) — chirping 256-bit key (${mod.durationMs}ms DSSS)…`
+                : `Chirping 256-bit key (${mod.durationMs}ms DSSS)…`) +
+              phonePskWarn,
           });
           if (openFountainPane) {
-            await new Promise((r) => setTimeout(r, connected.micLive ? 200 : 600));
+            await new Promise((r) => setTimeout(r, connected.micLive ? 150 : 500));
           }
           try {
             let playing = true;
-            await playAudio(mod.pcm, { sampleRate: 16000 });
+            const tPlay0 = Date.now();
+            const playInfo = await playAudio(mod.pcm, { sampleRate: 16000 });
+            const wallMs = Date.now() - tPlay0;
             playing = false;
 
-            // If room noise spoiled try #1 and the operator taps "Acoustic Sync (Pickup)" again within 30s,
+            // If room noise spoiled try #1 and the operator taps "Acoustic Sync (Pickup)" again within 60s,
             // re-chirp automatically as long as the one-time drop hasn't been consumed yet!
-            const offRetry = srv.onMicListening?.(async () => {
+            const offRetry = srv.onMicListening?.(async (reInfo) => {
               if (playing || !srv.hasDrop?.(dropIdHex)) return;
               playing = true;
               try {
-                await new Promise((r) => setTimeout(r, 200));
+                await new Promise((r) => setTimeout(r, 150));
                 if (!srv.hasDrop?.(dropIdHex)) return;
+                const retryWarn =
+                  reInfo?.pskTag && reInfo.pskTag !== pskTag4
+                    ? ` (⚠ Phone psk#${reInfo.pskTag} != Rig psk#${pskTag4}!)`
+                    : '';
                 push({
                   role: 'system',
-                  text: `[Rig A Pickup] Phone mic re-armed — re-chirping 256-bit key (${mod.durationMs}ms DSSS)…`,
+                  text: `[Rig A Pickup] Phone mic re-armed (${reInfo?.sampleRate || '?'}Hz) — re-chirping 256-bit key (${mod.durationMs}ms DSSS)${retryWarn}…`,
                 });
-                await playAudio(mod.pcm, { sampleRate: 16000 });
-              } catch {
-                /* ignore retry playback error */
+                const tRe0 = Date.now();
+                const rePlay = await playAudio(mod.pcm, { sampleRate: 16000 });
+                push({
+                  role: 'dim',
+                  text: `[Rig A Pickup] Re-chirp finished via ${rePlay?.backend || 'speaker'} in ${Date.now() - tRe0}ms.`,
+                });
+              } catch (reErr) {
+                push({ role: 'error', text: `[Rig A Pickup] Re-chirp playback error: ${reErr.message}` });
               } finally {
                 playing = false;
               }
@@ -856,13 +912,17 @@ export async function handleSlashCommand(rawLine, deps) {
 
             push({
               role: 'system',
-              text: `✓ Acoustic key beamed! Keeping one-time encrypted drop open at ${srv.url}/api/coupler/${dropIdHex} for 30s (tap Listen again on phone to re-chirp if needed)…`,
+              text:
+                `✓ Acoustic key beamed via ${playInfo?.backend || 'speaker'} (playback took ${wallMs}ms for ${mod.durationMs}ms waveform)! ` +
+                `Keeping one-time encrypted drop open at ${srv.url}/api/coupler/${dropIdHex} for 60s (tap Listen again on phone to re-chirp if needed)…`,
             });
             setTimeout(() => {
               offRetry?.();
+              offDiag?.();
               srv.close().catch(() => {});
-            }, 30_000).unref?.();
+            }, 60_000).unref?.();
           } catch (err) {
+            offDiag?.();
             await srv.close();
             throw err;
           }
@@ -874,18 +934,7 @@ export async function handleSlashCommand(rawLine, deps) {
           const dropIdHex = crypto.randomBytes(8).toString('hex');
           const dummyKey = Buffer.alloc(32);
           deps.onDropoffReady?.({ srv, dropIdHex });
-
-          const connected = await awaitPhoneInTui(
-            srv,
-            'dropoff',
-            'Step 1/2 · Connect Phone to Baffle Pocket for Acoustic Dropoff',
-            { awaitMic: true, micButtonLabel: 'Acoustic Dropoff to Rig B' },
-          );
-          if (!connected) {
-            await srv.close();
-            push({ role: 'dim', text: 'Cancelled /sync dropoff.' });
-            return true;
-          }
+          const offDiag = wirePhoneDiagLogger(srv, '[Rig B Dropoff]');
 
           const beacon = packCouplerTicket({
             direction: 2,
@@ -896,10 +945,30 @@ export async function handleSlashCommand(rawLine, deps) {
             sessionCount: 0,
             psk,
           });
-          const mod = modulateDsss(beacon, { psk, sampleRate: 16000, amplitude: 18000 });
+          const mod = modulateDsss(beacon, { psk, sampleRate: 16000, amplitude: 22000 });
+
+          const connected = await awaitPhoneInTui(
+            srv,
+            'dropoff',
+            'Step 1/2 · Connect Phone to Baffle Pocket for Acoustic Dropoff',
+            { awaitMic: true, micButtonLabel: 'Acoustic Dropoff to Rig B' },
+          );
+          if (!connected) {
+            offDiag?.();
+            await srv.close();
+            push({ role: 'dim', text: 'Cancelled /sync dropoff.' });
+            return true;
+          }
+
+          const phonePskWarn =
+            connected.pskTag && connected.pskTag !== pskTag4
+              ? `\n  ⚠ PSK MISMATCH DETECTED: Phone psk#${connected.pskTag} != Rig psk#${pskTag4} (${pskSourceLabel})!`
+              : '';
           push({
             role: 'system',
-            text: `[Rig B Dropoff] ${connected.micLive ? 'Phone mic is LIVE — chirping' : 'Chirping'} dropoff beacon (${srv.ip}:${srv.port}, ${mod.durationMs}ms)…`,
+            text:
+              `[Rig B Dropoff] ${connected.micLive ? `Phone mic is LIVE (${connected.sampleRate || '?'}Hz) — chirping` : 'Chirping'} dropoff beacon (${srv.ip}:${srv.port}, ${mod.durationMs}ms, psk#${pskTag4} via ${pskSourceLabel})…` +
+              phonePskWarn,
           });
           let offRetry = null;
           try {
@@ -913,7 +982,7 @@ export async function handleSlashCommand(rawLine, deps) {
               if (playing || uploaded) return;
               playing = true;
               try {
-                await new Promise((r) => setTimeout(r, 200));
+                await new Promise((r) => setTimeout(r, 150));
                 if (uploaded) return;
                 push({
                   role: 'system',
@@ -928,7 +997,7 @@ export async function handleSlashCommand(rawLine, deps) {
             });
 
             if (openFountainPane) {
-              await new Promise((r) => setTimeout(r, connected.micLive ? 200 : 600));
+              await new Promise((r) => setTimeout(r, connected.micLive ? 150 : 500));
             }
             await playAudio(mod.pcm, { sampleRate: 16000 });
             playing = false;
@@ -937,10 +1006,20 @@ export async function handleSlashCommand(rawLine, deps) {
             offRetry?.();
             push({
               role: 'system',
-              text: `✓ Received ${(encryptedArchive.length / 1024).toFixed(1)} KB encrypted fleet archive! Listening 6.5s on mic for Phone's 256-bit acoustic key…`,
+              text: `✓ Received ${(encryptedArchive.length / 1024).toFixed(1)} KB encrypted fleet archive! Listening 7.5s on mic for Phone's 256-bit acoustic key…`,
             });
-            const rec = await recordAudio({ durationMs: 6500, sampleRate: 16000 });
-            const { payload: keyTicketBytes } = demodulateDsss(rec.pcm, { psk, sampleRate: rec.sampleRate });
+            const rec = await recordAudio({ durationMs: 7500, sampleRate: 16000 });
+            const recStats = inspectPcmSignal(rec.pcm, rec.sampleRate || 16000);
+            let demodRes;
+            try {
+              demodRes = demodulateDsss(rec.pcm, { psk, sampleRate: rec.sampleRate });
+            } catch (demodErr) {
+              const d = demodErr.diag || {};
+              throw new Error(
+                `${demodErr.message} [Rig mic=${recStats.dbfs}dBFS peak=${recStats.peak} backend=${rec.backend || '?'} corr=${d.peakToMeanDb ?? '?'}dB psk#${pskTag4}]`,
+              );
+            }
+            const { payload: keyTicketBytes } = demodRes;
             const keyTicket = unpackCouplerTicket(keyTicketBytes, { psk });
 
             const destRootDir = path.join(session.cfg.home, 'imported_sessions');
@@ -960,6 +1039,7 @@ export async function handleSlashCommand(rawLine, deps) {
                 `  Run \`/forge dataset\` to synthesize SFT + DPO training data across all local & imported sessions!`,
             });
           } finally {
+            offDiag?.();
             await srv.close();
           }
           return true;

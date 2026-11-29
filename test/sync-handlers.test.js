@@ -351,10 +351,93 @@ describe('/sync dropoff: failure paths', () => {
       await new Promise((r) => setTimeout(r, 350));
       expect(playCount).toBe(2);
 
+      // 4. Phone `/api/acoustic-diag` telemetry surfaces mic dBFS, correlation SNR, and PSK mismatch warnings in Rig TUI:
+      await fetch(`${srv.httpUrl}/api/acoustic-diag`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          event: 'rx_fail',
+          role: 'pickup',
+          mode: 'dsss',
+          pskTag: '0000',
+          actualRate: 48000,
+          trackLabel: 'iPhone Microphone',
+          callbacks: 105,
+          rawStats: { dbfs: -48.2, peak: 190, durationMs: 9000 },
+          error: 'DSSS despreading failed (no DSSS pilot spike above room floor)',
+          diag: { reason: 'weak_or_wrong_psk', peakToMeanDb: 4.1, bestStartMs: 1240, closestMagicHamming: 15 },
+        }),
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      expect(outA.text()).toContain('[Phone RX FAIL]');
+      expect(outA.text()).toContain('PSK MISMATCH');
+      expect(outA.text()).toContain('iPhone Microphone');
+
       sessionA.vault.wipe();
     } finally {
       await srv?.close();
       rigA.dispose();
     }
   }, 30_000);
+
+  it('acquires DSSS frames with >4s speaker startup delay, impulsive mic clicks, and 300 ppm clock skew', () => {
+    const payload = new Uint8Array(62);
+    payload[0] = 0xbf;
+    payload[1] = 0x59;
+    for (let i = 2; i < 62; i++) payload[i] = (i * 37) & 0xff;
+
+    const mod = modulateDsss(payload, { psk: PSK, sampleRate: 16000, amplitude: 18000 });
+
+    // Resample `mod.pcm` with +300 ppm crystal clock skew (simulates speaker vs iPhone ADC drift over 4.6s!)
+    const skew = 1.0003;
+    const skewedLen = Math.floor(mod.pcm.length / skew);
+    const skewedSig = new Int16Array(skewedLen);
+    for (let i = 0; i < skewedLen; i++) {
+      const pos = i * skew;
+      const idx = Math.floor(pos);
+      const frac = pos - idx;
+      const a = mod.pcm[idx] || 0;
+      const b = mod.pcm[Math.min(mod.pcm.length - 1, idx + 1)] || 0;
+      skewedSig[i] = Math.round(a + (b - a) * frac);
+    }
+
+    // Place chirp at t = 4.25s (68,000 samples — beyond the old 4.0s search cap!) and inject a max-scale click at t = 0.4s
+    const leadSamples = Math.round(16000 * 4.25);
+    const rxBuf = new Int16Array(leadSamples + skewedSig.length + 3200);
+    for (let k = 0; k < 48; k++) {
+      rxBuf[6400 + k] = k % 2 === 0 ? 32000 : -32000; // Violent initial mic pop
+    }
+    for (let i = 0; i < rxBuf.length; i++) {
+      const noise = (Math.sin(i * 12.9898) * 1800) | 0;
+      const sig = i >= leadSamples && i < leadSamples + skewedSig.length ? skewedSig[i - leadSamples] : 0;
+      rxBuf[i] = Math.max(-32768, Math.min(32767, rxBuf[i] + sig + noise));
+    }
+
+    const res = demodulateDsss(rxBuf, { psk: PSK, sampleRate: 16000 });
+    expect(res.crcOk).toBe(true);
+    expect(res.payload).toEqual(payload);
+    expect(res.diag.lockOffsetMs).toBeGreaterThan(4200);
+  });
+
+  it('surfaces structured err.diag when mic captures silence vs wrong PSK', () => {
+    const silent = new Int16Array(16000 * 6);
+    let silentErr = null;
+    try {
+      demodulateDsss(silent, { psk: PSK, sampleRate: 16000 });
+    } catch (e) {
+      silentErr = e;
+    }
+    expect(silentErr?.diag?.reason).toBe('mic_silent');
+
+    const mod = modulateDsss(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]), { psk: PSK, sampleRate: 16000 });
+    const padded = new Int16Array(4000 + mod.pcm.length + 4000);
+    padded.set(mod.pcm, 4000);
+    let pskErr = null;
+    try {
+      demodulateDsss(padded, { psk: 'wrong-psk', sampleRate: 16000 });
+    } catch (e) {
+      pskErr = e;
+    }
+    expect(pskErr?.diag?.reason).toBe('weak_or_wrong_psk');
+  });
 });
