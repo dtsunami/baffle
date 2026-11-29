@@ -23,6 +23,7 @@ import { packMultiHarnessSyncArchive } from '../src/forge/multi_harvest.js';
 import { modulateDsss, demodulateDsss } from '../src/channels/modem/dsss_chirp.js';
 import { packCouplerTicket, unpackCouplerTicket } from '../src/channels/modem/acoustic_sync.js';
 import { startPocketServer } from '../src/server/pocket_server.js';
+import { rankAudioInputName } from '../src/audio/devices.js';
 import { Vault } from '../src/vault/secretbox.js';
 import { SentinelSanitizer } from '../src/baffle/sanitizer.js';
 import { isolatedHome, makeTmpDir, cleanup } from './helpers/tmp.js';
@@ -476,5 +477,34 @@ describe('/sync dropoff: failure paths', () => {
     expect(res.crcOk).toBe(true);
     expect(res.payload).toEqual(payload);
     expect(res.diag.rsCorrectedBytes).toBeGreaterThan(0);
+  });
+
+  it('synchronizes phone key chirp via /api/await-host-mic and ranks real mics ahead of Stereo Mix', async () => {
+    expect(rankAudioInputName('Microphone Array (Realtek(R) Audio)')).toBeGreaterThan(
+      rankAudioInputName('Stereo Mix (Realtek(R) Audio)'),
+    );
+    expect(rankAudioInputName('Headset Microphone')).toBeGreaterThan(
+      rankAudioInputName('CABLE Output (VB-Audio Virtual Cable)'),
+    );
+
+    const srv = await startPocketServer({ host: '127.0.0.1' });
+    try {
+      let resolved = false;
+      const waitReq = fetch(`${srv.httpUrl}/api/await-host-mic?timeoutMs=3000`)
+        .then((r) => r.json())
+        .then((d) => {
+          resolved = true;
+          return d;
+        });
+
+      await new Promise((r) => setTimeout(r, 120));
+      expect(resolved).toBe(false); // Holds phone until Rig B's FFmpeg mic stream is actually live!
+
+      srv.markHostMicReady(true);
+      const out = await waitReq;
+      expect(out.ready).toBe(true);
+    } finally {
+      await srv.close();
+    }
   });
 });

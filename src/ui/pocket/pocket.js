@@ -249,7 +249,7 @@ document.getElementById('btnUnlockVault').addEventListener('click', async () => 
       ramVaultEntries = JSON.parse(new TextDecoder().decode(pt));
       log(`Unlocked Pocket Vault (${Object.keys(ramVaultEntries).length} entries).`);
     }
-    carriedSessions = (await idbGet('sessions_v1')) || [];
+    carriedSessions = await loadCarriedSessions();
     badge.textContent = 'Vault Unlocked';
     badge.classList.remove('locked');
     vaultControls.style.display = 'block';
@@ -440,7 +440,7 @@ async function playAcousticPayload(payloadBytes, mode, pskStr) {
   const cleanPsk = String(pskStr || 'baffle-pocket-sync').trim();
   const mod =
     mode === 'dsss'
-      ? modulateDsss(payloadBytes, { psk: cleanPsk, sampleRate: 16000, amplitude: 18000 })
+      ? modulateDsss(payloadBytes, { psk: cleanPsk, sampleRate: 16000, amplitude: 25000 })
       : modulateCss(payloadBytes, { sampleRate: 16000 });
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
   let ctx;
@@ -643,6 +643,131 @@ document.getElementById('btnChirpTx').addEventListener('click', async () => {
   }
 });
 
+/**
+ * Cross-Origin Transfer Helper (iOS Safari Origin Isolation Fix!):
+ *
+ * Each ephemeral `/sync` server listens on `https://<rig-ip>:<random-port>`, which browsers isolate
+ * into its OWN IndexedDB origin! If the user scans Rig B's QR code (`https://<rigB-ip>:<portB>/?mode=dropoff`),
+ * IndexedDB on Origin B cannot see `sessions_v1` saved on Origin A (`https://<rigA-ip>:<portA>`)!
+ *
+ * How we bridge Rig A -> Phone -> Rig B seamlessly while keeping the 256-bit key 100% off the network:
+ *   1. Same browser tab (`window.name`): survives cross-origin navigation (`location.href` or typing URL)
+ *      inside the same Safari/Chrome tab while NEVER sending a single byte in HTTP requests or Referer headers!
+ *   2. Portable `.bfpocket` Encrypted Coupler File (`Download` / `Load Armed Bundle`): when iOS Camera QR
+ *      opens a brand-new Safari tab on Rig B's origin, 1 tap loads the saved `.bfpocket` file from iPhone
+ *      Files/Downloads (or shares between Home Screen PWA & Safari)!
+ */
+const WINDOW_CARRY_PREFIX = 'BAFFLE_CARRY_V1:';
+
+function saveCrossTabCarry(metaOnlyEntry, rawBytes) {
+  try {
+    // Store binary Uint8Array directly in IndexedDB (avoids 33% base64 bloat on 11MB fleet archives!)
+    // AND stash compact metadata + base64 in `window.name` if <= 16 MB so same-tab navigation carries it across ports!
+    if (rawBytes && rawBytes.length <= 16 * 1024 * 1024) {
+      const payload = { ...metaOnlyEntry, rawBytesB64: bytesToBase64(rawBytes) };
+      window.name = WINDOW_CARRY_PREFIX + JSON.stringify(payload);
+    }
+  } catch {
+    /* window.name quota exceeded; IDB + file export still available */
+  }
+}
+
+async function loadCarriedSessions() {
+  let list = [];
+  try {
+    list = (await idbGet('sessions_v1')) || [];
+  } catch {
+    list = [];
+  }
+  // Hydrate from `window.name` if user navigated the same tab from Rig A's `ip:port` to Rig B's `ip:port`!
+  try {
+    if (typeof window.name === 'string' && window.name.startsWith(WINDOW_CARRY_PREFIX)) {
+      const carried = JSON.parse(window.name.slice(WINDOW_CARRY_PREFIX.length));
+      if (carried?.dropIdHex && !list.some((x) => x.dropIdHex === carried.dropIdHex)) {
+        list = [carried, ...list];
+        await idbSet('sessions_v1', list).catch(() => {});
+      }
+    }
+  } catch {
+    /* ignore malformed window.name */
+  }
+  return list;
+}
+
+function getEntryBytes(entry) {
+  if (entry.rawBytes instanceof Uint8Array) return entry.rawBytes;
+  if (entry.rawBytes instanceof ArrayBuffer) return new Uint8Array(entry.rawBytes);
+  if (ArrayBuffer.isView(entry.rawBytes)) {
+    return new Uint8Array(entry.rawBytes.buffer, entry.rawBytes.byteOffset, entry.rawBytes.byteLength);
+  }
+  if (typeof entry.rawBytesB64 === 'string' && entry.rawBytesB64.length > 0) {
+    return base64ToBytes(entry.rawBytesB64);
+  }
+  return null;
+}
+
+function downloadArmedBundleFile(entry, encBytes) {
+  try {
+    // `.bfpocket` binary format: [Magic "BFPK" 4B] [headerLen u32 BE] [JSON header (tag, sessionCount, dropIdHex, oneTimeKeyHex)] [encBytes]
+    const hdrBytes = new TextEncoder().encode(
+      JSON.stringify({
+        v: 1,
+        tag: entry.tag,
+        sessionCount: entry.sessionCount || 1,
+        dropIdHex: entry.dropIdHex,
+        oneTimeKeyHex: entry.oneTimeKeyHex,
+        importedAt: entry.importedAt,
+      }),
+    );
+    const out = new Uint8Array(8 + hdrBytes.length + encBytes.length);
+    out.set([0x42, 0x46, 0x50, 0x4b], 0); // "BFPK"
+    out[4] = (hdrBytes.length >>> 24) & 0xff;
+    out[5] = (hdrBytes.length >>> 16) & 0xff;
+    out[6] = (hdrBytes.length >>> 8) & 0xff;
+    out[7] = hdrBytes.length & 0xff;
+    out.set(hdrBytes, 8);
+    out.set(encBytes, 8 + hdrBytes.length);
+
+    const blob = new Blob([out], { type: 'application/octet-stream' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `${entry.tag || 'baffle-fleet'}.bfpocket`;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      URL.revokeObjectURL(a.href);
+      a.remove();
+    }, 2000);
+  } catch (e) {
+    log(`Bundle file save note: ${e.message}`);
+  }
+}
+
+async function importArmedBundleFile(file) {
+  const buf = new Uint8Array(await file.arrayBuffer());
+  if (buf.length < 16 || buf[0] !== 0x42 || buf[1] !== 0x46 || buf[2] !== 0x50 || buf[3] !== 0x4b) {
+    throw new Error('Not a valid .bfpocket bundle file');
+  }
+  const hdrLen = ((buf[4] << 24) >>> 0) + (buf[5] << 16) + (buf[6] << 8) + buf[7];
+  if (8 + hdrLen > buf.length) throw new Error('Corrupted .bfpocket header');
+  const hdr = JSON.parse(new TextDecoder().decode(buf.subarray(8, 8 + hdrLen)));
+  const encBytes = buf.slice(8 + hdrLen);
+  const entry = {
+    tag: hdr.tag || `fleet-${String(hdr.dropIdHex || '').slice(0, 8)}`,
+    bytes: encBytes.length,
+    sessionCount: hdr.sessionCount || 1,
+    dropIdHex: hdr.dropIdHex || '0000000000000000',
+    oneTimeKeyHex: hdr.oneTimeKeyHex,
+    rawBytes: encBytes,
+    importedAt: hdr.importedAt || new Date().toLocaleTimeString(),
+  };
+  carriedSessions = [entry, ...carriedSessions.filter((s) => s.dropIdHex !== entry.dropIdHex).slice(0, 4)];
+  await idbSet('sessions_v1', carriedSessions);
+  saveCrossTabCarry({ ...entry, rawBytes: undefined }, encBytes);
+  renderSessionList();
+  return entry;
+}
+
 // Step 1 on Rig A: Listen for `0xBF59` Acoustic Coupler Pickup Ticket -> store 256-bit key in Phone + pull encrypted archive!
 document.getElementById('btnListenRx').addEventListener('click', async () => {
   const couplerStatEl = document.getElementById('couplerStat');
@@ -668,14 +793,26 @@ document.getElementById('btnListenRx').addEventListener('click', async () => {
           sessionCount: ticket.sessionCount,
           dropIdHex: ticket.dropIdHex,
           oneTimeKeyHex: bytesToHex(ticket.oneTimeKey),
-          rawBytesB64: bytesToBase64(encBuf),
+          rawBytes: encBuf, // Native binary Uint8Array in IndexedDB (handles 10-50MB archives cleanly on iOS!)
           importedAt: new Date().toLocaleTimeString(),
         };
-        carriedSessions = [entry, ...carriedSessions.slice(0, 9)];
+        carriedSessions = [entry, ...carriedSessions.slice(0, 4)];
         await idbSet('sessions_v1', carriedSessions);
+        saveCrossTabCarry({ ...entry, rawBytes: undefined }, encBuf);
         renderSessionList();
         if (couplerStatEl) couplerStatEl.textContent = `Armed (${ticket.sessionCount} sessions)`;
-        log(`✓ ARMED! Stored ${ticket.sessionCount} encrypted sessions (${encBuf.length} B) + 256-bit key in Phone. Walk to Rig B & tap "Acoustic Dropoff"!`);
+        postAcousticDiag({
+          event: 'pickup_armed',
+          sessionCount: ticket.sessionCount,
+          bytes: encBuf.length,
+          dropIdHex: ticket.dropIdHex,
+        });
+        log(
+          `✓ ARMED! Stored ${ticket.sessionCount} encrypted sessions (${(encBuf.length / 1024).toFixed(1)} KB) + 256-bit key in Phone.\n` +
+            `  TIP: Stay on THIS tab when walking to Rig B (just tap "Acoustic Dropoff to Rig B" — no need to scan Rig B's QR!), OR tap "Save .bfpocket" if switching tabs!`,
+        );
+        const saveBtn = document.getElementById('btnSaveCarryFile');
+        if (saveBtn) saveBtn.style.display = 'inline-block';
         return;
       }
     }
@@ -689,39 +826,89 @@ document.getElementById('btnListenRx').addEventListener('click', async () => {
   }
 });
 
+document.getElementById('btnSaveCarryFile')?.addEventListener('click', () => {
+  const armed = carriedSessions.find((s) => s.oneTimeKeyHex && getEntryBytes(s));
+  if (!armed) return log('No armed bundle to save yet.');
+  downloadArmedBundleFile(armed, getEntryBytes(armed));
+  log(`Saved ${armed.tag}.bfpocket to iPhone Downloads — you can load it from any Rig B tab!`);
+});
+
+const carryFileInput = document.getElementById('carryFileInput');
+document.getElementById('btnLoadCarryFile')?.addEventListener('click', () => carryFileInput?.click());
+carryFileInput?.addEventListener('change', async (ev) => {
+  const file = ev.target.files?.[0];
+  if (!file) return;
+  try {
+    const entry = await importArmedBundleFile(file);
+    log(`✓ Loaded armed bundle ${entry.tag} (${entry.sessionCount} sessions, ${(entry.bytes / 1024).toFixed(1)} KB) — tap "Acoustic Dropoff to Rig B" now!`);
+  } catch (err) {
+    log(`Load bundle error: ${err.message}`);
+  }
+  carryFileInput.value = '';
+});
+
 // Step 2 on Rig B: Walk up to Rig B running `/sync dropoff`, tap once:
-//   1. Opens mic -> notifies `/api/mic-listening` -> listens 7.5s for Rig B's `0xBF59` beacon (`ip:port` + `dropIdHex`).
-//   2. POSTs the carried AES-256-GCM ciphertext (`0xBF5A`) to Rig B's coupler over LAN/WireGuard in <100ms.
-//   3. Chirps the stored 256-bit `oneTimeKey` over room audio into Rig B's mic so the key NEVER crosses Wi-Fi!
+//   1. Opens mic -> notifies `/api/mic-listening` (if on Rig B's origin) -> listens 10.5s for Rig B's `0xBF59` beacon (`ip:port` + `dropIdHex`).
+//   2. POSTs the carried AES-256-GCM ciphertext (`0xBF5A`) to Rig B's coupler over LAN/WireGuard.
+//   3. Waits for Rig B's `/api/await-host-mic` barrier so Rig B's FFmpeg mic is LIVE, then chirps the 256-bit `oneTimeKey` over room audio!
 document.getElementById('btnDropoffSync').addEventListener('click', async () => {
   const couplerStatEl = document.getElementById('couplerStat');
   try {
-    const armed = carriedSessions.find((s) => s.oneTimeKeyHex && s.rawBytesB64);
+    const armed = carriedSessions.find((s) => s.oneTimeKeyHex && getEntryBytes(s));
     if (!armed) {
-      log('No armed fleet bundle in Pocket — run Acoustic Sync (Pickup) at Rig A first!');
+      log(
+        `No armed fleet bundle in THIS browser origin (${window.location.origin})!\n` +
+          `  -> Why: Scanning Rig B's QR opens a new port/origin with separate iOS Safari storage.\n` +
+          `  -> Fix 1: Switch back to your Rig A browser tab (which still holds your ${carriedSessions.length ? '' : 'armed '}bundle!) and tap "Acoustic Dropoff to Rig B" there (press Space on Rig B TUI to chirp!).\n` +
+          `  -> Fix 2: Tap "Save .bfpocket" on the Rig A tab, then tap "Load .bfpocket" right here!`,
+      );
+      postAcousticDiag({
+        event: 'dropoff_no_bundle',
+        origin: window.location.origin,
+      });
+      if (carryFileInput) carryFileInput.click();
       return;
     }
     const mode = document.getElementById('acousticMode').value;
     const pskStr = document.getElementById('acousticPsk').value || 'baffle-pocket-sync';
     const pskBytes = await sha256PskBytes(pskStr);
 
-    log(`Opening mic — Rig B will chirp dropoff beacon once mic is live (10.5s window)…`);
+    log(`Opening mic — Rig B will chirp dropoff beacon once mic is live (10.5s window; press Space on Rig B if keeping Rig A tab)…`);
     const rx = await listenAcousticWindow(10500, mode, pskStr, { role: 'dropoff' });
     const beacon = await unpackCouplerTicketWeb(rx.payload, pskBytes);
     if (!beacon || beacon.direction !== 2) {
       throw new Error('Did not hear a Rig B dropoff beacon (run `/sync dropoff` on Rig B)');
     }
 
-    const encBytes = base64ToBytes(armed.rawBytesB64);
-    log(`Heard Rig B (${beacon.ip}:${beacon.port})! Uploading ${encBytes.length}B ciphertext…`);
-    const upRes = await fetch(beacon.url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/octet-stream' },
-      body: encBytes,
-    });
+    const encBytes = getEntryBytes(armed);
+    const baseRigBUrl = beacon.url.replace(/\/api\/coupler\/[^/]+$/, '');
+    log(`Heard Rig B (${beacon.ip}:${beacon.port})! Uploading ${(encBytes.length / 1024).toFixed(1)} KB ciphertext…`);
+
+    let upRes;
+    try {
+      upRes = await fetch(beacon.url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/octet-stream' },
+        body: encBytes,
+      });
+    } catch (fetchErr) {
+      // If opened from Rig A's HTTPS tab without Local Root CA installed yet, Safari blocks cross-port self-signed HTTPS fetch:
+      throw new Error(
+        `HTTPS upload to ${beacon.ip}:${beacon.port} blocked by browser TLS (${fetchErr.message}) — tap "Save .bfpocket" below, scan Rig B's QR, and tap "Load .bfpocket"!`,
+      );
+    }
     if (!upRes.ok) throw new Error(`Upload HTTP ${upRes.status}`);
 
-    await new Promise((r) => setTimeout(r, 450)); // Let Rig B open its mic recorder cleanly
+    // Synchronize with Rig B's microphone startup (`/api/await-host-mic`) so we NEVER chirp before FFmpeg DirectShow is recording!
+    if (couplerStatEl) couplerStatEl.textContent = 'Awaiting Rig B Mic…';
+    log(`Upload OK! Waiting for Rig B microphone to go live…`);
+    try {
+      await fetch(`${baseRigBUrl}/api/await-host-mic?timeoutMs=4000`);
+    } catch {
+      await new Promise((r) => setTimeout(r, 900));
+    }
+    await new Promise((r) => setTimeout(r, 200));
+
     const keyTicket = await packCouplerTicketWeb({
       direction: 2,
       ip: beacon.ip,
@@ -732,14 +919,33 @@ document.getElementById('btnDropoffSync').addEventListener('click', async () => 
       pskBytes,
     });
     if (couplerStatEl) couplerStatEl.textContent = 'Chirping Key…';
-    log(`Chirping 256-bit decryption key over room audio to Rig B…`);
+    log(`Rig B mic is LIVE — chirping 256-bit decryption key over room audio (turn iPhone volume UP & turn Silent switch OFF!)…`);
     await playAcousticPayload(keyTicket, mode, pskStr);
     if (couplerStatEl) couplerStatEl.textContent = 'Dropoff Complete';
-    log(`✓ DROPOFF COMPLETE! ${armed.sessionCount || 1} sessions unlocked on Rig B.`);
+    log(`✓ Key chirped! Check Rig B terminal for "ACOUSTIC DROPOFF UNLOCKED" (tap "Re-Chirp Key Only" below if Rig B needs a 2nd listen).`);
+    lastDropoffKeyArgs = { keyTicket, mode, pskStr, baseRigBUrl };
+    const reBtn = document.getElementById('btnRechirpKey');
+    if (reBtn) reBtn.style.display = 'inline-block';
   } catch (err) {
     if (couplerStatEl) couplerStatEl.textContent = 'Retry Dropoff';
     log(`Dropoff error: ${err.message}`);
+    postAcousticDiag({ event: 'dropoff_fail', error: err.message });
   }
+});
+
+let lastDropoffKeyArgs = null;
+document.getElementById('btnRechirpKey')?.addEventListener('click', async () => {
+  if (!lastDropoffKeyArgs) return;
+  const { keyTicket, mode, pskStr, baseRigBUrl } = lastDropoffKeyArgs;
+  log(`Re-chirping 256-bit decryption key to Rig B…`);
+  fetch(`${baseRigBUrl}/api/acoustic-diag`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ event: 'rechirp_key' }),
+  }).catch(() => {});
+  await new Promise((r) => setTimeout(r, 400));
+  await playAcousticPayload(keyTicket, mode, pskStr);
+  log(`✓ Key re-chirped!`);
 });
 
 // ============================================================================
@@ -1026,8 +1232,12 @@ document.getElementById('btnStopEmit').addEventListener('click', () => {
   emitTimer = null;
 });
 
-// Initial load of carried sessions metadata
-idbGet('sessions_v1').then((list) => {
+// Initial load of carried sessions metadata (including cross-port same-tab `window.name` hydration!)
+loadCarriedSessions().then((list) => {
   carriedSessions = list || [];
   renderSessionList();
+  if (carriedSessions.some((s) => s.oneTimeKeyHex && getEntryBytes(s))) {
+    const saveBtn = document.getElementById('btnSaveCarryFile');
+    if (saveBtn) saveBtn.style.display = 'inline-block';
+  }
 });

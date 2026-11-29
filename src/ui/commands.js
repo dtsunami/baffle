@@ -796,12 +796,39 @@ export async function handleSlashCommand(rawLine, deps) {
               ev.pskTag && ev.pskTag !== pskTag4
                 ? ` · ⚠ PSK MISMATCH! Phone psk#${ev.pskTag} != Rig psk#${pskTag4} (${pskSourceLabel})`
                 : '';
-            if (ev.event === 'rx_ok') {
+            if (ev.event === 'drop_pulled') {
+              push({
+                role: 'system',
+                text: `${prefix} ✓ Phone pulled ${(Number(ev.bytes || 0) / 1024).toFixed(1)} KB encrypted fleet archive (drop ${ev.dropIdHex} burned on read)!`,
+              });
+            } else if (ev.event === 'pickup_armed') {
+              push({
+                role: 'system',
+                text: `${prefix} ✓ Phone ARMED (${ev.sessionCount || 0} sessions + 256-bit key stored in Pocket)! Ready for \`/sync dropoff\` on Rig B.`,
+              });
+            } else if (ev.event === 'dropoff_no_bundle') {
+              push({
+                role: 'error',
+                text:
+                  `${prefix} [Phone Note] Tapped Dropoff on a fresh browser tab/origin (${ev.origin || '?'}) with no bundle!\n` +
+                  `  -> Either switch back to your Rig A browser tab on phone (press [Space] here to chirp!), OR tap "Save .bfpocket" on the Rig A tab and "Load .bfpocket" on this tab.`,
+              });
+            } else if (ev.event === 'dropoff_fail') {
+              push({
+                role: 'error',
+                text: `${prefix} [Phone Dropoff Error] ${ev.error || 'unknown error'}`,
+              });
+            } else if (ev.event === 'rechirp_key') {
+              push({
+                role: 'system',
+                text: `${prefix} Phone requested key re-chirp…`,
+              });
+            } else if (ev.event === 'rx_ok') {
               push({
                 role: 'system',
                 text: `${prefix} [Phone RX OK] mic=${rs.dbfs ?? '?'}dBFS (peak=${rs.peak ?? '?'}, ${ev.actualRate || '?'}Hz "${ev.trackLabel || ''}") · lock@${d.lockOffsetMs ?? '?'}ms · corr=${d.peakToMeanDb ?? '?'}dB · skew=${d.skewPpm ?? 0}ppm · fecFixed=${d.rsCorrectedBytes ?? 0}B${pskMismatch}`,
               });
-            } else {
+            } else if (ev.event === 'rx_fail') {
               push({
                 role: 'error',
                 text:
@@ -916,11 +943,20 @@ export async function handleSlashCommand(rawLine, deps) {
                 `✓ Acoustic key beamed via ${playInfo?.backend || 'speaker'} (playback took ${wallMs}ms for ${mod.durationMs}ms waveform)! ` +
                 `Keeping one-time encrypted drop open at ${srv.url}/api/coupler/${dropIdHex} for 60s (tap Listen again on phone to re-chirp if needed)…`,
             });
-            setTimeout(() => {
+            const closePickupSrv = () => {
+              clearTimeout(autoCloseTimer);
               offRetry?.();
+              offArmedClose?.();
               offDiag?.();
               srv.close().catch(() => {});
-            }, 60_000).unref?.();
+            };
+            const offArmedClose = srv.onAcousticDiag?.((ev) => {
+              if (ev.event === 'pickup_armed') {
+                setTimeout(closePickupSrv, 300).unref?.();
+              }
+            });
+            const autoCloseTimer = setTimeout(closePickupSrv, 60_000);
+            autoCloseTimer.unref?.();
           } catch (err) {
             offDiag?.();
             await srv.close();
@@ -1002,25 +1038,65 @@ export async function handleSlashCommand(rawLine, deps) {
             await playAudio(mod.pcm, { sampleRate: 16000 });
             playing = false;
 
+            // Pre-warm OS microphone device list while waiting for ciphertext upload so FFmpeg opens instantly!
+            if (!deps.recordAudio) {
+              try {
+                listAudioDevices();
+              } catch {
+                /* ignore */
+              }
+            }
+
             const { bytes: encryptedArchive } = await waitUpload;
             offRetry?.();
-            push({
-              role: 'system',
-              text: `✓ Received ${(encryptedArchive.length / 1024).toFixed(1)} KB encrypted fleet archive! Listening 9.5s on mic for Phone's 256-bit acoustic key…`,
-            });
-            const rec = await recordAudio({ durationMs: 9500, sampleRate: 16000 });
-            const recStats = inspectPcmSignal(rec.pcm, rec.sampleRate || 16000);
-            let demodRes;
-            try {
-              demodRes = demodulateDsss(rec.pcm, { psk, sampleRate: rec.sampleRate });
-            } catch (demodErr) {
-              const d = demodErr.diag || {};
-              throw new Error(
-                `${demodErr.message} [Rig mic=${recStats.dbfs}dBFS peak=${recStats.peak} backend=${rec.backend || '?'} corr=${d.peakToMeanDb ?? '?'}dB psk#${pskTag4}]`,
-              );
+
+            // Listen up to 2 attempts for the iPhone's 256-bit acoustic key chirp (signaling `/api/await-host-mic`
+            // the instant FFmpeg DirectShow / AVFoundation / PulseAudio begins recording samples!).
+            let keyTicket = null;
+            for (let attempt = 1; attempt <= 2 && !keyTicket; attempt++) {
+              srv.markHostMicReady?.(false);
+              push({
+                role: 'system',
+                text:
+                  attempt === 1
+                    ? `✓ Received ${(encryptedArchive.length / 1024).toFixed(1)} KB encrypted fleet archive! Opening Rig B mic (10.5s window — hold phone speaker near Rig mic, iPhone Silent switch OFF)…`
+                    : `[Rig B Dropoff] Attempt #1 did not lock — listening 10.5s again (tap "Re-Chirp Key Only" on phone now!)…`,
+              });
+
+              const rec = await recordAudio({
+                durationMs: 10500,
+                sampleRate: 16000,
+                onCaptureLive: () => {
+                  srv.markHostMicReady?.(true);
+                },
+              });
+              srv.markHostMicReady?.(true);
+              const recStats = inspectPcmSignal(rec.pcm, rec.sampleRate || 16000);
+
+              try {
+                const demodRes = demodulateDsss(rec.pcm, { psk, sampleRate: rec.sampleRate });
+                const d = demodRes.diag || {};
+                push({
+                  role: 'system',
+                  text: `[Rig B Mic RX OK] mic=${recStats.dbfs}dBFS (peak=${recStats.peak}, dev="${rec.device || rec.backend || '?'}") · lock@${d.lockOffsetMs ?? '?'}ms · corr=${d.peakToMeanDb ?? '?'}dB · skew=${d.skewPpm ?? 0}ppm · fecFixed=${d.rsCorrectedBytes ?? 0}B`,
+                });
+                keyTicket = unpackCouplerTicket(demodRes.payload, { psk });
+              } catch (demodErr) {
+                const d = demodErr.diag || {};
+                const diagMsg =
+                  `${demodErr.message}\n` +
+                  `  Rig B mic: ${recStats.dbfs}dBFS (peak=${recStats.peak}, dur=${recStats.durationMs}ms, dev="${rec.device || rec.backend || '?'}")\n` +
+                  `  DSP corr:  codeMatch=${d.pilotCodeMatchPct ?? '?'}% · ${d.peakToMeanDb ?? '?'}dB @ ${d.bestStartMs ?? '?'}ms · magicDist=${d.closestMagicHamming ?? '?'}/32 · psk#${pskTag4}` +
+                  (recStats.peak < 80
+                    ? `\n  ⚠ Rig B mic heard near-silence! Check iPhone Ringer/Silent switch + volume, or run \`/modem devices\` on Rig B.`
+                    : '');
+                if (attempt === 1 && openFountainPane) {
+                  push({ role: 'error', text: `[Rig B Mic RX try #1] ${diagMsg}` });
+                } else {
+                  throw new Error(diagMsg);
+                }
+              }
             }
-            const { payload: keyTicketBytes } = demodRes;
-            const keyTicket = unpackCouplerTicket(keyTicketBytes, { psk });
 
             const destRootDir = path.join(session.cfg.home, 'imported_sessions');
             const unpacked = unpackMultiHarnessSyncArchive(encryptedArchive, {

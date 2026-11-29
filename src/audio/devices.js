@@ -95,11 +95,34 @@ export function wavBufferToPcm16(wavBuf) {
   throw new Error('WAV buffer missing data chunk');
 }
 
+let _cachedWinDshowDevs = null;
+
+/**
+ * Score a Windows DirectShow audio input name so real physical microphones (`Microphone Array`,
+ * `USB Microphone`, `Headset Microphone`) ALWAYS rank ahead of silent virtual loopback/mixer traps
+ * (`Stereo Mix`, `VB-Audio`, `Steam Streaming`, `NVIDIA Broadcast`, `Virtual Audio`)!
+ */
+export function rankAudioInputName(name) {
+  const s = String(name || '').toLowerCase();
+  let score = 0;
+  if (/stereo\s*mix|what\s*u\s*hear|loopback|vb-audio|cable\s*output|voicemeeter|virtual|steam\s*streaming|oculus|line\s*in/i.test(s)) {
+    score -= 100;
+  }
+  if (/microphone|mic\b|array|headset|webcam|usb\s*audio/i.test(s)) {
+    score += 40;
+  }
+  if (/realtek|intel\s*smart\s*sound|apple|rode|yeti|shure|focusrite|scarlett|logitech/i.test(s)) {
+    score += 15;
+  }
+  return score;
+}
+
 /**
  * Enumerate OS audio input/output devices across Windows (`dshow` + WASAPI), macOS (`avfoundation`),
- * and Linux/Pi (`pactl` / `aplay -l`).
+ * and Linux/Pi (`pactl` / `aplay -l`). Memoizes Windows DirectShow enumeration so `recordPcm16`
+ * opens the mic with zero pre-spawn delay!
  */
-export function listAudioDevices() {
+export function listAudioDevices({ refresh = false } = {}) {
   const platform = process.platform;
   const devices = [
     { id: 'default', kind: 'both', name: 'System Default Audio / Paired Bluetooth Output', platform },
@@ -108,12 +131,18 @@ export function listAudioDevices() {
 
   try {
     if (platform === 'win32') {
-      if (hasBinary('ffmpeg')) {
+      if (!refresh && _cachedWinDshowDevs) {
+        devices.push(..._cachedWinDshowDevs);
+      } else if (hasBinary('ffmpeg')) {
         const res = spawnSyncStderr('ffmpeg', ['-hide_banner', '-list_devices', 'true', '-f', 'dshow', '-i', 'dummy']);
         const matches = res.matchAll(/"([^"]+)"\s+\((audio)\)/gi);
+        const found = [];
         for (const m of matches) {
-          devices.push({ id: `dshow:${m[1]}`, kind: 'input', name: m[1], platform });
+          found.push({ id: `dshow:${m[1]}`, kind: 'input', name: m[1], platform });
         }
+        found.sort((a, b) => rankAudioInputName(b.name) - rankAudioInputName(a.name));
+        if (found.length > 0) _cachedWinDshowDevs = found;
+        devices.push(...found);
       }
     } else if (platform === 'darwin') {
       if (hasBinary('ffmpeg')) {

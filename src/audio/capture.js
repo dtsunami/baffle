@@ -39,6 +39,7 @@ export async function recordPcm16(opts = {}) {
     }
 
     let inputArgs;
+    let chosenDeviceLabel = 'default';
     if (process.platform === 'win32') {
       const devs = listAudioDevices().filter((d) => d.id.startsWith('dshow:'));
       const chosen = opts.device?.startsWith('dshow:')
@@ -47,18 +48,24 @@ export async function recordPcm16(opts = {}) {
       if (!chosen) {
         throw new Error('No DirectShow microphone detected on Windows');
       }
-      inputArgs = ['-f', 'dshow', '-i', `audio=${chosen}`];
+      chosenDeviceLabel = `dshow:${chosen}`;
+      inputArgs = ['-f', 'dshow', '-audio_buffer_size', '50', '-i', `audio=${chosen}`];
     } else if (process.platform === 'darwin') {
       const idx = opts.device?.startsWith('avf:') ? opts.device.slice(4) : '0';
+      chosenDeviceLabel = `avf:${idx}`;
       inputArgs = ['-f', 'avfoundation', '-i', `:${idx}`];
     } else {
-      inputArgs = ['-f', 'pulse', '-i', opts.device?.startsWith('pulse:') ? opts.device.slice(6) : 'default'];
+      const pDev = opts.device?.startsWith('pulse:') ? opts.device.slice(6) : 'default';
+      chosenDeviceLabel = `pulse:${pDev}`;
+      inputArgs = ['-f', 'pulse', '-i', pDev];
     }
 
+    // Use `-loglevel info` so FFmpeg emits `Press [q] to stop` the exact millisecond the hardware
+    // DirectShow / AVFoundation / PulseAudio ADC begins capturing samples (`opts.onCaptureLive`)!
     const args = [
       '-hide_banner',
       '-loglevel',
-      'error',
+      'info',
       ...inputArgs,
       '-t',
       durationSec.toFixed(2),
@@ -71,9 +78,9 @@ export async function recordPcm16(opts = {}) {
       '-y',
       tmpFile,
     ];
-    await runRecorder('ffmpeg', args, opts.signal);
+    await runRecorder('ffmpeg', args, opts.signal, opts.onCaptureLive);
     const parsed = wavBufferToPcm16(fs.readFileSync(tmpFile));
-    return { pcm: parsed.pcm, sampleRate: parsed.sampleRate, backend: 'ffmpeg' };
+    return { pcm: parsed.pcm, sampleRate: parsed.sampleRate, backend: 'ffmpeg', device: chosenDeviceLabel };
   } finally {
     try {
       if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
@@ -83,23 +90,43 @@ export async function recordPcm16(opts = {}) {
   }
 }
 
-function runRecorder(bin, args, signal) {
+function runRecorder(bin, args, signal, onCaptureLive) {
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
     let stderr = '';
+    let notifiedLive = false;
+    const fireLive = () => {
+      if (notifiedLive) return;
+      notifiedLive = true;
+      try {
+        onCaptureLive?.();
+      } catch {
+        /* ignore */
+      }
+    };
+    // Safety fallback for `arecord` (`-q` emits no stderr until completion)
+    const fallbackTimer = onCaptureLive ? setTimeout(fireLive, 450) : null;
+
     child.stderr.on('data', (d) => {
-      stderr += d.toString();
+      const chunk = d.toString();
+      stderr += chunk;
+      if (!notifiedLive && /Press \[q\]|Output #0|Stream mapping/i.test(stderr)) {
+        if (fallbackTimer) clearTimeout(fallbackTimer);
+        fireLive();
+      }
     });
     const onAbort = () => child.kill('SIGTERM');
     signal?.addEventListener('abort', onAbort, { once: true });
     child.on('error', (e) => {
+      if (fallbackTimer) clearTimeout(fallbackTimer);
       signal?.removeEventListener('abort', onAbort);
       reject(e);
     });
     child.on('close', (code) => {
+      if (fallbackTimer) clearTimeout(fallbackTimer);
       signal?.removeEventListener('abort', onAbort);
       if (code === 0 || signal?.aborted) resolve();
-      else reject(new Error(`${bin} capture failed (${code}): ${stderr.trim()}`));
+      else reject(new Error(`${bin} capture failed (${code}): ${stderr.slice(-400).trim()}`));
     });
   });
 }

@@ -73,7 +73,14 @@ function getJsQrEsmSource() {
  *   - `/ca.crt` works over plain `http://<lan-ip>:<port>/ca.crt` for 1-tap iOS Root CA install.
  *   - Loopback `http://127.0.0.1:<port>` & `https://127.0.0.1:<port>` both work transparently.
  */
-export function startPocketServer({ host = '0.0.0.0', port = 0, preferHttps, persistCa } = {}) {
+export const DEFAULT_POCKET_PORT = 45959;
+
+export function startPocketServer({
+  host = '0.0.0.0',
+  port = host === '127.0.0.1' ? 0 : DEFAULT_POCKET_PORT,
+  preferHttps,
+  persistCa,
+} = {}) {
   /** @type {Map<string, Uint8Array>} ticketId -> AEAD-encrypted sync bundle */
   const couplerDrops = new Map();
   const lanIp = detectLanIpv4();
@@ -99,6 +106,9 @@ export function startPocketServer({ host = '0.0.0.0', port = 0, preferHttps, per
   const micListeners = new Set();
   /** @type {Set<(info: object) => void>} */
   const diagListeners = new Set();
+  /** @type {Set<() => void>} */
+  const hostMicReadyListeners = new Set();
+  let hostMicReady = false;
   /** @type {Array<{mode: string, secure: boolean, ua: string, at: number}>} */
   const connectedClients = [];
   /** @type {Array<{role: string, sampleRate: number, at: number}>} */
@@ -269,6 +279,37 @@ export function startPocketServer({ host = '0.0.0.0', port = 0, preferHttps, per
       return;
     }
 
+    // Rig B microphone live barrier (`/api/await-host-mic`): holds the phone's HTTP request until
+    // Rig B's FFmpeg DirectShow / AVFoundation / PulseAudio recorder is genuinely capturing samples,
+    // so the iPhone NEVER starts chirping the 256-bit key while Rig B's mic is still opening!
+    if (pathname === '/api/await-host-mic') {
+      if (hostMicReady) {
+        res.writeHead(200, { ...corsHeaders, 'content-type': 'application/json', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ ready: true }));
+        return;
+      }
+      const timeoutMs = Math.min(8000, Math.max(300, Number(url.searchParams.get('timeoutMs')) || 3500));
+      let done = false;
+      const finish = (ready) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        hostMicReadyListeners.delete(onReady);
+        if (!res.writableEnded) {
+          res.writeHead(200, { ...corsHeaders, 'content-type': 'application/json', 'cache-control': 'no-store' });
+          res.end(JSON.stringify({ ready }));
+        }
+      };
+      const onReady = () => finish(true);
+      const timer = setTimeout(() => finish(false), timeoutMs);
+      hostMicReadyListeners.add(onReady);
+      req.on('close', () => {
+        clearTimeout(timer);
+        hostMicReadyListeners.delete(onReady);
+      });
+      return;
+    }
+
     // One-time encrypted coupler drop (ciphertext only; key is beamed acoustically/optically!)
     if (pathname.startsWith('/api/coupler/')) {
       const id = pathname.slice('/api/coupler/'.length);
@@ -280,6 +321,13 @@ export function startPocketServer({ host = '0.0.0.0', port = 0, preferHttps, per
           return;
         }
         couplerDrops.delete(id); // Burn on first read (ephemeral!)
+        for (const fn of diagListeners) {
+          try {
+            fn({ event: 'drop_pulled', dropIdHex: id, bytes: blob.length, at: Date.now() });
+          } catch {
+            /* ignore */
+          }
+        }
         res.writeHead(200, {
           ...corsHeaders,
           'content-type': 'application/octet-stream',
@@ -398,8 +446,19 @@ export function startPocketServer({ host = '0.0.0.0', port = 0, preferHttps, per
   });
 
   return new Promise((resolve, reject) => {
-    muxServer.on('error', reject);
+    let fellBackToEphemeral = false;
+    const onListenError = (err) => {
+      if (err?.code === 'EADDRINUSE' && port !== 0 && !fellBackToEphemeral) {
+        fellBackToEphemeral = true;
+        muxServer.listen(0, host);
+        return;
+      }
+      reject(err);
+    };
+    muxServer.on('error', onListenError);
     muxServer.listen(port, host, () => {
+      muxServer.off('error', onListenError);
+      muxServer.on('error', () => {});
       const addr = muxServer.address();
       const useHttps = preferHttps ?? host !== '127.0.0.1';
       const httpUrl = `http://${advertisedIp}:${addr.port}`;
@@ -470,6 +529,19 @@ export function startPocketServer({ host = '0.0.0.0', port = 0, preferHttps, per
             micListeners.add(onMic);
           });
         },
+        markHostMicReady(isReady = true) {
+          hostMicReady = Boolean(isReady);
+          if (hostMicReady) {
+            for (const fn of hostMicReadyListeners) {
+              try {
+                fn();
+              } catch {
+                /* ignore */
+              }
+            }
+            hostMicReadyListeners.clear();
+          }
+        },
         hasDrop(id) {
           return couplerDrops.has(id);
         },
@@ -506,6 +578,7 @@ export function startPocketServer({ host = '0.0.0.0', port = 0, preferHttps, per
           clientListeners.clear();
           micListeners.clear();
           diagListeners.clear();
+          hostMicReadyListeners.clear();
           fountainDoneListeners.clear();
           dropListeners.clear();
           couplerDrops.clear();
