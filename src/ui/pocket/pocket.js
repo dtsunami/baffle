@@ -463,6 +463,52 @@ async function hmacSha256Trunc11(pskBytes, dataBytes) {
   return sig.subarray(0, 11);
 }
 
+/**
+ * Re-seal a `BAFFLE_FLEET_V1` (`0xBF5A`) AES-256-GCM archive from Rig A's acoustically beamed
+ * `oneTimeKeyA` directly under Rig B's acoustically beamed `oneTimeKeyB` using iOS `crypto.subtle`!
+ *
+ * Why this eliminates the 2nd chirp on Dropoff WITHOUT sending any key over Wi-Fi/LAN:
+ *   1. Rig A beamed `K_A` over room audio -> iPhone heard `K_A`.
+ *   2. Rig B beamed `K_B` in its dropoff beacon over room audio -> iPhone heard `K_B`.
+ *   3. iPhone decrypts with `K_A` and re-encrypts with `K_B` in RAM in ~40ms, then POSTs the
+ *      re-sealed ciphertext (`x-baffle-reencrypted: 1`). Rig B already holds `K_B` in RAM and
+ *      unlocks immediately — zero iPhone speaker chirp, zero Rig B microphone needed!
+ */
+async function reencryptFleetArchiveWeb(wireBytes, keyABytes, keyBBytes) {
+  if (
+    wireBytes.length < 3 + 12 + 16 ||
+    wireBytes[0] !== 0xbf ||
+    wireBytes[1] !== 0x5a ||
+    wireBytes[2] !== 0x02
+  ) {
+    throw new Error('Invalid 0xBF5A fleet archive envelope');
+  }
+  const aad = new TextEncoder().encode('BAFFLE_FLEET_V1');
+  const ivA = wireBytes.subarray(3, 15);
+  const ctAndTagA = wireBytes.subarray(15); // WebCrypto AES-GCM expects ciphertext || 16B tag concatenated!
+
+  const cryptoKeyA = await crypto.subtle.importKey('raw', keyABytes, { name: 'AES-GCM' }, false, ['decrypt']);
+  const compressedPlain = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: ivA, additionalData: aad },
+    cryptoKeyA,
+    ctAndTagA,
+  );
+
+  const ivB = crypto.getRandomValues(new Uint8Array(12));
+  const cryptoKeyB = await crypto.subtle.importKey('raw', keyBBytes, { name: 'AES-GCM' }, false, ['encrypt']);
+  const ctAndTagB = new Uint8Array(
+    await crypto.subtle.encrypt({ name: 'AES-GCM', iv: ivB, additionalData: aad }, cryptoKeyB, compressedPlain),
+  );
+
+  const out = new Uint8Array(3 + 12 + ctAndTagB.length);
+  out[0] = 0xbf;
+  out[1] = 0x5a;
+  out[2] = 0x02;
+  out.set(ivB, 3);
+  out.set(ctAndTagB, 15);
+  return out;
+}
+
 async function unpackCouplerTicketWeb(buf, pskBytes) {
   if (buf.length !== 62 || buf[0] !== 0xbf || buf[1] !== 0x59) return null;
   const expected = await hmacSha256Trunc11(pskBytes, buf.subarray(0, 51));
@@ -1101,17 +1147,37 @@ document.getElementById('btnDropoffSync').addEventListener('click', async () => 
     const encBytes = getEntryBytes(armed);
     const baseRigBUrl = beacon.url.replace(/\/api\/coupler\/[^/]+$/, '');
     const mb = (encBytes.length / (1024 * 1024)).toFixed(1);
+
+    // Check if Rig B included a non-zero 256-bit `oneTimeKeyB` in its acoustic beacon!
+    // If so, we re-encrypt in RAM (`K_A -> K_B` via WebCrypto AES-256-GCM) and unlock Rig B in ONE chirp
+    // without needing iPhone speaker playback or Rig B microphone capture!
+    const hasBeaconKeyB = beacon.oneTimeKey && beacon.oneTimeKey.some((b) => b !== 0);
+    let uploadPayload = encBytes;
+    let reencrypted = false;
+    if (hasBeaconKeyB) {
+      setStepState('stepUpload', 'active', 'Sealing to Rig B…');
+      setHeroStatus('busy', `✓ Heard Rig B Acoustic Key! Re-Sealing…`, `Re-encrypting ${mb} MB under Rig B's one-time acoustic key…`);
+      uploadPayload = await reencryptFleetArchiveWeb(
+        encBytes,
+        hexToBytes(armed.oneTimeKeyHex),
+        beacon.oneTimeKey,
+      );
+      reencrypted = true;
+    }
+
     if (bDropoff) bDropoff.textContent = `⬆ Uploading ${mb} MB…`;
     setStepState('stepUpload', 'active', `Uploading ${mb}MB…`);
     setHeroStatus('busy', `✓ Heard Rig B (${beacon.ip})! Uploading…`, `Sending ${mb} MB AES-256-GCM ciphertext over LAN…`);
-    log(`Heard Rig B (${beacon.ip}:${beacon.port})! Uploading ${(encBytes.length / 1024).toFixed(1)} KB ciphertext…`);
+    log(`Heard Rig B (${beacon.ip}:${beacon.port})! Uploading ${(uploadPayload.length / 1024).toFixed(1)} KB ciphertext…`);
 
     let upRes;
     try {
+      const headers = { 'content-type': 'application/octet-stream' };
+      if (reencrypted) headers['x-baffle-reencrypted'] = '1';
       upRes = await fetch(beacon.url, {
         method: 'POST',
-        headers: { 'content-type': 'application/octet-stream' },
-        body: encBytes,
+        headers,
+        body: uploadPayload,
       });
     } catch (fetchErr) {
       // Cross-machine HTTPS fallback: if Rig B's Root CA isn't trusted on the iPhone yet, Safari blocks
@@ -1123,6 +1189,28 @@ document.getElementById('btnDropoffSync').addEventListener('click', async () => 
     if (!upRes.ok) throw new Error(`Upload HTTP ${upRes.status}`);
 
     setStepState('stepUpload', 'done', `✓ Uploaded ${mb}MB`);
+
+    // Single-chirp fast path: Rig B already holds `K_B` from its acoustic beacon and unlocks the moment POST lands!
+    if (reencrypted) {
+      setStepState('stepDropoff', 'done', '✓ Rig B Unlocked!');
+      if (couplerStatEl) couplerStatEl.textContent = '✓ Dropoff Complete';
+      setHeroStatus(
+        'ok',
+        `✓ Dropoff Complete! (${armed.sessionCount || 1} Sessions Unlocked on Rig B)`,
+        'Single-chirp air-gap re-seal succeeded — zero iPhone speaker chirp needed!',
+      );
+      log(
+        `✓ DROPOFF COMPLETE! Re-sealed ${armed.sessionCount || 1} sessions under Rig B's acoustic key & uploaded (${mb} MB). Check Rig B terminal for "ACOUSTIC DROPOFF UNLOCKED"!`,
+      );
+      postAcousticDiag({
+        event: 'dropoff_complete',
+        sessionCount: armed.sessionCount || 1,
+        bytes: uploadPayload.length,
+      });
+      return;
+    }
+
+    // Legacy fallback (only if talking to an older Rig B whose beacon had an all-zero key):
     setStepState('stepDropoff', 'active', 'Awaiting Rig Mic…');
     if (couplerStatEl) couplerStatEl.textContent = 'Awaiting Rig B Mic…';
     setHeroStatus('busy', '✓ Ciphertext Uploaded! Opening Rig B Mic…', 'Hold iPhone speaker near Rig B mic (Silent switch OFF, volume 80%).');

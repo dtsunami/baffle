@@ -101,8 +101,10 @@ export function startPocketServer({
     ['/shared/jsqr.js', null],
   ]);
 
-  /** @type {Set<(id: string, bytes: Uint8Array) => void>} */
+  /** @type {Set<(id: string, bytes: Uint8Array, meta: object) => void>} */
   const dropListeners = new Set();
+  /** @type {Map<string, object>} */
+  const dropMeta = new Map();
   /** @type {Set<(info: {mode: string, secure: boolean, ua: string, at: number}) => void>} */
   const clientListeners = new Set();
   /** @type {Set<(info: {tag: string, bytes: number, at: number}) => void>} */
@@ -148,7 +150,7 @@ export function startPocketServer({
   const corsHeaders = {
     'access-control-allow-origin': '*',
     'access-control-allow-methods': 'GET, POST, OPTIONS',
-    'access-control-allow-headers': 'content-type',
+    'access-control-allow-headers': 'content-type, x-baffle-reencrypted',
     'access-control-allow-private-network': 'true',
   };
 
@@ -364,16 +366,20 @@ export function startPocketServer({
         req.on('data', (c) => chunks.push(c));
         req.on('end', () => {
           const uploaded = new Uint8Array(Buffer.concat(chunks));
+          const meta = {
+            reencrypted: req.headers['x-baffle-reencrypted'] === '1',
+          };
           couplerDrops.set(id, uploaded);
+          dropMeta.set(id, meta);
           for (const fn of dropListeners) {
             try {
-              fn(id, uploaded);
+              fn(id, uploaded, meta);
             } catch {
               /* listener err */
             }
           }
           res.writeHead(200, { ...corsHeaders, 'content-type': 'application/json' });
-          res.end(JSON.stringify({ stored: true, id, bytes: uploaded.length }));
+          res.end(JSON.stringify({ stored: true, id, bytes: uploaded.length, reencrypted: meta.reencrypted }));
         });
         return;
       }
@@ -581,20 +587,23 @@ export function startPocketServer({
         waitForDrop(expectedId = null, timeoutMs = 60_000) {
           if (expectedId && couplerDrops.has(expectedId)) {
             const existing = couplerDrops.get(expectedId);
+            const meta = dropMeta.get(expectedId) || {};
             couplerDrops.delete(expectedId);
-            return Promise.resolve({ id: expectedId, bytes: existing });
+            dropMeta.delete(expectedId);
+            return Promise.resolve({ id: expectedId, bytes: existing, meta });
           }
           return new Promise((resWait, rejWait) => {
             const timer = setTimeout(() => {
               dropListeners.delete(onPost);
               rejWait(new Error(`Timed out after ${timeoutMs}ms waiting for iPhone coupler upload`));
             }, timeoutMs);
-            const onPost = (id, bytes) => {
+            const onPost = (id, bytes, meta = {}) => {
               if (expectedId && id !== expectedId) return;
               clearTimeout(timer);
               dropListeners.delete(onPost);
               couplerDrops.delete(id);
-              resWait({ id, bytes });
+              dropMeta.delete(id);
+              resWait({ id, bytes, meta });
             };
             dropListeners.add(onPost);
           });
@@ -607,6 +616,7 @@ export function startPocketServer({
           fountainDoneListeners.clear();
           dropListeners.clear();
           couplerDrops.clear();
+          dropMeta.clear();
           for (const s of activeSockets) {
             try {
               s.destroy();

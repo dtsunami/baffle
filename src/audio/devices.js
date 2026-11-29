@@ -302,23 +302,32 @@ export async function playPcm16(pcm16, { sampleRate = 16000, device = 'default',
   const durationMs = Math.round((pcm16.length / sampleRate) * 1000);
 
   try {
-    if (process.platform === 'win32') {
-      if (hasBinary('ffplay')) {
-        // `SDL_AUDIODRIVER=directsound` routes 48 kHz stereo through Windows Audio Graph onto FL+FR
-        // with high-quality WASAPI SRC and ~80ms startup (vs 800ms PowerShell cold start)!
-        await runPlayer('ffplay', ['-nodisp', '-autoexit', '-loglevel', 'quiet', tmpFile], signal, {
-          ...process.env,
-          SDL_AUDIODRIVER: 'directsound',
-        });
-        return { played: true, backend: 'ffplay-dsound-stereo48k', device, durationMs };
+    if (hasBinary('ffplay')) {
+      try {
+        // Default SDL2 WASAPI backend plays 48 kHz FL+FR stereo cleanly across 2.0 and 4.0 USB interfaces
+        // (`ch:2 -> ch:4 chl:4.0`). Note: `SDL_AUDIODRIVER=directsound` fails silently (`exit 0` in <200ms
+        // with `CreateSoundBuffer: Unsupported audio format 0x88780064`) on 4-channel Focusrite/USB interfaces!
+        const t0 = Date.now();
+        await runPlayer('ffplay', ['-nodisp', '-autoexit', '-loglevel', 'error', tmpFile], signal);
+        const elapsed = Date.now() - t0;
+        if (!signal?.aborted && durationMs >= 500 && elapsed < durationMs * 0.4) {
+          throw new Error(`ffplay exited prematurely (${elapsed}ms < ${durationMs}ms)`);
+        }
+        return {
+          played: true,
+          backend: process.platform === 'win32' ? 'ffplay-wasapi-stereo48k' : 'ffplay-stereo48k',
+          device,
+          durationMs,
+        };
+      } catch (ffErr) {
+        if (signal?.aborted || process.platform !== 'win32') throw ffErr;
+        // Fall through to Windows SoundPlayer if ffplay audio device open failed
       }
+    }
+    if (process.platform === 'win32') {
       const psCmd = `(New-Object Media.SoundPlayer '${tmpFile.replace(/'/g, "''")}').PlaySync()`;
       await runPlayer('powershell', ['-NoProfile', '-NonInteractive', '-Command', psCmd], signal);
       return { played: true, backend: 'win-soundplayer-stereo48k', device, durationMs };
-    }
-    if (hasBinary('ffplay')) {
-      await runPlayer('ffplay', ['-nodisp', '-autoexit', '-loglevel', 'quiet', tmpFile], signal);
-      return { played: true, backend: 'ffplay', device, durationMs };
     }
     if (process.platform === 'darwin') {
       await runPlayer('afplay', [tmpFile], signal);
@@ -340,7 +349,11 @@ export async function playPcm16(pcm16, { sampleRate = 16000, device = 'default',
 
 function runPlayer(bin, args, signal, env = process.env) {
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { stdio: 'ignore', windowsHide: true, env });
+    const child = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true, env });
+    let stderr = '';
+    child.stderr?.on('data', (d) => {
+      stderr += d.toString();
+    });
     const onAbort = () => child.kill('SIGTERM');
     signal?.addEventListener('abort', onAbort, { once: true });
     child.on('error', (err) => {
@@ -349,8 +362,14 @@ function runPlayer(bin, args, signal, env = process.env) {
     });
     child.on('close', (code) => {
       signal?.removeEventListener('abort', onAbort);
-      if (code === 0 || signal?.aborted) resolve();
-      else reject(new Error(`${bin} exited with code ${code}`));
+      if (signal?.aborted) {
+        resolve();
+      } else if (code === 0 && !/audio open failed|Failed to open file/i.test(stderr)) {
+        resolve();
+      } else {
+        const detail = stderr.trim().slice(-240);
+        reject(new Error(`${bin} failed (code ${code})${detail ? `: ${detail}` : ''}`));
+      }
     });
   });
 }

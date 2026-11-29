@@ -848,6 +848,11 @@ export async function handleSlashCommand(rawLine, deps) {
                   `${prefix} [Phone Note] Tapped Dropoff on a fresh browser tab/origin (${ev.origin || '?'}) with no bundle!\n` +
                   `  -> Either switch back to your Rig A browser tab on phone (press [Space] here to chirp!), OR tap "Save .bfpocket" on the Rig A tab and "Load .bfpocket" on this tab.`,
               });
+            } else if (ev.event === 'dropoff_complete') {
+              push({
+                role: 'system',
+                text: `${prefix} ✓ Phone confirmed single-chirp re-seal & upload (${ev.sessionCount || 0} sessions)!`,
+              });
             } else if (ev.event === 'dropoff_fail') {
               push({
                 role: 'error',
@@ -1003,8 +1008,12 @@ export async function handleSlashCommand(rawLine, deps) {
         if (sub === 'dropoff') {
           const srv = await openServer();
           const dropIdHex = crypto.randomBytes(8).toString('hex');
-          const dummyKey = Buffer.alloc(32);
-          deps.onDropoffReady?.({ srv, dropIdHex });
+          // Generate a real 256-bit `rigBOneTimeKey` and beam it inside Rig B's dropoff beacon!
+          // That way, as soon as the iPhone hears Rig B's beacon, it re-encrypts the archive in RAM
+          // (`K_A -> K_B` via WebCrypto AES-256-GCM) and uploads — unlocking Rig B in ONE chirp with
+          // zero iPhone speaker playback and zero Rig B microphone needed!
+          const rigBOneTimeKey = crypto.randomBytes(32);
+          deps.onDropoffReady?.({ srv, dropIdHex, rigBOneTimeKey });
           const offDiag = wirePhoneDiagLogger(srv, '[Rig B Dropoff]');
 
           const beacon = packCouplerTicket({
@@ -1012,7 +1021,7 @@ export async function handleSlashCommand(rawLine, deps) {
             ip: srv.ip,
             port: srv.port,
             dropIdHex,
-            oneTimeKey: dummyKey,
+            oneTimeKey: rigBOneTimeKey,
             sessionCount: 0,
             psk,
           });
@@ -1122,70 +1131,103 @@ export async function handleSlashCommand(rawLine, deps) {
               : null;
 
             let encryptedArchive;
+            let uploadMeta = {};
             try {
               const res = await waitUpload;
               encryptedArchive = res.bytes;
+              uploadMeta = res.meta || {};
             } finally {
               stopBeaconLoop = true;
               offRetry?.();
               await repeatLoop?.catch(() => {});
             }
 
-            // Listen up to 2 attempts for the iPhone's 256-bit acoustic key chirp (signaling `/api/await-host-mic`
-            // the instant FFmpeg DirectShow / AVFoundation / PulseAudio begins recording samples!).
-            let keyTicket = null;
-            for (let attempt = 1; attempt <= 2 && !keyTicket; attempt++) {
-              srv.markHostMicReady?.(false);
+            const destRootDir = path.join(session.cfg.home, 'imported_sessions');
+            let unpacked = null;
+
+            // Fast path (Single-Chirp Air-Gap Re-Seal):
+            // Because Rig B beamed `rigBOneTimeKey` acoustically in its dropoff beacon, the iPhone
+            // re-encrypted the archive in RAM (`K_A -> K_B`) before uploading — so Rig B unlocks
+            // immediately with ZERO iPhone speaker chirp and ZERO Rig B microphone needed!
+            if (uploadMeta.reencrypted) {
               push({
                 role: 'system',
-                text:
-                  attempt === 1
-                    ? `✓ Received ${(encryptedArchive.length / 1024).toFixed(1)} KB encrypted fleet archive! Opening Rig B mic (10.5s window — hold phone speaker near Rig mic, iPhone Silent switch OFF)…`
-                    : `[Rig B Dropoff] Attempt #1 did not lock — listening 10.5s again (tap "Re-Chirp 256-bit Key to Rig B" on phone now!)…`,
+                text: `✓ Received ${(encryptedArchive.length / 1024).toFixed(1)} KB archive sealed under Rig B's acoustic beacon key — unlocking immediately (no 2nd chirp needed)!`,
               });
-
-              const rec = await recordAudio({
-                durationMs: 10500,
-                sampleRate: 16000,
-                onCaptureLive: () => {
-                  srv.markHostMicReady?.(true);
-                },
+              unpacked = unpackMultiHarnessSyncArchive(encryptedArchive, {
+                decryptKey: rigBOneTimeKey,
+                destRootDir,
+                sanitizer: session.sanitizer,
               });
-              srv.markHostMicReady?.(true);
-              const recStats = inspectPcmSignal(rec.pcm, rec.sampleRate || 16000);
-
+            } else {
+              // Also opportunistically check if the client re-encrypted under `rigBOneTimeKey` without header
               try {
-                const demodRes = demodulateDsss(rec.pcm, { psk, sampleRate: rec.sampleRate });
-                const d = demodRes.diag || {};
-                push({
-                  role: 'system',
-                  text: `[Rig B Mic RX OK] mic=${recStats.dbfs}dBFS (peak=${recStats.peak}, dev="${rec.device || rec.backend || '?'}") · lock@${d.lockOffsetMs ?? '?'}ms · corr=${d.peakToMeanDb ?? '?'}dB · skew=${d.skewPpm ?? 0}ppm · fecFixed=${d.rsCorrectedBytes ?? 0}B`,
+                unpacked = unpackMultiHarnessSyncArchive(encryptedArchive, {
+                  decryptKey: rigBOneTimeKey,
+                  destRootDir,
+                  sanitizer: session.sanitizer,
                 });
-                keyTicket = unpackCouplerTicket(demodRes.payload, { psk });
-              } catch (demodErr) {
-                const d = demodErr.diag || {};
-                const diagMsg =
-                  `${demodErr.message}\n` +
-                  `  Rig B mic: ${recStats.dbfs}dBFS (peak=${recStats.peak}, dur=${recStats.durationMs}ms, dev="${rec.device || rec.backend || '?'}")\n` +
-                  `  DSP corr:  codeMatch=${d.pilotCodeMatchPct ?? '?'}% · ${d.peakToMeanDb ?? '?'}dB @ ${d.bestStartMs ?? '?'}ms · magicDist=${d.closestMagicHamming ?? '?'}/32 · psk#${pskTag4}` +
-                  (recStats.peak < 80
-                    ? `\n  ⚠ Rig B mic heard near-silence! Check iPhone Ringer/Silent switch + volume, or run \`/modem devices\` on Rig B.`
-                    : '');
-                if (attempt === 1 && openFountainPane) {
-                  push({ role: 'error', text: `[Rig B Mic RX try #1] ${diagMsg}` });
-                } else {
-                  throw new Error(diagMsg);
-                }
+              } catch {
+                unpacked = null;
               }
             }
 
-            const destRootDir = path.join(session.cfg.home, 'imported_sessions');
-            const unpacked = unpackMultiHarnessSyncArchive(encryptedArchive, {
-              decryptKey: keyTicket.oneTimeKey,
-              destRootDir,
-              sanitizer: session.sanitizer,
-            });
-            keyTicket.oneTimeKey.fill(0);
+            // Legacy 2-chirp fallback (if an older cached Pocket client uploaded raw `K_A` ciphertext):
+            if (!unpacked) {
+              let keyTicket = null;
+              for (let attempt = 1; attempt <= 2 && !keyTicket; attempt++) {
+                srv.markHostMicReady?.(false);
+                push({
+                  role: 'system',
+                  text:
+                    attempt === 1
+                      ? `✓ Received ${(encryptedArchive.length / 1024).toFixed(1)} KB encrypted fleet archive! Opening Rig B mic (10.5s window — hold phone speaker near Rig mic, iPhone Silent switch OFF)…`
+                      : `[Rig B Dropoff] Attempt #1 did not lock — listening 10.5s again (tap "Re-Chirp 256-bit Key to Rig B" on phone now!)…`,
+                });
+
+                const rec = await recordAudio({
+                  durationMs: 10500,
+                  sampleRate: 16000,
+                  onCaptureLive: () => {
+                    srv.markHostMicReady?.(true);
+                  },
+                });
+                srv.markHostMicReady?.(true);
+                const recStats = inspectPcmSignal(rec.pcm, rec.sampleRate || 16000);
+
+                try {
+                  const demodRes = demodulateDsss(rec.pcm, { psk, sampleRate: rec.sampleRate });
+                  const d = demodRes.diag || {};
+                  push({
+                    role: 'system',
+                    text: `[Rig B Mic RX OK] mic=${recStats.dbfs}dBFS (peak=${recStats.peak}, dev="${rec.device || rec.backend || '?'}") · lock@${d.lockOffsetMs ?? '?'}ms · corr=${d.peakToMeanDb ?? '?'}dB · skew=${d.skewPpm ?? 0}ppm · fecFixed=${d.rsCorrectedBytes ?? 0}B`,
+                  });
+                  keyTicket = unpackCouplerTicket(demodRes.payload, { psk });
+                } catch (demodErr) {
+                  const d = demodErr.diag || {};
+                  const diagMsg =
+                    `${demodErr.message}\n` +
+                    `  Rig B mic: ${recStats.dbfs}dBFS (peak=${recStats.peak}, dur=${recStats.durationMs}ms, dev="${rec.device || rec.backend || '?'}")\n` +
+                    `  DSP corr:  codeMatch=${d.pilotCodeMatchPct ?? '?'}% · ${d.peakToMeanDb ?? '?'}dB @ ${d.bestStartMs ?? '?'}ms · magicDist=${d.closestMagicHamming ?? '?'}/32 · psk#${pskTag4}` +
+                    (recStats.peak < 80
+                      ? `\n  ⚠ Rig B mic heard near-silence! Check iPhone Ringer/Silent switch + volume, or run \`/modem devices\` on Rig B.`
+                      : '');
+                  if (attempt === 1 && openFountainPane) {
+                    push({ role: 'error', text: `[Rig B Mic RX try #1] ${diagMsg}` });
+                  } else {
+                    throw new Error(diagMsg);
+                  }
+                }
+              }
+
+              unpacked = unpackMultiHarnessSyncArchive(encryptedArchive, {
+                decryptKey: keyTicket.oneTimeKey,
+                destRootDir,
+                sanitizer: session.sanitizer,
+              });
+              keyTicket.oneTimeKey.fill(0);
+            }
+            rigBOneTimeKey.fill(0);
             const hSummary = Object.entries(unpacked.writtenByHarness)
               .map(([h, n]) => `${h}:${n}`)
               .join(', ');

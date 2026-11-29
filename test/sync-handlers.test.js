@@ -548,4 +548,111 @@ describe('/sync dropoff: failure paths', () => {
     expect(decoded.payload).toEqual(payload);
     expect(decoded.diag.rsCorrectedBytes).toBe(0);
   });
+
+  it('unlocks Rig B in ONE chirp via WebCrypto AES-256-GCM re-seal without touching Rig B mic or iPhone speaker', async () => {
+    const rigA = isolatedHome();
+    const rigB = isolatedHome();
+    const rigAHome = path.join(rigA.home, '.baffle');
+    const rigBHome = path.join(rigB.home, '.baffle');
+    fs.mkdirSync(rigAHome, { recursive: true });
+    fs.mkdirSync(rigBHome, { recursive: true });
+    seedFleet(rigAHome, 'davai', 'single-chirp-1', 'single chirp air-gap re-seal');
+
+    try {
+      const sessionA = await makeSession(rigAHome);
+      const sessionB = await makeSession(rigBHome);
+
+      // 1. Rig A pickup: chirps K_A, stages ciphertext under K_A
+      let rigATicketPcm = null;
+      let srvA = null;
+      const outA = collector();
+      await handleSlashCommand(`/sync pickup ${PSK}`, {
+        session: sessionA,
+        push: outA.push,
+        fleetHomeRoot: rigAHome,
+        startPocketServer: () => startPocketServer({ host: '127.0.0.1' }),
+        playAudio: async (pcm) => {
+          rigATicketPcm = pcm;
+          return { played: true };
+        },
+        onPickupReady: ({ srv }) => {
+          srvA = srv;
+        },
+      });
+      const heardA = unpackCouplerTicket(
+        demodulateDsss(rigATicketPcm, { psk: PSK, sampleRate: 16000 }).payload,
+        { psk: PSK },
+      );
+      const carriedCiphertextA = new Uint8Array(await (await fetch(heardA.url)).arrayBuffer());
+      await srvA.close();
+
+      // 2. Rig B dropoff: Rig B chirps its beacon containing a non-zero 256-bit `K_B`.
+      //    iPhone hears `K_B` from room air, re-encrypts `carriedCiphertextA` (`K_A -> K_B`) using WebCrypto
+      //    `crypto.subtle`, and POSTs with `x-baffle-reencrypted: 1`.
+      //    `recordAudio` on Rig B MUST NEVER BE CALLED!
+      let rigBMicCalled = false;
+      const outB = collector();
+      const okB = await handleSlashCommand(`/sync dropoff ${PSK}`, {
+        session: sessionB,
+        push: outB.push,
+        startPocketServer: () => startPocketServer({ host: '127.0.0.1' }),
+        playAudio: async (beaconPcm) => {
+          // Simulate iPhone hearing Rig B's acoustic beacon over room air
+          const beacon = unpackCouplerTicket(
+            demodulateDsss(beaconPcm, { psk: PSK, sampleRate: 16000 }).payload,
+            { psk: PSK },
+          );
+          expect(beacon.oneTimeKey.some((b) => b !== 0)).toBe(true);
+
+          // Exact WebCrypto AES-256-GCM re-seal (`reencryptFleetArchiveWeb` in `pocket.js`)
+          const aad = new TextEncoder().encode('BAFFLE_FLEET_V1');
+          const ivA = carriedCiphertextA.subarray(3, 15);
+          const ctAndTagA = carriedCiphertextA.subarray(15);
+          const ckA = await globalThis.crypto.subtle.importKey('raw', heardA.oneTimeKey, { name: 'AES-GCM' }, false, ['decrypt']);
+          const compressedPlain = await globalThis.crypto.subtle.decrypt(
+            { name: 'AES-GCM', iv: ivA, additionalData: aad },
+            ckA,
+            ctAndTagA,
+          );
+          const ivB = globalThis.crypto.getRandomValues(new Uint8Array(12));
+          const ckB = await globalThis.crypto.subtle.importKey('raw', beacon.oneTimeKey, { name: 'AES-GCM' }, false, ['encrypt']);
+          const ctAndTagB = new Uint8Array(
+            await globalThis.crypto.subtle.encrypt({ name: 'AES-GCM', iv: ivB, additionalData: aad }, ckB, compressedPlain),
+          );
+          const resealed = new Uint8Array(3 + 12 + ctAndTagB.length);
+          resealed[0] = 0xbf;
+          resealed[1] = 0x5a;
+          resealed[2] = 0x02;
+          resealed.set(ivB, 3);
+          resealed.set(ctAndTagB, 15);
+
+          await fetch(beacon.url, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/octet-stream',
+              'x-baffle-reencrypted': '1',
+            },
+            body: resealed,
+          });
+          return { played: true };
+        },
+        recordAudio: async () => {
+          rigBMicCalled = true;
+          throw new Error('Rig B mic should NEVER be opened on single-chirp re-seal!');
+        },
+      });
+
+      expect(okB).toBe(true);
+      expect(rigBMicCalled).toBe(false);
+      expect(outB.text()).toContain('no 2nd chirp needed');
+      expect(outB.text()).toContain('ACOUSTIC DROPOFF UNLOCKED');
+      expect(outB.text()).toContain('Imported 1 sessions');
+
+      sessionA.vault.wipe();
+      sessionB.vault.wipe();
+    } finally {
+      rigA.dispose();
+      rigB.dispose();
+    }
+  }, 30_000);
 });
