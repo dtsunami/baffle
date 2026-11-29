@@ -23,7 +23,7 @@ import { packMultiHarnessSyncArchive } from '../src/forge/multi_harvest.js';
 import { modulateDsss, demodulateDsss } from '../src/channels/modem/dsss_chirp.js';
 import { packCouplerTicket, unpackCouplerTicket } from '../src/channels/modem/acoustic_sync.js';
 import { startPocketServer } from '../src/server/pocket_server.js';
-import { rankAudioInputName } from '../src/audio/devices.js';
+import { rankAudioInputName, pcm16ToStereo48kWavBuffer } from '../src/audio/devices.js';
 import { Vault } from '../src/vault/secretbox.js';
 import { SentinelSanitizer } from '../src/baffle/sanitizer.js';
 import { isolatedHome, makeTmpDir, cleanup } from './helpers/tmp.js';
@@ -486,6 +486,13 @@ describe('/sync dropoff: failure paths', () => {
     expect(rankAudioInputName('Headset Microphone')).toBeGreaterThan(
       rankAudioInputName('CABLE Output (VB-Audio Virtual Cable)'),
     );
+    // Hardware USB / motherboard mics must rank ahead of idle webcam DirectShow wrappers (`OBSBOT`)
+    expect(rankAudioInputName('Microphone (Saffire 6USB2.0)')).toBeGreaterThan(
+      rankAudioInputName('OBSBOT Tiny 3 Lite Microphone'),
+    );
+    expect(rankAudioInputName('Microphone (Realtek(R) Audio)')).toBeGreaterThan(
+      rankAudioInputName('OBSBOT Tiny 3 Lite Microphone'),
+    );
 
     const srv = await startPocketServer({ host: '127.0.0.1' });
     try {
@@ -506,5 +513,39 @@ describe('/sync dropoff: failure paths', () => {
     } finally {
       await srv.close();
     }
+  });
+
+  it('upsamples 16 kHz DSSS mono to bandlimited 48 kHz FL+FR stereo WAV without aliasing or bit errors', () => {
+    const payload = new Uint8Array(62);
+    payload[0] = 0xbf;
+    payload[1] = 0x59;
+    for (let i = 2; i < 62; i++) payload[i] = (i * 53 + 7) & 0xff;
+
+    const mod = modulateDsss(payload, { psk: PSK, sampleRate: 16000, amplitude: 22000 });
+    const wav48kStereo = pcm16ToStereo48kWavBuffer(mod.pcm, 16000);
+
+    // RIFF WAVE header checks: PCM (1), 2 channels (FL+FR), 48000 Hz, 16-bit
+    expect(wav48kStereo.toString('ascii', 0, 4)).toBe('RIFF');
+    expect(wav48kStereo.readUInt16LE(20)).toBe(1);
+    expect(wav48kStereo.readUInt16LE(22)).toBe(2);
+    expect(wav48kStereo.readUInt32LE(24)).toBe(48000);
+    expect(wav48kStereo.readUInt16LE(34)).toBe(16);
+
+    const nFrames = mod.pcm.length * 3;
+    expect(wav48kStereo.readUInt32LE(40)).toBe(nFrames * 4);
+
+    // Extract FL & FR channels, verify identical stereo duplication, and decimate 48k -> 16k to demodulate
+    const decimated16k = new Int16Array(mod.pcm.length);
+    for (let i = 0; i < mod.pcm.length; i++) {
+      const fl = wav48kStereo.readInt16LE(44 + i * 3 * 4);
+      const fr = wav48kStereo.readInt16LE(44 + i * 3 * 4 + 2);
+      expect(fl).toBe(fr);
+      decimated16k[i] = fl;
+    }
+
+    const decoded = demodulateDsss(decimated16k, { psk: PSK, sampleRate: 16000 });
+    expect(decoded.crcOk).toBe(true);
+    expect(decoded.payload).toEqual(payload);
+    expect(decoded.diag.rsCorrectedBytes).toBe(0);
   });
 });

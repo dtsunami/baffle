@@ -116,12 +116,110 @@ async function deriveAesKey(passphrase, saltBytes) {
 let ramKey = null;
 let ramVaultEntries = {}; // slug -> secret
 let carriedSessions = []; // [{sessionId, turns, symbols, rawBytesB64, importedAt}]
+let activeListenAbort = null;
+let acousticBusy = false;
 
 const logEl = document.getElementById('acousticLog');
 function log(msg) {
+  if (!logEl) return;
   const ts = new Date().toLocaleTimeString();
   logEl.textContent = `[${ts}] ${msg}\n` + logEl.textContent.slice(0, 2400);
 }
+
+// ============================================================================
+// 1b. Clean Checkmark Stepper + Instant Tactile Button State Controller
+// ============================================================================
+function setStepState(elId, state, customLabel) {
+  const el = document.getElementById(elId);
+  if (!el) return;
+  el.classList.remove('done', 'active', 'fail');
+  const chk = el.querySelector('.chk');
+  const defaultNum = elId === 'stepHttps' ? '1' : elId === 'stepPickup' ? '2' : elId === 'stepUpload' ? '3' : '4';
+  if (state === 'done') {
+    el.classList.add('done');
+    if (chk) chk.textContent = '✓';
+  } else if (state === 'active') {
+    el.classList.add('active');
+    if (chk) chk.textContent = '●';
+  } else if (state === 'fail') {
+    el.classList.add('fail');
+    if (chk) chk.textContent = '!';
+  } else if (chk) {
+    chk.textContent = defaultNum;
+  }
+  if (customLabel) {
+    const spans = el.querySelectorAll('span');
+    if (spans[1]) spans[1].textContent = customLabel;
+  }
+}
+
+function setHeroStatus(kind, title, sub) {
+  const hero = document.getElementById('statusHero');
+  const icon = document.getElementById('statusHeroIcon');
+  const tEl = document.getElementById('statusHeroTitle');
+  const sEl = document.getElementById('statusHeroSub');
+  if (!hero) return;
+  hero.classList.remove('ok', 'busy', 'err');
+  if (kind === 'ok') {
+    hero.classList.add('ok');
+    if (icon) icon.textContent = '✓';
+  } else if (kind === 'busy') {
+    hero.classList.add('busy');
+    if (icon) icon.textContent = '◎';
+  } else if (kind === 'err') {
+    hero.classList.add('err');
+    if (icon) icon.textContent = '!';
+  } else if (icon) {
+    icon.textContent = '●';
+  }
+  if (tEl && title) tEl.textContent = title;
+  if (sEl && sub !== undefined) sEl.textContent = sub;
+}
+
+function setAcousticBusy(isBusy, activeBtnId = null, canCancel = false) {
+  acousticBusy = isBusy;
+  const bPickup = document.getElementById('btnListenRx');
+  const bDropoff = document.getElementById('btnDropoffSync');
+  const cancelRow = document.getElementById('cancelListenRow');
+  for (const b of [bPickup, bDropoff]) {
+    if (!b) continue;
+    b.disabled = isBusy;
+    b.classList.toggle('pulse-busy', isBusy && b.id === activeBtnId);
+  }
+  if (cancelRow) cancelRow.style.display = isBusy && canCancel ? 'flex' : 'none';
+  if (!isBusy) {
+    refreshButtonLabels();
+  }
+}
+
+function refreshButtonLabels() {
+  const armed = carriedSessions.find((s) => s.oneTimeKeyHex && getEntryBytes(s));
+  const bPickup = document.getElementById('btnListenRx');
+  const bDropoff = document.getElementById('btnDropoffSync');
+  const saveBtn = document.getElementById('btnSaveCarryFile');
+  if (window.isSecureContext) {
+    setStepState('stepHttps', 'done', '✓ HTTPS Ready');
+  } else {
+    setStepState('stepHttps', 'fail', 'Tap Open HTTPS');
+  }
+  if (armed) {
+    const kb = Math.max(1, Math.round((armed.bytes || 0) / 1024));
+    setStepState('stepPickup', 'done', `✓ ${armed.sessionCount || 1} Sess (${kb}KB)`);
+    if (bPickup) bPickup.textContent = '✓ Re-Pickup (Rig A)';
+    if (bDropoff) bDropoff.textContent = `2 · Dropoff ${armed.sessionCount || 1} Sess → Rig B`;
+    if (saveBtn) saveBtn.style.display = 'inline-flex';
+  } else {
+    if (bPickup) bPickup.textContent = '1 · Pickup from Rig A';
+    if (bDropoff) bDropoff.textContent = '2 · Dropoff to Rig B';
+  }
+}
+
+document.getElementById('btnCancelListen')?.addEventListener('click', () => {
+  if (activeListenAbort) {
+    activeListenAbort.abort();
+    activeListenAbort = null;
+  }
+});
 
 // ============================================================================
 // 2. Tab Navigation, Deep-Link Mode (`?mode=...`) & Host Connection Beacon
@@ -148,12 +246,12 @@ if (urlMode === 'fountain' || urlMode === 'qr') {
   activateTab('tab-acoustic');
   const btn = document.getElementById('btnListenRx');
   btn?.focus?.();
-  log('Connected to Rig A — tap "Acoustic Sync (Pickup / Listen)" above (& Allow Mic); Rig A will chirp as soon as your mic is live!');
+  log('Connected to Rig A — tap "1 · Pickup from Rig A" above (& Allow Mic); Rig A will chirp as soon as your mic is live!');
 } else if (urlMode === 'dropoff') {
   activateTab('tab-acoustic');
   const btn = document.getElementById('btnDropoffSync');
   btn?.focus?.();
-  log('Connected to Rig B — tap "Acoustic Dropoff to Rig B" above (& Allow Mic); Rig B will chirp as soon as your mic is live!');
+  log('Connected to Rig B — tap "2 · Dropoff to Rig B" above (& Allow Mic); Rig B will chirp as soon as your mic is live!');
 }
 
 // Notify host `baffle` TUI that Pocket is open on the phone so `/sync` auto-transitions from
@@ -234,9 +332,17 @@ function renderSessionList() {
     sessionList.appendChild(li);
   }
   const cStat = document.getElementById('couplerStat');
+  const armed = carriedSessions.find((s) => s.oneTimeKeyHex && getEntryBytes(s));
   if (cStat) {
-    const armed = carriedSessions.find((s) => s.oneTimeKeyHex);
-    cStat.textContent = armed ? `Armed (${armed.sessionCount || 1} sess + Key)` : 'Idle';
+    cStat.textContent = armed ? `✓ Armed (${armed.sessionCount || 1} sessions)` : 'Ready';
+  }
+  refreshButtonLabels();
+  if (armed && !acousticBusy) {
+    setHeroStatus(
+      'ok',
+      `✓ Armed with ${armed.sessionCount || 1} Encrypted Sessions`,
+      `Run /sync dropoff on Rig B, tap "2 · Dropoff" below, then press Space on Rig B.`,
+    );
   }
 }
 
@@ -498,7 +604,16 @@ async function listenAcousticWindow(durationMs, mode, pskStr, { role = 'rx' } = 
   const cleanPsk = String(pskStr || 'baffle-pocket-sync').trim();
   const pskTag = pskFingerprint4(cleanPsk);
   const couplerStatEl = document.getElementById('couplerStat');
-  if (couplerStatEl) couplerStatEl.textContent = 'Requesting Mic…';
+  const meterWrap = document.getElementById('listenMeterWrap');
+  const meterText = document.getElementById('listenMeterText');
+  const meterDb = document.getElementById('listenMeterDb');
+  const meterFill = document.getElementById('listenMeterFill');
+
+  if (couplerStatEl) couplerStatEl.textContent = 'Opening Mic…';
+  setHeroStatus('busy', 'Opening iPhone Microphone…', 'Tap Allow if iOS asks for microphone access.');
+
+  const abortCtrl = new AbortController();
+  activeListenAbort = abortCtrl;
 
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: {
@@ -537,6 +652,7 @@ async function listenAcousticWindow(durationMs, mode, pskStr, { role = 'rx' } = 
   });
   let sawFirst = false;
   let nonZeroCallbacks = 0;
+  let latestChunkPeak = 0;
 
   proc.onaudioprocess = (e) => {
     const input = e.inputBuffer.getChannelData(0);
@@ -548,6 +664,7 @@ async function listenAcousticWindow(durationMs, mode, pskStr, { role = 'rx' } = 
       const a = s < 0 ? -s : s;
       if (a > chunkPeak) chunkPeak = a;
     }
+    latestChunkPeak = chunkPeak;
     if (chunkPeak > 2) nonZeroCallbacks++;
     chunks.push(pcm);
     activeEnergy = Math.min(1, 0.35 + (chunkPeak / 16384) * 0.65);
@@ -566,35 +683,61 @@ async function listenAcousticWindow(durationMs, mode, pskStr, { role = 'rx' } = 
   log(
     `Mic live (${actualRate}Hz, mic="${trackLabel}"${trackSettings.echoCancellation ? ', AEC=ON!' : ''}, psk#${pskTag}) — listening ${(durationMs / 1000).toFixed(1)}s…`,
   );
-  if (couplerStatEl) couplerStatEl.textContent = `Listening (${(durationMs / 1000).toFixed(1)}s)…`;
   fetch('/api/mic-listening', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ role, sampleRate: actualRate, trackLabel, pskTag }),
   }).catch(() => {});
 
-  const midCheckTimer = setTimeout(() => {
-    let midPeak = 0;
-    for (let i = Math.max(0, chunks.length - 8); i < chunks.length; i++) {
-      const c = chunks[i];
-      for (let j = 0; j < c.length; j++) {
-        const a = c[j] < 0 ? -c[j] : c[j];
-        if (a > midPeak) midPeak = a;
-      }
-    }
-    const midDb = midPeak > 0 ? Math.round(20 * Math.log10(midPeak / 32768) * 10) / 10 : -100;
-    if (couplerStatEl) couplerStatEl.textContent = `Listening (${midDb} dBFS)…`;
-  }, 2500);
+  const startedAt = Date.now();
+  if (meterWrap) meterWrap.classList.add('visible');
+  setHeroStatus(
+    'busy',
+    role === 'dropoff' ? 'Listening for Rig B Beacon…' : 'Listening for Rig A Chirp…',
+    role === 'dropoff'
+      ? 'Hold near Rig B speakers (press Space on Rig B if not chirping yet).'
+      : 'Hold near Rig A speakers — auto-chirps now!',
+  );
 
-  await new Promise((r) => setTimeout(r, durationMs));
-  clearTimeout(midCheckTimer);
+  const uiTimer = setInterval(() => {
+    const elapsed = Date.now() - startedAt;
+    const remSec = Math.max(0, (durationMs - elapsed) / 1000).toFixed(1);
+    const db = latestChunkPeak > 0 ? Math.round(20 * Math.log10(latestChunkPeak / 32768) * 10) / 10 : -100;
+    const pct = Math.max(4, Math.min(100, Math.round(((db + 65) / 60) * 100)));
+    if (couplerStatEl) couplerStatEl.textContent = `Listening ${remSec}s`;
+    if (meterText) meterText.textContent = `Mic Live · ${remSec}s left`;
+    if (meterDb) meterDb.textContent = `${db} dBFS`;
+    if (meterFill) meterFill.style.width = `${pct}%`;
+  }, 150);
+
+  await new Promise((resolve) => {
+    const t = setTimeout(resolve, durationMs);
+    abortCtrl.signal.addEventListener(
+      'abort',
+      () => {
+        clearTimeout(t);
+        resolve();
+      },
+      { once: true },
+    );
+  });
+  clearInterval(uiTimer);
+  if (meterWrap) meterWrap.classList.remove('visible');
+  activeListenAbort = null;
 
   proc.disconnect();
   muteGain.disconnect();
   source.disconnect();
   stream.getTracks().forEach((t) => t.stop());
   await ctx.close();
-  if (couplerStatEl) couplerStatEl.textContent = 'Decoding…';
+
+  if (abortCtrl.signal.aborted) {
+    throw new Error('Cancelled listening');
+  }
+  if (couplerStatEl) couplerStatEl.textContent = 'Decoding DSP…';
+  setHeroStatus('busy', 'Decoding Spread-Spectrum Frame…', 'Running Reed-Solomon FEC + clock-skew search…');
+  // Yield 1 animation frame so iOS paints "Decoding…" before synchronous DSP runs!
+  await new Promise((r) => setTimeout(r, 20));
 
   const total = chunks.reduce((s, c) => s + c.length, 0);
   const fullPcm = new Int16Array(total);
@@ -797,19 +940,27 @@ async function importArmedBundleFile(file) {
 
 // Step 1 on Rig A: Listen for `0xBF59` Acoustic Coupler Pickup Ticket -> store 256-bit key in Phone + pull encrypted archive!
 document.getElementById('btnListenRx').addEventListener('click', async () => {
+  if (acousticBusy) return;
   const couplerStatEl = document.getElementById('couplerStat');
+  const bPickup = document.getElementById('btnListenRx');
+  setAcousticBusy(true, 'btnListenRx', true);
+  if (bPickup) bPickup.textContent = '🎙 Listening (13s)…';
+  setStepState('stepPickup', 'active', 'Listening Rig A…');
+
   try {
     const mode = document.getElementById('acousticMode').value;
     const pskStr = document.getElementById('acousticPsk').value || 'baffle-pocket-sync';
     const pskBytes = await sha256PskBytes(pskStr);
 
-    log(`Opening mic (allow permission if prompted) — Rig A will chirp once mic is live (10.5s window)…`);
-    const res = await listenAcousticWindow(10500, mode, pskStr, { role: 'pickup' });
+    log(`Opening mic — Rig A will chirp once mic is live (13.0s window)…`);
+    const res = await listenAcousticWindow(13000, mode, pskStr, { role: 'pickup' });
 
     // Check if this is a 62-byte `0xBF59` Two-Stage Acoustic Coupler Ticket!
     if (res.payload.length === 62 && res.payload[0] === 0xbf && res.payload[1] === 0x59) {
       const ticket = await unpackCouplerTicketWeb(res.payload, pskBytes);
       if (ticket.direction === 1) {
+        setAcousticBusy(true, 'btnListenRx', false);
+        setHeroStatus('busy', `✓ Key Captured! Pulling ${ticket.sessionCount} Sessions…`, `Downloading encrypted archive from ${ticket.ip}:${ticket.port}…`);
         log(`✓ Acoustic Key Captured! Pulling encrypted fleet archive (${ticket.sessionCount} sessions) from ${ticket.ip}:${ticket.port}…`);
         const httpRes = await fetch(ticket.url);
         if (!httpRes.ok) throw new Error(`Coupler HTTP ${httpRes.status}`);
@@ -827,29 +978,48 @@ document.getElementById('btnListenRx').addEventListener('click', async () => {
         await idbSet('sessions_v1', carriedSessions);
         saveCrossTabCarry({ ...entry, rawBytes: undefined }, encBuf);
         renderSessionList();
-        if (couplerStatEl) couplerStatEl.textContent = `Armed (${ticket.sessionCount} sessions)`;
+        const kb = (encBuf.length / 1024).toFixed(1);
+        setStepState('stepPickup', 'done', `✓ ${ticket.sessionCount} Sess (${Math.round(encBuf.length / 1024)}KB)`);
+        setStepState('stepUpload', 'idle', 'Rig B Upload');
+        setStepState('stepDropoff', 'idle', 'Rig B Key Chirp');
+        setHeroStatus(
+          'ok',
+          `✓ Armed! ${ticket.sessionCount} Sessions (${kb} KB) + Key Saved`,
+          `Stay on THIS tab -> run /sync dropoff on Rig B -> tap "2 · Dropoff" below!`,
+        );
+        if (couplerStatEl) couplerStatEl.textContent = `✓ Armed (${ticket.sessionCount} sessions)`;
         postAcousticDiag({
           event: 'pickup_armed',
           sessionCount: ticket.sessionCount,
           bytes: encBuf.length,
           dropIdHex: ticket.dropIdHex,
         });
-        log(
-          `✓ ARMED! Stored ${ticket.sessionCount} encrypted sessions (${(encBuf.length / 1024).toFixed(1)} KB) + 256-bit key in Phone.\n` +
-            `  TIP: Stay on THIS tab when walking to Rig B (just tap "Acoustic Dropoff to Rig B" — no need to scan Rig B's QR!), OR tap "Save .bfpocket" if switching tabs!`,
-        );
-        const saveBtn = document.getElementById('btnSaveCarryFile');
-        if (saveBtn) saveBtn.style.display = 'inline-block';
+        log(`✓ ARMED! Stored ${ticket.sessionCount} encrypted sessions (${kb} KB) + 256-bit key in Phone.`);
         return;
+      }
+      if (ticket.direction === 2) {
+        throw new Error('Heard a Rig B Dropoff beacon! Tap "2 · Dropoff to Rig B" instead of Pickup.');
       }
     }
 
-    if (couplerStatEl) couplerStatEl.textContent = 'Decoded';
+    if (couplerStatEl) couplerStatEl.textContent = '✓ Decoded';
+    setStepState('stepPickup', 'done', '✓ Decoded');
     const text = new TextDecoder().decode(res.payload);
+    setHeroStatus('ok', `✓ Decoded ${res.payload.length} Bytes`, text.slice(0, 90));
     log(`DECODED (${res.payload.length}B, CRC OK): ${text.slice(0, 180)}`);
   } catch (err) {
-    if (couplerStatEl) couplerStatEl.textContent = 'Retry Listen';
-    log(`Acoustic Sync RX note: ${err.message} (Tap "Acoustic Sync (Pickup / Listen)" again to trigger re-chirp)`);
+    const cancelled = /Cancelled/i.test(err.message || '');
+    const hadArmed = carriedSessions.some((s) => s.oneTimeKeyHex && getEntryBytes(s));
+    if (!hadArmed) setStepState('stepPickup', cancelled ? 'idle' : 'fail', cancelled ? 'Rig A Pickup' : 'Retry Pickup');
+    if (couplerStatEl) couplerStatEl.textContent = cancelled ? 'Ready' : 'Tap to Retry';
+    setHeroStatus(
+      cancelled ? 'idle' : 'err',
+      cancelled ? 'Listening Stopped' : 'Pickup Did Not Lock — Tap Step 1 Again',
+      cancelled ? 'Tap 1 · Pickup or 2 · Dropoff when ready.' : err.message,
+    );
+    log(`Pickup note: ${err.message}`);
+  } finally {
+    setAcousticBusy(false);
   }
 });
 
@@ -857,6 +1027,7 @@ document.getElementById('btnSaveCarryFile')?.addEventListener('click', () => {
   const armed = carriedSessions.find((s) => s.oneTimeKeyHex && getEntryBytes(s));
   if (!armed) return log('No armed bundle to save yet.');
   downloadArmedBundleFile(armed, getEntryBytes(armed));
+  setHeroStatus('ok', `✓ Saved ${armed.tag}.bfpocket`, 'Open Rig B tab and tap "📂 Load .bfpocket" to import.');
   log(`Saved ${armed.tag}.bfpocket to iPhone Downloads — you can load it from any Rig B tab!`);
 });
 
@@ -867,48 +1038,72 @@ carryFileInput?.addEventListener('change', async (ev) => {
   if (!file) return;
   try {
     const entry = await importArmedBundleFile(file);
-    log(`✓ Loaded armed bundle ${entry.tag} (${entry.sessionCount} sessions, ${(entry.bytes / 1024).toFixed(1)} KB) — tap "Acoustic Dropoff to Rig B" now!`);
+    setHeroStatus(
+      'ok',
+      `✓ Loaded ${entry.sessionCount} Sessions (${(entry.bytes / 1024).toFixed(0)} KB)`,
+      'Tap "2 · Dropoff" below (and press Space on Rig B if needed)!',
+    );
+    log(`✓ Loaded armed bundle ${entry.tag} (${entry.sessionCount} sessions, ${(entry.bytes / 1024).toFixed(1)} KB)!`);
   } catch (err) {
+    setHeroStatus('err', 'Could Not Load .bfpocket File', err.message);
     log(`Load bundle error: ${err.message}`);
   }
   carryFileInput.value = '';
 });
 
 // Step 2 on Rig B: Walk up to Rig B running `/sync dropoff`, tap once:
-//   1. Opens mic -> notifies `/api/mic-listening` (if on Rig B's origin) -> listens 10.5s for Rig B's `0xBF59` beacon (`ip:port` + `dropIdHex`).
+//   1. Opens mic -> notifies `/api/mic-listening` (if on Rig B's origin) -> listens 14.0s for Rig B's `0xBF59` beacon (`ip:port` + `dropIdHex`).
 //   2. POSTs the carried AES-256-GCM ciphertext (`0xBF5A`) to Rig B's coupler over LAN/WireGuard.
 //   3. Waits for Rig B's `/api/await-host-mic` barrier so Rig B's FFmpeg mic is LIVE, then chirps the 256-bit `oneTimeKey` over room audio!
 document.getElementById('btnDropoffSync').addEventListener('click', async () => {
+  if (acousticBusy) return;
   const couplerStatEl = document.getElementById('couplerStat');
+  const bDropoff = document.getElementById('btnDropoffSync');
+
+  const armed = carriedSessions.find((s) => s.oneTimeKeyHex && getEntryBytes(s));
+  if (!armed) {
+    setStepState('stepPickup', 'fail', 'No Bundle Here');
+    setHeroStatus(
+      'err',
+      'No Bundle in This Tab — Pick .bfpocket or Switch Tab',
+      'Select your saved .bfpocket file, OR switch back to your Rig A browser tab!',
+    );
+    log(
+      `No armed fleet bundle in THIS browser origin (${window.location.origin})!\n` +
+        `  -> Switch back to your Rig A tab, OR load your saved .bfpocket file now.`,
+    );
+    postAcousticDiag({
+      event: 'dropoff_no_bundle',
+      origin: window.location.origin,
+    });
+    if (carryFileInput) carryFileInput.click();
+    return;
+  }
+
+  setAcousticBusy(true, 'btnDropoffSync', true);
+  if (bDropoff) bDropoff.textContent = '🎙 Listening for Rig B…';
+  setStepState('stepUpload', 'active', 'Hearing Rig B…');
+
   try {
-    const armed = carriedSessions.find((s) => s.oneTimeKeyHex && getEntryBytes(s));
-    if (!armed) {
-      log(
-        `No armed fleet bundle in THIS browser origin (${window.location.origin})!\n` +
-          `  -> Why: Scanning Rig B's QR opens a new port/origin with separate iOS Safari storage.\n` +
-          `  -> Fix 1: Switch back to your Rig A browser tab (which still holds your ${carriedSessions.length ? '' : 'armed '}bundle!) and tap "Acoustic Dropoff to Rig B" there (press Space on Rig B TUI to chirp!).\n` +
-          `  -> Fix 2: Tap "Save .bfpocket" on the Rig A tab, then tap "Load .bfpocket" right here!`,
-      );
-      postAcousticDiag({
-        event: 'dropoff_no_bundle',
-        origin: window.location.origin,
-      });
-      if (carryFileInput) carryFileInput.click();
-      return;
-    }
     const mode = document.getElementById('acousticMode').value;
     const pskStr = document.getElementById('acousticPsk').value || 'baffle-pocket-sync';
     const pskBytes = await sha256PskBytes(pskStr);
 
-    log(`Opening mic — Rig B will chirp dropoff beacon once mic is live (10.5s window; press Space on Rig B if keeping Rig A tab)…`);
-    const rx = await listenAcousticWindow(10500, mode, pskStr, { role: 'dropoff' });
+    log(`Opening mic (14.0s window) — press Space on Rig B if keeping Rig A's browser tab…`);
+    // 14.0s window guarantees >= 1 full un-truncated 6.7s Rig B beacon even if Rig B repeats mid-window!
+    const rx = await listenAcousticWindow(14000, mode, pskStr, { role: 'dropoff' });
     const beacon = await unpackCouplerTicketWeb(rx.payload, pskBytes);
     if (!beacon || beacon.direction !== 2) {
-      throw new Error('Did not hear a Rig B dropoff beacon (run `/sync dropoff` on Rig B)');
+      throw new Error('Heard a Rig A Pickup chirp instead of Rig B Dropoff — run `/sync dropoff` on Rig B!');
     }
 
+    setAcousticBusy(true, 'btnDropoffSync', false);
     const encBytes = getEntryBytes(armed);
     const baseRigBUrl = beacon.url.replace(/\/api\/coupler\/[^/]+$/, '');
+    const mb = (encBytes.length / (1024 * 1024)).toFixed(1);
+    if (bDropoff) bDropoff.textContent = `⬆ Uploading ${mb} MB…`;
+    setStepState('stepUpload', 'active', `Uploading ${mb}MB…`);
+    setHeroStatus('busy', `✓ Heard Rig B (${beacon.ip})! Uploading…`, `Sending ${mb} MB AES-256-GCM ciphertext over LAN…`);
     log(`Heard Rig B (${beacon.ip}:${beacon.port})! Uploading ${(encBytes.length / 1024).toFixed(1)} KB ciphertext…`);
 
     let upRes;
@@ -919,15 +1114,18 @@ document.getElementById('btnDropoffSync').addEventListener('click', async () => 
         body: encBytes,
       });
     } catch (fetchErr) {
-      // If opened from Rig A's HTTPS tab without Local Root CA installed yet, Safari blocks cross-port self-signed HTTPS fetch:
+      // Cross-machine HTTPS fallback: if Rig B's Root CA isn't trusted on the iPhone yet, Safari blocks
+      // `https://<rigB-ip>:45959` fetch with "Load failed". Recommend installing Rig B's CA or `.bfpocket`:
       throw new Error(
-        `HTTPS upload to ${beacon.ip}:${beacon.port} blocked by browser TLS (${fetchErr.message}) — tap "Save .bfpocket" below, scan Rig B's QR, and tap "Load .bfpocket"!`,
+        `Safari blocked untrusted HTTPS upload to Rig B (${beacon.ip}:${beacon.port}). Either install Rig B's CA (http://${beacon.ip}:${beacon.port}/ca.crt), OR tap "💾 Save .bfpocket" -> scan Rig B's QR -> "📂 Load .bfpocket"!`,
       );
     }
     if (!upRes.ok) throw new Error(`Upload HTTP ${upRes.status}`);
 
-    // Synchronize with Rig B's microphone startup (`/api/await-host-mic`) so we NEVER chirp before FFmpeg DirectShow is recording!
+    setStepState('stepUpload', 'done', `✓ Uploaded ${mb}MB`);
+    setStepState('stepDropoff', 'active', 'Awaiting Rig Mic…');
     if (couplerStatEl) couplerStatEl.textContent = 'Awaiting Rig B Mic…';
+    setHeroStatus('busy', '✓ Ciphertext Uploaded! Opening Rig B Mic…', 'Hold iPhone speaker near Rig B mic (Silent switch OFF, volume 80%).');
     log(`Upload OK! Waiting for Rig B microphone to go live…`);
     try {
       await fetch(`${baseRigBUrl}/api/await-host-mic?timeoutMs=4000`);
@@ -945,34 +1143,71 @@ document.getElementById('btnDropoffSync').addEventListener('click', async () => 
       sessionCount: armed.sessionCount || 1,
       pskBytes,
     });
-    if (couplerStatEl) couplerStatEl.textContent = 'Chirping Key…';
-    log(`Rig B mic is LIVE — chirping 256-bit decryption key over room audio (turn iPhone volume UP & turn Silent switch OFF!)…`);
+    if (bDropoff) bDropoff.textContent = '🔊 Chirping 256-bit Key…';
+    setStepState('stepDropoff', 'active', '🔊 Chirping Key…');
+    if (couplerStatEl) couplerStatEl.textContent = '🔊 Chirping Key…';
+    setHeroStatus('busy', '🔊 Chirping 256-bit Key to Rig B…', 'Keep phone steady near Rig B microphone (~6.7s)…');
+    log(`Rig B mic is LIVE — chirping 256-bit decryption key over room audio…`);
     await playAcousticPayload(keyTicket, mode, pskStr);
-    if (couplerStatEl) couplerStatEl.textContent = 'Dropoff Complete';
-    log(`✓ Key chirped! Check Rig B terminal for "ACOUSTIC DROPOFF UNLOCKED" (tap "Re-Chirp Key Only" below if Rig B needs a 2nd listen).`);
+
+    setStepState('stepDropoff', 'done', '✓ Key Beamed!');
+    if (couplerStatEl) couplerStatEl.textContent = '✓ Dropoff Complete';
+    setHeroStatus(
+      'ok',
+      `✓ Dropoff Complete! (${armed.sessionCount || 1} Sessions Unlocked)`,
+      'Check Rig B terminal for ✓ ACOUSTIC DROPOFF UNLOCKED (or tap Re-Chirp below if needed).',
+    );
+    log(`✓ Key chirped! Check Rig B terminal for "ACOUSTIC DROPOFF UNLOCKED".`);
     lastDropoffKeyArgs = { keyTicket, mode, pskStr, baseRigBUrl };
-    const reBtn = document.getElementById('btnRechirpKey');
-    if (reBtn) reBtn.style.display = 'inline-block';
+    const reRow = document.getElementById('rechirpRow');
+    if (reRow) reRow.style.display = 'flex';
   } catch (err) {
-    if (couplerStatEl) couplerStatEl.textContent = 'Retry Dropoff';
+    const cancelled = /Cancelled/i.test(err.message || '');
+    setStepState('stepUpload', cancelled ? 'idle' : 'fail', cancelled ? 'Rig B Upload' : 'Retry Dropoff');
+    if (couplerStatEl) couplerStatEl.textContent = cancelled ? '✓ Armed' : 'Tap 2 to Retry';
+    setHeroStatus(
+      cancelled ? 'ok' : 'err',
+      cancelled ? 'Dropoff Paused (Bundle Still Armed)' : 'Dropoff Needs Retry — Tap Step 2',
+      err.message,
+    );
     log(`Dropoff error: ${err.message}`);
     postAcousticDiag({ event: 'dropoff_fail', error: err.message });
+  } finally {
+    setAcousticBusy(false);
   }
 });
 
 let lastDropoffKeyArgs = null;
 document.getElementById('btnRechirpKey')?.addEventListener('click', async () => {
-  if (!lastDropoffKeyArgs) return;
+  if (!lastDropoffKeyArgs || acousticBusy) return;
+  const reBtn = document.getElementById('btnRechirpKey');
   const { keyTicket, mode, pskStr, baseRigBUrl } = lastDropoffKeyArgs;
+  setAcousticBusy(true);
+  if (reBtn) {
+    reBtn.disabled = true;
+    reBtn.textContent = '🔊 Chirping Key…';
+  }
+  setStepState('stepDropoff', 'active', '🔊 Re-Chirping…');
+  setHeroStatus('busy', '🔊 Re-Chirping 256-bit Key to Rig B…', 'Hold iPhone speaker near Rig B mic…');
   log(`Re-chirping 256-bit decryption key to Rig B…`);
-  fetch(`${baseRigBUrl}/api/acoustic-diag`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ event: 'rechirp_key' }),
-  }).catch(() => {});
-  await new Promise((r) => setTimeout(r, 400));
-  await playAcousticPayload(keyTicket, mode, pskStr);
-  log(`✓ Key re-chirped!`);
+  try {
+    fetch(`${baseRigBUrl}/api/acoustic-diag`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ event: 'rechirp_key' }),
+    }).catch(() => {});
+    await new Promise((r) => setTimeout(r, 400));
+    await playAcousticPayload(keyTicket, mode, pskStr);
+    setStepState('stepDropoff', 'done', '✓ Key Re-Chirped');
+    setHeroStatus('ok', '✓ 256-bit Key Re-Chirped!', 'Check Rig B terminal for ✓ ACOUSTIC DROPOFF UNLOCKED.');
+    log(`✓ Key re-chirped!`);
+  } finally {
+    if (reBtn) {
+      reBtn.disabled = false;
+      reBtn.textContent = '🔊 Re-Chirp 256-bit Key to Rig B';
+    }
+    setAcousticBusy(false);
+  }
 });
 
 // ============================================================================

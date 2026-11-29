@@ -123,34 +123,246 @@ input:focus, select:focus {
   border-color: var(--cyan);
 }
 
-button.btn {
+button.btn,
+a.btn {
   appearance: none;
-  border: 1px solid rgba(34, 211, 238, 0.4);
-  background: linear-gradient(135deg, rgba(34, 211, 238, 0.2), rgba(168, 85, 247, 0.2));
+  border: 1px solid rgba(34, 211, 238, 0.45);
+  background: linear-gradient(135deg, rgba(34, 211, 238, 0.22), rgba(168, 85, 247, 0.22));
   color: var(--text);
-  font-weight: 600;
-  font-size: 13.5px;
-  padding: 11px 14px;
-  border-radius: 11px;
+  font-weight: 650;
+  font-size: 14px;
+  min-height: 48px;
+  padding: 12px 14px;
+  border-radius: 12px;
   cursor: pointer;
   flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
   text-align: center;
+  text-decoration: none;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: transform 0.08s ease, opacity 0.15s ease, border-color 0.15s ease, background 0.15s ease;
 }
 
-button.btn:active {
-  transform: scale(0.98);
+button.btn:active:not(:disabled),
+a.btn:active {
+  transform: scale(0.96);
+  filter: brightness(1.15);
 }
 
-button.btn.secondary {
+button.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+button.btn.secondary,
+a.btn.secondary {
   background: #131d2e;
   border-color: #29384e;
-  color: var(--muted);
+  color: #cbd5e1;
+  min-height: 42px;
+  font-size: 12.5px;
 }
 
 button.btn.green {
-  border-color: rgba(52, 211, 153, 0.45);
-  background: rgba(52, 211, 153, 0.16);
+  border-color: rgba(52, 211, 153, 0.55);
+  background: linear-gradient(135deg, rgba(52, 211, 153, 0.24), rgba(16, 185, 129, 0.14));
+  color: #6ee7b7;
+}
+
+button.btn.purple {
+  border-color: rgba(168, 85, 247, 0.6);
+  background: linear-gradient(135deg, rgba(168, 85, 247, 0.26), rgba(34, 211, 238, 0.14));
+  color: #e9d5ff;
+}
+
+button.btn.danger {
+  border-color: rgba(248, 113, 113, 0.65);
+  background: rgba(248, 113, 113, 0.18);
+  color: #fca5a5;
+}
+
+button.btn.pulse-busy {
+  border-color: var(--cyan);
+  box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.22);
+}
+
+/* Live Status Banner + Step Checkmarks */
+.status-hero {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 13px;
+  border-radius: 12px;
+  background: #09101b;
+  border: 1px solid #1e2d44;
+  margin-bottom: 10px;
+}
+
+.status-hero.ok {
+  border-color: rgba(52, 211, 153, 0.55);
+  background: rgba(16, 185, 129, 0.11);
+}
+
+.status-hero.busy {
+  border-color: rgba(34, 211, 238, 0.6);
+  background: rgba(34, 211, 238, 0.1);
+}
+
+.status-hero.err {
+  border-color: rgba(248, 113, 113, 0.6);
+  background: rgba(248, 113, 113, 0.11);
+}
+
+.status-hero .hero-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  font-weight: 700;
+  flex-shrink: 0;
+  background: rgba(148, 163, 184, 0.15);
+  color: var(--muted);
+}
+
+.status-hero.ok .hero-icon {
+  background: rgba(52, 211, 153, 0.22);
   color: var(--green);
+}
+
+.status-hero.busy .hero-icon {
+  background: rgba(34, 211, 238, 0.22);
+  color: var(--cyan);
+}
+
+.status-hero.err .hero-icon {
+  background: rgba(248, 113, 113, 0.22);
+  color: var(--red);
+}
+
+.status-hero .hero-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.status-hero .hero-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text);
+  line-height: 1.25;
+}
+
+.status-hero .hero-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: 2px;
+  line-height: 1.35;
+}
+
+.step-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.step-chip {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 9px;
+  border-radius: 10px;
+  background: #080d16;
+  border: 1px solid #182334;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.step-chip .chk {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 800;
+  background: #131d2e;
+  color: #64748b;
+  flex-shrink: 0;
+}
+
+.step-chip.done {
+  border-color: rgba(52, 211, 153, 0.45);
+  background: rgba(16, 185, 129, 0.09);
+  color: #d1fae5;
+}
+
+.step-chip.done .chk {
+  background: var(--green);
+  color: #042f2e;
+}
+
+.step-chip.active {
+  border-color: rgba(34, 211, 238, 0.55);
+  background: rgba(34, 211, 238, 0.1);
+  color: #cffafe;
+}
+
+.step-chip.active .chk {
+  background: var(--cyan);
+  color: #083344;
+}
+
+.step-chip.fail {
+  border-color: rgba(248, 113, 113, 0.55);
+  background: rgba(248, 113, 113, 0.1);
+  color: #fecaca;
+}
+
+.step-chip.fail .chk {
+  background: var(--red);
+  color: #450a0a;
+}
+
+.meter-wrap {
+  display: none;
+  margin: 0 0 10px;
+}
+
+.meter-wrap.visible {
+  display: block;
+}
+
+.meter-label {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--cyan);
+  margin-bottom: 4px;
+}
+
+.meter-track {
+  height: 7px;
+  border-radius: 99px;
+  background: #141e2e;
+  overflow: hidden;
+}
+
+.meter-fill {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, var(--green), var(--cyan));
+  transition: width 0.12s linear;
 }
 
 canvas.ring-canvas {

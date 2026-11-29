@@ -48,52 +48,88 @@
   <section id="tab-acoustic" class="tab-pane active">
     <div class="card">
       <h2>
-        <span>Spread-Spectrum Acoustic Link</span>
-        <span style="color:var(--cyan);font-size:11px">DSSS · LoRa-CSS</span>
+        <span>Air-Gap Courier Status</span>
+        <span id="couplerStat" style="color:var(--green);font-size:11.5px;font-weight:700">Ready</span>
       </h2>
-      <p class="hint">
-        Beams encrypted keys &amp; <code>keymap.enc</code> across a 10–40 cm desk air-gap using
-        PSK-seeded Direct-Sequence Spread Spectrum (stealth thermal hiss) or LoRa-style Chirp Spread Spectrum.
-      </p>
 
-      <div class="row">
-        <select id="acousticMode">
-          <option value="dsss">DSSS Stealth Hiss (PSK-Seeded PN Chips)</option>
-          <option value="css">CSS Audio-LoRa (Multipath Chirp Sweep)</option>
-        </select>
-      </div>
-      <div class="row">
-        <input id="acousticPsk" type="password" placeholder="Shared Acoustic PSK (e.g. @vault:modem/psk)" value="baffle-pocket-sync" />
+      <!-- Big clear live banner -->
+      <div id="statusHero" class="status-hero">
+        <div id="statusHeroIcon" class="hero-icon">●</div>
+        <div class="hero-body">
+          <div id="statusHeroTitle" class="hero-title">Ready for Pickup or Dropoff</div>
+          <div id="statusHeroSub" class="hero-sub">Step 1: Run /sync pickup on Rig A, then tap Step 1 below.</div>
+        </div>
       </div>
 
-      <canvas id="spectrumCanvas" class="ring-canvas" width="320" height="320"></canvas>
+      <!-- 4-step checkmark tracker -->
+      <div class="step-grid">
+        <div id="stepHttps" class="step-chip">
+          <span class="chk">1</span>
+          <span>HTTPS &amp; Mic Ready</span>
+        </div>
+        <div id="stepPickup" class="step-chip">
+          <span class="chk">2</span>
+          <span id="stepPickupLabel">Rig A Pickup</span>
+        </div>
+        <div id="stepUpload" class="step-chip">
+          <span class="chk">3</span>
+          <span id="stepUploadLabel">Rig B Upload</span>
+        </div>
+        <div id="stepDropoff" class="step-chip">
+          <span class="chk">4</span>
+          <span id="stepDropoffLabel">Rig B Key Chirp</span>
+        </div>
+      </div>
 
-      <div class="row">
-        <button id="btnChirpTx" class="btn">Chirp Keys to Rig</button>
-        <button id="btnListenRx" class="btn green">Acoustic Sync (Pickup / Listen)</button>
+      <!-- Live countdown + mic dBFS level bar while listening -->
+      <div id="listenMeterWrap" class="meter-wrap">
+        <div class="meter-label">
+          <span id="listenMeterText">Listening…</span>
+          <span id="listenMeterDb">-100 dBFS</span>
+        </div>
+        <div class="meter-track">
+          <div id="listenMeterFill" class="meter-fill"></div>
+        </div>
       </div>
+
+      <!-- Primary responsive 1-tap action buttons -->
       <div class="row">
-        <button id="btnDropoffSync" class="btn" style="border-color:rgba(168,85,247,0.55)">Acoustic Dropoff to Rig B</button>
-        <button id="btnRechirpKey" class="btn secondary" style="display:none;flex:0 0 135px">Re-Chirp Key Only</button>
+        <button id="btnListenRx" class="btn green">1 · Pickup from Rig A</button>
+        <button id="btnDropoffSync" class="btn purple">2 · Dropoff to Rig B</button>
       </div>
+      <div class="row" id="cancelListenRow" style="display:none">
+        <button id="btnCancelListen" class="btn danger">✕ Stop Listening</button>
+      </div>
+      <div class="row" id="rechirpRow" style="display:none">
+        <button id="btnRechirpKey" class="btn green">🔊 Re-Chirp 256-bit Key to Rig B</button>
+      </div>
+
       <div class="row" style="margin-top:4px">
-        <button id="btnSaveCarryFile" class="btn secondary" style="display:none;font-size:12px">Save .bfpocket</button>
-        <button id="btnLoadCarryFile" class="btn secondary" style="font-size:12px">Load .bfpocket (Cross-Tab)</button>
-        <a id="btnInstallCaAcoustic" href="/ca.crt" class="btn secondary" style="font-size:12px;text-align:center;text-decoration:none">Install iOS CA (.crt)</a>
+        <button id="btnSaveCarryFile" class="btn secondary" style="display:none">💾 Save .bfpocket</button>
+        <button id="btnLoadCarryFile" class="btn secondary">📂 Load .bfpocket</button>
+        <a id="btnInstallCaAcoustic" href="/ca.crt" class="btn secondary">🛡 Install iOS CA</a>
         <input id="carryFileInput" type="file" accept=".bfpocket,application/octet-stream" style="display:none" />
       </div>
-    </div>
 
-    <div class="card">
-      <h2>
-        <span>Carried Token &amp; Fleet Status</span>
-        <span id="couplerStat" style="color:var(--green);font-size:11px">Idle</span>
-      </h2>
-      <p class="hint">
-        1. Run <code>/sync pickup</code> on Rig A &rarr; tap <b>Acoustic Sync (Pickup)</b> on iPhone (hears 256-bit key over room audio + pulls encrypted <code>.davai</code>/<code>.davag</code>/<code>.blenderbot</code>/<code>.baffle</code> archive).<br/>
-        2. Walk to Rig B, run <code>/sync dropoff</code> &rarr; tap <b>Acoustic Dropoff to Rig B</b> (uploads ciphertext + chirps the stored 256-bit key into Rig B's mic)!
-      </p>
-      <div class="log-box" id="acousticLog">Ready — works 100% offline in Airplane Mode once added to Home Screen.</div>
+      <details style="margin-top:8px">
+        <summary style="cursor:pointer;font-size:12px;color:var(--muted);padding:4px 0">
+          Advanced Radio Settings (DSSS / PSK / Manual Keyring Chirp) &amp; Live Log
+        </summary>
+        <div style="margin-top:8px">
+          <canvas id="spectrumCanvas" class="ring-canvas" width="260" height="180" style="height:160px;max-width:260px"></canvas>
+          <div class="row">
+            <select id="acousticMode">
+              <option value="dsss">DSSS Stealth Hiss (PSK-Seeded PN Chips)</option>
+              <option value="css">CSS Audio-LoRa (Multipath Chirp Sweep)</option>
+            </select>
+          </div>
+          <div class="row">
+            <input id="acousticPsk" type="password" placeholder="Shared Acoustic PSK" value="baffle-pocket-sync" />
+            <button id="btnChirpTx" class="btn secondary" style="flex:0 0 130px">Chirp Vault</button>
+          </div>
+          <div class="log-box" id="acousticLog">Ready — works 100% offline in Airplane Mode once added to Home Screen.</div>
+        </div>
+      </details>
     </div>
   </section>
 

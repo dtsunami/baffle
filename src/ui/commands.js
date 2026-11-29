@@ -786,7 +786,9 @@ export async function handleSlashCommand(rawLine, deps) {
             openFountainPane({
               title,
               subtitle: awaitMic
-                ? `Scan [1] with Phone Camera, then tap "${micButtonLabel}" (& Allow Mic) — auto-chirps when mic is live!`
+                ? modeName === 'dropoff'
+                  ? `Already holding Rig A's bundle on phone? Tap "${micButtonLabel}" on phone FIRST, then press [Space] here to chirp! (Or scan [1] + Load .bfpocket)`
+                  : `Scan [1] with Phone Camera, then tap "${micButtonLabel}" (& Allow Mic) — auto-chirps when mic is live!`
                 : `Scan [1] with Phone Camera (or press Space/Enter if Pocket is already open).`,
               dualQr,
               awaitClient: true,
@@ -906,7 +908,7 @@ export async function handleSlashCommand(rawLine, deps) {
             srv,
             'pickup',
             'Step 1/2 · Connect Phone to Baffle Pocket for Acoustic Pickup',
-            { awaitMic: true, micButtonLabel: 'Acoustic Sync (Pickup / Listen)' },
+            { awaitMic: true, micButtonLabel: '1 · Pickup from Rig A' },
           );
           if (!connected) {
             offDiag?.();
@@ -1020,7 +1022,7 @@ export async function handleSlashCommand(rawLine, deps) {
             srv,
             'dropoff',
             'Step 1/2 · Connect Phone to Baffle Pocket for Acoustic Dropoff',
-            { awaitMic: true, micButtonLabel: 'Acoustic Dropoff to Rig B' },
+            { awaitMic: true, micButtonLabel: '2 · Dropoff to Rig B' },
           );
           if (!connected) {
             offDiag?.();
@@ -1066,10 +1068,36 @@ export async function handleSlashCommand(rawLine, deps) {
             });
 
             if (openFountainPane) {
-              await new Promise((r) => setTimeout(r, connected.micLive ? 150 : 500));
+              await new Promise((r) => setTimeout(r, connected.micLive ? 150 : 350));
             }
-            await playAudio(mod.pcm, { sampleRate: 16000 });
-            playing = false;
+
+            // If the operator is staying on Rig A's browser tab on a DIFFERENT machine (`srv.ip !== rigAIp`),
+            // the phone's `/api/mic-listening` went to Rig A (or 404'd), so Rig B repeats its dropoff beacon
+            // every ~7.5s until the phone hears it and uploads the ciphertext (or user taps Dropoff anytime)!
+            let stopBeaconLoop = false;
+            const playOneBeacon = async (seqNum) => {
+              playing = true;
+              try {
+                if (seqNum > 1) {
+                  push({
+                    role: 'dim',
+                    text: `[Rig B Dropoff] Repeating dropoff beacon #${seqNum} (${mod.durationMs}ms — tap "2 · Dropoff to Rig B" on phone if not already listening)…`,
+                  });
+                }
+                const t0 = Date.now();
+                const info = await playAudio(mod.pcm, { sampleRate: 16000 });
+                if (seqNum === 1) {
+                  push({
+                    role: 'system',
+                    text: `✓ Dropoff beacon beamed via ${info?.backend || 'speaker'} (${Date.now() - t0}ms)! Waiting for phone upload (repeats every 7.5s until heard)…`,
+                  });
+                }
+              } finally {
+                playing = false;
+              }
+            };
+
+            await playOneBeacon(1);
 
             // Pre-warm OS microphone device list while waiting for ciphertext upload so FFmpeg opens instantly!
             if (!deps.recordAudio) {
@@ -1080,8 +1108,28 @@ export async function handleSlashCommand(rawLine, deps) {
               }
             }
 
-            const { bytes: encryptedArchive } = await waitUpload;
-            offRetry?.();
+            const repeatLoop = openFountainPane
+              ? (async () => {
+                  let seqNum = 2;
+                  while (!uploaded && !stopBeaconLoop && seqNum <= 6) {
+                    await new Promise((r) => setTimeout(r, 3000));
+                    if (uploaded || stopBeaconLoop) break;
+                    if (!playing) {
+                      await playOneBeacon(seqNum++).catch(() => {});
+                    }
+                  }
+                })()
+              : null;
+
+            let encryptedArchive;
+            try {
+              const res = await waitUpload;
+              encryptedArchive = res.bytes;
+            } finally {
+              stopBeaconLoop = true;
+              offRetry?.();
+              await repeatLoop?.catch(() => {});
+            }
 
             // Listen up to 2 attempts for the iPhone's 256-bit acoustic key chirp (signaling `/api/await-host-mic`
             // the instant FFmpeg DirectShow / AVFoundation / PulseAudio begins recording samples!).
@@ -1093,7 +1141,7 @@ export async function handleSlashCommand(rawLine, deps) {
                 text:
                   attempt === 1
                     ? `✓ Received ${(encryptedArchive.length / 1024).toFixed(1)} KB encrypted fleet archive! Opening Rig B mic (10.5s window — hold phone speaker near Rig mic, iPhone Silent switch OFF)…`
-                    : `[Rig B Dropoff] Attempt #1 did not lock — listening 10.5s again (tap "Re-Chirp Key Only" on phone now!)…`,
+                    : `[Rig B Dropoff] Attempt #1 did not lock — listening 10.5s again (tap "Re-Chirp 256-bit Key to Rig B" on phone now!)…`,
               });
 
               const rec = await recordAudio({
@@ -1161,11 +1209,23 @@ export async function handleSlashCommand(rawLine, deps) {
       case '/modem': {
         const sub = (rest[0] || 'devices').toLowerCase();
         if (sub === 'devices') {
-          const devs = listAudioDevices();
+          const devs = listAudioDevices({ refresh: true });
           push({
             role: 'system',
-            text: devs.map((d) => `  ${d.id.padEnd(20)} (${d.kind})  ${d.name}`).join('\n'),
+            text: devs.map((d) => `  ${d.id.padEnd(28)} (${d.kind})  ${d.name}`).join('\n'),
           });
+          return true;
+        }
+        if (sub === 'test') {
+          const pcm = new Int16Array(16000);
+          for (let i = 0; i < pcm.length; i++) {
+            const env = i < 800 ? i / 800 : i > 15200 ? (16000 - i) / 800 : 1;
+            const f = i < 8000 ? 660 : 880;
+            pcm[i] = Math.round(Math.sin((2 * Math.PI * f * i) / 16000) * 14000 * env);
+          }
+          push({ role: 'system', text: 'Playing 1.0s test tone (660Hz -> 880Hz) on default speaker…' });
+          const r = await playAudio(pcm, { sampleRate: 16000 });
+          push({ role: 'system', text: `✓ Test tone played via ${r?.backend || 'speaker'}.` });
           return true;
         }
         if (sub === 'send') {
@@ -1185,7 +1245,7 @@ export async function handleSlashCommand(rawLine, deps) {
           push({ role: 'system', text: `✓ Sent ${frame.length}B encrypted frame via ${profile} (${mod.durationMs}ms)` });
           return true;
         }
-        push({ role: 'info', text: 'Usage: /modem <devices | send <dsss|css|acoustic-fsk|pstn-qpsk|bt-bpsk> <message>>' });
+        push({ role: 'info', text: 'Usage: /modem <devices | test | send <dsss|css|acoustic-fsk|pstn-qpsk|bt-bpsk> <message>>' });
         return true;
       }
 

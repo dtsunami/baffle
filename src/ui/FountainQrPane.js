@@ -150,9 +150,9 @@ export function FountainQrPane({ fountainState, onClose }) {
         Text,
         { color: 'yellow' },
         phase === 'await-mic'
-          ? `Offline / Airplane Mode on phone? Tap "${btnName}" first, then press [Space / Enter] to chirp · [Esc / q] to cancel`
+          ? `Keeping Rig A's tab or Offline on phone? Tap "${btnName}" on phone FIRST, then press [Space / Enter] here to chirp · [Esc / q] to cancel`
           : phase === 'await-client'
-            ? 'Already open offline on phone? Tap Listen on phone, then press [Space / Enter] to chirp · [Esc / q] to cancel'
+            ? `Keeping Rig A's tab or Offline on phone? Tap "${btnName}" on phone FIRST, then press [Space / Enter] here to chirp · [Esc / q] to cancel`
             : 'Press [Esc / q] to close server',
       ),
     );
