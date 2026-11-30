@@ -9,7 +9,10 @@
   "files": [
     "bin",
     "src",
-    "baffle_modal"
+    "baffle_modal",
+    "serve.html",
+    "lab.html",
+    "forge.html"
   ],
   "engines": {
     "node": ">=22"

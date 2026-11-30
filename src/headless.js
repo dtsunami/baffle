@@ -5,6 +5,8 @@ import { createBaffleSession } from './session/bootstrap.js';
 
 export async function runBaffleHeadless(input, opts = {}) {
   const session = await createBaffleSession(opts);
+  if (opts.lora) session.modalManager.activeLora = opts.lora;
+  if (opts.monitorSrv) opts.monitorSrv.attachSession(session);
   const { agent, sanitizer } = session;
 
   const emitJson = (obj) => {
@@ -47,12 +49,21 @@ export async function runBaffleHeadless(input, opts = {}) {
     if (!opts.json) process.stderr.write(`error: ${err.message}\n`);
   });
 
+  const onSig = async (sig) => {
+    await session.teardown(`signal:${sig}`);
+    process.exit(130);
+  };
+  process.once('SIGINT', onSig);
+  process.once('SIGTERM', onSig);
+
   try {
     if (opts.modalGpu) {
       await session.modalManager.spawn({ gpu: opts.modalGpu });
     }
     await agent.run(input);
   } finally {
+    process.off('SIGINT', onSig);
+    process.off('SIGTERM', onSig);
     await session.teardown(failed ? 'error' : 'headless-done');
   }
 

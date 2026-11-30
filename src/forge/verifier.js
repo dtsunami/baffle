@@ -15,7 +15,7 @@ import { normalizeBfBatch, simulateReplaceContent } from '../harness/planner.js'
 import { scanForRawSecrets } from '../baffle/leak_guard.js';
 
 export const VENDOR_TOOL_BLEED_RE =
-  /(?:<｜tool▁calls▁begin｜>|<｜tool▁call▁begin｜>|<｜DSML｜|<tool_call>|<\/tool_call>|<function_calls>|<tool_code>|<\|tool_call_start\|>)/;
+  /(?:<｜tool▁calls▁begin｜>|<｜tool▁call▁begin｜>|<｜DSML｜|<tool_call>|<\/tool_call>|<function_calls>|<tool_code>|<\|tool_call_start\|>|<\|content_invoke_tool_json\|>)/;
 
 /**
  * Detect multi-line string values (> 2 lines) stuffed inline inside the raw JSON envelope

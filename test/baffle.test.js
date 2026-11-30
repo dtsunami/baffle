@@ -504,6 +504,38 @@ console.log('BAFFLE_MODAL_READY ' + JSON.stringify({
     expect(mgr.proc).toBeNull();
     expect(mgr.workerPubKey).toBeNull();
 
+    // Verify `modal_reaper.js` synchronous sweep stops ONLY non-stopped `baffle-ephemeral-*` apps
+    // (never touching deployed `blenderbot-splat` apps!)
+    const { stopModalAppsSync } = await import('../src/baffle/modal_reaper.js');
+    const stoppedLog = path.join(tmp, 'stopped_apps.txt');
+    const fakeModalCli = path.join(tmp, 'fake_py_modal.mjs');
+    fs.writeFileSync(
+      fakeModalCli,
+      `import fs from 'node:fs';
+const args = process.argv.slice(2);
+if (args.includes('list') && args.includes('--json')) {
+  process.stdout.write(JSON.stringify([
+    { app_id: 'ap-baffleLiveE2EE1234', description: 'baffle-ephemeral-e2ee', state: 'ephemeral' },
+    { app_id: 'ap-baffleLiveForge567', description: 'baffle-forge-ephemeral', state: 'ephemeral' },
+    { app_id: 'ap-baffleOldStopped89', description: 'baffle-ephemeral-e2ee', state: 'stopped' },
+    { app_id: 'ap-blenderbotSplat999', description: 'blenderbot-splat', state: 'deployed' },
+  ]));
+} else if (args.includes('stop')) {
+  fs.appendFileSync(${JSON.stringify(stoppedLog)}, args[args.length - 1] + '\\n');
+}
+`,
+    );
+    const resSweep = stopModalAppsSync({
+      pyCmd: process.execPath,
+      pyPrefixArgs: [fakeModalCli],
+      sweepBaffleEphemeral: true,
+    });
+    expect(resSweep.stopped).toEqual(['ap-baffleLiveE2EE1234', 'ap-baffleLiveForge567']);
+    expect(fs.readFileSync(stoppedLog, 'utf8').trim().split(/\r?\n/)).toEqual([
+      'ap-baffleLiveE2EE1234',
+      'ap-baffleLiveForge567',
+    ]);
+
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
@@ -799,6 +831,29 @@ describe('8. Section 9 Baffle Forge: Inkling-2-Mini (26.4B Looped MoE), Verifier
     const pairRouter = new BaffleRouter({ primaryProvider: arch, executorProvider: exec });
     expect(pairRouter.pickAdapter({ isFollowUpStep: false }).model).toBe('inkling-2-mini');
     expect(pairRouter.pickAdapter({ isFollowUpStep: true }).model).toBe('qwen3.8-27b');
+
+    // 7. Verify 3DGS-style Forge telemetry sparklines + local telemetry summary (`summarizeForgeTelemetry`)!
+    const { renderSparkline } = await import('../src/ui/ForgeTrainPane.js');
+    const { summarizeForgeTelemetry } = await import('../src/forge/index.js');
+    const spark = renderSparkline([0.92, 0.78, 0.65, 0.51, 0.42]);
+    expect(spark.length).toBe(5);
+    expect(spark[0]).toBe('█');
+    expect(spark[4]).toBe('▁');
+
+    const jobDir = path.join(tmp, 'job_01');
+    fs.mkdirSync(jobDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(jobDir, 'telemetry.jsonl'),
+      [
+        JSON.stringify({ event: 'telemetry', phase: 'sft', step: 1, total_steps: 5, loss: 0.82, loss_ema: 0.82, grad_norm: 1.4, step_ms: 42000, vram_gib: 74.2 }),
+        JSON.stringify({ event: 'telemetry', phase: 'sft', step: 2, total_steps: 5, loss: 0.54, loss_ema: 0.77, grad_norm: 0.9, step_ms: 3800, vram_gib: 75.8 }),
+        JSON.stringify({ event: 'telemetry', phase: 'dpo', step: 1, total_steps: 2, loss: 0.69, loss_ema: 0.69, reward_margin: 1.25, reward_acc: 1.0, step_ms: 4100, vram_gib: 75.8 }),
+      ].join('\n') + '\n',
+    );
+    const diag = summarizeForgeTelemetry(jobDir);
+    expect(diag.sft.steps).toBe(2);
+    expect(diag.sft.steadyStepMs).toBe(3800);
+    expect(diag.dpo.lastRewardMargin).toBe(1.25);
 
     fs.rmSync(tmp, { recursive: true, force: true });
   });

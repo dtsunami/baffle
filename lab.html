@@ -1,0 +1,1004 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23070b14'/%3E%3Crect x='1.5' y='1.5' width='61' height='61' rx='12.5' fill='none' stroke='%23203052' stroke-width='1.5'/%3E%3Cpath d='M12 44 L26 24 L38 34 L52 16' fill='none' stroke='%2338bdf8' stroke-width='4' stroke-linecap='round'/%3E%3Ccircle cx='38' cy='34' r='4.5' fill='%23f59e0b'/%3E%3C/svg%3E" />
+<title>Baffle Inference Lab — Multi-Pane Theory, Constraining Wall Sim &amp; Hardware Replay</title>
+<style>
+  :root {
+    --bg: #060a12;
+    --panel: #0d1424;
+    --panel-2: #121c32;
+    --panel-3: #182542;
+    --border: #1f3052;
+    --text: #e6eefc;
+    --muted: #8ea3c8;
+    --cyan: #38bdf8;
+    --teal: #2dd4bf;
+    --purple: #a855f7;
+    --amber: #f59e0b;
+    --green: #22c55e;
+    --red: #ef4444;
+    --mono: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
+    --sans: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.48;
+  }
+  header {
+    border-bottom: 1px solid var(--border);
+    background: rgba(9, 14, 26, 0.94);
+    backdrop-filter: blur(12px);
+    padding: 11px 20px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    position: sticky;
+    top: 0;
+    z-index: 50;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  h1 { margin: 0; font-size: 17px; font-weight: 700; }
+  .badge {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid rgba(56, 189, 248, 0.4);
+    background: rgba(56, 189, 248, 0.12);
+    color: var(--cyan);
+  }
+  .badge.live { border-color: rgba(34, 197, 94, 0.5); background: rgba(34, 197, 94, 0.14); color: #86efac; }
+  nav { display: flex; gap: 7px; flex-wrap: wrap; }
+  nav a {
+    color: var(--muted);
+    text-decoration: none;
+    font-size: 12px;
+    padding: 5px 11px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+  }
+  nav a:hover { color: var(--text); border-color: var(--cyan); }
+  nav a.current { border-color: var(--cyan); color: var(--cyan); background: rgba(56, 189, 248, 0.12); font-weight: 600; }
+
+  /* MULTI-PANE WORKBENCH GRID */
+  .workbench {
+    display: grid;
+    grid-template-columns: 350px 1fr 410px;
+    gap: 14px;
+    padding: 14px 16px 36px;
+    max-width: 1780px;
+    margin: 0 auto;
+    align-items: start;
+  }
+  @media (max-width: 1420px) { .workbench { grid-template-columns: 330px 1fr; } .pane-right { grid-column: 1 / -1; } }
+  @media (max-width: 980px) { .workbench { grid-template-columns: 1fr; } }
+
+  .pane {
+    background: linear-gradient(180deg, rgba(16, 25, 45, 0.92), rgba(11, 17, 31, 0.98));
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 15px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .pane-hdr {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    border-bottom: 1px solid rgba(31, 48, 82, 0.75);
+    padding-bottom: 8px;
+  }
+  .pane-hdr h2 { margin: 0; font-size: 14.5px; letter-spacing: 0.01em; }
+  .wall-card {
+    background: rgba(6, 10, 18, 0.75);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 10px 11px;
+    cursor: pointer;
+    transition: 0.14s;
+  }
+  .wall-card:hover { border-color: var(--cyan); }
+  .wall-card.active {
+    border-color: var(--cyan);
+    background: rgba(56, 189, 248, 0.1);
+    box-shadow: inset 3px 0 0 var(--cyan);
+  }
+  .wall-card .tag { font-family: var(--mono); font-size: 10.5px; color: var(--amber); font-weight: 700; }
+  .wall-card .ttl { font-size: 12.8px; font-weight: 700; margin: 2px 0 3px; }
+  .wall-card .dsc { font-size: 11.5px; color: var(--muted); }
+
+  .theory-box {
+    background: #050912;
+    border: 1px solid #1c2d4f;
+    border-radius: 9px;
+    padding: 11px 13px;
+    font-size: 12.3px;
+    color: #cbd5e1;
+  }
+  .theory-box h3 { margin: 0 0 6px; font-size: 13.5px; color: var(--cyan); }
+  .eq {
+    background: #091122;
+    border-left: 3px solid var(--amber);
+    padding: 7px 10px;
+    border-radius: 5px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: #fde68a;
+    margin: 8px 0;
+    overflow-x: auto;
+  }
+  code, .mono { font-family: var(--mono); font-size: 0.92em; }
+  code { background: rgba(56, 189, 248, 0.1); color: #bae6fd; padding: 1px 5px; border-radius: 4px; }
+
+  select, button {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 6px 10px;
+    font-family: var(--sans);
+    font-size: 12px;
+    cursor: pointer;
+  }
+  button:hover, select:hover { border-color: var(--cyan); background: var(--panel-3); }
+  button.primary { background: rgba(56, 189, 248, 0.18); border-color: var(--cyan); color: var(--cyan); font-weight: 600; }
+  button.warn { background: rgba(245, 158, 11, 0.16); border-color: rgba(245, 158, 11, 0.55); color: #fde68a; font-weight: 600; }
+  button.green { background: rgba(34, 197, 94, 0.16); border-color: var(--green); color: #86efac; font-weight: 600; }
+  input[type="range"] { width: 100%; accent-color: var(--cyan); cursor: pointer; }
+
+  .kpi-strip { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .tile {
+    background: rgba(6, 10, 18, 0.78);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+  }
+  .tile .k { font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+  .tile .v { font-family: var(--mono); font-size: 16px; font-weight: 700; color: var(--cyan); margin-top: 2px; }
+  .tile .d { font-size: 10.8px; color: var(--muted); }
+
+  canvas {
+    width: 100%;
+    background: #050912;
+    border: 1px solid #1a2947;
+    border-radius: 9px;
+    display: block;
+  }
+  .mini-knobs {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+    background: rgba(6, 10, 18, 0.7);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 9px 11px;
+    font-size: 11.5px;
+  }
+  @media (max-width: 780px) { .mini-knobs, .kpi-strip { grid-template-columns: 1fr 1fr; } }
+  .cmp-table { width: 100%; border-collapse: collapse; font-size: 11.8px; }
+  .cmp-table th, .cmp-table td { padding: 6px 7px; border-bottom: 1px solid rgba(31, 48, 82, 0.6); text-align: left; }
+  .cmp-table th { color: var(--muted); font-size: 10.5px; text-transform: uppercase; }
+  .feed-log {
+    background: #04070f;
+    border: 1px solid #192744;
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-family: var(--mono);
+    font-size: 11px;
+    height: 145px;
+    overflow-y: auto;
+    color: #94a3b8;
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <h1>🔬 Baffle Inference Lab — Theory, Constraining Walls &amp; Hardware Replay</h1>
+    <span class="badge">Page 2 · Multi-Pane Sim vs Real Silicon</span>
+    <span class="badge" id="sse-status">Offline Reference Mode (Run `baffle --port 45960` for live SSE)</span>
+  </div>
+  <nav>
+    <a href="serve.html">① Serve Configurator</a>
+    <a href="lab.html" class="current">② Theory &amp; Hardware Replay Lab</a>
+    <a href="forge.html">③ Forge LoRA Workbench</a>
+  </nav>
+</header>
+
+<div class="workbench">
+
+  <!-- ═══════════════════════════════════════════════════════════════════════ -->
+  <!-- PANE 1 (LEFT): CONSTRAINING SCENARIOS & MATHEMATICAL THEORY             -->
+  <!-- ═══════════════════════════════════════════════════════════════════════ -->
+  <aside class="pane">
+    <div class="pane-hdr">
+      <h2>Pane A · The 5 Constraining Walls</h2>
+      <span class="mono" style="font-size:11px;color:var(--muted)">Click to load</span>
+    </div>
+
+    <div id="scenario-list" style="display:flex;flex-direction:column;gap:7px;"></div>
+
+    <div class="theory-box" id="theory-pane"></div>
+
+    <div style="border-top:1px solid var(--border);padding-top:10px;">
+      <div style="font-size:11.5px;font-weight:700;color:var(--muted);margin-bottom:6px;">Roofline &amp; SpecDecode Analytical Surface</div>
+      <canvas id="cv-roofline" width="320" height="175"></canvas>
+      <div style="font-size:11px;color:var(--muted);margin-top:5px;" id="roofline-caption">—</div>
+    </div>
+  </aside>
+
+  <!-- ═══════════════════════════════════════════════════════════════════════ -->
+  <!-- PANE 2 (CENTER): LIVE ALGORITHM / MACHINE SIMULATOR                     -->
+  <!-- ═══════════════════════════════════════════════════════════════════════ -->
+  <section class="pane">
+    <div class="pane-hdr">
+      <h2>Pane B · Constrained Machine &amp; Scheduler Simulator (`EngineCore.step`)</h2>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <button id="btn-play" class="green">⏸ Running</button>
+        <button id="btn-step">⏭ +1 Step</button>
+        <button id="btn-bomb" class="warn">💣 Inject 16k Paste</button>
+        <button id="btn-fix" class="primary">✨ Apply Engine Fix</button>
+      </div>
+    </div>
+
+    <!-- Compact Scenario Override Knobs -->
+    <div class="mini-knobs">
+      <div>
+        <label style="color:var(--muted);display:block">Machine / TP</label>
+        <select id="s-hw" style="width:100%;margin-top:3px;">
+          <option value="b200-1">1× B200 (178G · 8 TB/s)</option>
+          <option value="rtx6000-1">1× RTX PRO 6000 (96G)</option>
+          <option value="h100-1">1× H100 (80G · 3.35 TB/s)</option>
+          <option value="h100-4">4× H100 TP=4 + UVA</option>
+        </select>
+      </div>
+      <div>
+        <label style="color:var(--muted);display:block">KV &amp; Prefix</label>
+        <select id="s-kv" style="width:100%;margin-top:3px;">
+          <option value="paged-prefix">Paged 16-tok + Prefix</option>
+          <option value="radix-prefix">Radix 1-tok Tree</option>
+          <option value="contiguous">Contiguous Upfront</option>
+        </select>
+      </div>
+      <div>
+        <label style="color:var(--muted);display:block">Prefill Policy</label>
+        <select id="s-prefill" style="width:100%;margin-top:3px;">
+          <option value="chunked">Chunked (512 tok cap)</option>
+          <option value="unchunked">Unchunked (Monopolize!)</option>
+          <option value="disagg">Disaggregated Pool</option>
+        </select>
+      </div>
+      <div>
+        <label style="color:var(--muted);display:block">Launch &amp; SpecDecode</label>
+        <select id="s-accel" style="width:100%;margin-top:3px;">
+          <option value="graph-dspark">CUDA Graph + DSpark k=5</option>
+          <option value="graph-none">CUDA Graph (1 tok/step)</option>
+          <option value="eager-none">Eager Python (No Graph!)</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="kpi-strip">
+      <div class="tile">
+        <div class="k">Active Constraint</div>
+        <div class="v" id="sim-wall" style="font-size:13.5px">—</div>
+        <div class="d" id="sim-step-no">Step #0</div>
+      </div>
+      <div class="tile">
+        <div class="k">Simulated ITL</div>
+        <div class="v" id="sim-itl">0.0 ms</div>
+        <div class="d" id="sim-split">mem · cmp · ovh</div>
+      </div>
+      <div class="tile">
+        <div class="k">Throughput &amp; MFU</div>
+        <div class="v" id="sim-tps">0 tok/s</div>
+        <div class="d" id="sim-mfu">SM Compute: 0%</div>
+      </div>
+      <div class="tile">
+        <div class="k">KV Pool &amp; Preempts</div>
+        <div class="v" id="sim-kv">0%</div>
+        <div class="d" id="sim-preempt">Waste 0% · Preempt 0</div>
+      </div>
+    </div>
+
+    <div>
+      <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted);margin-bottom:4px;">
+        <b>1. Step Waterfall (`max(HBM_Read, TensorCore_Math) + TP_Comm + Launch_Overhead`) &amp; SM Array</b>
+        <span id="lbl-waterfall" class="mono">—</span>
+      </div>
+      <canvas id="cv-waterfall" width="760" height="150"></canvas>
+    </div>
+
+    <div>
+      <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted);margin-bottom:4px;">
+        <b>2. Physical KV Block Pool (`Green`=Shared Prefix · `Purple`=Live KV · `Red`=Fragmentation Slack · `Cyan`=Prefill)</b>
+        <span id="lbl-kv" class="mono">—</span>
+      </div>
+      <canvas id="cv-kv" width="760" height="135"></canvas>
+    </div>
+
+    <div>
+      <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted);margin-bottom:4px;">
+        <b>3. Simulated Step ITL Latency &amp; Token Composition Timeline (Amber = ITL ms)</b>
+        <span class="mono">Last 90 steps</span>
+      </div>
+      <canvas id="cv-sim-tl" width="760" height="155"></canvas>
+    </div>
+  </section>
+
+  <!-- ═══════════════════════════════════════════════════════════════════════ -->
+  <!-- PANE 3 (RIGHT): HARDWARE TRACE REPLAY, PROBE RUNNER & THEORY DIFF       -->
+  <!-- ═══════════════════════════════════════════════════════════════════════ -->
+  <aside class="pane pane-right">
+    <div class="pane-hdr">
+      <h2>Pane C · Hardware Trace Replay &amp; Live Monitor</h2>
+      <label style="font-size:11px;color:var(--cyan);cursor:pointer;">
+        📂 Import `.jsonl`
+        <input type="file" id="inp-trace" accept=".jsonl,.json" style="display:none" />
+      </label>
+    </div>
+
+    <div style="display:flex;gap:6px;align-items:center;">
+      <select id="sel-run" style="flex:1;"></select>
+      <button id="btn-probe" class="primary" title="Runs this constraining probe on your attached Modal GPU via POST /api/monitor/probe">▶ Run Live Probe</button>
+    </div>
+
+    <!-- Replay Timeline Canvas + Scrubber -->
+    <div>
+      <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted);margin-bottom:4px;">
+        <b>Recorded Hardware Trace (`ITL ms` + `HBM BW %` + `KV %`)</b>
+        <span id="lbl-scrub" class="mono" style="color:var(--amber)">Step #1</span>
+      </div>
+      <canvas id="cv-replay" width="380" height="180"></canvas>
+      <input type="range" id="rng-scrub" min="0" max="59" value="18" style="margin-top:6px;" />
+    </div>
+
+    <!-- Side-by-Side Predicted Physics vs Measured Silicon Table -->
+    <div>
+      <b style="font-size:12px;display:block;margin-bottom:5px;">Theory vs Measured Silicon Comparison</b>
+      <table class="cmp-table">
+        <thead>
+          <tr><th>Metric</th><th>Sim Physics</th><th>Hardware Trace</th></tr>
+        </thead>
+        <tbody id="cmp-tbody"></tbody>
+      </table>
+    </div>
+
+    <!-- Live SSE Event Feed (Tokens, vLLM /metrics, nvidia-smi, Forge ticks) -->
+    <div>
+      <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted);margin-bottom:4px;">
+        <b>Live Session &amp; Modal E2EE Telemetry Stream</b>
+        <span id="lbl-ev-count" class="mono">0 events</span>
+      </div>
+      <div class="feed-log" id="feed-log">
+        <div>[init] Loaded 4 reference constraining traces. Start `baffle --port 45960` to stream live GPU `/metrics` + `nvidia-smi` over SSE.</div>
+      </div>
+    </div>
+  </aside>
+
+</div>
+
+<script>
+// ═════════════════════════════════════════════════════════════════════════════
+// 1. FIVE CONSTRAINING SCENARIOS (PROBLEM -> HARDWARE PHYSICS -> ENGINE FIX)
+// ═════════════════════════════════════════════════════════════════════════════
+
+const SCENARIOS = [
+  {
+    id: 'wall1-memory-floor',
+    tag: 'WALL 1 · MEMORY BANDWIDTH',
+    title: 'Single-User Decode Floor & DSpark Speculation',
+    desc: 'Weights stream from HBM every token while TensorCores sit 96% idle.',
+    broken: { hw: 'b200-1', kv: 'paged-prefix', prefill: 'chunked', accel: 'graph-none', concurrency: 1 },
+    fixed:  { hw: 'b200-1', kv: 'paged-prefix', prefill: 'chunked', accel: 'graph-dspark', concurrency: 1 },
+    refRunId: 'ref_b200_inkling2_dspark_wall1',
+    theoryHtml: `
+      <h3>Wall 1: Memory-Bandwidth Bound Decode</h3>
+      <p>During decode ($B=1$), every matrix multiply loads the active weights from HBM for just <b>2 FLOPs per byte</b> — well below a B200/H100's ~280–295 FLOP/byte Ridge Point.</p>
+      <div class="eq">t_decode(1) ≈ Bytes_active_weights / BW_HBM + t_launch</div>
+      <p><b>Fix:</b> Attach <code>DSpark</code> speculative decoding (<code>k=5..7</code>). Verifying 6 tokens in parallel reads the weights <b>once</b>, multiplying single-user tok/s by $E[\\text{tok}] = \\frac{1-\\alpha^{k+1}}{1-\\alpha}$ for ~0 extra HBM cost!</p>
+    `,
+  },
+  {
+    id: 'wall2-prefill-bomb',
+    tag: 'WALL 2 · COMPUTE MONOPOLIZATION',
+    title: '16k Paste Stall ("Ben\'s License Bomb")',
+    desc: 'Unchunked prefill saturates TensorCores for >400ms, freezing active streams.',
+    broken: { hw: 'rtx6000-1', kv: 'paged-prefix', prefill: 'unchunked', accel: 'graph-none', concurrency: 6, autoBomb: true },
+    fixed:  { hw: 'rtx6000-1', kv: 'paged-prefix', prefill: 'chunked',   accel: 'graph-none', concurrency: 6, autoBomb: true },
+    refRunId: 'ref_rtx6000_merged16_unchunked_wall2',
+    theoryHtml: `
+      <h3>Wall 2: Compute-Bound Prefill Stall</h3>
+      <p>Processing a 16,384-token prompt performs $2 N_{\\text{active}} \\times 16384$ FLOPs — crossing the Roofline knee into pure TensorCore compute saturation (~418 ms on RTX PRO 6000 16-bit).</p>
+      <div class="eq">ITL_spike = (2 · N_active · L_prompt) / Peak_FLOPs  ≫  20ms budget</div>
+      <p><b>Fix:</b> Enable <b>Chunked Prefill</b> (<code>--max-num-batched-tokens 512</code>) or <b>Prefill/Decode Disaggregation</b> so running decodes always execute first and long prompts slice across ~32 small steps.</p>
+    `,
+  },
+  {
+    id: 'wall3-kv-preemption',
+    tag: 'WALL 3 · HBM KV CAPACITY',
+    title: 'Contiguous Waste & KV Saturation Preemption',
+    desc: 'Upfront max_tokens reservation & unshared prefixes exhaust HBM and trigger LIFO eviction.',
+    broken: { hw: 'h100-1', kv: 'contiguous',   prefill: 'chunked', accel: 'graph-none', concurrency: 18 },
+    fixed:  { hw: 'h100-1', kv: 'paged-prefix', prefill: 'chunked', accel: 'graph-none', concurrency: 18 },
+    refRunId: 'ref_h100_kv_preemption_wall3',
+    theoryHtml: `
+      <h3>Wall 3: KV Cache Pool Exhaustion &amp; Preemption</h3>
+      <p>KV state grows every step as $2 \\cdot L \\cdot H_{kv} \\cdot d_h \\cdot \\text{bytes}$. Contiguous reservation wastes ~70% of HBM on unwritten future slots; when full, vLLM must <b>preempt</b> active requests and recompute them later.</p>
+      <div class="eq">KV_tok = 2 · n_layers · n_kv_heads · d_head · sizeof(dtype)</div>
+      <p><b>Fix:</b> <b>PagedAttention</b> (16-tok blocks, &lt;4% slack) + <b>Prefix Caching</b> (ref-counted shared system/repo blocks) + <b>FP8 KV Cache</b> (2× capacity).</p>
+    `,
+  },
+  {
+    id: 'wall4-launch-overhead',
+    tag: 'WALL 4 · CPU LAUNCH OVERHEAD',
+    title: 'Eager Kernel Launch Gap vs CUDA Graphs',
+    desc: '400 tiny Python/CUDA kernel launches per step leave fast GPUs Bubble-bound.',
+    broken: { hw: 'b200-1', kv: 'paged-prefix', prefill: 'chunked', accel: 'eager-none',   concurrency: 2 },
+    fixed:  { hw: 'b200-1', kv: 'paged-prefix', prefill: 'chunked', accel: 'graph-dspark', concurrency: 2 },
+    refRunId: 'ref_b200_inkling2_dspark_wall1',
+    theoryHtml: `
+      <h3>Wall 4: CPU Kernel Launch &amp; Scheduler Bubbles</h3>
+      <p>On an 8 TB/s B200, reading <code>Inkling-2-Mini</code> NVFP4 active weights takes &lt;2 ms — so 400 eager PyTorch kernel launches (~5 µs each = 2.0 ms) + Python scheduling doubles step latency!</p>
+      <div class="eq">t_step = t_GPU_math_or_mem + N_kernels · t_CPU_launch</div>
+      <p><b>Fix:</b> Capture decode batch buckets <code>[1, 2]</code> into a <b>CUDA Graph</b> (1 driver replay call ≈ 0.08 ms) + <b>Async Overlap Scheduling</b>.</p>
+    `,
+  },
+  {
+    id: 'wall5-tp-uva-offload',
+    tag: 'WALL 5 · INTERCONNECT & OFFLOAD',
+    title: 'Multi-GPU TP=4 All-Reduce & UVA PCIe Boundary',
+    desc: 'Fitting 301 GiB DeepSeek-V4.1 on 4×H100 (320 GiB) via selective non-MoE UVA offload.',
+    broken: { hw: 'h100-1', kv: 'paged-prefix', prefill: 'chunked', accel: 'eager-none', concurrency: 4 },
+    fixed:  { hw: 'h100-4', kv: 'paged-prefix', prefill: 'chunked', accel: 'graph-dspark', concurrency: 4 },
+    refRunId: 'ref_4xh100_deepseek_uva_wall5',
+    theoryHtml: `
+      <h3>Wall 5: Cluster Tensor Parallelism &amp; UVA PCIe Offload</h3>
+      <p>When weights exceed 1 GPU, <code>TP=4</code> shards matrices across 4 NVLink GPUs (2 all-reduces per layer). On 4×H100, keeping dense MLA projections in pinned DDR5 via <code>--offload-backend uva</code> frees 96 GiB of HBM3 for MoE experts + KV!</p>
+      <div class="eq">t_TP = t_HBM / TP + 2 · L · (t_NVLink_lat + MsgBytes / BW_NVLink) + t_UVA_PCIe</div>
+      <p><b>Fix:</b> Combine <code>TP=4</code> NVLink + targeted non-MoE UVA offload (or move to <code>4×B200</code> 712 GiB pure HBM3e).</p>
+    `,
+  },
+];
+
+// Embedded fallback reference runs (identical schema to `monitor_server.js` `/api/monitor/runs/:id`)
+const FALLBACK_RUNS = [
+  {
+    runId: 'ref_b200_inkling2_dspark_wall1',
+    title: 'Ref · B200 Single-Stream (Inkling-2 NVFP4 + DSpark k=7)',
+    gpuName: 'NVIDIA B200 (178 GiB · 8.0 TB/s)',
+    summary: { ttftMs: 28.4, meanItlMs: 3.65, p99ItlMs: 5.2, tokPerSec: 274.0, kvPeakPct: 4.2, smUtilPct: 4.8, hbmBwUtilPct: 68.4, preemptions: 0 },
+    steps: Array.from({ length: 60 }, (_, i) => ({ step: i + 1, itlMs: +(3.4 + (i % 5 === 0 ? 0.9 : 0.15)).toFixed(2), kvPct: +(2.1 + i * 0.035).toFixed(2), smPct: 4.6, hbmPct: 68.2, prefillToks: i === 0 ? 512 : 0 })),
+  },
+  {
+    runId: 'ref_rtx6000_merged16_unchunked_wall2',
+    title: 'Ref · RTX PRO 6000 Merged-16bit + 16k Paste Stall',
+    gpuName: 'RTX PRO 6000 Blackwell (96 GiB · 1.8 TB/s)',
+    summary: { ttftMs: 412.0, meanItlMs: 18.9, p99ItlMs: 418.5, tokPerSec: 79.4, kvPeakPct: 38.6, smUtilPct: 24.5, hbmBwUtilPct: 86.2, preemptions: 0 },
+    steps: Array.from({ length: 60 }, (_, i) => ({ step: i + 1, itlMs: i === 18 ? 418.5 : 14.4, kvPct: i >= 18 ? 36.5 : 14.1, smPct: i === 18 ? 96.4 : 3.8, hbmPct: i === 18 ? 54.0 : 88.5, prefillToks: i === 18 ? 16384 : 0 })),
+  },
+  {
+    runId: 'ref_h100_kv_preemption_wall3',
+    title: 'Ref · 1×H100 KV Saturation & LIFO Preemption',
+    gpuName: 'NVIDIA H100 SXM (80 GiB · 3.35 TB/s)',
+    summary: { ttftMs: 96.2, meanItlMs: 21.4, p99ItlMs: 68.0, tokPerSec: 1180.0, kvPeakPct: 98.4, smUtilPct: 38.2, hbmBwUtilPct: 91.0, preemptions: 4 },
+    steps: Array.from({ length: 60 }, (_, i) => ({ step: i + 1, itlMs: (i === 32 || i === 44) ? 64.5 : 20.4, kvPct: (i === 32 || i === 44) ? 74.0 : Math.min(98.4, 50 + i * 1.1), smPct: 37.5, hbmPct: 90.5, prefillToks: 0 })),
+  },
+  {
+    runId: 'ref_4xh100_deepseek_uva_wall5',
+    title: 'Ref · 4×H100 TP=4 DeepSeek-V4.1 + UVA Offload',
+    gpuName: '4× NVIDIA H100 (320 GiB + UVA DDR5)',
+    summary: { ttftMs: 134.0, meanItlMs: 16.8, p99ItlMs: 29.4, tokPerSec: 142.5, kvPeakPct: 21.0, smUtilPct: 14.2, hbmBwUtilPct: 63.5, preemptions: 0 },
+    steps: Array.from({ length: 60 }, (_, i) => ({ step: i + 1, itlMs: +(16.1 + (i % 4) * 0.9).toFixed(2), kvPct: +(8.4 + i * 0.2).toFixed(2), smPct: 14.2, hbmPct: 63.5, prefillToks: i === 0 ? 512 : 0 })),
+  },
+];
+
+const HW_PROFILES = {
+  'b200-1':    { name: '1× B200', vram: 178.4, bw: 8000, tflops: 4500, tp: 1, activeGB: 3.4, weightsGiB: 15.0, uvaGiB: 0, kvTokCap: 240000 },
+  'rtx6000-1': { name: '1× RTX PRO 6000 (16-bit)', vram: 96.0, bw: 1792, tflops: 504, tp: 1, activeGB: 10.8, weightsGiB: 52.0, uvaGiB: 0, kvTokCap: 68000 },
+  'h100-1':    { name: '1× H100 (Dense 27B)', vram: 80.0, bw: 3350, tflops: 989, tp: 1, activeGB: 54.0, weightsGiB: 54.0, uvaGiB: 0, kvTokCap: 34000 },
+  'h100-4':    { name: '4× H100 TP=4 + UVA', vram: 320.0, bw: 13400, tflops: 3956, tp: 4, activeGB: 22.0, weightsGiB: 215.0, uvaGiB: 96.0, kvTokCap: 160000 },
+};
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 2. CONSTRAINED SIMULATOR ENGINE
+// ═════════════════════════════════════════════════════════════════════════════
+
+let activeScenario = SCENARIOS[0];
+let allRuns = [...FALLBACK_RUNS];
+let selectedRun = FALLBACK_RUNS[0];
+let sseCount = 0;
+
+const sim = {
+  playing: true,
+  step: 0,
+  targetConcurrency: 4,
+  pendingBombTokens: 0,
+  kvUsedToks: 6400,
+  sharedToks: 3200,
+  preemptions: 0,
+  history: [],
+  last: { totalMs: 4, memMs: 3, cmpMs: 0.4, ovhMs: 0.2, tpMs: 0, mfu: 5, tps: 200, wall: 'MEMORY', wastePct: 3 },
+};
+
+function getKnobs() {
+  const hw = HW_PROFILES[document.getElementById('s-hw').value] || HW_PROFILES['b200-1'];
+  const kvMode = document.getElementById('s-kv').value;
+  const prefillMode = document.getElementById('s-prefill').value;
+  const accel = document.getElementById('s-accel').value;
+  return { hw, kvMode, prefillMode, accel };
+}
+
+function stepSim() {
+  const { hw, kvMode, prefillMode, accel } = getKnobs();
+  sim.step++;
+
+  // Determine prefill work this step
+  let prefillToks = 0;
+  if (sim.pendingBombTokens > 0) {
+    if (prefillMode === 'unchunked') {
+      prefillToks = sim.pendingBombTokens;
+      sim.pendingBombTokens = 0;
+    } else if (prefillMode === 'chunked') {
+      prefillToks = Math.min(512, sim.pendingBombTokens);
+      sim.pendingBombTokens -= prefillToks;
+    } else {
+      // Disaggregated pool handles prefill off-node!
+      sim.pendingBombTokens = 0;
+      prefillToks = 0;
+    }
+  } else if (sim.step % 22 === 0 && activeScenario.broken.autoBomb) {
+    sim.pendingBombTokens = 16384;
+  }
+
+  const B = sim.targetConcurrency;
+  const specK = accel === 'graph-dspark' ? 5 : 0;
+  const fwdTokens = B * (specK > 0 ? specK + 1 : 1) + prefillToks;
+
+  // KV growth & contiguous reservation slack
+  const shared = kvMode === 'contiguous' ? 0 : 4200;
+  const livePerReq = 1400 + ((sim.step * 18) % 900);
+  const rawLive = B * livePerReq;
+  const waste = kvMode === 'contiguous' ? B * 2600 : kvMode === 'paged-prefix' ? B * 8 : 0;
+  let totalKv = shared + rawLive + waste + (prefillToks > 0 ? prefillToks : 0);
+
+  let preemptedNow = false;
+  if (totalKv > hw.kvTokCap) {
+    sim.preemptions++;
+    preemptedNow = true;
+    totalKv = Math.round(hw.kvTokCap * 0.68);
+  }
+  sim.kvUsedToks = totalKv;
+  sim.sharedToks = shared;
+
+  // Step timings
+  const kvReadGB = (totalKv * 131072) / 1e9;
+  const uvaMs = hw.uvaGiB > 0 ? (hw.uvaGiB / (64 * hw.tp)) * 280 : 0;
+  const memMs = ((hw.activeGB + kvReadGB) / hw.bw) * 1000 + uvaMs;
+  const flops = 2 * (hw.activeGB * 1e9) * fwdTokens;
+  const cmpMs = (flops / (hw.tflops * 1e12)) * 1000;
+  const tpMs = hw.tp > 1 ? 0.42 * (1 + fwdTokens / 1024) : 0;
+  const ovhMs = (accel === 'eager-none' ? 2.35 : 0.10) + (specK > 0 ? specK * 0.14 : 0) + (preemptedNow ? 18.0 : 0);
+  const totalMs = Math.max(memMs, cmpMs) + tpMs + ovhMs;
+
+  const emitted = B * (specK > 0 ? 4.1 : 1.0);
+  const tps = (emitted / totalMs) * 1000;
+  const mfu = Math.min(100, (cmpMs / totalMs) * 100);
+  const kvPct = Math.min(100, (totalKv / hw.kvTokCap) * 100);
+  const wastePct = totalKv > 0 ? (waste / totalKv) * 100 : 0;
+
+  let wall = 'WALL 1: MEMORY-BOUND';
+  if (kvPct > 86 || preemptedNow) wall = 'WALL 3: KV CAPACITY';
+  else if (accel === 'eager-none' && ovhMs > memMs * 0.45) wall = 'WALL 4: CPU LAUNCH';
+  else if (cmpMs > memMs) wall = 'WALL 2: COMPUTE STALL';
+  else if (hw.uvaGiB > 0) wall = 'WALL 5: TP + UVA PCIE';
+
+  sim.last = { totalMs, memMs, cmpMs, ovhMs, tpMs, mfu, tps, wall, kvPct, wastePct, prefillToks, emitted };
+  sim.history.push({ totalMs, decode: emitted, prefill: prefillToks });
+  if (sim.history.length > 90) sim.history.shift();
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 3. MULTI-PANE RENDERERS
+// ═════════════════════════════════════════════════════════════════════════════
+
+function renderPaneB() {
+  const { hw } = getKnobs();
+  const L = sim.last;
+
+  document.getElementById('sim-wall').textContent = L.wall;
+  document.getElementById('sim-wall').style.color =
+    L.wall.includes('COMPUTE') || L.wall.includes('LAUNCH') ? 'var(--amber)' : L.wall.includes('KV') ? 'var(--red)' : 'var(--cyan)';
+  document.getElementById('sim-step-no').textContent = `Step #${sim.step} · B=${sim.targetConcurrency}`;
+  document.getElementById('sim-itl').textContent = `${L.totalMs.toFixed(2)} ms`;
+  document.getElementById('sim-split').textContent = `mem ${L.memMs.toFixed(1)} · cmp ${L.cmpMs.toFixed(1)} · ovh ${L.ovhMs.toFixed(1)}`;
+  document.getElementById('sim-tps').textContent = `${Math.round(L.tps)} tok/s`;
+  document.getElementById('sim-mfu').textContent = `SM Compute: ${L.mfu.toFixed(1)}%`;
+  document.getElementById('sim-kv').textContent = `${L.kvPct.toFixed(1)}%`;
+  document.getElementById('sim-preempt').textContent = `Waste ${L.wastePct.toFixed(0)}% · Preempt ${sim.preemptions}`;
+  document.getElementById('lbl-waterfall').textContent = `${hw.name} · Total ${L.totalMs.toFixed(2)} ms`;
+
+  // 1. Waterfall + SM Array Canvas
+  const cvW = document.getElementById('cv-waterfall');
+  const cw = cvW.getContext('2d');
+  cw.fillStyle = '#050912'; cw.fillRect(0, 0, cvW.width, cvW.height);
+
+  const maxMs = Math.max(8, L.totalMs * 1.15);
+  const bars = [
+    ['HBM + UVA Read', L.memMs, '#38bdf8'],
+    ['TensorCore Math', L.cmpMs, '#f59e0b'],
+    ['TP All-Reduce', L.tpMs, '#a855f7'],
+    ['CPU + Spec Draft', L.ovhMs, L.ovhMs > 1.2 ? '#ef4444' : '#22c55e'],
+  ];
+  bars.forEach(([lbl, val, col], idx) => {
+    const y = 14 + idx * 32;
+    cw.fillStyle = '#8ea3c8'; cw.font = '11px JetBrains Mono, monospace';
+    cw.fillText(lbl, 14, y + 14);
+    cw.fillStyle = '#0d1629'; cw.fillRect(145, y, 360, 19);
+    cw.fillStyle = col; cw.fillRect(145, y, Math.min(360, (val / maxMs) * 360), 19);
+    cw.fillStyle = '#e6eefc'; cw.fillText(`${val.toFixed(2)} ms`, 515, y + 14);
+  });
+
+  // Mini SM Grid on right of cv-waterfall
+  const smLit = Math.max(1, Math.round((L.mfu / 100) * 32));
+  cw.fillStyle = '#8ea3c8'; cw.fillText(`SM Cores (${L.mfu.toFixed(0)}%)`, 605, 24);
+  for (let i = 0; i < 32; i++) {
+    const x = 605 + (i % 8) * 18, y = 34 + Math.floor(i / 8) * 24;
+    cw.fillStyle = i < smLit ? (L.mfu > 60 ? '#f59e0b' : '#22c55e') : '#111c33';
+    cw.fillRect(x, y, 14, 18);
+  }
+
+  // 2. KV Arena Canvas
+  const cvK = document.getElementById('cv-kv');
+  const ck = cvK.getContext('2d');
+  ck.fillStyle = '#050912'; ck.fillRect(0, 0, cvK.width, cvK.height);
+  const N = 128;
+  const shN = Math.round((sim.sharedToks / hw.kvTokCap) * N);
+  const pfN = Math.min(12, Math.ceil((L.prefillToks / hw.kvTokCap) * N));
+  const wsN = Math.round(((L.wastePct / 100) * sim.kvUsedToks / hw.kvTokCap) * N);
+  const acN = Math.max(0, Math.round((sim.kvUsedToks / hw.kvTokCap) * N) - shN - wsN);
+  for (let i = 0; i < N; i++) {
+    const c = i % 32, r = Math.floor(i / 32);
+    const x = 12 + c * 23, y = 12 + r * 29;
+    ck.fillStyle = i < shN ? '#22c55e' : i < shN + pfN ? '#38bdf8' : i < shN + pfN + acN ? '#a855f7' : i < shN + pfN + acN + wsN ? 'rgba(239,68,68,0.65)' : '#0f182b';
+    ck.fillRect(x, y, 19, 23);
+  }
+  document.getElementById('lbl-kv').textContent = `${(sim.kvUsedToks / 1000).toFixed(1)}k / ${(hw.kvTokCap / 1000).toFixed(0)}k tok`;
+
+  // 3. Sim Timeline Canvas
+  const cvT = document.getElementById('cv-sim-tl');
+  const ct = cvT.getContext('2d');
+  ct.fillStyle = '#050912'; ct.fillRect(0, 0, cvT.width, cvT.height);
+  const H = sim.history;
+  if (H.length > 1) {
+    const maxLat = Math.max(25, ...H.map((x) => x.totalMs));
+    const maxTok = Math.max(32, ...H.map((x) => x.decode + Math.min(256, x.prefill)));
+    const pw = cvT.width - 64, ph = cvT.height - 26;
+    H.forEach((h, idx) => {
+      const x = 16 + (idx / 90) * pw;
+      const dh = (h.decode / maxTok) * ph;
+      const phh = (Math.min(256, h.prefill) / maxTok) * ph;
+      ct.fillStyle = 'rgba(168,85,247,0.65)'; ct.fillRect(x, 12 + ph - dh, 5, dh);
+      ct.fillStyle = 'rgba(56,189,248,0.7)'; ct.fillRect(x, 12 + ph - dh - phh, 5, phh);
+    });
+    ct.strokeStyle = '#f59e0b'; ct.lineWidth = 2; ct.beginPath();
+    H.forEach((h, idx) => {
+      const x = 18 + (idx / 90) * pw;
+      const y = 12 + ph - Math.min(ph, (h.totalMs / maxLat) * ph);
+      if (idx === 0) ct.moveTo(x, y); else ct.lineTo(x, y);
+    });
+    ct.stroke();
+    ct.fillStyle = '#f59e0b'; ct.font = '10.5px JetBrains Mono, monospace';
+    ct.fillText(`${maxLat.toFixed(0)}ms`, cvT.width - 44, 20);
+  }
+}
+
+function renderRoofline() {
+  const { hw, accel } = getKnobs();
+  const cv = document.getElementById('cv-roofline');
+  const c = cv.getContext('2d');
+  c.fillStyle = '#050912'; c.fillRect(0, 0, cv.width, cv.height);
+  const pw = cv.width - 48, ph = cv.height - 32;
+  const pts = [];
+  for (let lb = 0; lb <= 8; lb += 0.4) {
+    const B = Math.pow(2, lb);
+    const mMs = (hw.activeGB / hw.bw) * 1000;
+    const cMs = ((2 * hw.activeGB * 1e9 * B) / (hw.tflops * 1e12)) * 1000;
+    const oMs = accel === 'eager-none' ? 2.3 : 0.12;
+    pts.push({ lb, tps: (B * 1000) / (Math.max(mMs, cMs) + oMs) });
+  }
+  const maxY = Math.max(1000, ...pts.map((p) => p.tps)) * 1.1;
+  const mapX = (lb) => 34 + (lb / 8) * pw;
+  const mapY = (tps) => 12 + ph - (Math.log10(Math.max(10, tps)) / Math.log10(maxY)) * ph;
+
+  c.strokeStyle = '#38bdf8'; c.lineWidth = 2.2; c.beginPath();
+  pts.forEach((p, i) => (i === 0 ? c.moveTo(mapX(p.lb), mapY(p.tps)) : c.lineTo(mapX(p.lb), mapY(p.tps))));
+  c.stroke();
+
+  const curLb = Math.min(8, Math.log2(Math.max(1, sim.targetConcurrency)));
+  c.fillStyle = '#22c55e'; c.beginPath(); c.arc(mapX(curLb), mapY(sim.last.tps || 100), 5, 0, Math.PI * 2); c.fill();
+  c.fillStyle = '#8ea3c8'; c.font = '10px JetBrains Mono, monospace';
+  c.fillText('B=1', 30, cv.height - 6); c.fillText('B=256', cv.width - 46, cv.height - 6);
+  document.getElementById('roofline-caption').textContent =
+    `${hw.name}: Peak ${hw.tflops} TF · BW ${(hw.bw / 1000).toFixed(1)} TB/s · Live green dot = current batch`;
+}
+
+function renderReplayPane() {
+  if (!selectedRun) return;
+  const steps = selectedRun.steps || [];
+  const scrub = document.getElementById('rng-scrub');
+  scrub.max = String(Math.max(0, steps.length - 1));
+  const idx = Math.min(steps.length - 1, Math.max(0, parseInt(scrub.value, 10) || 0));
+  const cur = steps[idx] || { step: 1, itlMs: 0, kvPct: 0, smPct: 0, hbmPct: 0 };
+
+  document.getElementById('lbl-scrub').textContent =
+    `Step #${cur.step} · ITL ${cur.itlMs}ms · HBM ${cur.hbmPct ?? 0}%`;
+
+  const cv = document.getElementById('cv-replay');
+  const c = cv.getContext('2d');
+  c.fillStyle = '#050912'; c.fillRect(0, 0, cv.width, cv.height);
+  if (steps.length > 1) {
+    const pw = cv.width - 36, ph = cv.height - 28;
+    const maxItl = Math.max(25, ...steps.map((s) => s.itlMs || 0));
+
+    // KV % area (purple)
+    c.fillStyle = 'rgba(168, 85, 247, 0.22)';
+    c.beginPath();
+    c.moveTo(18, 12 + ph);
+    steps.forEach((s, i) => {
+      c.lineTo(18 + (i / (steps.length - 1)) * pw, 12 + ph - ((s.kvPct || 0) / 100) * ph);
+    });
+    c.lineTo(18 + pw, 12 + ph); c.closePath(); c.fill();
+
+    // HBM BW % line (cyan)
+    c.strokeStyle = '#38bdf8'; c.lineWidth = 1.5; c.beginPath();
+    steps.forEach((s, i) => {
+      const x = 18 + (i / (steps.length - 1)) * pw;
+      const y = 12 + ph - ((s.hbmPct || 0) / 100) * ph;
+      if (i === 0) c.moveTo(x, y); else c.lineTo(x, y);
+    });
+    c.stroke();
+
+    // ITL ms line (amber)
+    c.strokeStyle = '#f59e0b'; c.lineWidth = 2.2; c.beginPath();
+    steps.forEach((s, i) => {
+      const x = 18 + (i / (steps.length - 1)) * pw;
+      const y = 12 + ph - Math.min(ph, ((s.itlMs || 0) / maxItl) * ph);
+      if (i === 0) c.moveTo(x, y); else c.lineTo(x, y);
+    });
+    c.stroke();
+
+    // Scrubber cursor
+    const sx = 18 + (idx / (steps.length - 1)) * pw;
+    c.strokeStyle = '#e6eefc'; c.lineWidth = 1;
+    c.beginPath(); c.moveTo(sx, 10); c.lineTo(sx, 12 + ph); c.stroke();
+  }
+
+  // Side-by-side comparison table
+  const sum = selectedRun.summary || {};
+  const L = sim.last;
+  const rows = [
+    ['Step ITL (ms)', `${L.totalMs.toFixed(2)} ms`, `${(sum.meanItlMs ?? cur.itlMs ?? 0)} ms (p99: ${sum.p99ItlMs ?? '-'})`],
+    ['Throughput', `${Math.round(L.tps)} tok/s`, `${sum.tokPerSec ?? '-'} tok/s`],
+    ['SM Compute Util', `${L.mfu.toFixed(1)}%`, `${cur.smPct ?? sum.smUtilPct ?? '-'}%`],
+    ['HBM Bandwidth', `${L.memMs >= L.cmpMs ? '~65-90%' : '~45%'}`, `${cur.hbmPct ?? sum.hbmBwUtilPct ?? '-'}%`],
+    ['KV Pool Peak', `${L.kvPct.toFixed(1)}%`, `${sum.kvPeakPct ?? cur.kvPct ?? '-'}% (preempts: ${sum.preemptions ?? 0})`],
+  ];
+  document.getElementById('cmp-tbody').innerHTML = rows
+    .map(([k, a, b]) => `<tr><td style="color:var(--muted)">${k}</td><td class="mono">${a}</td><td class="mono" style="color:var(--cyan)">${b}</td></tr>`)
+    .join('');
+}
+
+function selectScenario(sc, useFixed = false) {
+  activeScenario = sc;
+  const cfg = useFixed ? sc.fixed : sc.broken;
+  document.getElementById('s-hw').value = cfg.hw;
+  document.getElementById('s-kv').value = cfg.kv;
+  document.getElementById('s-prefill').value = cfg.prefill;
+  document.getElementById('s-accel').value = cfg.accel;
+  sim.targetConcurrency = cfg.concurrency || 4;
+  sim.pendingBombTokens = cfg.autoBomb ? 16384 : 0;
+  sim.preemptions = 0;
+  sim.history = [];
+
+  document.querySelectorAll('.wall-card').forEach((el) => {
+    el.classList.toggle('active', el.dataset.id === sc.id);
+  });
+  document.getElementById('theory-pane').innerHTML = sc.theoryHtml;
+
+  const matchRun = allRuns.find((r) => r.runId === sc.refRunId);
+  if (matchRun) {
+    selectedRun = matchRun;
+    document.getElementById('sel-run').value = matchRun.runId;
+  }
+  for (let i = 0; i < 8; i++) stepSim();
+  renderAll();
+}
+
+function populateRunDropdown() {
+  const sel = document.getElementById('sel-run');
+  sel.innerHTML = allRuns
+    .map((r) => `<option value="${r.runId}">${r.title || r.runId}</option>`)
+    .join('');
+  if (selectedRun) sel.value = selectedRun.runId;
+}
+
+function appendFeed(line) {
+  sseCount++;
+  document.getElementById('lbl-ev-count').textContent = `${sseCount} events`;
+  const box = document.getElementById('feed-log');
+  const div = document.createElement('div');
+  div.textContent = `[${new Date().toLocaleTimeString()}] ${line}`;
+  box.prepend(div);
+  while (box.children.length > 80) box.removeChild(box.lastChild);
+}
+
+// Build scenario cards
+const scList = document.getElementById('scenario-list');
+SCENARIOS.forEach((sc) => {
+  const d = document.createElement('div');
+  d.className = 'wall-card';
+  d.dataset.id = sc.id;
+  d.innerHTML = `<div class="tag">${sc.tag}</div><div class="ttl">${sc.title}</div><div class="dsc">${sc.desc}</div>`;
+  d.addEventListener('click', () => selectScenario(sc, false));
+  scList.appendChild(d);
+});
+
+// Wire buttons & controls
+document.getElementById('btn-fix').addEventListener('click', () => selectScenario(activeScenario, true));
+document.getElementById('btn-bomb').addEventListener('click', () => { sim.pendingBombTokens += 16384; stepSim(); renderAll(); });
+document.getElementById('btn-play').addEventListener('click', (e) => {
+  sim.playing = !sim.playing;
+  e.currentTarget.textContent = sim.playing ? '⏸ Running' : '▶ Paused';
+  e.currentTarget.classList.toggle('green', sim.playing);
+});
+document.getElementById('btn-step').addEventListener('click', () => {
+  sim.playing = false;
+  document.getElementById('btn-play').textContent = '▶ Paused';
+  document.getElementById('btn-play').classList.remove('green');
+  stepSim(); renderAll();
+});
+document.getElementById('rng-scrub').addEventListener('input', renderReplayPane);
+['s-hw', 's-kv', 's-prefill', 's-accel'].forEach((id) => {
+  document.getElementById(id).addEventListener('change', () => { stepSim(); renderAll(); });
+});
+
+document.getElementById('sel-run').addEventListener('change', async (e) => {
+  const id = e.target.value;
+  let found = allRuns.find((r) => r.runId === id);
+  if (found && !found.steps && location.protocol !== 'file:') {
+    const res = await fetch(`/api/monitor/runs/${encodeURIComponent(id)}`);
+    if (res.ok) {
+      const data = await res.json();
+      found = data.run;
+    }
+  }
+  if (found) { selectedRun = found; renderReplayPane(); }
+});
+
+// Import offline `.jsonl` hardware trace
+document.getElementById('inp-trace').addEventListener('change', async (e) => {
+  const f = e.target.files?.[0];
+  if (!f) return;
+  const txt = await f.text();
+  const steps = txt.split(/\r?\n/).filter(Boolean).map((l, i) => {
+    const o = JSON.parse(l);
+    return { step: o.step || i + 1, itlMs: o.itlMs || o.step_ms || 10, kvPct: o.kvPct || 20, smPct: o.smPct || 15, hbmPct: o.hbmPct || 70 };
+  });
+  const imported = { runId: `import_${Date.now()}`, title: `Imported · ${f.name}`, summary: { meanItlMs: steps[0]?.itlMs }, steps };
+  allRuns.unshift(imported);
+  selectedRun = imported;
+  populateRunDropdown();
+  renderReplayPane();
+});
+
+// Live Constraining Probe trigger (`POST /api/monitor/probe`)
+document.getElementById('btn-probe').addEventListener('click', async () => {
+  if (location.protocol === 'file:') {
+    appendFeed('Launch `node ./bin/baffle.js --port 45960` first to run live hardware probes.');
+    return;
+  }
+  appendFeed(`Starting live hardware probe: ${activeScenario.id}…`);
+  try {
+    const res = await fetch('/api/monitor/probe', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ scenario: activeScenario.id }),
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || 'Probe failed');
+    allRuns.unshift(data.run);
+    selectedRun = data.run;
+    populateRunDropdown();
+    renderReplayPane();
+    appendFeed(`✓ Probe saved: ${data.run.runId} (${data.run.summary.tokPerSec} tok/s, TTFT ${data.run.summary.ttftMs}ms)`);
+  } catch (err) {
+    appendFeed(`✗ Probe error: ${err.message}`);
+  }
+});
+
+// Parse optional hash deep-link from `serve.html` ("Simulate This Exact Setup in Lab")
+function applyHashFromServe() {
+  if (!location.hash || location.hash.length < 2) return false;
+  const p = new URLSearchParams(location.hash.slice(1));
+  const gpu = p.get('gpu');
+  const tp = p.get('tp');
+  if (gpu === 'rtx6000') document.getElementById('s-hw').value = 'rtx6000-1';
+  else if (gpu === 'h100' && tp === '4') document.getElementById('s-hw').value = 'h100-4';
+  else if (gpu === 'h100') document.getElementById('s-hw').value = 'h100-1';
+  else document.getElementById('s-hw').value = 'b200-1';
+  document.getElementById('s-prefill').value = p.get('chunked') === '0' ? 'unchunked' : 'chunked';
+  document.getElementById('s-accel').value = p.get('cudagraph') === '0' ? 'eager-none' : p.get('spec') === 'dspark' ? 'graph-dspark' : 'graph-none';
+  return true;
+}
+
+// Connect to `baffle --port` SSE stream when served over HTTP!
+(async function connectMonitorSse() {
+  if (location.protocol === 'file:') return;
+  try {
+    const rRes = await fetch('/api/monitor/runs');
+    if (rRes.ok) {
+      const { runs = [] } = await rRes.json();
+      if (runs.length) {
+        allRuns = runs;
+        const detail = await fetch(`/api/monitor/runs/${encodeURIComponent(runs[0].runId)}`);
+        if (detail.ok) selectedRun = (await detail.json()).run;
+        populateRunDropdown();
+        renderReplayPane();
+      }
+    }
+    const es = new EventSource('/api/monitor/stream');
+    es.onopen = () => {
+      const b = document.getElementById('sse-status');
+      b.className = 'badge live';
+      b.textContent = `● Live SSE Connected (${location.host})`;
+    };
+    es.onmessage = (msg) => {
+      try {
+        const ev = JSON.parse(msg.data);
+        if (ev.event === 'hw_telemetry') {
+          appendFeed(`[GPU ${ev.gpu}] SM=${ev.smUtilPct ?? '-'}% HBM_BW=${ev.hbmBwUtilPct ?? '-'}% KV=${ev.kvUsagePct ?? 0}% accept=${ev.specAcceptRate ?? '-'}`);
+        } else if (ev.event === 'probe_tick') {
+          appendFeed(`[probe ${ev.scenario}] step #${ev.tick.step} ITL=${ev.tick.itlMs}ms`);
+        } else if (ev.event === 'token_tick' && ev.itlMs > 0) {
+          appendFeed(`[stream] ${ev.kind} token ITL=${ev.itlMs}ms`);
+        } else if (ev.event === 'run_saved') {
+          appendFeed(`✓ Saved hardware trace ${ev.run.runId}`);
+        }
+      } catch {}
+    };
+  } catch {}
+})();
+
+function renderAll() {
+  renderPaneB();
+  renderRoofline();
+  renderReplayPane();
+}
+
+populateRunDropdown();
+selectScenario(SCENARIOS[0], false);
+if (applyHashFromServe()) renderAll();
+
+setInterval(() => {
+  if (sim.playing) {
+    stepSim();
+    renderPaneB();
+    renderRoofline();
+  }
+}, 140);
+</script>
+</body>
+</html>

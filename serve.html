@@ -1,0 +1,712 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23070b14'/%3E%3Crect x='1.5' y='1.5' width='61' height='61' rx='12.5' fill='none' stroke='%23203052' stroke-width='1.5'/%3E%3Cpath d='M16 20h32v8H16zm0 16h22v8H16z' fill='%2338bdf8'/%3E%3Ccircle cx='46' cy='40' r='5' fill='%2322c55e'/%3E%3C/svg%3E" />
+<title>Baffle Serve — Ephemeral Modal Launchpad &amp; vLLM Command Synthesizer</title>
+<style>
+  :root {
+    --bg: #070b14;
+    --panel: #0e1526;
+    --panel-2: #131d33;
+    --panel-3: #1a2744;
+    --border: #203052;
+    --text: #e6eefc;
+    --muted: #8ea3c8;
+    --cyan: #38bdf8;
+    --teal: #2dd4bf;
+    --purple: #a855f7;
+    --amber: #f59e0b;
+    --green: #22c55e;
+    --red: #ef4444;
+    --mono: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
+    --sans: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: radial-gradient(circle at 15% 0%, #101c38 0%, var(--bg) 55%);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.5;
+    padding-bottom: 56px;
+  }
+  header {
+    border-bottom: 1px solid var(--border);
+    background: rgba(10, 16, 30, 0.9);
+    backdrop-filter: blur(12px);
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    padding: 13px 24px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .brand { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+  h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -0.01em; }
+  .badge {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid rgba(56, 189, 248, 0.4);
+    background: rgba(56, 189, 248, 0.12);
+    color: var(--cyan);
+  }
+  .badge.live { border-color: rgba(34, 197, 94, 0.5); background: rgba(34, 197, 94, 0.14); color: #86efac; }
+  .badge.offline { border-color: rgba(142, 163, 200, 0.35); background: rgba(142, 163, 200, 0.1); color: var(--muted); }
+  nav { display: flex; flex-wrap: wrap; gap: 8px; }
+  nav a {
+    color: var(--muted);
+    text-decoration: none;
+    font-size: 12.5px;
+    padding: 6px 12px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    transition: 0.15s;
+  }
+  nav a:hover { color: var(--text); border-color: var(--cyan); }
+  nav a.current { border-color: var(--cyan); color: var(--cyan); background: rgba(56, 189, 248, 0.12); font-weight: 600; }
+  main {
+    max-width: 1460px;
+    margin: 0 auto;
+    padding: 20px 22px 0;
+    display: grid;
+    grid-template-columns: 1.15fr 0.85fr;
+    gap: 20px;
+    align-items: start;
+  }
+  @media (max-width: 1140px) { main { grid-template-columns: 1fr; } }
+  .card {
+    background: linear-gradient(180deg, rgba(19, 29, 51, 0.88), rgba(13, 20, 36, 0.97));
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 18px 20px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.32);
+    margin-bottom: 18px;
+  }
+  .card h2 { margin: 0 0 4px; font-size: 16.5px; }
+  .sub { color: var(--muted); font-size: 12.5px; margin: 0 0 14px; }
+  .knob-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px 16px;
+  }
+  @media (max-width: 680px) { .knob-grid { grid-template-columns: 1fr; } }
+  .ctrl label {
+    display: flex;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+  .ctrl label b { font-family: var(--mono); color: var(--cyan); font-size: 11.5px; }
+  select, input[type="text"], input[type="number"], button {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px 10px;
+    font-family: var(--sans);
+    font-size: 12.5px;
+    width: 100%;
+    transition: 0.14s;
+  }
+  button { width: auto; cursor: pointer; }
+  button:hover, select:hover, input:hover { border-color: var(--cyan); }
+  button.primary { background: rgba(56, 189, 248, 0.18); border-color: var(--cyan); color: var(--cyan); font-weight: 600; }
+  input[type="range"] { width: 100%; accent-color: var(--cyan); cursor: pointer; }
+  .chk-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    margin-top: 12px;
+  }
+  @media (max-width: 680px) { .chk-row { grid-template-columns: 1fr 1fr; } }
+  .chk-pill {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px 9px;
+    font-size: 12px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .chk-pill input { width: auto; accent-color: var(--cyan); margin: 0; }
+  .chk-pill.on { border-color: rgba(56, 189, 248, 0.55); background: rgba(56, 189, 248, 0.1); color: #e0f2fe; }
+  .preset-bar { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 14px; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 14px; }
+  .tile {
+    background: rgba(7, 11, 20, 0.72);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+  }
+  .tile .k { font-size: 10.8px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+  .tile .v { font-family: var(--mono); font-size: 18px; font-weight: 700; color: var(--cyan); margin-top: 2px; }
+  .tile .d { font-size: 11.3px; color: var(--muted); margin-top: 2px; }
+  canvas { width: 100%; background: #060a13; border: 1px solid #1a2846; border-radius: 10px; display: block; }
+  .cmd-block {
+    background: #050811;
+    border: 1px solid #1e2f52;
+    border-radius: 10px;
+    padding: 12px 14px;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: #bae6fd;
+    white-space: pre-wrap;
+    word-break: break-word;
+    line-height: 1.58;
+    position: relative;
+    margin-bottom: 12px;
+  }
+  .cmd-hdr {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 5px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .mono { font-family: var(--mono); }
+  code { font-family: var(--mono); font-size: 0.92em; background: rgba(56,189,248,0.1); color: #bae6fd; padding: 1px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <h1>🚀 Baffle Serve — Modal Launchpad &amp; Command Configurator</h1>
+    <span class="badge">Page 1 · All Knobs → Exact CLI</span>
+    <span class="badge offline" id="mon-badge">Static Mode (`baffle --port` not detected)</span>
+  </div>
+  <nav>
+    <a href="serve.html" class="current">① Serve Configurator</a>
+    <a href="lab.html">② Theory &amp; Hardware Replay Lab</a>
+    <a href="forge.html">③ Forge LoRA Workbench</a>
+  </nav>
+</header>
+
+<main>
+  <!-- LEFT COLUMN: ALL HARDWARE, MODEL, QUANT, KV, SPECULATIVE & MODAL KNOBS -->
+  <div>
+    <div class="card">
+      <h2>Quick Production Presets</h2>
+      <p class="sub">One-click loadouts for Baffle E2EE Modal clusters, fine-tuned Forge adapters, or multi-GPU MoE serving.</p>
+      <div class="preset-bar">
+        <button class="primary" data-preset="b200-inkling">⚡ 1×B200 · Inkling-2-Mini + DSpark (`k=7`)</button>
+        <button data-preset="b200-forge-lora">🎯 1×B200 · Fine-Tuned `inkling2_26b_bf_ops_v1`</button>
+        <button data-preset="rtx6000-forge">🖥️ 1×RTX PRO 6000 · Merged-16bit LoRA</button>
+        <button data-preset="qwen-h200">🧩 1×H200 · Qwen3.8-27B BF16</button>
+        <button data-preset="deepseek-4xh100">🧠 4×H100 · DeepSeek-V4.1 + UVA Offload</button>
+        <button data-preset="deepseek-4xb200">🔥 4×B200 · DeepSeek-V4.1 Pure HBM3e</button>
+      </div>
+
+      <h2>1. Compute Cluster &amp; Ephemeral Sandbox Topology</h2>
+      <p class="sub">Maps directly to <code>MODAL_GPU_CONFIGS</code> in <code>modal_ephemeral.js</code> and <code>ephemeral_vllm.py</code>.</p>
+      <div class="knob-grid">
+        <div class="ctrl">
+          <label>Modal GPU Accelerator <b id="lbl-gpu">$6.25/hr · 178 GiB</b></label>
+          <select id="k-gpu">
+            <option value="b200" selected>B200 Blackwell (178 GiB HBM3e · 8.0 TB/s · sm100a)</option>
+            <option value="h200">H200 Hopper (141 GiB HBM3e · 4.8 TB/s · sm90a)</option>
+            <option value="h100">H100 SXM (80 GiB HBM3 · 3.35 TB/s · sm90a)</option>
+            <option value="rtx-pro-6000">RTX PRO 6000 Blackwell (96 GiB GDDR7 · 1.8 TB/s · sm120f)</option>
+            <option value="l40s">L40S Ada (48 GiB GDDR6 · 864 GB/s · sm89)</option>
+            <option value="a100-80gb">A100-80GB SXM (80 GiB HBM2e · 2.0 TB/s · sm80)</option>
+          </select>
+        </div>
+        <div class="ctrl">
+          <label>GPU Count / Tensor Parallel (<code>--tensor-parallel-size</code>) <b id="lbl-tp">1× GPU</b></label>
+          <select id="k-tp">
+            <option value="1" selected>1× GPU (Single-Node NVMe Staged)</option>
+            <option value="2">2× GPUs (TP=2 NVLink)</option>
+            <option value="4">4× GPUs (TP=4 Multi-GPU)</option>
+            <option value="8">8× GPUs (TP=8 Full Node)</option>
+          </select>
+        </div>
+        <div class="ctrl">
+          <label>Dead-Man Idle Self-Destruct (<code>--idle-kill-sec</code>) <b id="lbl-idle">300s</b></label>
+          <input type="range" id="k-idle" min="60" max="1800" step="60" value="300" />
+        </div>
+        <div class="ctrl">
+          <label>Local Monitor Port (<code>baffle --port</code>) <b id="lbl-port">45960</b></label>
+          <input type="number" id="k-port" value="45960" min="1024" max="65535" />
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>2. Model, Forge LoRA Adapter &amp; Precision Knobs</h2>
+      <p class="sub">Select base open-weight checkpoint, attach your trained Forge adapter/merged checkpoint, and configure quantization.</p>
+      <div class="knob-grid">
+        <div class="ctrl">
+          <label>Model Checkpoint (<code>-m / --model</code>)</label>
+          <select id="k-model">
+            <option value="inkling-2-mini" selected>thinkingmachines/Inkling-2-Mini (26.4B / 5.4B Looped-MoE)</option>
+            <option value="qwen3.8-27b">Qwen/Qwen3.8-27B (27.2B Dense GQA)</option>
+            <option value="gemma-4-31b">google/gemma-4-31b-it (31B Dense)</option>
+            <option value="deepseek-v4.1-flash-1017">deepseek-ai/DeepSeek-V4.1-Flash-1017 (MoE + MLA)</option>
+            <option value="deepseek-r1">deepseek-ai/DeepSeek-R1 (671B Reasoning MoE)</option>
+          </select>
+        </div>
+        <div class="ctrl">
+          <label>Forge LoRA / Merged Checkpoint (<code>--lora</code>) <b id="lbl-lora-src">Detected Jobs</b></label>
+          <input type="text" id="k-lora" list="lora-list" placeholder="none (or e.g. inkling2_26b_bf_ops_v1)" value="" />
+          <datalist id="lora-list">
+            <option value="inkling2_26b_bf_ops_v1"></option>
+            <option value="qwen38_27b_bf_ops_v1"></option>
+          </datalist>
+        </div>
+        <div class="ctrl">
+          <label>Weight Quantization</label>
+          <select id="k-wbits">
+            <option value="4" selected>Native NVFP4 / MXFP4 / AWQ (~0.55 B/param)</option>
+            <option value="8">FP8 E4M3 (~1.0 B/param · 2× TensorCore)</option>
+            <option value="16">BF16 / Merged 16-bit (`save_pretrained_merged`, 2.0 B/param)</option>
+          </select>
+        </div>
+        <div class="ctrl">
+          <label>KV Cache Dtype (<code>--kv-cache-dtype</code>)</label>
+          <select id="k-kvbits">
+            <option value="auto" selected>auto (BF16 / FP16 — 2 bytes/elem)</option>
+            <option value="fp8">fp8 / fp8_e4m3 (1 byte/elem — 2× KV capacity!)</option>
+          </select>
+        </div>
+        <div class="ctrl" id="wrap-loops">
+          <label>Inkling Recurrent Loop Passes (<code>--loop-passes</code>) <b id="lbl-loops">3 (default 48L)</b></label>
+          <input type="range" id="k-loops" min="1" max="5" step="1" value="3" />
+        </div>
+        <div class="ctrl">
+          <label>Reasoning Parser (<code>--reasoning-parser</code>)</label>
+          <select id="k-rparser">
+            <option value="inkling" selected>inkling (Native Inkling latent/thought stream)</option>
+            <option value="deepseek_r1">deepseek_r1 (`&lt;think&gt;` splitter)</option>
+            <option value="none">none (Raw content stream)</option>
+          </select>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>3. vLLM V1 Scheduler, KV Memory, SpecDecode &amp; Offload Flags</h2>
+      <p class="sub">Fine-tune batching, chunked prefill token budget, CUDA graph capture buckets, DSpark/EAGLE speculation, and UVA pinned DDR5 offload.</p>
+      <div class="knob-grid">
+        <div class="ctrl">
+          <label>Max Context Length (<code>--max-model-len</code>) <b id="lbl-ctx">65,536</b></label>
+          <select id="k-ctx">
+            <option value="8192">8,192 tokens</option>
+            <option value="16384">16,384 tokens</option>
+            <option value="32768">32,768 tokens</option>
+            <option value="65536" selected>65,536 tokens (Default)</option>
+            <option value="131072">131,072 tokens (128k)</option>
+          </select>
+        </div>
+        <div class="ctrl">
+          <label>GPU Memory Utilization (<code>--gpu-memory-utilization</code>) <b id="lbl-util">0.92</b></label>
+          <input type="range" id="k-util" min="0.70" max="0.96" step="0.01" value="0.92" />
+        </div>
+        <div class="ctrl">
+          <label>Max Concurrent Seqs (<code>--max-num-seqs</code>) <b id="lbl-seqs">16</b></label>
+          <input type="range" id="k-seqs" min="1" max="128" step="1" value="16" />
+        </div>
+        <div class="ctrl">
+          <label>Chunked Prefill Token Budget (<code>--max-num-batched-tokens</code>) <b id="lbl-chunk">512</b></label>
+          <select id="k-chunk">
+            <option value="256">256 tokens (Lowest ITL jitter)</option>
+            <option value="512" selected>512 tokens (Balanced interactive)</option>
+            <option value="2048">2,048 tokens (vLLM V1 default)</option>
+            <option value="8192">8,192 tokens (High prefill throughput)</option>
+          </select>
+        </div>
+        <div class="ctrl">
+          <label>Speculative Decoding (<code>--speculative-config</code>)</label>
+          <select id="k-spec">
+            <option value="dspark" selected>DSpark Built-in MTP (`mtp.safetensors`, 0 extra VRAM)</option>
+            <option value="eagle3">EAGLE-3 Activation Head</option>
+            <option value="ngram">Prompt Lookup n-gram (Fast code replace edits)</option>
+            <option value="none">Disabled (Auto-disabled when serving `/cache/merged/*`)</option>
+          </select>
+        </div>
+        <div class="ctrl">
+          <label>Speculative Draft Tokens (<code>num_speculative_tokens</code>) <b id="lbl-speck">7</b></label>
+          <input type="range" id="k-speck" min="1" max="10" step="1" value="7" />
+        </div>
+        <div class="ctrl">
+          <label>UVA Pinned DDR5 Offload (<code>--cpu-offload-gb</code> / GPU) <b id="lbl-uva">0 GiB</b></label>
+          <input type="range" id="k-uva" min="0" max="40" step="4" value="0" />
+        </div>
+        <div class="ctrl">
+          <label>Safetensors Prefetch Threads <b id="lbl-threads">16</b></label>
+          <input type="range" id="k-threads" min="4" max="32" step="4" value="16" />
+        </div>
+      </div>
+
+      <div class="chk-row">
+        <label class="chk-pill on"><input type="checkbox" id="c-prefix" checked /> Prefix Caching</label>
+        <label class="chk-pill on"><input type="checkbox" id="c-chunked" checked /> Chunked Prefill</label>
+        <label class="chk-pill on"><input type="checkbox" id="c-cudagraph" checked /> Slim CUDA Graphs (`[1,2]`)</label>
+        <label class="chk-pill on"><input type="checkbox" id="c-skipvit" checked /> Skip ViT (`image:0`)</label>
+        <label class="chk-pill on"><input type="checkbox" id="c-sovereign" checked /> `--sovereign` Cloud Lock</label>
+        <label class="chk-pill"><input type="checkbox" id="c-guided" /> xgrammar `bf_ops` Regex</label>
+      </div>
+    </div>
+  </div>
+
+  <!-- RIGHT COLUMN: PRE-FLIGHT READINESS GAUGE + GENERATED COMMANDS -->
+  <div>
+    <div class="card">
+      <h2>Pre-Flight Hardware Fit, Roofline &amp; Cost Check</h2>
+      <p class="sub">Verifies cluster HBM fit, KV token pool headroom, single-stream decode speed, and hourly burn before spawning.</p>
+
+      <div class="kpi-grid">
+        <div class="tile">
+          <div class="k">Cluster HBM Fit</div>
+          <div class="v" id="pf-fit">—</div>
+          <div class="d" id="pf-fit-sub">—</div>
+        </div>
+        <div class="tile">
+          <div class="k">Est. Interactive Speed</div>
+          <div class="v" id="pf-tps">—</div>
+          <div class="d" id="pf-knee">—</div>
+        </div>
+        <div class="tile">
+          <div class="k">Burn Rate &amp; $/1M Tok</div>
+          <div class="v" id="pf-cost">—</div>
+          <div class="d" id="pf-cost-tok">—</div>
+        </div>
+      </div>
+
+      <canvas id="cv-vram" width="600" height="84"></canvas>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;flex-wrap:wrap;gap:8px;">
+        <span style="font-size:12px;color:var(--muted)" id="pf-advice">—</span>
+        <a id="btn-open-in-lab" href="lab.html" style="text-decoration:none;">
+          <button class="primary" type="button">🔬 Simulate This Exact Setup in Lab →</button>
+        </a>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Synthesized Command Lines (Copy &amp; Run)</h2>
+      <p class="sub">Exact commands for `baffle` REPL + Live Monitor, `baffle forge eval`, `modal run`, and container-internal `vllm serve`.</p>
+
+      <div class="cmd-hdr">
+        <span><b>1. Launch Baffle REPL + E2EE Modal + Live Browser Monitor</b> (`--port`)</span>
+        <button type="button" data-copy="cmd-baffle">Copy</button>
+      </div>
+      <div class="cmd-block" id="cmd-baffle"></div>
+
+      <div class="cmd-hdr">
+        <span><b>2. Run Sovereign `A1` Protocol Ablation Benchmark</b> (`baffle forge eval`)</span>
+        <button type="button" data-copy="cmd-eval">Copy</button>
+      </div>
+      <div class="cmd-block" id="cmd-eval"></div>
+
+      <div class="cmd-hdr">
+        <span><b>3. Direct Ephemeral Modal Worker Invocation</b> (`baffle_modal/ephemeral_vllm.py`)</span>
+        <button type="button" data-copy="cmd-modal">Copy</button>
+      </div>
+      <div class="cmd-block" id="cmd-modal"></div>
+
+      <div class="cmd-hdr">
+        <span><b>4. Container-Internal `vllm serve` Command</b> (`127.0.0.1:8001` behind E2EE shim)</span>
+        <button type="button" data-copy="cmd-vllm">Copy</button>
+      </div>
+      <div class="cmd-block" id="cmd-vllm"></div>
+    </div>
+  </div>
+</main>
+
+<script>
+const GPUS = {
+  'b200':         { label: 'B200',         vram: 178.4, bw: 8000, tflops: 2250, rate: 6.25 },
+  'h200':         { label: 'H200',         vram: 141.0, bw: 4800, tflops: 989,  rate: 4.54 },
+  'h100':         { label: 'H100',         vram: 80.0,  bw: 3350, tflops: 989,  rate: 3.95 },
+  'rtx-pro-6000': { label: 'RTX-PRO-6000', vram: 96.0,  bw: 1792, tflops: 504,  rate: 3.03 },
+  'l40s':         { label: 'L40S',         vram: 48.0,  bw: 864,  tflops: 362,  rate: 1.95 },
+  'a100-80gb':    { label: 'A100-80GB',    vram: 80.0,  bw: 2039, tflops: 312,  rate: 2.50 },
+};
+
+const MODELS = {
+  'inkling-2-mini':         { hf: 'thinkingmachines/Inkling-2-Mini',        totalB: 26.4, activeB: 5.4, layers: 24, kvH: 8, hd: 128, looped: true,  moe: true  },
+  'qwen3.8-27b':            { hf: 'Qwen/Qwen3.8-27B',                       totalB: 27.2, activeB: 27.2, layers: 64, kvH: 8, hd: 128, looped: false, moe: false },
+  'gemma-4-31b':            { hf: 'google/gemma-4-31b-it',                  totalB: 31.0, activeB: 31.0, layers: 60, kvH: 8, hd: 128, looped: false, moe: false },
+  'deepseek-v4.1-flash-1017': { hf: 'deepseek-ai/DeepSeek-V4.1-Flash-1017', totalB: 540.0, activeB: 37.0, layers: 61, kvH: 1, hd: 576, looped: false, moe: true, mla: true },
+  'deepseek-r1':            { hf: 'deepseek-ai/DeepSeek-R1',                totalB: 671.0, activeB: 37.0, layers: 61, kvH: 1, hd: 576, looped: false, moe: true, mla: true },
+};
+
+const PRESETS = {
+  'b200-inkling':     { gpu: 'b200', tp: '1', model: 'inkling-2-mini', lora: '', wbits: '4', kvbits: 'auto', loops: '3', ctx: '65536', seqs: '16', chunk: '512', spec: 'dspark', speck: '7', uva: '0', rparser: 'inkling' },
+  'b200-forge-lora':  { gpu: 'b200', tp: '1', model: 'inkling-2-mini', lora: 'inkling2_26b_bf_ops_v1', wbits: '16', kvbits: 'auto', loops: '3', ctx: '32768', seqs: '16', chunk: '512', spec: 'none', speck: '7', uva: '0', rparser: 'inkling' },
+  'rtx6000-forge':    { gpu: 'rtx-pro-6000', tp: '1', model: 'inkling-2-mini', lora: 'inkling2_26b_bf_ops_v1', wbits: '16', kvbits: 'auto', loops: '3', ctx: '32768', seqs: '8', chunk: '512', spec: 'none', speck: '7', uva: '0', rparser: 'inkling' },
+  'qwen-h200':        { gpu: 'h200', tp: '1', model: 'qwen3.8-27b', lora: '', wbits: '16', kvbits: 'auto', loops: '3', ctx: '65536', seqs: '16', chunk: '512', spec: 'none', speck: '5', uva: '0', rparser: 'none' },
+  'deepseek-4xh100':  { gpu: 'h100', tp: '4', model: 'deepseek-v4.1-flash-1017', lora: '', wbits: '4', kvbits: 'fp8', loops: '3', ctx: '32768', seqs: '16', chunk: '512', spec: 'none', speck: '5', uva: '24', rparser: 'deepseek_r1' },
+  'deepseek-4xb200':  { gpu: 'b200', tp: '4', model: 'deepseek-v4.1-flash-1017', lora: '', wbits: '4', kvbits: 'auto', loops: '3', ctx: '65536', seqs: '32', chunk: '2048', spec: 'dspark', speck: '5', uva: '0', rparser: 'deepseek_r1' },
+};
+
+function updateAll() {
+  const gpuKey = document.getElementById('k-gpu').value;
+  const tp = parseInt(document.getElementById('k-tp').value, 10);
+  const idle = parseInt(document.getElementById('k-idle').value, 10);
+  const port = parseInt(document.getElementById('k-port').value, 10) || 45960;
+  const modelKey = document.getElementById('k-model').value;
+  const lora = document.getElementById('k-lora').value.trim();
+  const wbits = parseInt(document.getElementById('k-wbits').value, 10);
+  const kvbits = document.getElementById('k-kvbits').value;
+  const loops = parseInt(document.getElementById('k-loops').value, 10);
+  const rparser = document.getElementById('k-rparser').value;
+  const ctx = parseInt(document.getElementById('k-ctx').value, 10);
+  const util = parseFloat(document.getElementById('k-util').value);
+  const seqs = parseInt(document.getElementById('k-seqs').value, 10);
+  const chunk = parseInt(document.getElementById('k-chunk').value, 10);
+  const spec = document.getElementById('k-spec').value;
+  const speck = parseInt(document.getElementById('k-speck').value, 10);
+  const uva = parseInt(document.getElementById('k-uva').value, 10);
+  const threads = parseInt(document.getElementById('k-threads').value, 10);
+
+  const prefix = document.getElementById('c-prefix').checked;
+  const chunked = document.getElementById('c-chunked').checked;
+  const cudagraph = document.getElementById('c-cudagraph').checked;
+  const skipvit = document.getElementById('c-skipvit').checked;
+  const sovereign = document.getElementById('c-sovereign').checked;
+  const guided = document.getElementById('c-guided').checked;
+
+  document.querySelectorAll('.chk-pill').forEach((el) => {
+    const inp = el.querySelector('input');
+    if (inp) el.classList.toggle('on', inp.checked);
+  });
+
+  const gpu = GPUS[gpuKey];
+  const m = MODELS[modelKey];
+  document.getElementById('wrap-loops').style.display = m.looped ? 'block' : 'none';
+
+  const clusterVram = gpu.vram * tp;
+  const hourly = gpu.rate * tp;
+  document.getElementById('lbl-gpu').textContent = `$${hourly.toFixed(2)}/hr · ${clusterVram.toFixed(0)} GiB`;
+  document.getElementById('lbl-tp').textContent = `${tp}× GPU`;
+  document.getElementById('lbl-idle').textContent = `${idle}s`;
+  document.getElementById('lbl-port').textContent = String(port);
+  document.getElementById('lbl-loops').textContent = `${loops} (${12 + 12 * loops} work layers)`;
+  document.getElementById('lbl-ctx').textContent = ctx.toLocaleString();
+  document.getElementById('lbl-util').textContent = util.toFixed(2);
+  document.getElementById('lbl-seqs').textContent = String(seqs);
+  document.getElementById('lbl-chunk').textContent = String(chunk);
+  document.getElementById('lbl-speck').textContent = String(speck);
+  document.getElementById('lbl-uva').textContent = `${uva} GiB`;
+  document.getElementById('lbl-threads').textContent = String(threads);
+
+  // Physics & VRAM math
+  const bpw = wbits === 16 ? 2.0 : wbits === 8 ? 1.0 : 0.56;
+  const rawWeightsGiB = (m.totalB * bpw) / 1.07374;
+  const uvaTotalGiB = Math.min(rawWeightsGiB * 0.22, uva * tp);
+  const hbmWeightsGiB = Math.max(0, rawWeightsGiB - uvaTotalGiB);
+  const actGiB = (cudagraph ? 1.8 : 0.9) * tp;
+  const usableGiB = clusterVram * util;
+  const kvBudgetGiB = usableGiB - hbmWeightsGiB - actGiB;
+  const kvElemB = kvbits === 'fp8' ? 1 : 2;
+  const kvPerTokB = (m.mla ? 1 : 2) * m.layers * m.kvH * m.hd * kvElemB;
+  const maxKvToks = kvBudgetGiB > 0.5 ? Math.floor((kvBudgetGiB * 1073741824) / kvPerTokB) : 0;
+  const oom = kvBudgetGiB < 1.0 || maxKvToks < ctx;
+
+  // Single-stream speed estimate
+  const loopScale = m.looped ? (12 + 12 * loops) / 48 : 1;
+  const activeReadGB = m.activeB * bpw * (m.looped ? 0.35 + 0.65 * loopScale : 1);
+  const memMs = (activeReadGB / (gpu.bw * tp)) * 1000 + (uvaTotalGiB > 0 ? (uvaTotalGiB / (64 * tp)) * 1000 : 0);
+  const ovhMs = (cudagraph ? 0.1 : 1.9) + (tp > 1 ? 0.35 : 0);
+  const specBoost = spec === 'none' ? 1.0 : (spec === 'dspark' ? 1.55 : 1.35);
+  const singleTps = oom ? 0 : Math.round((1000 / (memMs + ovhMs)) * specBoost);
+  const kneeB = Math.round(((gpu.tflops * tp) / ((gpu.bw * tp) / 1000)) * bpw);
+  const costPer1M = singleTps > 0 ? (hourly / (singleTps * 3600)) * 1e6 : 0;
+
+  const fitEl = document.getElementById('pf-fit');
+  fitEl.textContent = kvBudgetGiB < 1.0 ? 'OOM!' : `${(maxKvToks / 1000).toFixed(0)}k KV tok`;
+  fitEl.style.color = oom ? 'var(--red)' : 'var(--green)';
+  document.getElementById('pf-fit-sub').textContent =
+    `Weights ${hbmWeightsGiB.toFixed(1)}G · KV Pool ${Math.max(0, kvBudgetGiB).toFixed(1)}G / ${clusterVram.toFixed(0)}G`;
+  document.getElementById('pf-tps').textContent = kvBudgetGiB < 1.0 ? '0 tok/s' : `~${singleTps} tok/s`;
+  document.getElementById('pf-knee').textContent = `Step ~${(memMs + ovhMs).toFixed(1)}ms · Roofline B*≈${kneeB}`;
+  document.getElementById('pf-cost').textContent = `$${hourly.toFixed(2)} / hr`;
+  document.getElementById('pf-cost-tok').textContent = singleTps > 0 ? `~$${costPer1M.toFixed(2)} / 1M single-stream tok` : '—';
+
+  document.getElementById('pf-advice').textContent = kvBudgetGiB < 1.0
+    ? '⚠ Weights exceed HBM! Increase --tp, switch to 4-bit/FP8, or add UVA offload.'
+    : maxKvToks < ctx
+    ? `⚠ KV pool (${(maxKvToks / 1000).toFixed(1)}k) < --max-model-len (${(ctx / 1000).toFixed(0)}k): lower --max-model-len or enable fp8 KV.`
+    : lora && spec === 'dspark' && wbits === 16
+    ? 'ℹ Note: Serving merged 16-bit `/cache/merged/*` auto-disables DSpark (`mtp.safetensors` lives in base repo).'
+    : '✓ Configuration fits cleanly in HBM with full CUDA graph + prefix cache support.';
+
+  // Draw HBM bar
+  const cv = document.getElementById('cv-vram');
+  const g = cv.getContext('2d');
+  g.fillStyle = '#060a13'; g.fillRect(0, 0, cv.width, cv.height);
+  const bx = 14, by = 18, bw = cv.width - 28, bh = 34;
+  g.strokeStyle = '#24375e'; g.strokeRect(bx, by, bw, bh);
+  let x = bx;
+  const seg = (gib, col, txt) => {
+    const w = Math.max(0, Math.min(bw - (x - bx), (gib / clusterVram) * bw));
+    if (w <= 0) return;
+    g.fillStyle = col; g.fillRect(x, by + 1, w, bh - 2);
+    if (w > 64) { g.fillStyle = '#04101e'; g.font = '700 11px JetBrains Mono, monospace'; g.fillText(txt, x + 6, by + 21); }
+    x += w;
+  };
+  if (kvBudgetGiB < 0) {
+    seg(clusterVram, 'rgba(239,68,68,0.65)', `OVERFLOW: Needs ${(hbmWeightsGiB + actGiB).toFixed(1)} GiB`);
+  } else {
+    seg(hbmWeightsGiB, '#38bdf8', `Weights ${hbmWeightsGiB.toFixed(1)}G`);
+    seg(kvBudgetGiB, '#a855f7', `KV Cache ${kvBudgetGiB.toFixed(1)}G`);
+    seg(actGiB, '#2dd4bf', 'Act');
+  }
+  g.fillStyle = '#8ea3c8'; g.font = '11px JetBrains Mono, monospace';
+  g.fillText(`0 GiB`, bx, 70);
+  g.fillText(`Util cap ${(usableGiB).toFixed(1)} GiB (${Math.round(util * 100)}%)`, bx + bw * 0.42, 70);
+  g.fillText(`${clusterVram.toFixed(0)} GiB`, bx + bw - 48, 70);
+
+  // Build deep-link to Page 2 (`lab.html`) carrying current knobs in query hash!
+  const labParams = new URLSearchParams({
+    gpu: gpuKey === 'rtx-pro-6000' ? 'rtx6000' : gpuKey === 'a100-80gb' ? 'a100' : gpuKey,
+    tp: String(tp),
+    model: modelKey.startsWith('inkling') ? 'inkling2' : modelKey.startsWith('qwen') ? 'qwen27b' : 'deepseekv4',
+    wbits: String(wbits),
+    kvbits: kvbits === 'fp8' ? '8' : '16',
+    loops: String(loops),
+    chunk: String(chunk),
+    chunked: chunked ? '1' : '0',
+    prefix: prefix ? '1' : '0',
+    cudagraph: cudagraph ? '1' : '0',
+    spec: spec === 'none' ? 'none' : 'dspark',
+    uva: String(uva),
+  });
+  document.getElementById('btn-open-in-lab').href = `lab.html#${labParams.toString()}`;
+
+  // Synthesize the 4 command blocks
+  const modalPreset = `${tp}x${gpuKey}`;
+  const loraFlag = lora ? ` --lora ${lora}` : '';
+  const sovFlag = sovereign ? ' --sovereign' : '';
+
+  document.getElementById('cmd-baffle').textContent =
+    `node ./bin/baffle.js --port ${port} --modal ${modalPreset} -m ${modelKey}${loraFlag}${sovFlag}`;
+
+  document.getElementById('cmd-eval').textContent =
+    `node ./bin/baffle.js forge eval A1 --modal ${modalPreset} -m ${modelKey}${loraFlag}`;
+
+  document.getElementById('cmd-modal').textContent =
+    `python -m modal run baffle_modal/ephemeral_vllm.py \\\n` +
+    `  --model ${m.hf} \\\n` +
+    `  --gpu ${modalPreset} \\\n` +
+    `  --max-model-len ${ctx} \\\n` +
+    `  --idle-kill-sec ${idle}` +
+    (lora ? ` \\\n  --lora ${lora}` : '') +
+    (m.looped && loops !== 3 ? ` \\\n  --loop-passes ${loops}` : '');
+
+  const servedPath = lora ? `/cache/merged/${lora}` : m.hf;
+  const vllmLines = [
+    `vllm serve ${servedPath} \\`,
+    `  --host 127.0.0.1 --port 8001 \\`,
+    `  --served-model-name ${m.hf} \\`,
+    `  --tensor-parallel-size ${tp} \\`,
+    `  --max-model-len ${ctx} \\`,
+    `  --gpu-memory-utilization ${util.toFixed(2)} \\`,
+    `  --max-num-seqs ${seqs} \\`,
+    `  --safetensors-load-strategy prefetch --safetensors-prefetch-num-threads ${threads} \\`,
+    `  --disable-flashinfer-autotune`,
+  ];
+  if (prefix) vllmLines.push(`  --enable-prefix-caching`);
+  if (chunked) vllmLines.push(`  --enable-chunked-prefill --max-num-batched-tokens ${chunk}`);
+  if (kvbits === 'fp8') vllmLines.push(`  --kv-cache-dtype fp8`);
+  if (uva > 0) {
+    vllmLines.push(`  --cpu-offload-gb ${uva} --offload-backend uva --cpu-offload-params q_a_proj q_b_proj kv_a_proj_with_mqa kv_b_proj o_proj embed_tokens lm_head`);
+  }
+  if (m.looped && skipvit) vllmLines.push(`  --limit-mm-per-prompt '{"image":0}' --generation-config vllm`);
+  if (cudagraph) {
+    vllmLines.push(`  --compilation-config '{"decode_cudagraph_capture_request_sizes":[1,2],"prefill_cudagraph_capture_token_sizes":[1,2,4,8]}'`);
+  } else {
+    vllmLines.push(`  --enforce-eager`);
+  }
+  if (spec !== 'none' && !(lora && wbits === 16)) {
+    vllmLines.push(`  --speculative-config '{"method":"${spec}","num_speculative_tokens":${speck},"draft_sample_method":"probabilistic"}'`);
+  }
+  if (m.looped && loops !== 3) vllmLines.push(`  --hf-overrides '{"num_loop_passes":${loops}}'`);
+  if (rparser !== 'none') vllmLines.push(`  --reasoning-parser ${rparser}`);
+  if (guided) vllmLines.push(`  --guided-decoding-backend xgrammar`);
+
+  document.getElementById('cmd-vllm').textContent = vllmLines.join(' \\\n');
+}
+
+document.querySelectorAll('[data-preset]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('[data-preset]').forEach((b) => b.classList.remove('primary'));
+    btn.classList.add('primary');
+    const p = PRESETS[btn.getAttribute('data-preset')];
+    if (!p) return;
+    Object.entries(p).forEach(([k, v]) => {
+      const el = document.getElementById(`k-${k}`);
+      if (el) el.value = v;
+    });
+    updateAll();
+  });
+});
+
+document.querySelectorAll('[data-copy]').forEach((btn) => {
+  btn.addEventListener('click', async () => {
+    const target = document.getElementById(btn.getAttribute('data-copy'));
+    if (!target) return;
+    await navigator.clipboard.writeText(target.textContent);
+    const prev = btn.textContent;
+    btn.textContent = '✓ Copied';
+    setTimeout(() => { btn.textContent = prev; }, 1200);
+  });
+});
+
+document.querySelectorAll('select, input').forEach((el) => {
+  el.addEventListener('input', updateAll);
+  el.addEventListener('change', updateAll);
+});
+
+// Auto-detect `baffle --port` monitor API to populate trained Forge adapters & live Modal badge!
+(async function probeLocalMonitor() {
+  if (location.protocol === 'file:') return;
+  try {
+    const [stRes, jobsRes] = await Promise.all([
+      fetch('/api/monitor/status'),
+      fetch('/api/forge/jobs'),
+    ]);
+    if (stRes.ok) {
+      const st = await stRes.json();
+      const badge = document.getElementById('mon-badge');
+      badge.className = 'badge live';
+      badge.textContent = st.modal?.state === 'ready'
+        ? `● Live Modal: ${st.modal.gpu.toUpperCase()} (${st.modal.model})`
+        : `● Monitor Connected (${location.host})`;
+    }
+    if (jobsRes.ok) {
+      const { jobs = [] } = await jobsRes.json();
+      const dl = document.getElementById('lora-list');
+      const seen = new Set(['inkling2_26b_bf_ops_v1']);
+      jobs.forEach((j) => {
+        if (j.adapterName && !seen.has(j.adapterName)) {
+          seen.add(j.adapterName);
+          const opt = document.createElement('option');
+          opt.value = j.adapterName;
+          dl.appendChild(opt);
+        }
+      });
+      if (jobs.length) {
+        document.getElementById('lbl-lora-src').textContent = `${jobs.length} local runs found`;
+      }
+    }
+  } catch { /* static fallback */ }
+})();
+
+updateAll();
+</script>
+</body>
+</html>

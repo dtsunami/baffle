@@ -22,6 +22,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sealToPublicKey, aeadDecrypt, generateX25519Keypair } from '../vault/secretbox.js';
+import {
+  setModalPythonCmd,
+  trackModalChildPid,
+  untrackModalChildPid,
+  trackModalAppId,
+  untrackModalAppId,
+  stopModalAppsSync,
+} from './modal_reaper.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..');
@@ -66,6 +74,13 @@ export function resolveModalRunner() {
 }
 
 export const MODAL_GPU_CONFIGS = {
+  'rtx-pro-6000': { gpu: 'rtx-pro-6000', modalSpec: 'RTX-PRO-6000', tp: 1, label: '1× NVIDIA RTX PRO 6000 Blackwell (96 GB GDDR7)' },
+  'rtc-pro-6000': { gpu: 'rtx-pro-6000', modalSpec: 'RTX-PRO-6000', tp: 1, label: '1× NVIDIA RTX PRO 6000 Blackwell (96 GB GDDR7)' },
+  '1xrtx-pro-6000': { gpu: 'rtx-pro-6000', modalSpec: 'RTX-PRO-6000', tp: 1, label: '1× NVIDIA RTX PRO 6000 Blackwell (96 GB GDDR7)' },
+  'l40s': { gpu: 'l40s', modalSpec: 'L40S', tp: 1, label: '1× NVIDIA L40S (48 GB GDDR6)' },
+  '1xl40s': { gpu: 'l40s', modalSpec: 'L40S', tp: 1, label: '1× NVIDIA L40S (48 GB GDDR6)' },
+  'a100-80gb': { gpu: 'a100-80gb', modalSpec: 'A100-80GB', tp: 1, label: '1× NVIDIA A100 (80 GB HBM2e)' },
+  'a100': { gpu: 'a100', modalSpec: 'A100', tp: 1, label: '1× NVIDIA A100 (40 GB HBM2)' },
   '4xh100': { gpu: '4xh100', modalSpec: 'H100:4', tp: 4, label: '4× NVIDIA H100 (320 GB HBM3)' },
   '4xh200': { gpu: '4xh200', modalSpec: 'H200:4', tp: 4, label: '4× NVIDIA H200 (564 GB HBM3e)' },
   '4xb200': { gpu: '4xb200', modalSpec: 'B200:4', tp: 4, label: '4× NVIDIA Blackwell B200 (720 GB HBM3e)' },
@@ -215,6 +230,8 @@ export class ModalEphemeralManager {
     this.state = 'stopped'; // 'stopped' | 'spawning' | 'ready' | 'error'
     this.lastError = null;
     this.heartbeatTimer = null;
+    /** @type {Set<(ev: object) => void>} */
+    this.telemetryListeners = new Set();
     /**
      * Exact spin-up & teardown phase stopwatch (`ms`).
      */
@@ -351,6 +368,8 @@ export class ModalEphemeralManager {
       const runner = this.modalCommand
         ? { cmd: this.modalCommand, prefixArgs: this.modalArgsPrefix || ['run', MODAL_SCRIPT] }
         : resolveModalRunner();
+      const isRealModal = !this.modalCommand && runner.prefixArgs[0] === '-m';
+      if (isRealModal) setModalPythonCmd(runner.cmd);
       const args = [...runner.prefixArgs, ...cliFlags];
 
       const child = spawn(runner.cmd, args, {
@@ -364,6 +383,7 @@ export class ModalEphemeralManager {
         },
       });
       this.proc = child;
+      if (isRealModal && child.pid) trackModalChildPid(child.pid);
 
       let buf = '';
       let stallTimer = null;
@@ -395,9 +415,10 @@ export class ModalEphemeralManager {
       };
 
       const captureAppId = (line) => {
-        const appMatch = /\b(ap-[A-Za-z0-9]{16,})\b/.exec(line);
+        const appMatch = /\b(ap-[A-Za-z0-9]{12,})\b/.exec(line);
         if (appMatch && !this.modalAppId) {
           this.modalAppId = appMatch[1];
+          if (isRealModal) trackModalAppId(this.modalAppId);
         }
       };
 
@@ -468,7 +489,10 @@ export class ModalEphemeralManager {
       child.stderr.setEncoding('utf8');
       child.stderr.on('data', (chunk) => {
         bumpProgressWatchdog();
-        for (const l of chunk.split(/\r?\n/).filter(Boolean)) onLog?.(l);
+        for (const l of chunk.split(/\r?\n/).filter(Boolean)) {
+          captureAppId(l);
+          onLog?.(l);
+        }
       });
 
       child.on('error', (err) => {
@@ -482,6 +506,8 @@ export class ModalEphemeralManager {
       child.on('close', (code) => {
         clearAllTimers();
         this.#stopHeartbeats();
+        if (child.pid) untrackModalChildPid(child.pid);
+        if (code === 0 && this.modalAppId) untrackModalAppId(this.modalAppId);
         const wasSpawning = this.state === 'spawning';
         this.proc = null;
         this.workerUrl = null;
@@ -584,23 +610,20 @@ export class ModalEphemeralManager {
       procExitMs = Math.round(performance.now() - tProc0);
     }
 
-    // Belt-and-suspenders cloud guarantee: if we captured a real Modal `ap-...` ID (and aren't in a local mock),
-    // call `modal app stop -y <appId>` so interrupting mid-boot on Windows NEVER leaves an orphaned GPU container!
-    if (this.modalAppId && !this.modalCommand) {
+    // Belt-and-suspenders cloud guarantee: stop any captured `ap-...` OR sweep `modal app list --json`
+    // for any non-stopped `baffle-ephemeral-*` app (`modal app stop` requires `ap-...` for ephemeral runs!).
+    const hadChildOrApp = Boolean(this.modalAppId || procExitMs > 0);
+    if (hadChildOrApp && !this.modalCommand) {
       const appId = this.modalAppId;
       this.modalAppId = null;
-      try {
-        const runner = resolveModalRunner();
-        const pyCmd = runner.prefixArgs[0] === '-m' ? runner.cmd : null;
-        if (pyCmd) {
-          spawnSync(pyCmd, ['-m', 'modal', 'app', 'stop', '-y', appId], {
-            stdio: 'ignore',
-            timeout: 6000,
-            windowsHide: true,
-          });
-        }
-      } catch {
-        /* non-fatal */
+      const runner = resolveModalRunner();
+      const pyCmd = runner.prefixArgs[0] === '-m' ? runner.cmd : null;
+      if (pyCmd) {
+        stopModalAppsSync({
+          pyCmd,
+          appIds: appId ? [appId] : [],
+          sweepBaffleEphemeral: !appId,
+        });
       }
     }
 
@@ -624,6 +647,56 @@ export class ModalEphemeralManager {
       teardownTotalMs,
     };
     return { ...this.timings };
+  }
+
+  /**
+   * Subscribe to decrypted hardware & per-token ITL telemetry emitted by the E2EE Modal worker.
+   */
+  onTelemetry(fn) {
+    this.telemetryListeners.add(fn);
+    return () => this.telemetryListeners.delete(fn);
+  }
+
+  #emitTelemetry(ev) {
+    for (const fn of this.telemetryListeners) {
+      try {
+        fn(ev);
+      } catch {
+        /* listener errors never break inference */
+      }
+    }
+  }
+
+  /**
+   * Poll `/e2ee/telemetry` on the running Modal container (blind to Modal ingress via XChaCha20-Poly1305).
+   */
+  async sampleHardwareTelemetry() {
+    if (!this.isReady()) return null;
+    const replyKey = crypto.randomBytes(32);
+    try {
+      const sealed = await sealToPublicKey(
+        JSON.stringify({ op: 'telemetry', replyKey: replyKey.toString('base64'), ts: Date.now() }),
+        this.workerPubKey,
+      );
+      const res = await fetch(`${this.workerUrl}/e2ee/telemetry`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(sealed),
+        signal: AbortSignal.timeout(2500),
+      });
+      if (!res.ok) return null;
+      const env = await res.json();
+      const pt = await aeadDecrypt(env, replyKey, 'baffle-telemetry:0');
+      const snap = JSON.parse(pt.toString('utf8'));
+      pt.fill(0);
+      const enriched = { event: 'hw_telemetry', gpu: this.gpuConfig.gpu, ...snap };
+      this.#emitTelemetry(enriched);
+      return enriched;
+    } catch {
+      return null;
+    } finally {
+      replyKey.fill(0);
+    }
   }
 
   /**
@@ -693,13 +766,13 @@ export class ModalEphemeralManager {
         const splitter = new ThinkTagStreamSplitter();
 
         try {
+          const isInkling = String(self.model || '').toLowerCase().includes('inkling') || String(self.model || '').toLowerCase().includes('varloop');
           const inner = {
             model: self.model,
             ...(self.activeLora ? { lora: self.activeLora } : {}),
             ...(self.guidedProtocol ? { guidedProtocol: true } : {}),
+            ...(isInkling ? { reasoning_effort: 'minimal', max_tokens: 2048, temperature: 0.6 } : { max_tokens: 16384, temperature: 0.2 }),
             replyKey: replyKey.toString('base64'),
-            max_tokens: 16384,
-            temperature: 0.2,
             messages: [
               { role: 'system', content: system },
               ...messages.map((m) => ({
@@ -744,11 +817,15 @@ export class ModalEphemeralManager {
               ptBuf.fill(0);
 
               if (ev.t === 'thinking' && ev.delta) {
-                yield { t: 'thinking', delta: ev.delta };
+                self.#emitTelemetry({ event: 'token_tick', kind: 'thinking', itlMs: ev.itlMs || 0 });
+                yield { t: 'thinking', delta: ev.delta, itlMs: ev.itlMs || 0 };
               } else if (ev.t === 'text' && ev.delta) {
+                self.#emitTelemetry({ event: 'token_tick', kind: 'text', itlMs: ev.itlMs || 0 });
                 for (const part of splitter.push(ev.delta)) {
-                  if (part.delta) yield part;
+                  if (part.delta) yield { ...part, itlMs: ev.itlMs || 0 };
                 }
+              } else if (ev.t === 'telem') {
+                self.#emitTelemetry({ event: 'turn_complete', hw: ev });
               } else if (ev.t === 'usage') {
                 yield {
                   t: 'usage',

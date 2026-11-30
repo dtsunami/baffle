@@ -315,7 +315,15 @@ export async function handleSlashCommand(rawLine, deps) {
 
       case '/forge': {
         const sub = (rest[0] || 'profiles').toLowerCase();
-        const { SOVEREIGN_MODEL_PROFILES, buildForgeDataset, runForgeEval } = await import('../forge/index.js');
+        const {
+          SOVEREIGN_MODEL_PROFILES,
+          buildForgeDataset,
+          runForgeEval,
+          ForgeTrainController,
+          listForgeJobs,
+          summarizeForgeTelemetry,
+          pushForgeControl,
+        } = await import('../forge/index.js');
         const pathMod = await import('node:path');
         if (sub === 'profiles') {
           const lines = Object.entries(SOVEREIGN_MODEL_PROFILES).map(
@@ -356,7 +364,7 @@ export async function handleSlashCommand(rawLine, deps) {
         if (sub === 'eval') {
           const arm = (rest[1] || 'A1').toUpperCase() === 'A0' ? 'A0' : 'A1';
           push({ role: 'system', text: `Running Baffle Forge Ablation Eval [${arm}] against ${session.router.name}/${session.router.model}…` });
-          const rep = await runForgeEval({ adapter: session.router, arm });
+          const rep = await runForgeEval({ adapter: session.router, arm, padContext: rest.includes('--pad-context') });
           push({
             role: 'system',
             text: [
@@ -370,21 +378,154 @@ export async function handleSlashCommand(rawLine, deps) {
           });
           return true;
         }
-        if (sub === 'train') {
-          const dataDir = pathMod.join(session.cfg.home, 'forge_data');
-          const modelArg = rest[1] || 'inkling-2-mini';
-          const adapterArg = rest[2] || 'inkling2_26b_bf_ops_v1';
+        if (sub === 'jobs' || sub === 'list') {
+          const jobs = listForgeJobs(session.cfg.home);
+          if (!jobs.length) {
+            push({ role: 'info', text: 'No local Forge training jobs recorded yet.' });
+            return true;
+          }
           push({
             role: 'system',
             text:
-              `Staged Forge LoRA SFT + DPO run (data dir: ${dataDir}):\n` +
-              `  Dry-run check : node ./bin/baffle.js forge train --model ${modelArg} --adapter ${adapterArg} --dry-run\n` +
-              `  Launch Modal  : node ./bin/baffle.js forge train --model ${modelArg} --adapter ${adapterArg} --gpu B200\n` +
-              `  Hot-load E2EE : /modal spawn 1xb200 ${modelArg} ${adapterArg}`,
+              'Recent Baffle Forge Training Jobs (`~/.baffle/forge_jobs/`):\n' +
+              jobs
+                .slice(0, 12)
+                .map(
+                  (j) =>
+                    `  ${(j.jobId || '?').padEnd(32)} adapter=${j.adapterName || '-'} · sft=${j.sftSteps ?? '-'} steps (loss=${j.sftLoss?.toFixed?.(4) ?? '-'}) · $${j.costUsd ?? '-'}`,
+                )
+                .join('\n'),
           });
           return true;
         }
-        push({ role: 'info', text: 'Usage: /forge <profiles | dataset [outDir] | train [model] [adapter] | eval [A0|A1]>' });
+        if (sub === 'diag') {
+          const jobs = listForgeJobs(session.cfg.home);
+          const target = rest[1] ? jobs.find((j) => (j.jobId || '').includes(rest[1])) : jobs[0];
+          if (!target) {
+            push({ role: 'error', text: 'No matching Forge job telemetry found.' });
+            return true;
+          }
+          const d = summarizeForgeTelemetry(target.dir);
+          push({
+            role: 'system',
+            text: [
+              `Forge Telemetry Diagnostics — ${target.jobId}`,
+              d.sft
+                ? `  SFT (${d.sft.steps} steps): loss ${d.sft.firstLoss} -> ${d.sft.lastLoss} (EMA ${d.sft.lastEma}, min ${d.sft.minLoss}) · steady ${d.sft.steadyStepMs}ms/it · peak ${d.sft.peakVramGiB} GiB`
+                : '  SFT: no ticks',
+              d.dpo
+                ? `  DPO (${d.dpo.steps} steps): loss ${d.dpo.firstLoss} -> ${d.dpo.lastLoss} · margin=${d.dpo.lastRewardMargin ?? '-'} · acc=${d.dpo.lastRewardAcc ?? '-'}`
+                : '  DPO: none',
+            ].join('\n'),
+          });
+          return true;
+        }
+        if (sub === 'ctl' && rest[1] && rest[2]) {
+          const jid = rest[1];
+          const act = rest[2].toLowerCase();
+          const payload =
+            act === 'pause'
+              ? { paused: true }
+              : act === 'resume'
+                ? { paused: false }
+                : act === 'stop'
+                  ? { stop_early: true, paused: false }
+                  : act === 'ckpt'
+                    ? { save_checkpoint: true }
+                    : act === 'lr'
+                      ? { lr_scale: Number(rest[3] || 1.0) }
+                      : null;
+          if (!payload) {
+            push({ role: 'error', text: 'Usage: /forge ctl <jobId> <pause|resume|stop|ckpt|lr <mult>>' });
+            return true;
+          }
+          const ack = await pushForgeControl(jid, payload);
+          push({ role: 'system', text: `✓ Pushed live control to ${jid}: ${JSON.stringify(ack)}` });
+          return true;
+        }
+        if (sub === 'train' || sub === 'resume') {
+          let model = 'inkling-2-mini';
+          let adapterName = 'inkling2_26b_bf_ops_v1';
+          let gpu = 'rtx-pro-6000';
+          let loraRank = 16;
+          let maxSeqLength = 8192;
+          let smokeSteps = 0;
+          let addSteps = 0;
+          let dpoOnly = false;
+          let merge16bit = false;
+          let exportGguf = '';
+          let noDpo = false;
+          let resumeAdapter = sub === 'resume';
+
+          const fArgs = rest.slice(1);
+          for (let i = 0; i < fArgs.length; i++) {
+            const a = fArgs[i];
+            if (a === '--model' || a === '-m') model = fArgs[++i] || model;
+            else if (a === '--adapter') adapterName = fArgs[++i] || adapterName;
+            else if (a === '--gpu') gpu = fArgs[++i] || gpu;
+            else if (a === '--rank') loraRank = Number(fArgs[++i] || loraRank);
+            else if (a === '--ctx' || a === '--max-seq-length') maxSeqLength = Number(fArgs[++i] || maxSeqLength);
+            else if (a === '--add-steps') {
+              addSteps = Number(fArgs[++i] || 100);
+              resumeAdapter = true;
+            } else if (a === '--smoke-steps' || a === '--steps') smokeSteps = Number(fArgs[++i] || 5);
+            else if (a === '--smoke') smokeSteps = 5;
+            else if (a === '--dpo-only') dpoOnly = true;
+            else if (a === '--resume') resumeAdapter = true;
+            else if (a === '--merge' || a === '--merge-16bit') merge16bit = true;
+            else if (a === '--export-gguf') exportGguf = fArgs[++i] || 'q4_k_m';
+            else if (a === '--no-dpo') noDpo = true;
+            else if (!a.startsWith('-')) {
+              if (i === 0) model = a;
+              else if (i === 1) adapterName = a;
+            }
+          }
+          if (resumeAdapter && smokeSteps > 0 && addSteps === 0) {
+            addSteps = smokeSteps;
+            smokeSteps = 0;
+          }
+
+          const ctl = new ForgeTrainController({
+            home: session.cfg.home,
+            model,
+            adapterName,
+            gpu,
+            loraRank,
+            maxSeqLength,
+            smokeSteps,
+            addSteps,
+            dpoOnly,
+            resumeAdapter,
+            merge16bit,
+            exportGguf,
+            noDpo,
+          });
+          session.activeForgeJob = ctl;
+
+          if (deps.openForgePane) {
+            deps.openForgePane(ctl);
+            ctl.start().catch((err) => {
+              push({ role: 'error', text: `Forge train error: ${err.message}` });
+            });
+            return true;
+          }
+
+          const done = await ctl.start();
+          push({ role: 'system', text: `✓ Forge training complete: ${JSON.stringify(done, null, 2)}` });
+          return true;
+        }
+        if (sub === 'studio') {
+          if (session.activeForgeJob && deps.openForgePane) {
+            deps.openForgePane(session.activeForgeJob);
+            return true;
+          }
+          push({ role: 'info', text: 'No active Forge job in this session — launch one with `/forge train --smoke` or `/forge train --merge`!' });
+          return true;
+        }
+        push({
+          role: 'info',
+          text: 'Usage: /forge <profiles | dataset | train [--smoke|--steps N|--resume|--merge] | studio | jobs | diag [id] | ctl <id> <pause|resume|stop|ckpt|lr> | eval [A0|A1]>',
+        });
         return true;
       }
 
@@ -397,6 +538,10 @@ export async function handleSlashCommand(rawLine, deps) {
           }
           await session.vault.set('hf/token', rest[1]);
           push({ role: 'system', text: '✓ Stored HuggingFace token in @vault:hf/token (injected in-RAM on cold cache, then wiped).' });
+          return true;
+        }
+        if (sub === 'logs') {
+          deps.toggleModalLogs?.();
           return true;
         }
         if (sub === 'spawn' || sub === 'up') {
@@ -424,11 +569,12 @@ export async function handleSlashCommand(rawLine, deps) {
             role: 'system',
             text: `Spawning ephemeral E2EE Modal cluster [${targetGpu.toUpperCase()}] for ${targetModel}${lora ? ` (LoRA: ${lora})` : ''}…`,
           });
+          const logSink = deps.pushModalLog || ((l) => push({ role: 'dim', text: `  [modal] ${l}` }));
           const st = await session.modalManager.spawn({
             gpu,
             model,
             lora,
-            onLog: (l) => push({ role: 'dim', text: `  [modal] ${l}` }),
+            onLog: logSink,
           });
           push({
             role: 'system',

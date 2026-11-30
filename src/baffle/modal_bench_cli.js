@@ -7,9 +7,16 @@
  */
 import { ModalEphemeralManager } from './modal_ephemeral.js';
 
-const targets = process.argv.slice(2).filter((a) => !a.startsWith('-'));
-const gpus = targets.length ? targets : ['4xh100'];
-const model = process.env.BAFFLE_MODAL_MODEL || 'deepseek-v4.1-flash-1017';
+const rawArgs = process.argv.slice(2);
+let cliModel = null;
+const targets = [];
+for (let i = 0; i < rawArgs.length; i++) {
+  const a = rawArgs[i];
+  if (a === '-m' || a === '--model') cliModel = rawArgs[++i] || null;
+  else if (!a.startsWith('-')) targets.push(a);
+}
+const gpus = targets.length ? targets : ['rtx-pro-6000'];
+const model = cliModel || process.env.BAFFLE_MODAL_MODEL || 'deepseek-v4.1-flash-1017';
 const summary = [];
 
 let activeMgr = null;

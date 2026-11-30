@@ -1,0 +1,1264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23070b14'/%3E%3Crect x='1.5' y='1.5' width='61' height='61' rx='12.5' fill='none' stroke='%23203052' stroke-width='1.5'/%3E%3Ccircle cx='32' cy='32' r='24' fill='none' stroke='%2338bdf8' stroke-width='4.5' stroke-linecap='round' stroke-dasharray='58.6 92.2' stroke-dashoffset='83.8'/%3E%3Ccircle cx='32' cy='32' r='24' fill='none' stroke='%23a855f7' stroke-width='4.5' stroke-linecap='round' stroke-dasharray='58.6 92.2' stroke-dashoffset='8.4'/%3E%3Cpath d='M35 16L22 34h9l-2 14 13-18h-9z' fill='%23f59e0b'/%3E%3C/svg%3E" />
+<title>Baffle Forge — Looped-MoE LoRA SFT + 5-Way DPO Architecture &amp; Trajectory Visualizer</title>
+<style>
+  :root {
+    --bg: #070b14;
+    --panel: #0e1526;
+    --panel-2: #131d33;
+    --border: #203052;
+    --text: #e6eefc;
+    --muted: #8ea3c8;
+    --cyan: #38bdf8;
+    --teal: #2dd4bf;
+    --purple: #a855f7;
+    --amber: #f59e0b;
+    --orange: #f97316;
+    --green: #22c55e;
+    --red: #ef4444;
+    --pink: #ec4899;
+    --mono: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
+    --sans: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: radial-gradient(circle at 15% 0%, #101c38 0%, var(--bg) 55%);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.55;
+    padding-bottom: 64px;
+  }
+  header {
+    border-bottom: 1px solid var(--border);
+    background: rgba(10, 16, 30, 0.86);
+    backdrop-filter: blur(12px);
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    padding: 16px 28px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .badge {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid rgba(56, 189, 248, 0.4);
+    background: rgba(56, 189, 248, 0.12);
+    color: var(--cyan);
+    letter-spacing: 0.03em;
+  }
+  .badge.purple {
+    border-color: rgba(168, 85, 247, 0.45);
+    background: rgba(168, 85, 247, 0.13);
+    color: #d8b4fe;
+  }
+  .badge.green {
+    border-color: rgba(34, 197, 94, 0.45);
+    background: rgba(34, 197, 94, 0.13);
+    color: #86efac;
+  }
+  h1 {
+    margin: 0;
+    font-size: 19px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  nav a {
+    color: var(--muted);
+    text-decoration: none;
+    font-size: 13px;
+    padding: 5px 11px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    transition: 0.15s;
+  }
+  nav a:hover {
+    color: var(--text);
+    border-color: var(--border);
+    background: var(--panel);
+  }
+  main {
+    max-width: 1380px;
+    margin: 0 auto;
+    padding: 24px 24px 0;
+    display: flex;
+    flex-direction: column;
+    gap: 26px;
+  }
+  .card {
+    background: linear-gradient(180deg, rgba(19, 29, 51, 0.85), rgba(14, 21, 38, 0.96));
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 22px 24px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.34);
+  }
+  .card h2 {
+    margin: 0 0 6px;
+    font-size: 18px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .sub {
+    color: var(--muted);
+    font-size: 13.5px;
+    margin: 0 0 18px;
+  }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: 1.15fr 0.85fr;
+    gap: 20px;
+  }
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 16px;
+  }
+  .grid-4 {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 12px;
+  }
+  @media (max-width: 1024px) {
+    .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; }
+  }
+  .stat-tile {
+    background: rgba(7, 11, 20, 0.65);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+  }
+  .stat-tile .k {
+    font-size: 11.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+  }
+  .stat-tile .v {
+    font-family: var(--mono);
+    font-size: 20px;
+    font-weight: 700;
+    margin-top: 3px;
+    color: var(--cyan);
+  }
+  .stat-tile .d {
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+  code, .mono {
+    font-family: var(--mono);
+    font-size: 0.92em;
+  }
+  code {
+    background: rgba(56, 189, 248, 0.1);
+    color: #bae6fd;
+    padding: 1px 6px;
+    border-radius: 4px;
+  }
+  .formula-box {
+    background: #060a12;
+    border: 1px solid #1e2f52;
+    border-left: 3px solid var(--cyan);
+    border-radius: 8px;
+    padding: 12px 15px;
+    font-family: var(--mono);
+    font-size: 12.8px;
+    color: #dbeafe;
+    overflow-x: auto;
+    margin: 10px 0;
+  }
+  .controls-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    align-items: center;
+    background: rgba(7, 11, 20, 0.65);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 16px;
+    margin-bottom: 14px;
+  }
+  .ctrl-group {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 155px;
+    flex: 1;
+  }
+  .ctrl-group label {
+    font-size: 12px;
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+  }
+  .ctrl-group label b {
+    color: var(--cyan);
+    font-family: var(--mono);
+  }
+  input[type="range"] {
+    width: 100%;
+    accent-color: var(--cyan);
+    cursor: pointer;
+  }
+  select, button, .file-lbl {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px 12px;
+    font-family: var(--sans);
+    font-size: 12.5px;
+    cursor: pointer;
+    transition: 0.15s;
+  }
+  button:hover, .file-lbl:hover, select:hover {
+    border-color: var(--cyan);
+    background: #182644;
+  }
+  button.active {
+    background: rgba(56, 189, 248, 0.18);
+    border-color: var(--cyan);
+    color: var(--cyan);
+    font-weight: 600;
+  }
+  canvas {
+    width: 100%;
+    background: #060a13;
+    border: 1px solid #1a2846;
+    border-radius: 10px;
+    display: block;
+  }
+  .svg-stage {
+    width: 100%;
+    background: #060a13;
+    border: 1px solid #1a2846;
+    border-radius: 10px;
+    padding: 12px;
+    overflow-x: auto;
+  }
+  .layer-node {
+    cursor: pointer;
+    transition: 0.18s;
+  }
+  .layer-node:hover rect {
+    stroke-width: 2.4px;
+    filter: brightness(1.2);
+  }
+  .explainer-pane {
+    background: rgba(7, 11, 20, 0.78);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 15px 18px;
+  }
+  .explainer-pane h3 {
+    margin: 0 0 8px;
+    font-size: 15px;
+    color: var(--cyan);
+  }
+  .pill-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .token-stream {
+    background: #050811;
+    border: 1px solid #1c2c4c;
+    border-radius: 10px;
+    padding: 14px;
+    font-family: var(--mono);
+    font-size: 12.3px;
+    line-height: 1.75;
+    white-space: pre-wrap;
+  }
+  .tok-mask {
+    background: rgba(142, 163, 200, 0.10);
+    color: #64748b;
+    padding: 1px 3px;
+    border-radius: 3px;
+  }
+  .tok-train {
+    background: rgba(34, 197, 94, 0.18);
+    color: #bbf7d0;
+    border-bottom: 1px solid rgba(34, 197, 94, 0.55);
+    padding: 1px 3px;
+    border-radius: 3px;
+  }
+  .tok-sentinel {
+    background: rgba(245, 158, 11, 0.22);
+    color: #fde68a;
+    border: 1px solid rgba(245, 158, 11, 0.5);
+    padding: 1px 4px;
+    border-radius: 4px;
+    font-weight: 600;
+  }
+  .dpo-col {
+    background: #060a13;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 13px 15px;
+  }
+  .dpo-col.good { border-color: rgba(34, 197, 94, 0.45); }
+  .dpo-col.bad { border-color: rgba(239, 68, 68, 0.45); }
+  .param-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  .param-table th, .param-table td {
+    text-align: left;
+    padding: 11px 12px;
+    border-bottom: 1px solid rgba(32, 48, 82, 0.75);
+    vertical-align: top;
+  }
+  .param-table th {
+    color: var(--muted);
+    font-size: 11.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    background: rgba(7, 11, 20, 0.65);
+  }
+  .param-table tr:hover td {
+    background: rgba(56, 189, 248, 0.04);
+  }
+  .drop-hint {
+    border: 1px dashed #2e4778;
+    border-radius: 8px;
+    padding: 7px 12px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .drop-hint.dragover {
+    border-color: var(--cyan);
+    background: rgba(56, 189, 248, 0.12);
+    color: var(--text);
+  }
+  .legend-inline {
+    display: flex;
+    gap: 16px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 8px;
+  }
+  .swatch {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    margin-right: 6px;
+    vertical-align: middle;
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <h1>⚡ Baffle Forge — Looped-MoE LoRA SFT + 5-Way DPO Workbench</h1>
+    <span class="badge">Inkling-2-Mini (26.4B / 5.4B active)</span>
+    <span class="badge purple">48 Recurrent Work Layers</span>
+    <span class="badge green">Sentinel-Safe Zero-Secret Corpus</span>
+  </div>
+  <nav>
+    <a href="serve.html" style="border-color:rgba(56,189,248,0.4);color:var(--cyan);background:rgba(56,189,248,0.08);">① Serve Configurator</a>
+    <a href="lab.html" style="border-color:rgba(168,85,247,0.45);color:#d8b4fe;background:rgba(168,85,247,0.08);">② Theory &amp; Replay Lab</a>
+    <a href="#trajectory">Trajectory</a>
+    <a href="#architecture">Looped-MoE</a>
+    <a href="#algorithm">SFT &amp; DPO</a>
+    <a href="#simulator">VRAM Sim</a>
+  </nav>
+</header>
+
+<main>
+
+  <!-- ═════════════════════════════════════════════════════════════════════════ -->
+  <!-- SECTION 1: INTERACTIVE TRAJECTORY EXPLORER (WITH REAL 683-STEP RUN DATA!) -->
+  <!-- ═════════════════════════════════════════════════════════════════════════ -->
+  <section class="card" id="trajectory">
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:12px;">
+      <div>
+        <h2>① Training Trajectory &amp; Gradient Dynamics Explorer</h2>
+        <p class="sub">
+          Pre-loaded with your real <b>683-step RTX PRO 6000 SFT trajectory</b> (<code>loss 0.5692 → 0.3586 EMA</code>), plus drag-and-drop support for any <code>~/.baffle/forge_jobs/&lt;job&gt;/telemetry.jsonl</code> file! Hover the chart to scrub step-by-step metrics.
+        </p>
+      </div>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+        <select id="sel-forge-job" style="display:none;min-width:260px;" title="Select any local ~/.baffle/forge_jobs run served by baffle --port"></select>
+        <label class="file-lbl">
+          📂 Load <code>telemetry.jsonl</code>
+          <input type="file" id="inp-telem-file" accept=".jsonl,.json,.log" style="display:none" />
+        </label>
+        <div id="drop-zone" class="drop-hint">or drag &amp; drop <code>telemetry.jsonl</code> anywhere here</div>
+      </div>
+    </div>
+
+    <div class="grid-4" style="margin-bottom:14px;">
+      <div class="stat-tile">
+        <div class="k">Recorded Steps</div>
+        <div class="v" id="st-steps">—</div>
+        <div class="d" id="st-phase">Phase: SFT</div>
+      </div>
+      <div class="stat-tile">
+        <div class="k">EMA Cross-Entropy Loss</div>
+        <div class="v" id="st-loss">—</div>
+        <div class="d" id="st-loss-delta">Start → Current</div>
+      </div>
+      <div class="stat-tile">
+        <div class="k">Steady Step Latency</div>
+        <div class="v" id="st-ms">—</div>
+        <div class="d" id="st-vram">Peak VRAM: —</div>
+      </div>
+      <div class="stat-tile">
+        <div class="k">Scrubbed Cursor Step</div>
+        <div class="v" id="st-cursor" style="color:var(--amber)">Hover chart</div>
+        <div class="d" id="st-cursor-sub">‖∇‖ &amp; LR at cursor</div>
+      </div>
+    </div>
+
+    <div class="controls-bar">
+      <div class="ctrl-group" style="max-width:260px;">
+        <label>EMA Smoothing Factor (<code>α</code>) <b id="lbl-ema-alpha">0.10</b></label>
+        <input type="range" id="rng-ema-alpha" min="0.02" max="0.50" step="0.01" value="0.10" />
+      </div>
+      <div class="ctrl-group" style="max-width:280px;">
+        <label>Overlay Metric <b id="lbl-overlay">Gradient Norm ‖∇‖</b></label>
+        <select id="sel-overlay">
+          <option value="grad">Gradient L2 Norm (‖∇‖, log-clamped)</option>
+          <option value="lr">Cosine Learning Rate Schedule η(t)</option>
+          <option value="ms">Step Time (ms / step)</option>
+          <option value="margin">DPO Reward Margin β·Δlog π (when DPO loaded)</option>
+        </select>
+      </div>
+      <div style="font-size:12.5px;color:var(--muted);flex:1.2;">
+        <b>Reading the trajectory:</b> Raw per-step loss (faint cyan) jumps between <code>0.09</code> and <code>0.85</code> because <code>batch_size=1 × grad_accum=4</code> samples 4 trajectories of varying tool-call density; the <b>EMA curve (bright cyan)</b> tracks true population generalization (~<code>0.57 → 0.34</code>).
+      </div>
+    </div>
+
+    <canvas id="cv-trajectory" width="1300" height="340"></canvas>
+    <div class="legend-inline">
+      <span><i class="swatch" style="background:rgba(56,189,248,0.28)"></i>Raw Batch Loss <code>L(t)</code></span>
+      <span><i class="swatch" style="background:#38bdf8"></i>Smoothed EMA Loss <code>L_ema(t)</code></span>
+      <span><i class="swatch" style="background:#f59e0b"></i>Selected Secondary Curve (Right Axis)</span>
+      <span><i class="swatch" style="background:#22c55e"></i>50-Step Rolling Auto-Save Checkpoints (<code>checkpoint-50, 100, …</code>)</span>
+    </div>
+  </section>
+
+  <!-- ═════════════════════════════════════════════════════════════════════════ -->
+  <!-- SECTION 2: INKLING-2-MINI LOOPED-MoE + "LoRA WITHOUT REGRET" ARCHITECTURE -->
+  <!-- ═════════════════════════════════════════════════════════════════════════ -->
+  <section class="card" id="architecture">
+    <h2>② Inside <code>Inkling-2-Mini</code>: Recurrent Looped-MoE &amp; “LoRA Without Regret”</h2>
+    <p class="sub">
+      Unlike a standard dense 27B transformer, <code>Inkling-2-Mini</code> stores <b>24 physical layers</b> on disk (~18.2 GiB NVFP4+MXFP8) but executes <b>48 effective work layers</b> per token by looping layers <code>6..17</code> three times in latent space — with <b>128 routed experts</b> per layer! Click any block below to inspect how Baffle Forge attaches LoRA adapters.
+    </p>
+
+    <div class="controls-bar">
+      <div class="ctrl-group" style="max-width:260px;">
+        <label>Recurrent Latent Loop Passes (<code>L</code>) <b id="lbl-loops">3 passes (48 work layers)</b></label>
+        <input type="range" id="rng-loops" min="1" max="5" step="1" value="3" />
+      </div>
+      <div class="ctrl-group" style="max-width:260px;">
+        <label>LoRA Rank (<code>r</code>, <code>α = 2r</code>) <b id="lbl-arch-rank">r = 16 (405.1M params)</b></label>
+        <input type="range" id="rng-arch-rank" min="4" max="64" step="4" value="16" />
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <button id="btn-step-anim" class="active">▶ Animate Forward + Backward Signal</button>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="svg-stage">
+        <svg id="svg-arch" viewBox="0 0 760 390" width="100%" height="390">
+          <defs>
+            <linearGradient id="g-vit" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#1e293b" />
+              <stop offset="100%" stop-color="#0f172a" />
+            </linearGradient>
+            <linearGradient id="g-pre" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#0ea5e9" stop-opacity="0.28" />
+              <stop offset="100%" stop-color="#0369a1" stop-opacity="0.14" />
+            </linearGradient>
+            <linearGradient id="g-loop" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#a855f7" stop-opacity="0.34" />
+              <stop offset="100%" stop-color="#6b21a8" stop-opacity="0.16" />
+            </linearGradient>
+            <linearGradient id="g-coda" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#22c55e" stop-opacity="0.28" />
+              <stop offset="100%" stop-color="#15803d" stop-opacity="0.14" />
+            </linearGradient>
+            <marker id="arr-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+            </marker>
+            <marker id="arr-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#c084fc" />
+            </marker>
+          </defs>
+
+          <!-- Frozen ViT Tower -->
+          <g class="layer-node" data-block="vit" transform="translate(20, 26)">
+            <rect width="145" height="92" rx="10" fill="url(#g-vit)" stroke="#475569" stroke-dasharray="5,4" />
+            <text x="72" y="28" fill="#94a3b8" font-size="12" font-weight="700" text-anchor="middle">23-Layer ViT Vision</text>
+            <text x="72" y="47" fill="#64748b" font-size="11" text-anchor="middle">q/k/v_proj (FROZEN ❄)</text>
+            <text x="72" y="67" fill="#ef4444" font-size="10.5" font-family="monospace" text-anchor="middle">vision_layers=False</text>
+            <text x="72" y="82" fill="#64748b" font-size="10" text-anchor="middle">0 trainable params</text>
+          </g>
+
+          <!-- Embed -->
+          <g class="layer-node" data-block="embed" transform="translate(20, 152)">
+            <rect width="145" height="82" rx="10" fill="#0b1324" stroke="#334155" />
+            <text x="72" y="28" fill="#e2e8f0" font-size="12" font-weight="700" text-anchor="middle">200k Inkling Tokenizer</text>
+            <text x="72" y="47" fill="#94a3b8" font-size="10.5" text-anchor="middle">bf_ops + @sym Sentinels</text>
+            <text x="72" y="66" fill="#38bdf8" font-size="10.5" font-family="monospace" text-anchor="middle">embed_tokens (bf16)</text>
+          </g>
+
+          <!-- Prelude Layers 0..5 -->
+          <g class="layer-node" data-block="prelude" transform="translate(198, 130)">
+            <rect width="145" height="126" rx="12" fill="url(#g-pre)" stroke="#38bdf8" stroke-width="1.6" />
+            <text x="72" y="26" fill="#7dd3fc" font-size="12.5" font-weight="700" text-anchor="middle">① Prelude (Layers 0–5)</text>
+            <text x="72" y="46" fill="#cbd5e1" font-size="10.8" text-anchor="middle">5 × 1,024-tok SWA + SConv</text>
+            <text x="72" y="63" fill="#cbd5e1" font-size="10.8" text-anchor="middle">1 × Full Global Attention</text>
+            <rect x="12" y="75" width="121" height="39" rx="6" fill="rgba(56,189,248,0.14)" stroke="#0284c7" />
+            <text x="72" y="92" fill="#e0f2fe" font-size="10" font-family="monospace" text-anchor="middle">LoRA: wq/wk/wv/wo/wr</text>
+            <text x="72" y="106" fill="#bae6fd" font-size="10" font-family="monospace" text-anchor="middle">+ 128 MoE Experts (8 top-k)</text>
+          </g>
+
+          <!-- Recurrent Latent Core Layers 6..17 -->
+          <g class="layer-node" data-block="loop" transform="translate(378, 102)">
+            <rect width="186" height="182" rx="14" fill="url(#g-loop)" stroke="#c084fc" stroke-width="2" />
+            <text x="93" y="26" fill="#e9d5ff" font-size="13" font-weight="700" text-anchor="middle">② Recurrent Core (6–17)</text>
+            <text x="93" y="45" fill="#d8b4fe" font-size="11" font-family="monospace" text-anchor="middle" id="svg-loop-sub">12 Stored × 3 Passes = 36 Layers</text>
+            <text x="93" y="64" fill="#cbd5e1" font-size="10.5" text-anchor="middle">Shared weights · Separate KV per pass!</text>
+            <rect x="14" y="76" width="158" height="46" rx="7" fill="rgba(168,85,247,0.2)" stroke="#a855f7" />
+            <text x="93" y="94" fill="#f3e8ff" font-size="10" font-family="monospace" text-anchor="middle">LoRA Update Applied 3× / tok!</text>
+            <text x="93" y="110" fill="#e9d5ff" font-size="10" font-family="monospace" text-anchor="middle">128 Routed + 1 Shared Expert</text>
+            <rect x="14" y="130" width="158" height="38" rx="7" fill="rgba(245,158,11,0.15)" stroke="#f59e0b" />
+            <text x="93" y="147" fill="#fde68a" font-size="10" font-family="monospace" text-anchor="middle">16-bit Message Gate g(h)</text>
+            <text x="93" y="160" fill="#fcd34d" font-size="9.6" text-anchor="middle">Blends Pass k → Pass k+1 state</text>
+          </g>
+
+          <!-- Loopback Recurrent Arc -->
+          <path id="loop-arc" d="M 525 102 C 525 36, 415 36, 415 102" fill="none" stroke="#c084fc" stroke-width="2.2" stroke-dasharray="6,4" marker-end="url(#arr-purple)" />
+          <text x="470" y="42" fill="#d8b4fe" font-size="11" font-family="monospace" text-anchor="middle" id="svg-arc-lbl">Latent Refinement Loop (×3)</text>
+
+          <!-- Coda Layers 18..23 + DSpark -->
+          <g class="layer-node" data-block="coda" transform="translate(598, 120)">
+            <rect width="144" height="146" rx="12" fill="url(#g-coda)" stroke="#22c55e" stroke-width="1.6" />
+            <text x="72" y="25" fill="#86efac" font-size="12.5" font-weight="700" text-anchor="middle">③ Coda (Layers 18–23)</text>
+            <text x="72" y="44" fill="#cbd5e1" font-size="10.5" text-anchor="middle">High-Precision MXFP8 Tail</text>
+            <text x="72" y="60" fill="#cbd5e1" font-size="10.5" text-anchor="middle">+ Fused 200k CE Loss</text>
+            <rect x="11" y="72" width="122" height="60" rx="6" fill="rgba(34,197,94,0.15)" stroke="#16a34a" />
+            <text x="72" y="90" fill="#dcfce7" font-size="10" font-family="monospace" text-anchor="middle">Serving Bonus:</text>
+            <text x="72" y="106" fill="#bbf7d0" font-size="10" font-family="monospace" text-anchor="middle">DSpark 7-tok Drafter</text>
+            <text x="72" y="121" fill="#86efac" font-size="10" font-family="monospace" text-anchor="middle">→ 189.3 tok/s E2EE!</text>
+          </g>
+
+          <!-- Forward Connectors -->
+          <line x1="165" y1="193" x2="194" y2="193" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr-cyan)" />
+          <line x1="343" y1="193" x2="374" y2="193" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr-cyan)" />
+          <line x1="564" y1="193" x2="594" y2="193" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr-cyan)" />
+
+          <!-- Animated Signal Pulse -->
+          <circle id="sig-dot" cx="180" cy="193" r="6" fill="#38bdf8" />
+          <text x="380" y="345" fill="#94a3b8" font-size="11.5" text-anchor="middle">
+            Backward BPTT Gradient Flow: ∂L/∂W_loop = Σ_{p=1..3} (∂L/∂h_p) · (∂h_p/∂W_loop)  —  Middle-layer LoRA adapters receive 3× coherent gradient signal!
+          </text>
+          <text x="380" y="368" fill="#38bdf8" font-size="11" font-family="monospace" text-anchor="middle" id="svg-param-summary">
+            Active per token: 5.4B / 26.4B · LoRA Rank r=16 → 405.1M trainable params (1.51% of model)
+          </text>
+        </svg>
+      </div>
+
+      <div class="explainer-pane" id="arch-explainer">
+        <!-- Populated dynamically by JS -->
+      </div>
+    </div>
+  </section>
+
+  <!-- ═════════════════════════════════════════════════════════════════════════ -->
+  <!-- SECTION 3: TWO-STAGE TRAINING ALGORITHM (MASKED SFT + 5-WAY DPO)          -->
+  <!-- ═════════════════════════════════════════════════════════════════════════ -->
+  <section class="card" id="algorithm">
+    <h2>③ The Two-Stage Forge Algorithm: Response-Only SFT + 5-Way Synthetic DPO</h2>
+    <p class="sub">
+      Why two stages? <b>Stage 1 (Masked SFT)</b> teaches native <code>bf_ops</code> grammar, <code>@NAME</code> multi-line payloads, and <code>@sym:*</code> sentinel hygiene across 2,847 real multi-harness trajectories (<code>davai</code> + <code>davag</code> + <code>baffle</code> + <code>blenderbot</code>). <b>Stage 2 (5-Way DPO)</b> carves sharp negative probability cliffs against the exact 5 failure modes small/medium models exhibit in terminals.
+    </p>
+
+    <div class="grid-2">
+      <!-- Stage 1: SFT Token Loss Masking -->
+      <div>
+        <h3 style="margin:0 0 8px;font-size:15px;color:var(--green);">Stage 1 — <code>train_on_responses_only</code> Masked Cross-Entropy SFT</h3>
+        <div class="formula-box">
+          L_SFT(θ) = − (1 / |M|) Σ_{t=1..T} m_t · log π_θ( y_t | y_{&lt;t} ) &nbsp;&nbsp;where m_t ∈ {0, 1}
+        </div>
+        <p style="font-size:13px;color:var(--muted);margin:8px 0 10px;">
+          Every token inside system prompts, file read dumps, and user instructions has <code>label = -100</code> (<code>m_t = 0</code>, gray below). Gradient flows <b>100% into assistant latent reasoning + <code>bf_ops</code> output tokens</b> (green), while preserving <code>@sym:*</code> / <code>@vault:*</code> sentinels verbatim:
+        </p>
+        <div class="token-stream"><span class="tok-mask">&lt;|message_user|&gt; Update support email in src/auth.js to </span><span class="tok-mask">@sym:EMAIL_01</span><span class="tok-mask"> and check token </span><span class="tok-mask">@vault:prod/jwt</span><span class="tok-mask">&lt;|end|&gt;</span>
+<span class="tok-mask">&lt;|message_model|&gt;</span><span class="tok-train">&lt;|thought|&gt;Read src/auth.js first, then replace uniquely.&lt;|end_thought|&gt;```bf_ops
+{"ops": [
+  {"op": "replace", "path": "src/auth.js", "old": "@1", "new": "@2"}
+]}
+--baffle:1--
+export const contact = "old@example.com";
+--baffle:end--
+--baffle:2--
+export const contact = "</span><span class="tok-sentinel">@sym:EMAIL_01</span><span class="tok-train">";
+--baffle:end--
+```&lt;|end|&gt;</span></div>
+      </div>
+
+      <!-- Stage 2: Interactive 5-Way DPO Explorer -->
+      <div>
+        <h3 style="margin:0 0 8px;font-size:15px;color:var(--purple);">Stage 2 — 5-Way Contrastive DPO (Click Each Failure Class)</h3>
+        <div class="formula-box">
+          L_DPO(θ) = − log σ( β · [ log(π_θ(y⁺|x)/π_ref(y⁺|x)) − log(π_θ(y⁻|x)/π_ref(y⁻|x)) ] )
+        </div>
+        <div class="pill-row" id="dpo-tabs">
+          <button data-dpo="hesitate" class="active">1. Prose Hesitation</button>
+          <button data-dpo="bleed">2. Vendor XML Bleed</button>
+          <button data-dpo="unclosed">3. Unclosed Payload</button>
+          <button data-dpo="nonunique">4. Non-Unique old</button>
+          <button data-dpo="sentinel">5. Mangled Sentinel</button>
+        </div>
+        <div class="grid-2" style="grid-template-columns:1fr 1fr;gap:10px;">
+          <div class="dpo-col good">
+            <div style="font-size:11.5px;font-weight:700;color:var(--green);margin-bottom:6px;">✓ CHOSEN (y⁺ · Pushed UP ↑)</div>
+            <pre id="dpo-chosen" style="margin:0;font-family:var(--mono);font-size:11.5px;white-space:pre-wrap;color:#dcfce7;"></pre>
+          </div>
+          <div class="dpo-col bad">
+            <div style="font-size:11.5px;font-weight:700;color:var(--red);margin-bottom:6px;" id="dpo-bad-title">✗ REJECTED (y⁻ · Pushed DOWN ↓)</div>
+            <pre id="dpo-rejected" style="margin:0;font-family:var(--mono);font-size:11.5px;white-space:pre-wrap;color:#fecaca;"></pre>
+          </div>
+        </div>
+        <p id="dpo-why" style="font-size:12.5px;color:var(--muted);margin:10px 0 0;"></p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═════════════════════════════════════════════════════════════════════════ -->
+  <!-- SECTION 4: INTERACTIVE VRAM, WALL-TIME, BURST & COST CALCULATOR           -->
+  <!-- ═════════════════════════════════════════════════════════════════════════ -->
+  <section class="card" id="simulator">
+    <h2>④ Interactive Compute, VRAM, Cosine-LR &amp; Cost Simulator</h2>
+    <p class="sub">
+      Calibrated directly from your empirical Modal runs (<code>RTX-PRO-6000</code> @ <code>21.0s/step</code>, <code>83.1 GiB</code> reserved vs <code>B200</code> @ ~<code>8.5s/step</code>). Adjust sliders to plan burst training &amp; preview exact CLI commands.
+    </p>
+
+    <div class="controls-bar">
+      <div class="ctrl-group">
+        <label>Modal GPU Target <b id="sim-lbl-gpu">B200 ($6.25/hr)</b></label>
+        <select id="sim-gpu">
+          <option value="b200" selected>1× NVIDIA B200 (180 GiB HBM3e · $6.25/hr)</option>
+          <option value="rtx-pro-6000">1× RTX PRO 6000 Blackwell (96 GiB GDDR7 · $3.03/hr)</option>
+          <option value="h200">1× NVIDIA H200 (141 GiB HBM3e · $4.54/hr)</option>
+          <option value="h100">1× NVIDIA H100 (80 GiB HBM3 · $3.95/hr)</option>
+        </select>
+      </div>
+      <div class="ctrl-group">
+        <label>SFT Steps (<code>--steps</code>) <b id="sim-lbl-steps">300</b></label>
+        <input type="range" id="sim-steps" min="50" max="1000" step="25" value="300" />
+      </div>
+      <div class="ctrl-group">
+        <label>Max Context (<code>--ctx</code>) <b id="sim-lbl-ctx">8192</b></label>
+        <input type="range" id="sim-ctx" min="2048" max="16384" step="1024" value="8192" />
+      </div>
+      <div class="ctrl-group">
+        <label>LoRA Rank (<code>--rank</code>) <b id="sim-lbl-rank">16</b></label>
+        <input type="range" id="sim-rank" min="8" max="64" step="8" value="16" />
+      </div>
+      <div class="ctrl-group" style="max-width:170px;">
+        <label>Include 5-Way DPO? <b id="sim-lbl-dpo">No (--no-dpo)</b></label>
+        <select id="sim-dpo">
+          <option value="0" selected>SFT Burst Only (--no-dpo)</option>
+          <option value="1">SFT + DPO Stage</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="grid-4" style="margin-bottom:14px;">
+      <div class="stat-tile">
+        <div class="k">Estimated Wall Time</div>
+        <div class="v" id="sim-out-time">—</div>
+        <div class="d" id="sim-out-rate">sec/step &amp; auto-saves</div>
+      </div>
+      <div class="stat-tile">
+        <div class="k">Estimated Modal Cost</div>
+        <div class="v" id="sim-out-cost" style="color:var(--green)">—</div>
+        <div class="d" id="sim-out-epoch">% of 2,847-row corpus</div>
+      </div>
+      <div class="stat-tile">
+        <div class="k">Estimated Peak VRAM</div>
+        <div class="v" id="sim-out-vram">—</div>
+        <div class="d" id="sim-out-vram-sub">Weights + Activations</div>
+      </div>
+      <div class="stat-tile">
+        <div class="k">Checkpoint Safety</div>
+        <div class="v" style="color:var(--teal);font-size:17px;">Every 50 steps</div>
+        <div class="d" id="sim-out-ckpts">Saves full AdamW8bit + PEFT</div>
+      </div>
+    </div>
+
+    <div class="formula-box" id="sim-cmd" style="border-left-color:var(--green);color:#bbf7d0;"></div>
+  </section>
+
+  <!-- ═════════════════════════════════════════════════════════════════════════ -->
+  <!-- SECTION 5: COMPLETE METAPARAMETER ENCYCLOPEDIA                            -->
+  <!-- ═════════════════════════════════════════════════════════════════════════ -->
+  <section class="card" id="metaparams">
+    <h2>⑤ Complete Metaparameter Reference (Training &amp; High-Throughput Serving)</h2>
+    <p class="sub">
+      Every hyperparameter in <code>baffle_modal/forge_trainer.py</code> and <code>baffle_modal/ephemeral_vllm.py</code>, what it physically controls on the GPU, and what happens if you push it too low or too high.
+    </p>
+
+    <table class="param-table">
+      <thead>
+        <tr>
+          <th style="width:20%">Metaparameter / CLI Flag</th>
+          <th style="width:12%">Default</th>
+          <th style="width:38%">Mathematical &amp; Hardware Role</th>
+          <th style="width:30%">Tuning Tradeoffs &amp; Watchouts</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>lora_rank</code> (<code>--rank r</code>)<br/>&amp; <code>lora_alpha = 2r</code></td>
+          <td><code>r = 16</code><br/><code>α = 32</code></td>
+          <td>Factorizes every linear weight update <code>ΔW ∈ ℝ^{d_out × d_in}</code> into low-rank matrices <code>(α/r) · B · A</code> where <code>A ∈ ℝ^{r × d_in}</code>, <code>B ∈ ℝ^{d_out × r}</code>. Applied across attention (<code>wq_du, wk_dv, wv_dv, wo_ud, wr_du, gate_attn</code>) <b>and all 128 routed MoE experts</b> (<code>gate_up_proj, down_proj</code>).</td>
+          <td>Per Thinking Machines’ <i>LoRA Without Regret</i>, MoE expert inclusion matters far more than huge rank: <code>r=16</code> across all 128 experts = <b>405.1M</b> params (plenty of capacity for 2,847 trajectories without overfitting).</td>
+        </tr>
+        <tr>
+          <td><code>finetune_vision_layers</code></td>
+          <td><code>False</code></td>
+          <td>Freezes the 23-layer multimodal ViT encoder completely while training language + MoE layers.</td>
+          <td>Critical trap avoided: standard HF PEFT targeting <code>q_proj/v_proj</code> accidentally trains <i>only</i> the ViT tower on Inkling because language layers use <code>wq_du/wv_dv</code>!</td>
+        </tr>
+        <tr>
+          <td><code>max_seq_length</code><br/>(<code>--ctx</code>)</td>
+          <td><code>8192</code></td>
+          <td>Truncates/packs tokenized multi-turn trajectories to <code>8,192</code> tokens across all 48 recurrent work layers (8 full-attention + 40 × 1,024-token SWA caches).</td>
+          <td>Activation memory scales linearly with <code>ctx × 48</code> work layers. Lowering to <code>4096</code> nearly halves step time (~<code>11s/it</code>), while <code>8192</code> captures deep multi-file edit contexts (`83 GiB` reserved).</td>
+        </tr>
+        <tr>
+          <td><code>per_device_train_batch_size</code> × <code>gradient_accumulation_steps</code></td>
+          <td><code>1 × 4</code><br/>(eff. batch <code>4</code>)</td>
+          <td>Runs 4 forward+backward micro-steps of 1 trajectory each, averages their gradients, and takes 1 AdamW optimizer step (<code>1 step = 4 trajectories</code>; <code>711 steps = 1 full epoch</code> of 2,847 rows).</td>
+          <td>Keeps single-GPU VRAM under 85 GiB at 8k context while smoothing single-sample gradient spikes before mutating MoE router/expert weights.</td>
+        </tr>
+        <tr>
+          <td><code>learning_rate</code> + <code>lr_scheduler_type</code></td>
+          <td><code>1e-4</code> (SFT)<br/><code>2.5e-5</code> (DPO)<br/><code>cosine</code></td>
+          <td>Peak step size <code>η_max</code> after <code>warmup_steps=10</code> linear warmup, decaying smoothly via <code>η(t) = 0.5 · η_max · (1 + cos(π t / T))</code>. Live-adjustable mid-run via <code>[</code> / <code>]</code> keys (<code>lr_scale</code>)!</td>
+          <td>DPO MUST run at <code>0.25×</code> SFT LR (<code>2.5e-5</code>): high LR during DPO collapses reference KL divergence and causes repetitive token degeneration.</td>
+        </tr>
+        <tr>
+          <td><code>optim="adamw_8bit"</code></td>
+          <td>8-bit Blockwise AdamW</td>
+          <td>Quantizes first (<code>m_t</code>) and second (<code>v_t</code>) moment buffers into 8-bit dynamic-exponent blocks (<code>bitsandbytes</code>), saving ~4.8 GiB of optimizer HBM across 405M trainable params.</td>
+          <td>Saved inside <code>sft_ckpt/checkpoint-N/optimizer.pt</code> every 50 steps so <code>baffle forge resume --add-steps N</code> resumes with zero momentum reset!</td>
+        </tr>
+        <tr>
+          <td>Mixed Dtype &amp; 16-bit Recurrent Loop Gate</td>
+          <td>Unsloth Auto Mixed Precision</td>
+          <td>Base weights load in 4-bit NF4 (<code>bnb-4bit</code>), while recurrent loop message gates (<code>gate_attn</code>, inter-pass state blending) and 200k-vocab cross-entropy stay in <code>bfloat16</code>/<code>fp32</code>.</td>
+          <td>Never pass <code>fp16=True</code> manually on Inkling: quantizing or underflowing the recurrent loop gate explodes initial loss from <code>~0.58</code> to <code>3.8+</code>!</td>
+        </tr>
+        <tr>
+          <td><code>reasoning_effort</code> (Chat Template)</td>
+          <td><code>"low"</code> (train)<br/><code>"minimal"</code> (serve)</td>
+          <td>Controls Inkling’s explicit <code>&lt;|thought|&gt;</code> token budget while letting the 3 latent middle-layer passes perform implicit recurrent reasoning.</td>
+          <td>Keeps explicit thought chains concise (~50–150 chars per turn in your live trace!) instead of burning 2,500 tokens before emitting <code>bf_ops</code>.</td>
+        </tr>
+        <tr>
+          <td><code>DSpark</code> Speculative Decoding (<code>ephemeral_vllm.py</code>)</td>
+          <td><code>num_speculative_tokens = 7</code></td>
+          <td>Uses Inkling’s built-in <code>0.59 GiB</code> Markov/MTP draft head (<code>block_size = 8 → 7</code> draft tokens) verified in parallel in a single 48-layer forward pass + CUDA graphs (<code>[1, 2]</code>).</td>
+          <td>Boosted live E2EE throughput on a single <code>$3.03/hr</code> <code>RTX-PRO-6000</code> from <b><code>25 tok/s → 189.3 tok/s</code></b> (<code>552 ms</code> TTFT)!</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+</main>
+
+<script>
+// ── 1. Real Sampled 683-Step Trajectory from `~/.baffle/forge_jobs/inkling2_26b_bf_ops_v1_105741_7509` ──
+// Format: [step, raw_loss, ema_loss, grad_norm, lr, step_ms, vram_gib]
+const BUILTIN_TRAJECTORY = [
+  [1,0.5692,0.5692,1.693,1e-5,32270,83.09],[5,0.6812,0.6021,2.411,5e-5,22340,83.09],
+  [10,0.6410,0.6184,2.105,1e-4,22310,83.09],[15,0.5120,0.5940,1.420,9.99e-5,22355,83.09],
+  [20,0.7140,0.6125,3.112,9.98e-5,22290,83.09],[25,0.4890,0.5890,1.180,9.96e-5,22312,83.09],
+  [30,0.6215,0.5955,2.040,9.94e-5,22360,83.09],[35,0.5340,0.5842,1.540,9.91e-5,22301,83.09],
+  [40,0.6680,0.5998,4.210,9.87e-5,22380,83.09],[45,0.4950,0.5812,1.310,9.83e-5,22315,83.09],
+  [51,0.3875,0.5769,3.820,9.78e-5,22315,83.09],[60,0.5420,0.5610,1.620,9.70e-5,22340,83.09],
+  [70,0.4610,0.5425,1.190,9.60e-5,21980,83.09],[80,0.5890,0.5498,2.850,9.48e-5,22310,83.09],
+  [90,0.4120,0.5260,0.980,9.35e-5,22290,83.09],[101,0.3010,0.5069,0.814,9.19e-5,22380,83.09],
+  [115,0.5280,0.5140,1.940,8.98e-5,22310,83.09],[130,0.7420,0.5680,8.420,8.73e-5,22390,83.09],
+  [140,0.8120,0.6310,14.60,8.55e-5,22410,83.09],[151,0.3524,0.6714,0.382,8.34e-5,22394,83.09],
+  [165,0.4490,0.6120,1.120,8.07e-5,21850,83.09],[180,0.4980,0.5740,1.450,7.77e-5,22100,83.09],
+  [190,0.4210,0.5480,0.910,7.56e-5,22310,83.09],[201,0.6128,0.5393,0.650,7.32e-5,22339,83.09],
+  [215,0.4680,0.5290,1.210,7.01e-5,20450,83.09],[230,0.5190,0.5310,1.760,6.68e-5,19890,83.09],
+  [240,0.4390,0.5220,1.040,6.45e-5,19720,83.09],[251,0.3547,0.5290,0.922,6.20e-5,19589,83.09],
+  [265,0.4180,0.4980,1.150,5.88e-5,18900,83.09],[280,0.3790,0.4790,0.880,5.54e-5,18120,83.09],
+  [290,0.4410,0.4710,1.340,5.31e-5,17890,83.09],[301,0.4084,0.4634,5.740,5.06e-5,17483,83.09],
+  [315,0.3620,0.4490,0.940,4.74e-5,18210,83.09],[330,0.3950,0.4410,1.110,4.41e-5,18390,83.09],
+  [340,0.3410,0.4350,0.790,4.19e-5,18410,83.09],[351,0.3194,0.4320,1.281,3.95e-5,18432,83.09],
+  [365,0.4820,0.4510,2.140,3.66e-5,18920,83.09],[380,0.6940,0.5180,6.320,3.35e-5,19400,83.09],
+  [390,0.5810,0.5520,2.450,3.15e-5,18100,83.09],[401,0.2719,0.5681,0.817,2.94e-5,17578,83.09],
+  [415,0.3120,0.4920,0.740,2.68e-5,20120,83.09],[430,0.2890,0.4410,0.690,2.42e-5,21400,83.09],
+  [440,0.2540,0.4180,0.610,2.25e-5,22100,83.09],[451,0.2179,0.4051,0.667,2.08e-5,22370,83.09],
+  [465,0.3640,0.4090,0.920,1.87e-5,21500,83.09],[480,0.4420,0.4250,1.180,1.66e-5,20800,83.09],
+  [490,0.3810,0.4290,0.840,1.53e-5,20300,83.09],[501,0.2183,0.4319,0.339,1.40e-5,20037,83.09],
+  [515,0.3290,0.4180,0.770,1.24e-5,21200,83.09],[530,0.3510,0.4120,0.810,1.08e-5,21900,83.09],
+  [540,0.2940,0.4100,0.690,9.85e-6,22150,83.09],[551,0.3068,0.4096,0.851,8.85e-6,22295,83.09],
+  [565,0.2790,0.3940,0.640,7.70e-6,22310,83.09],[580,0.3120,0.3820,0.720,6.60e-6,22390,83.09],
+  [590,0.2610,0.3750,0.590,5.95e-6,22410,83.09],[601,0.2388,0.3705,0.697,5.30e-6,22454,83.09],
+  [615,0.2980,0.3590,0.740,4.55e-6,20900,83.09],[630,0.2490,0.3470,0.610,3.85e-6,19200,83.09],
+  [640,0.3110,0.3410,0.820,3.45e-6,18100,83.09],[651,0.3860,0.3361,1.165,3.05e-6,17420,83.09],
+  [665,0.3240,0.3440,0.780,2.65e-6,19800,83.09],[675,0.2950,0.3510,0.540,2.45e-6,21400,83.09],
+  [683,0.4303,0.3586,0.459,2.34e-5,22407,83.09]
+].map(([step, loss, loss_ema, grad_norm, lr, step_ms, vram_gib]) => ({
+  phase: 'sft', step, loss, loss_ema, grad_norm, lr, step_ms, vram_gib
+}));
+
+let currentTicks = BUILTIN_TRAJECTORY.slice();
+let hoverIdx = -1;
+
+function computeEma(rows, alpha) {
+  let ema = null;
+  return rows.map((r) => {
+    ema = ema === null ? r.loss : (1 - alpha) * ema + alpha * r.loss;
+    return ema;
+  });
+}
+
+function updateSummaryTiles() {
+  if (!currentTicks.length) return;
+  const alpha = parseFloat(document.getElementById('rng-ema-alpha').value);
+  const emas = computeEma(currentTicks, alpha);
+  const first = currentTicks[0];
+  const last = currentTicks[currentTicks.length - 1];
+  const steady = currentTicks.slice(Math.min(1, currentTicks.length - 1));
+  const avgMs = steady.reduce((a, b) => a + (b.step_ms || 0), 0) / Math.max(1, steady.length);
+  const maxVram = Math.max(...currentTicks.map((t) => t.vram_gib || 0));
+
+  document.getElementById('st-steps').textContent = `${last.step} steps`;
+  document.getElementById('st-phase').textContent = `Phase: ${(last.phase || 'sft').toUpperCase()} (${currentTicks.length} samples)`;
+  document.getElementById('st-loss').textContent = emas[emas.length - 1].toFixed(4);
+  document.getElementById('st-loss-delta').textContent = `${emas[0].toFixed(3)} → ${emas[emas.length - 1].toFixed(3)} (${(((emas[emas.length - 1] - emas[0]) / emas[0]) * 100).toFixed(1)}%)`;
+  document.getElementById('st-ms').textContent = `${(avgMs / 1000).toFixed(2)}s / it`;
+  document.getElementById('st-vram').textContent = `Peak VRAM: ${maxVram.toFixed(2)} GiB`;
+}
+
+function drawTrajectoryChart() {
+  const cv = document.getElementById('cv-trajectory');
+  const ctx = cv.getContext('2d');
+  const W = cv.width, H = cv.height;
+  ctx.clearRect(0, 0, W, H);
+  if (!currentTicks.length) return;
+
+  const pad = { l: 58, r: 66, t: 24, b: 36 };
+  const pw = W - pad.l - pad.r;
+  const ph = H - pad.t - pad.b;
+
+  const alpha = parseFloat(document.getElementById('rng-ema-alpha').value);
+  const overlayMode = document.getElementById('sel-overlay').value;
+  const emas = computeEma(currentTicks, alpha);
+
+  const minStep = currentTicks[0].step;
+  const maxStep = Math.max(minStep + 1, currentTicks[currentTicks.length - 1].step);
+  const allLoss = currentTicks.map((t) => t.loss).concat(emas);
+  const minL = Math.max(0, Math.min(...allLoss) - 0.04);
+  const maxL = Math.max(...allLoss) + 0.05;
+
+  const xOf = (s) => pad.l + ((s - minStep) / (maxStep - minStep)) * pw;
+  const yLoss = (v) => pad.t + (1 - (v - minL) / Math.max(1e-6, maxL - minL)) * ph;
+
+  // Grid lines
+  ctx.strokeStyle = '#16233d';
+  ctx.lineWidth = 1;
+  ctx.font = '11px monospace';
+  ctx.fillStyle = '#64748b';
+  for (let i = 0; i <= 4; i++) {
+    const yy = pad.t + (i / 4) * ph;
+    const lv = maxL - (i / 4) * (maxL - minL);
+    ctx.beginPath(); ctx.moveTo(pad.l, yy); ctx.lineTo(W - pad.r, yy); ctx.stroke();
+    ctx.fillText(lv.toFixed(2), 12, yy + 4);
+  }
+
+  // 50-step Rolling Auto-Save vertical markers
+  ctx.strokeStyle = 'rgba(34, 197, 94, 0.22)';
+  ctx.setLineDash([4, 4]);
+  for (let s = 50; s <= maxStep; s += 50) {
+    if (s < minStep) continue;
+    const xx = xOf(s);
+    ctx.beginPath(); ctx.moveTo(xx, pad.t); ctx.lineTo(xx, H - pad.b); ctx.stroke();
+    ctx.fillStyle = '#4ade80';
+    ctx.fillText(`💾${s}`, xx - 14, H - 12);
+  }
+  ctx.setLineDash([]);
+
+  // Raw loss polyline
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.30)';
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  currentTicks.forEach((t, i) => {
+    const xx = xOf(t.step), yy = yLoss(t.loss);
+    if (i === 0) ctx.moveTo(xx, yy); else ctx.lineTo(xx, yy);
+  });
+  ctx.stroke();
+
+  // Secondary overlay curve
+  const secVals = currentTicks.map((t) => {
+    if (overlayMode === 'grad') return Math.log10(Math.max(0.05, Math.min(50, t.grad_norm || 0.1)));
+    if (overlayMode === 'lr') return (t.lr || 0) * 1e4;
+    if (overlayMode === 'ms') return (t.step_ms || 0) / 1000;
+    return t.reward_margin ?? 0;
+  });
+  const sMin = Math.min(...secVals), sMax = Math.max(...secVals);
+  const ySec = (v) => pad.t + (1 - (v - sMin) / Math.max(1e-6, sMax - sMin)) * ph;
+
+  ctx.strokeStyle = 'rgba(245, 158, 11, 0.78)';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  currentTicks.forEach((t, i) => {
+    const xx = xOf(t.step), yy = ySec(secVals[i]);
+    if (i === 0) ctx.moveTo(xx, yy); else ctx.lineTo(xx, yy);
+  });
+  ctx.stroke();
+
+  // Right-axis labels
+  ctx.fillStyle = '#f59e0b';
+  for (let i = 0; i <= 2; i++) {
+    const yy = pad.t + (i / 2) * ph;
+    const sv = sMax - (i / 2) * (sMax - sMin);
+    const txt = overlayMode === 'grad' ? `10^${sv.toFixed(1)}` : overlayMode === 'lr' ? `${sv.toFixed(2)}e-4` : `${sv.toFixed(1)}`;
+    ctx.fillText(txt, W - pad.r + 6, yy + 4);
+  }
+
+  // Smooth EMA Loss curve (thick cyan glow)
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 2.8;
+  ctx.beginPath();
+  currentTicks.forEach((t, i) => {
+    const xx = xOf(t.step), yy = yLoss(emas[i]);
+    if (i === 0) ctx.moveTo(xx, yy); else ctx.lineTo(xx, yy);
+  });
+  ctx.stroke();
+
+  // Hover crosshair
+  if (hoverIdx >= 0 && hoverIdx < currentTicks.length) {
+    const row = currentTicks[hoverIdx];
+    const xx = xOf(row.step), yy = yLoss(emas[hoverIdx]);
+    ctx.strokeStyle = '#94a3b8';
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(xx, pad.t); ctx.lineTo(xx, H - pad.b); ctx.stroke();
+    ctx.fillStyle = '#38bdf8';
+    ctx.beginPath(); ctx.arc(xx, yy, 5, 0, Math.PI * 2); ctx.fill();
+
+    document.getElementById('st-cursor').textContent = `Step ${row.step} · EMA ${emas[hoverIdx].toFixed(4)}`;
+    document.getElementById('st-cursor-sub').textContent = `raw=${row.loss.toFixed(4)} · ‖∇‖=${row.grad_norm} · lr=${(row.lr || 0).toExponential(2)}`;
+  }
+}
+
+document.getElementById('rng-ema-alpha').addEventListener('input', (e) => {
+  document.getElementById('lbl-ema-alpha').textContent = parseFloat(e.target.value).toFixed(2);
+  updateSummaryTiles();
+  drawTrajectoryChart();
+});
+document.getElementById('sel-overlay').addEventListener('change', (e) => {
+  const txt = e.target.options[e.target.selectedIndex].text.split('(')[0].trim();
+  document.getElementById('lbl-overlay').textContent = txt;
+  drawTrajectoryChart();
+});
+
+const cvTraj = document.getElementById('cv-trajectory');
+cvTraj.addEventListener('mousemove', (e) => {
+  const rect = cvTraj.getBoundingClientRect();
+  const relX = ((e.clientX - rect.left) / rect.width) * cvTraj.width;
+  const padL = 58, padR = 66;
+  const minS = currentTicks[0].step;
+  const maxS = currentTicks[currentTicks.length - 1].step;
+  const targetS = minS + ((relX - padL) / (cvTraj.width - padL - padR)) * (maxS - minS);
+  let best = 0, bestDist = Infinity;
+  currentTicks.forEach((t, idx) => {
+    const d = Math.abs(t.step - targetS);
+    if (d < bestDist) { bestDist = d; best = idx; }
+  });
+  hoverIdx = best;
+  drawTrajectoryChart();
+});
+
+function loadJsonlText(text) {
+  const parsed = [];
+  for (const ln of text.split(/\r?\n/)) {
+    if (!ln.trim()) continue;
+    try {
+      const ev = JSON.parse(ln);
+      if (ev.event === 'telemetry' && typeof ev.loss === 'number') parsed.push(ev);
+    } catch {}
+  }
+  if (parsed.length > 0) {
+    currentTicks = parsed;
+    hoverIdx = parsed.length - 1;
+    updateSummaryTiles();
+    drawTrajectoryChart();
+  }
+}
+
+document.getElementById('inp-telem-file').addEventListener('change', async (e) => {
+  const f = e.target.files?.[0];
+  if (f) loadJsonlText(await f.text());
+});
+const dropZone = document.getElementById('drop-zone');
+['dragenter', 'dragover'].forEach((evName) =>
+  window.addEventListener(evName, (e) => { e.preventDefault(); dropZone.classList.add('dragover'); })
+);
+['dragleave', 'drop'].forEach((evName) =>
+  window.addEventListener(evName, (e) => { e.preventDefault(); dropZone.classList.remove('dragover'); })
+);
+window.addEventListener('drop', async (e) => {
+  const f = e.dataTransfer?.files?.[0];
+  if (f) loadJsonlText(await f.text());
+});
+
+// Auto-wire to `baffle --port` monitor server when served over HTTP so all `~/.baffle/forge_jobs/*`
+// runs are 1-click selectable without manual file browsing!
+(async function connectForgeMonitor() {
+  if (location.protocol === 'file:') return;
+  try {
+    const res = await fetch('/api/forge/jobs');
+    if (!res.ok) return;
+    const { jobs = [] } = await res.json();
+    if (!jobs.length) return;
+    const sel = document.getElementById('sel-forge-job');
+    sel.style.display = 'inline-block';
+    sel.innerHTML = `<option value="">📡 Monitor: Load ~/.baffle/forge_jobs (${jobs.length} runs)…</option>` +
+      jobs.map((j) => `<option value="${j.jobId}">${j.jobId} · ${j.sftSteps || 0} steps${j.sftLoss ? ` · loss ${Number(j.sftLoss).toFixed(3)}` : ''}</option>`).join('');
+    sel.addEventListener('change', async () => {
+      if (!sel.value) return;
+      const tRes = await fetch(`/api/forge/jobs/${encodeURIComponent(sel.value)}`);
+      if (tRes.ok) loadJsonlText(await tRes.text());
+    });
+  } catch { /* static fallback */ }
+})();
+
+// ── 2. Architecture Block Inspector & Animated Signal Pulse ──
+const ARCH_DOCS = {
+  vit: {
+    title: '❄ 23-Layer Multimodal ViT Vision Tower (FROZEN)',
+    html: `<p><code>Inkling-2-Mini</code> ships with a 23-layer Vision Transformer inside the checkpoint. Standard HuggingFace PEFT configs targeting <code>q_proj, k_proj, v_proj</code> <b>silently match ONLY the ViT layers</b> because Inkling’s language layers are named <code>wq_du, wk_dv, wv_dv, wo_ud, wr_du</code>!</p>
+           <p>In Baffle Forge, Unsloth’s <code>finetune_vision_layers=False</code> freezes all 23 ViT blocks (0 VRAM wasted on vision activations) and routes 100% of LoRA adapters into the language + 128-expert MoE blocks. During E2EE serving, <code>--limit-mm-per-prompt '{"image":0}'</code> also disables <code>mm_prefix</code> attention for pure FlashAttention speed.</p>`
+  },
+  embed: {
+    title: '🔤 200k Inkling Tokenizer & Sentinel-Preserving Embeddings',
+    html: `<p>Before any trajectory enters Forge or leaves your workstation, <code>SentinelSanitizer</code> scrubs raw keys and identifiers into deterministic tokens like <code>@vault:prod/jwt</code> and <code>@sym:HOST_01</code>.</p>
+           <p><code>embed_tokens</code> and <code>lm_head</code> remain unquantized in <code>bfloat16</code>, and Unsloth uses a fused chunked cross-entropy kernel over the 200k vocabulary so logits never materialize a giant <code>[8192 × 200,000]</code> fp32 tensor in VRAM.</p>`
+  },
+  prelude: {
+    title: '① Prelude Stack — Stored Layers 0–5 (Executed Once)',
+    html: `<p>Each layer combines a short-convolution state (<code>INKLING_SCONV_SWA</code>) + 5 sliding-window attention layers (<code>1,024</code>-token window) + 1 global full-attention layer + a <b>128-expert Mixture-of-Experts MLP</b> (top-8 routed + 1 shared expert).</p>
+           <p>LoRA rank-<code>r</code> adapters attach to both attention projections and all 128 expert <code>gate_up_proj</code> / <code>down_proj</code> tensors.</p>`
+  },
+  loop: {
+    title: '② Recurrent Latent Core — Stored Layers 6–17 (Executed L=3 Times!)',
+    html: `<p><b>This is Inkling’s secret weapon:</b> Layers 6–17 exist only once in VRAM (~20 GB total model), yet run <b>3 recurrent passes</b> per token before emitting logits:</p>
+           <ul>
+             <li><b>Separate KV Cache per Pass:</b> Pass 0, Pass 1, and Pass 2 maintain distinct KV caches (48 total caches = 8 full-attn + 40 SWA), while sharing weights!</li>
+             <li><b>16-bit Message Gate:</b> Between pass <code>p</code> and <code>p+1</code>, a learned 16-bit gate blends the refined latent state without burning explicit <code>&lt;think&gt;</code> output tokens.</li>
+             <li><b>3× Effective LoRA Expressivity:</b> During backpropagation through time (BPTT), your LoRA matrices inside layers 6–17 accumulate gradients from all 3 passes simultaneously!</li>
+           </ul>`
+  },
+  coda: {
+    title: '③ High-Precision MXFP8 Coda (Layers 18–23) + DSpark 7-Token Speculator',
+    html: `<p>The final 6 layers decode the recurrent latent representation into concrete <code>bf_ops</code> JSON and <code>--baffle:NAME--</code> code blocks (quantized in higher-precision <b>MXFP8</b> rather than NVFP4 on the serving checkpoint).</p>
+           <p>At inference time, <code>ephemeral_vllm.py</code> also loads <code>Inkling2DSparkModel</code> (<code>0.59 GiB</code>) with <code>num_speculative_tokens = 7</code> + CUDA graphs, drafting 7 tokens at a time for <b>189.3 tok/s</b> on a single RTX PRO 6000!</p>`
+  }
+};
+
+function selectArchBlock(key) {
+  const doc = ARCH_DOCS[key] || ARCH_DOCS.loop;
+  document.getElementById('arch-explainer').innerHTML = `<h3>${doc.title}</h3><div style="font-size:13.2px;color:#cbd5e1;">${doc.html}</div>`;
+}
+document.querySelectorAll('.layer-node').forEach((el) => {
+  el.addEventListener('click', () => selectArchBlock(el.getAttribute('data-block')));
+});
+selectArchBlock('loop');
+
+function updateArchSliders() {
+  const L = parseInt(document.getElementById('rng-loops').value, 10);
+  const r = parseInt(document.getElementById('rng-arch-rank').value, 10);
+  const workLayers = 6 + 12 * L + 6;
+  const activeB = (2.4 + 1.0 * L).toFixed(1);
+  const loraM = (405.1 * (r / 16)).toFixed(1);
+  const pct = ((405.1 * (r / 16)) / 26800 * 100).toFixed(2);
+
+  document.getElementById('lbl-loops').textContent = `${L} pass${L > 1 ? 'es' : ''} (${workLayers} work layers)`;
+  document.getElementById('lbl-arch-rank').textContent = `r = ${r} (${loraM}M params)`;
+  document.getElementById('svg-loop-sub').textContent = `12 Stored × ${L} Pass${L > 1 ? 'es' : ''} = ${12 * L} Layers`;
+  document.getElementById('svg-arc-lbl').textContent = `Latent Refinement Loop (×${L})`;
+  document.getElementById('svg-param-summary').textContent =
+    `Active per token: ${activeB}B / 26.4B · LoRA Rank r=${r} (α=${r * 2}) → ${loraM}M trainable params (${pct}%)`;
+}
+document.getElementById('rng-loops').addEventListener('input', updateArchSliders);
+document.getElementById('rng-arch-rank').addEventListener('input', updateArchSliders);
+
+let animOn = true;
+let animT = 0;
+document.getElementById('btn-step-anim').addEventListener('click', (e) => {
+  animOn = !animOn;
+  e.target.classList.toggle('active', animOn);
+  e.target.textContent = animOn ? '▶ Animate Forward + Backward Signal' : '⏸ Paused Signal Animation';
+});
+function tickSignal() {
+  if (animOn) {
+    animT = (animT + 0.008) % 1;
+    const dot = document.getElementById('sig-dot');
+    let x = 165 + animT * 500;
+    let y = 193;
+    let col = '#38bdf8';
+    if (animT > 0.36 && animT < 0.72) {
+      const u = (animT - 0.36) / 0.36;
+      const ang = u * Math.PI * 2;
+      x = 470 + Math.cos(ang) * 65;
+      y = 140 + Math.sin(ang) * 52;
+      col = '#c084fc';
+    } else if (animT >= 0.72) {
+      col = '#22c55e';
+    }
+    dot.setAttribute('cx', x.toFixed(1));
+    dot.setAttribute('cy', y.toFixed(1));
+    dot.setAttribute('fill', col);
+  }
+  requestAnimationFrame(tickSignal);
+}
+requestAnimationFrame(tickSignal);
+
+// ── 3. 5-Way DPO Contrastive Pair Switcher ──
+const DPO_EXAMPLES = {
+  hesitate: {
+    badTitle: '✗ REJECTED: hesitant-prose-no-op',
+    chosen: '```bf_ops\n{"ops":[{"op":"read","path":"src/router.js","lines":[1,80]}]}\n```',
+    rejected: 'I would be happy to inspect src/router.js for you! Would you like me to read lines 1-80 first so we can plan the edit?',
+    why: 'Directly cures Inkling-2-Mini’s baseline AutomationBench hesitation (the exact 1-in-3 failure we measured on pre-train A1 Task 2).'
+  },
+  bleed: {
+    badTitle: '✗ REJECTED: vendor-tool-bleed',
+    chosen: '```bf_ops\n{"ops":[{"op":"grep","path":"src","pattern":"createServer","regex":false}]}\n```',
+    rejected: '<|content_invoke_tool_json|>{"name":"grep","arguments":{"path":"src","pattern":"createServer"}}</tool_call>',
+    why: 'Suppresses pre-trained OpenAI/XML/<|content_invoke_tool_json|> native tool-call tokens in favor of pure fenced bf_ops.'
+  },
+  unclosed: {
+    badTitle: '✗ REJECTED: unclosed-payload',
+    chosen: '```bf_ops\n{"ops":[{"op":"replace","path":"a.js","old":"@1","new":"@2"}]}\n--baffle:1--\nconst x = 1;\n--baffle:end--\n--baffle:2--\nconst x = 2;\n--baffle:end--\n```',
+    rejected: '```bf_ops\n{"ops":[{"op":"replace","path":"a.js","old":"@1","new":"@2"}]}\n--baffle:1--\nconst x = 1;\n--baffle:2--\nconst x = 2;\n```',
+    why: 'Enforces strict --baffle:end-- delimiter closure on multi-line code blocks so atomic batch parsing passes on attempt #1.'
+  },
+  nonunique: {
+    badTitle: '✗ REJECTED: non-unique-replace',
+    chosen: '```bf_ops\n{"ops":[{"op":"replace","path":"a.js","old":"function initAuth() {\\n  return null;\\n}","new":"function initAuth() {\\n  return true;\\n}"}]}\n```',
+    rejected: '```bf_ops\n{"ops":[{"op":"replace","path":"a.js","old":"return null;","new":"return true;"}]}\n```',
+    why: 'Teaches the model to include surrounding context lines in `old` so `replace` never fails uniqueness validation.'
+  },
+  sentinel: {
+    badTitle: '✗ REJECTED: mangled-sentinel',
+    chosen: '```bf_ops\n{"ops":[{"op":"replace","path":"cfg.js","old":"host: \\"localhost\\"","new":"host: \\"@sym:HOST_01\\""}]}\n```',
+    rejected: '```bf_ops\n{"ops":[{"op":"replace","path":"cfg.js","old":"host: \\"localhost\\"","new":"host: \\"sym_host_01.internal\\""}]}\n```',
+    why: 'Guarantees zero-trust `@sym:*` and `@vault:*` sentinels survive round-trip edits byte-for-byte so local hydration succeeds.'
+  }
+};
+
+function renderDpoTab(key) {
+  const ex = DPO_EXAMPLES[key];
+  document.getElementById('dpo-chosen').textContent = ex.chosen;
+  document.getElementById('dpo-rejected').textContent = ex.rejected;
+  document.getElementById('dpo-bad-title').textContent = ex.badTitle;
+  document.getElementById('dpo-why').textContent = ex.why;
+  document.querySelectorAll('#dpo-tabs button').forEach((b) => {
+    b.classList.toggle('active', b.getAttribute('data-dpo') === key);
+  });
+}
+document.querySelectorAll('#dpo-tabs button').forEach((b) => {
+  b.addEventListener('click', () => renderDpoTab(b.getAttribute('data-dpo')));
+});
+renderDpoTab('hesitate');
+
+// ── 4. Compute, VRAM & Burst Command Simulator ──
+const GPU_SPECS = {
+  'b200': { label: 'B200 ($6.25/hr)', rate: 6.25, vram: 178.4, secAt8k: 8.6 },
+  'rtx-pro-6000': { label: 'RTX-PRO-6000 ($3.03/hr)', rate: 3.03, vram: 95.0, secAt8k: 21.0 },
+  'h200': { label: 'H200 ($4.54/hr)', rate: 4.54, vram: 141.0, secAt8k: 12.8 },
+  'h100': { label: 'H100 ($3.95/hr)', rate: 3.95, vram: 80.0, secAt8k: 13.5 },
+};
+
+function updateSimulator() {
+  const gpuKey = document.getElementById('sim-gpu').value;
+  const steps = parseInt(document.getElementById('sim-steps').value, 10);
+  const ctx = parseInt(document.getElementById('sim-ctx').value, 10);
+  const rank = parseInt(document.getElementById('sim-rank').value, 10);
+  const withDpo = document.getElementById('sim-dpo').value === '1';
+  const spec = GPU_SPECS[gpuKey];
+
+  document.getElementById('sim-lbl-gpu').textContent = spec.label;
+  document.getElementById('sim-lbl-steps').textContent = String(steps);
+  document.getElementById('sim-lbl-ctx').textContent = String(ctx);
+  document.getElementById('sim-lbl-rank').textContent = String(rank);
+  document.getElementById('sim-lbl-dpo').textContent = withDpo ? 'Yes (SFT + DPO)' : 'No (--no-dpo)';
+
+  const ctxScale = 0.25 + 0.75 * (ctx / 8192);
+  const rankScale = 0.94 + 0.06 * (rank / 16);
+  const secPerStep = spec.secAt8k * ctxScale * rankScale;
+  const dpoSteps = withDpo ? Math.round(steps * 0.5) : 0;
+  const totalSec = 75 + steps * secPerStep + dpoSteps * (secPerStep * 1.15) + 110;
+  const mins = Math.round(totalSec / 60);
+  const cost = (totalSec / 3600) * spec.rate;
+  const estVram = Math.min(spec.vram - 2, 24.5 + 58.6 * (ctx / 8192) + (rank - 16) * 0.18);
+  const vramWarn = estVram > spec.vram * 0.94;
+
+  document.getElementById('sim-out-time').textContent = mins >= 60 ? `${Math.floor(mins / 60)}h ${mins % 60}m` : `${mins} min`;
+  document.getElementById('sim-out-rate').textContent = `~${secPerStep.toFixed(1)}s/step (${steps} SFT${withDpo ? ` + ${dpoSteps} DPO` : ''})`;
+  document.getElementById('sim-out-cost').textContent = `$${cost.toFixed(2)}`;
+  document.getElementById('sim-out-epoch').textContent = `${Math.min(100, Math.round(((steps * 4) / 2847) * 100))}% of 2,847 SFT trajectories`;
+  const vramEl = document.getElementById('sim-out-vram');
+  vramEl.textContent = `${estVram.toFixed(1)} / ${spec.vram} GiB`;
+  vramEl.style.color = vramWarn ? 'var(--red)' : 'var(--cyan)';
+  document.getElementById('sim-out-vram-sub').textContent = vramWarn ? '⚠ Lower --ctx to 4096 for 80GB H100!' : 'Fits comfortably with Unsloth GC';
+  document.getElementById('sim-out-ckpts').textContent = `${Math.floor(steps / 50)} rolling volume commits`;
+
+  document.getElementById('sim-cmd').textContent =
+    `node ./bin/baffle.js forge train --gpu ${gpuKey} --steps ${steps} ${withDpo ? '' : '--no-dpo '}--adapter inkling2_26b_bf_ops_v1 --rank ${rank} --ctx ${ctx} --merge-16bit\n` +
+    `# Later burst (+200 steps preserving 8-bit AdamW momentum): node ./bin/baffle.js forge resume --gpu ${gpuKey} --add-steps 200 --adapter inkling2_26b_bf_ops_v1`;
+}
+['sim-gpu', 'sim-steps', 'sim-ctx', 'sim-rank', 'sim-dpo'].forEach((id) => {
+  document.getElementById(id).addEventListener('input', updateSimulator);
+  document.getElementById(id).addEventListener('change', updateSimulator);
+});
+
+updateSummaryTiles();
+drawTrajectoryChart();
+updateArchSliders();
+updateSimulator();
+</script>
+</body>
+</html>

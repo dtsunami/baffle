@@ -13,6 +13,7 @@ import Spinner from 'ink-spinner';
 import TextInput from 'ink-text-input';
 import { handleSlashCommand } from './commands.js';
 import { FountainQrPane } from './FountainQrPane.js';
+import { ForgeTrainPane } from './ForgeTrainPane.js';
 
 const h = React.createElement;
 let nextId = 1;
@@ -43,7 +44,19 @@ export function App({ session, initialInput, modalAutoSpawn }) {
   const [busy, setBusy] = useState(false);
   const [approval, setApproval] = useState(null);
   const [fountainState, setFountainState] = useState(null);
+  const [forgeController, setForgeController] = useState(null);
+  const [modalLogs, setModalLogs] = useState([]);
+  const [showModalLogs, setShowModalLogs] = useState(true);
   const [perfSnap, setPerfSnap] = useState({ ttftMs: null, tps: 0 });
+
+  const pushModalLog = useCallback((rawLine) => {
+    const clean = String(rawLine || '')
+      .replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')
+      .replace(/\r/g, '')
+      .trim();
+    if (!clean || clean.includes('DeprecationWarning') || clean.includes('WindowsSelectorEventLoopPolicy')) return;
+    setModalLogs((prev) => [...prev.slice(-7), clean]);
+  }, []);
   const [, forceTick] = useState(0);
 
   const liveRef = useRef('');
@@ -175,11 +188,18 @@ export function App({ session, initialInput, modalAutoSpawn }) {
   }, [agent, push, sanitizer]);
 
   useInput((ch, key) => {
-    if (key.escape && busy && !approval && !fountainState) {
+    if (key.escape && busy && !approval && !fountainState && !forgeController) {
       agent.cancel();
     }
-    if (key.ctrl && ch === 'c' && !busy && !input) {
-      session.teardown('ctrl-c').finally(() => exit());
+    if (key.ctrl && ch === 'l' && !approval && !fountainState && !forgeController) {
+      setShowModalLogs((v) => !v);
+    }
+    if (key.ctrl && ch === 'c' && !forgeController) {
+      if (busy) {
+        agent.cancel();
+      } else if (!input) {
+        session.teardown('ctrl-c').finally(() => exit());
+      }
     }
   });
 
@@ -193,7 +213,10 @@ export function App({ session, initialInput, modalAutoSpawn }) {
         await handleSlashCommand(text, {
           session,
           push,
+          pushModalLog,
+          toggleModalLogs: () => setShowModalLogs((v) => !v),
           openFountainPane: (st) => setFountainState(st),
+          openForgePane: (ctl) => setForgeController(ctl),
           exit,
         });
         forceTick((t) => t + 1);
@@ -320,6 +343,45 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           },
         })
       : null,
+    // Segregated Live Modal Engine Telemetry Overlay (keeps chat scrollback 100% clean; Ctrl+L toggles!)
+    showModalLogs && modalLogs.length > 0 && !forgeController
+      ? h(
+          Box,
+          {
+            flexDirection: 'column',
+            borderStyle: 'round',
+            borderColor: mStatus.state === 'ready' ? 'cyan' : mStatus.state === 'spawning' ? 'yellow' : 'red',
+            paddingX: 1,
+            marginTop: 1,
+          },
+          h(
+            Box,
+            { justifyContent: 'space-between' },
+            h(
+              Text,
+              { bold: true, color: mStatus.state === 'ready' ? 'cyan' : mStatus.state === 'spawning' ? 'yellow' : 'red' },
+              mStatus.state === 'ready'
+                ? `📡 Live Modal Engine Stream · ${mStatus.gpu.toUpperCase()} · ${mStatus.model}`
+                : mStatus.state === 'spawning'
+                  ? `⏳ Spawning Modal ${mStatus.gpu.toUpperCase()} · ${mStatus.model}…`
+                  : `✗ Modal Worker Stopped (${mStatus.gpu.toUpperCase()}) — Last Container Logs:`,
+            ),
+            h(Text, { color: 'gray' }, 'Ctrl+L hide/show · /modal logs'),
+          ),
+          ...modalLogs.slice(mStatus.state === 'ready' ? -4 : -6).map((ln, idx) =>
+            h(Text, { key: idx, color: 'gray', wrap: 'truncate-end' }, ln),
+          ),
+        )
+      : null,
+    forgeController
+      ? h(ForgeTrainPane, {
+          controller: forgeController,
+          onClose: () => setForgeController(null),
+          onHotSpawn: (adapterName) => {
+            submitLine(`/modal spawn ${forgeController.gpu} ${forgeController.baseModel} ${adapterName}`);
+          },
+        })
+      : null,
     fountainState
       ? h(FountainQrPane, {
           fountainState,
@@ -329,7 +391,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           },
         })
       : null,
-    !approval && !fountainState
+    !approval && !fountainState && !forgeController
       ? h(
           Box,
           { paddingX: 1, marginTop: 1 },

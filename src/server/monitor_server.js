@@ -1,0 +1,712 @@
+/**
+ * `baffle --port <N> [--host <addr>]` — Local Static Studio & Live Session Telemetry Monitor (`monitor_server.js`).
+ *
+ * Responsibilities:
+ *   1. Serves the 3 static engineering workbenches with zero build step:
+ *        - `/serve.html` (and `/`) : Modal Launchpad, All-Knobs Configurator & CLI Synthesizer
+ *        - `/lab.html`             : Multi-Pane Inference Theory, Constraining Wall Sim & Hardware Replay
+ *        - `/forge.html`           : Looped-MoE LoRA SFT + 5-Way DPO Trajectory & Architecture Workbench
+ *   2. Streams live session events, token-level ITL ticks, E2EE Modal hardware `/metrics` + `nvidia-smi`
+ *      snapshots, and active Forge training ticks over SSE (`GET /api/monitor/stream`).
+ *   3. Persists & indexes hardware inference traces in `~/.baffle/inference_runs/<runId>/trace.jsonl`
+ *      + built-in Node 22 `node:sqlite` (`~/.baffle/monitor.sqlite`, zero npm deps!) so large multi-turn
+ *      or multi-machine telemetry traces query and replay instantaneously.
+ *   4. Exposes read/replay APIs (`/api/monitor/status`, `/api/monitor/runs`, `/api/monitor/runs/:id`,
+ *      `/api/forge/jobs`, `/api/forge/jobs/:id`) + deterministic constraining hardware probe runner
+ *      (`POST /api/monitor/probe`) when a live session/Modal worker is attached.
+ */
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { resolveBaffleHome, listBaffleSessions } from '../session/bootstrap.js';
+import { listForgeJobs, summarizeForgeTelemetry } from '../forge/client.js';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(HERE, '..', '..');
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.jsonl': 'application/x-ndjson; charset=utf-8',
+  '.svg': 'image/svg+xml',
+};
+
+async function openTelemetryDb(home) {
+  try {
+    const sqlite = await import('node:sqlite');
+    if (!sqlite?.DatabaseSync) return null;
+    fs.mkdirSync(home, { recursive: true });
+    const dbPath = path.join(home, 'monitor.sqlite');
+    const db = new sqlite.DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS inference_runs (
+        run_id TEXT PRIMARY KEY,
+        created_at TEXT NOT NULL,
+        scenario TEXT NOT NULL,
+        gpu TEXT,
+        model TEXT,
+        tp INTEGER DEFAULT 1,
+        ttft_ms REAL,
+        mean_itl_ms REAL,
+        p99_itl_ms REAL,
+        tok_per_sec REAL,
+        kv_peak_pct REAL,
+        prefix_hit_pct REAL,
+        spec_accept_rate REAL,
+        sm_util_pct REAL,
+        hbm_bw_util_pct REAL,
+        preemptions INTEGER DEFAULT 0,
+        trace_file TEXT
+      );
+    `);
+    return db;
+  } catch {
+    return null;
+  }
+}
+
+export const SEED_REFERENCE_RUNS = [
+  {
+    runId: 'ref_b200_inkling2_dspark_wall1',
+    createdAt: '2026-11-30T18:30:00Z',
+    source: 'reference',
+    scenario: 'wall1-memory-floor',
+    title: 'Wall 1 · B200 Single-Stream Decode (Inkling-2 NVFP4 + DSpark k=7)',
+    gpu: '1xb200',
+    gpuName: 'NVIDIA B200 (178 GiB · 8.0 TB/s)',
+    model: 'thinkingmachines/Inkling-2-Mini',
+    tp: 1,
+    knobs: { gpu: 'b200', tp: 1, uva: 0, model: 'inkling2', wBits: 4, kvBits: 16, loops: 3, chunked: true, chunk: 512, prefix: true, cudaGraphs: true, spec: 'dspark' },
+    summary: {
+      ttftMs: 28.4,
+      meanItlMs: 3.65,
+      p99ItlMs: 5.2,
+      tokPerSec: 274.0,
+      kvPeakPct: 4.2,
+      prefixHitPct: 75.0,
+      specAcceptRate: 0.81,
+      smUtilPct: 4.8,
+      hbmBwUtilPct: 68.4,
+      preemptions: 0,
+    },
+    steps: Array.from({ length: 60 }, (_, i) => ({
+      step: i + 1,
+      tMs: +(28.4 + i * 13.8).toFixed(2),
+      itlMs: +(3.4 + (i % 5 === 0 ? 0.9 : 0.15)).toFixed(2),
+      acceptedToks: i % 4 === 0 ? 3 : 5,
+      prefillToks: i === 0 ? 512 : 0,
+      kvPct: +(2.1 + i * 0.035).toFixed(2),
+      smPct: +(4.2 + (i % 3) * 0.6).toFixed(1),
+      hbmPct: +(66.0 + (i % 4) * 1.4).toFixed(1),
+    })),
+  },
+  {
+    runId: 'ref_rtx6000_merged16_unchunked_wall2',
+    createdAt: '2026-11-30T18:35:00Z',
+    source: 'reference',
+    scenario: 'wall2-prefill-bomb',
+    title: 'Wall 2 · RTX PRO 6000 Merged-16bit (`inkling2_26b_bf_ops_v1`) + 16k Paste Stall',
+    gpu: '1xrtx-pro-6000',
+    gpuName: 'RTX PRO 6000 Blackwell (96 GiB · 1.8 TB/s)',
+    model: '/cache/merged/inkling2_26b_bf_ops_v1',
+    tp: 1,
+    knobs: { gpu: 'rtx6000', tp: 1, uva: 0, model: 'inkling2', wBits: 16, kvBits: 16, loops: 3, chunked: false, chunk: 2048, prefix: true, cudaGraphs: true, spec: 'none' },
+    summary: {
+      ttftMs: 412.0,
+      meanItlMs: 18.9,
+      p99ItlMs: 418.5,
+      tokPerSec: 79.4,
+      kvPeakPct: 38.6,
+      prefixHitPct: 62.5,
+      specAcceptRate: null,
+      smUtilPct: 24.5,
+      hbmBwUtilPct: 86.2,
+      preemptions: 0,
+    },
+    steps: Array.from({ length: 60 }, (_, i) => {
+      const bomb = i === 18;
+      return {
+        step: i + 1,
+        tMs: +(40 + i * 14.5 + (i >= 18 ? 404 : 0)).toFixed(2),
+        itlMs: bomb ? 418.5 : +(14.2 + (i % 3) * 0.4).toFixed(2),
+        acceptedToks: 1,
+        prefillToks: bomb ? 16384 : 0,
+        kvPct: +(14.0 + (i >= 18 ? 22.4 : 0) + i * 0.04).toFixed(2),
+        smPct: bomb ? 96.4 : 3.8,
+        hbmPct: bomb ? 54.0 : 88.5,
+      };
+    }),
+  },
+  {
+    runId: 'ref_h100_kv_preemption_wall3',
+    createdAt: '2026-11-30T18:40:00Z',
+    source: 'reference',
+    scenario: 'wall3-kv-preemption',
+    title: 'Wall 3 · 1×H100 High-Concurrency KV Saturation & LIFO Preemption',
+    gpu: '1xh100',
+    gpuName: 'NVIDIA H100 SXM (80 GiB · 3.35 TB/s)',
+    model: 'Qwen/Qwen3.8-27B',
+    tp: 1,
+    knobs: { gpu: 'h100', tp: 1, uva: 0, model: 'qwen27b', wBits: 16, kvBits: 16, loops: 1, chunked: true, chunk: 512, prefix: false, cudaGraphs: true, spec: 'none' },
+    summary: {
+      ttftMs: 96.2,
+      meanItlMs: 21.4,
+      p99ItlMs: 68.0,
+      tokPerSec: 1180.0,
+      kvPeakPct: 98.4,
+      prefixHitPct: 0.0,
+      specAcceptRate: null,
+      smUtilPct: 38.2,
+      hbmBwUtilPct: 91.0,
+      preemptions: 4,
+    },
+    steps: Array.from({ length: 60 }, (_, i) => {
+      const preempt = i === 32 || i === 44;
+      const kv = preempt ? 74.0 : Math.min(98.4, 48 + i * 1.15 - (i > 32 ? 14 : 0));
+      return {
+        step: i + 1,
+        tMs: +(96 + i * 21.4).toFixed(2),
+        itlMs: preempt ? 64.5 : +(19.8 + (i % 4) * 0.9).toFixed(2),
+        acceptedToks: 32,
+        prefillToks: preempt ? 512 : i < 6 ? 512 : 0,
+        kvPct: +kv.toFixed(2),
+        smPct: +(34 + (i % 5) * 2.1).toFixed(1),
+        hbmPct: +(89 + (i % 3) * 1.2).toFixed(1),
+      };
+    }),
+  },
+  {
+    runId: 'ref_4xh100_deepseek_uva_wall5',
+    createdAt: '2026-11-30T18:45:00Z',
+    source: 'reference',
+    scenario: 'wall5-tp-uva-offload',
+    title: 'Wall 5 · 4×H100 TP=4 DeepSeek-V4.1-Flash + 24 GiB/GPU UVA PCIe Offload',
+    gpu: '4xh100',
+    gpuName: '4× NVIDIA H100 SXM (320 GiB HBM3 + UVA DDR5)',
+    model: 'deepseek-ai/DeepSeek-V4.1-Flash-1017',
+    tp: 4,
+    knobs: { gpu: 'h100', tp: 4, uva: 24, model: 'deepseekv4', wBits: 4, kvBits: 8, loops: 1, chunked: true, chunk: 512, prefix: true, cudaGraphs: false, spec: 'dspark' },
+    summary: {
+      ttftMs: 134.0,
+      meanItlMs: 16.8,
+      p99ItlMs: 29.4,
+      tokPerSec: 142.5,
+      kvPeakPct: 21.0,
+      prefixHitPct: 81.2,
+      specAcceptRate: 0.76,
+      smUtilPct: 14.2,
+      hbmBwUtilPct: 63.5,
+      preemptions: 0,
+    },
+    steps: Array.from({ length: 60 }, (_, i) => ({
+      step: i + 1,
+      tMs: +(134 + i * 38.0).toFixed(2),
+      itlMs: +(15.9 + (i % 4) * 1.1).toFixed(2),
+      acceptedToks: i % 3 === 0 ? 3 : 4,
+      prefillToks: i === 0 ? 512 : 0,
+      kvPct: +(8.4 + i * 0.21).toFixed(2),
+      smPct: +(12.8 + (i % 4) * 1.1).toFixed(1),
+      hbmPct: +(61.5 + (i % 3) * 1.8).toFixed(1),
+    })),
+  },
+];
+
+function percentile(sorted, p) {
+  if (!sorted.length) return 0;
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor((p / 100) * sorted.length)));
+  return sorted[idx];
+}
+
+function readJsonBody(req, maxBytes = 512 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (c) => {
+      total += c.length;
+      if (total > maxBytes) {
+        reject(new Error('Payload too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      try {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        resolve(raw ? JSON.parse(raw) : {});
+      } catch (err) {
+        reject(err);
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+export async function startMonitorServer({
+  host = '127.0.0.1',
+  port = 45960,
+  home = resolveBaffleHome(),
+  session = null,
+} = {}) {
+  const runsDir = path.join(home, 'inference_runs');
+  fs.mkdirSync(runsDir, { recursive: true });
+  const db = await openTelemetryDb(home);
+
+  /** @type {Set<import('node:http').ServerResponse>} */
+  const sseClients = new Set();
+  const recentRing = [];
+  let pollTimer = null;
+  let unsubModal = null;
+
+  const broadcast = (eventObj) => {
+    const payload = { ts: Date.now(), ...eventObj };
+    recentRing.push(payload);
+    if (recentRing.length > 250) recentRing.shift();
+    const wire = `data: ${JSON.stringify(payload)}\n\n`;
+    for (const res of sseClients) {
+      try {
+        res.write(wire);
+      } catch {
+        sseClients.delete(res);
+      }
+    }
+  };
+
+  const persistRecordedRun = (runDoc) => {
+    const rdir = path.join(runsDir, runDoc.runId);
+    fs.mkdirSync(rdir, { recursive: true });
+    const traceFile = path.join(rdir, 'trace.jsonl');
+    const metaFile = path.join(rdir, 'meta.json');
+    const { steps = [], ...metaOnly } = runDoc;
+    fs.writeFileSync(metaFile, JSON.stringify(metaOnly, null, 2) + '\n');
+    fs.writeFileSync(traceFile, steps.map((s) => JSON.stringify(s)).join('\n') + (steps.length ? '\n' : ''));
+    if (db) {
+      try {
+        const stmt = db.prepare(`
+          INSERT OR REPLACE INTO inference_runs (
+            run_id, created_at, scenario, gpu, model, tp,
+            ttft_ms, mean_itl_ms, p99_itl_ms, tok_per_sec,
+            kv_peak_pct, prefix_hit_pct, spec_accept_rate,
+            sm_util_pct, hbm_bw_util_pct, preemptions, trace_file
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        const s = runDoc.summary || {};
+        stmt.run(
+          runDoc.runId,
+          runDoc.createdAt,
+          runDoc.scenario || 'custom',
+          runDoc.gpu || '',
+          runDoc.model || '',
+          runDoc.tp || 1,
+          s.ttftMs ?? null,
+          s.meanItlMs ?? null,
+          s.p99ItlMs ?? null,
+          s.tokPerSec ?? null,
+          s.kvPeakPct ?? null,
+          s.prefixHitPct ?? null,
+          s.specAcceptRate ?? null,
+          s.smUtilPct ?? null,
+          s.hbmBwUtilPct ?? null,
+          s.preemptions ?? 0,
+          traceFile,
+        );
+      } catch {
+        /* non-fatal */
+      }
+    }
+  };
+
+  const listAllRuns = () => {
+    const diskRuns = [];
+    if (fs.existsSync(runsDir)) {
+      for (const name of fs.readdirSync(runsDir).sort().reverse()) {
+        const mf = path.join(runsDir, name, 'meta.json');
+        if (!fs.existsSync(mf)) continue;
+        try {
+          diskRuns.push({ ...JSON.parse(fs.readFileSync(mf, 'utf8')), source: 'hardware' });
+        } catch {
+          /* skip */
+        }
+      }
+    }
+    return [
+      ...diskRuns,
+      ...SEED_REFERENCE_RUNS.map(({ steps: _s, ...rest }) => ({ ...rest, stepCount: _s.length })),
+    ];
+  };
+
+  const loadRunById = (runId) => {
+    const seed = SEED_REFERENCE_RUNS.find((r) => r.runId === runId);
+    if (seed) return seed;
+    const clean = path.basename(String(runId || ''));
+    const rdir = path.join(runsDir, clean);
+    const mf = path.join(rdir, 'meta.json');
+    const tf = path.join(rdir, 'trace.jsonl');
+    if (!fs.existsSync(mf)) return null;
+    const meta = JSON.parse(fs.readFileSync(mf, 'utf8'));
+    const steps = fs.existsSync(tf)
+      ? fs
+          .readFileSync(tf, 'utf8')
+          .split(/\r?\n/)
+          .filter(Boolean)
+          .map((l) => JSON.parse(l))
+      : [];
+    return { ...meta, source: 'hardware', steps };
+  };
+
+  let activeTurnSteps = [];
+  let activeTurnT0 = 0;
+
+  const attachSession = (sess) => {
+    session = sess;
+    if (!sess?.modalManager) return;
+    unsubModal?.();
+    unsubModal = sess.modalManager.onTelemetry((ev) => {
+      broadcast(ev);
+      if (ev.event === 'token_tick') {
+        if (!activeTurnT0) activeTurnT0 = performance.now();
+        activeTurnSteps.push({
+          step: activeTurnSteps.length + 1,
+          tMs: +(performance.now() - activeTurnT0).toFixed(2),
+          itlMs: ev.itlMs || 0,
+          acceptedToks: 1,
+          prefillToks: 0,
+        });
+      } else if (ev.event === 'turn_complete' && activeTurnSteps.length > 2) {
+        const itls = activeTurnSteps.slice(1).map((x) => x.itlMs).filter((x) => x > 0).sort((a, b) => a - b);
+        const ttft = activeTurnSteps[0]?.itlMs || 0;
+        const meanItl = itls.length ? itls.reduce((a, b) => a + b, 0) / itls.length : 0;
+        const totalMs = activeTurnSteps[activeTurnSteps.length - 1]?.tMs || 1;
+        const hw = ev.hw || {};
+        const runDoc = {
+          runId: `live_${new Date().toISOString().slice(11, 19).replace(/:/g, '')}_${crypto.randomBytes(2).toString('hex')}`,
+          createdAt: new Date().toISOString(),
+          scenario: ev.scenario || 'live-session-turn',
+          title: `Live Hardware · ${sess.modalManager.gpuConfig.gpu.toUpperCase()} · ${sess.modalManager.model}`,
+          gpu: sess.modalManager.gpuConfig.gpu,
+          gpuName: sess.modalManager.gpuConfig.label,
+          model: sess.modalManager.model,
+          tp: sess.modalManager.gpuConfig.tp,
+          knobs: {},
+          summary: {
+            ttftMs: +ttft.toFixed(2),
+            meanItlMs: +meanItl.toFixed(2),
+            p99ItlMs: +percentile(itls, 99).toFixed(2),
+            tokPerSec: +((activeTurnSteps.length / Math.max(0.001, (totalMs - ttft) / 1000))).toFixed(1),
+            kvPeakPct: hw.kvUsagePct ?? 0,
+            prefixHitPct: hw.prefixHitPct ?? 0,
+            specAcceptRate: hw.specAcceptRate ?? null,
+            smUtilPct: hw.smUtilPct ?? 0,
+            hbmBwUtilPct: hw.hbmBwUtilPct ?? 0,
+            preemptions: hw.preemptions ?? 0,
+          },
+          steps: activeTurnSteps.map((s) => ({
+            ...s,
+            kvPct: hw.kvUsagePct ?? 0,
+            smPct: hw.smUtilPct ?? 0,
+            hbmPct: hw.hbmBwUtilPct ?? 0,
+          })),
+        };
+        persistRecordedRun(runDoc);
+        broadcast({ event: 'run_saved', run: { ...runDoc, steps: undefined, stepCount: runDoc.steps.length } });
+        activeTurnSteps = [];
+        activeTurnT0 = 0;
+      }
+    });
+
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = setInterval(() => {
+      if (sess.modalManager?.isReady() && sseClients.size > 0) {
+        sess.modalManager.sampleHardwareTelemetry().catch(() => {});
+      }
+    }, 1200);
+    pollTimer.unref?.();
+  };
+
+  if (session) attachSession(session);
+
+  async function runConstrainingProbe(scenarioId = 'wall1-memory-floor') {
+    if (!session) {
+      throw new Error(
+        'No active Baffle session attached — launch with a prompt/TUI or pass `--modal 1xb200 -m inkling-2-mini --port 45960`.',
+      );
+    }
+    const adapter = session.modalManager?.isReady()
+      ? session.modalManager.asProviderAdapter()
+      : session.router;
+
+    const filler = '// [repo context block] module_ok=true hash=8f71a2c9 latency_ms=4\n';
+    const prompts = {
+      'wall1-memory-floor': {
+        title: 'Wall 1 Probe · Single-Stream Decode Bandwidth & SpecDecode Floor',
+        sys: 'You are Baffle. Emit a concise 120-token bf_ops read+grep batch and short explanation.',
+        user: 'Inspect `src/router.js` and `src/forge/client.js` using a `bf_ops` block.',
+      },
+      'wall2-prefill-bomb': {
+        title: 'Wall 2 Probe · 16k Cold Context Prefill Spike vs ITL',
+        sys: 'Summarize the trace header in 3 bullet points and emit one read op.',
+        user: `\`\`\`bf_results\n${filler.repeat(950)}\`\`\`\nSummarize the trace and read \`package.json\`.`,
+      },
+      'wall3-kv-preemption': {
+        title: 'Wall 3 Probe · Prefix Cache Warm Hit & KV Pool Growth',
+        sys: 'You are Baffle operating on a large workspace.\n' + filler.repeat(320),
+        user: 'Emit a `bf_ops` list op on `src` and explain what modules exist.',
+      },
+    };
+    const chosen = prompts[scenarioId] || prompts['wall1-memory-floor'];
+    broadcast({ event: 'probe_start', scenario: scenarioId, title: chosen.title });
+
+    const steps = [];
+    const t0 = performance.now();
+    let prevT = t0;
+    let ttftMs = null;
+
+    for await (const ev of adapter.send({
+      system: chosen.sys,
+      messages: [{ role: 'user', content: [{ type: 'text', text: chosen.user }] }],
+    })) {
+      const now = performance.now();
+      if (ev.t === 'thinking' || ev.t === 'text') {
+        const itl = ev.itlMs || +(now - prevT).toFixed(2);
+        if (ttftMs === null) ttftMs = +(now - t0).toFixed(2);
+        prevT = now;
+        const tick = {
+          step: steps.length + 1,
+          tMs: +(now - t0).toFixed(2),
+          itlMs: itl,
+          acceptedToks: 1,
+          prefillToks: steps.length === 0 ? Math.round(chosen.user.length / 4) : 0,
+        };
+        steps.push(tick);
+        broadcast({ event: 'probe_tick', scenario: scenarioId, tick });
+      }
+    }
+
+    const hw = session.modalManager?.isReady() ? (await session.modalManager.sampleHardwareTelemetry()) || {} : {};
+    const itls = steps.slice(1).map((s) => s.itlMs).filter((x) => x > 0).sort((a, b) => a - b);
+    const totalMs = steps[steps.length - 1]?.tMs || 1;
+    const meanItl = itls.length ? itls.reduce((a, b) => a + b, 0) / itls.length : 0;
+
+    const runDoc = {
+      runId: `probe_${scenarioId.split('-')[0]}_${Date.now().toString(36)}`,
+      createdAt: new Date().toISOString(),
+      scenario: scenarioId,
+      title: `${chosen.title} (${session.router.name})`,
+      gpu: session.modalManager?.gpuConfig?.gpu || session.router.name,
+      gpuName: session.modalManager?.gpuConfig?.label || session.router.name,
+      model: session.router.model,
+      tp: session.modalManager?.gpuConfig?.tp || 1,
+      knobs: {},
+      summary: {
+        ttftMs: ttftMs ?? totalMs,
+        meanItlMs: +meanItl.toFixed(2),
+        p99ItlMs: +percentile(itls, 99).toFixed(2),
+        tokPerSec: +((steps.length / Math.max(0.001, (totalMs - (ttftMs || 0)) / 1000))).toFixed(1),
+        kvPeakPct: hw.kvUsagePct ?? 0,
+        prefixHitPct: hw.prefixHitPct ?? 0,
+        specAcceptRate: hw.specAcceptRate ?? null,
+        smUtilPct: hw.smUtilPct ?? 0,
+        hbmBwUtilPct: hw.hbmBwUtilPct ?? 0,
+        preemptions: hw.preemptions ?? 0,
+      },
+      steps: steps.map((s) => ({
+        ...s,
+        kvPct: hw.kvUsagePct ?? 0,
+        smPct: hw.smUtilPct ?? 0,
+        hbmPct: hw.hbmBwUtilPct ?? 0,
+      })),
+    };
+    persistRecordedRun(runDoc);
+    broadcast({ event: 'run_saved', run: { ...runDoc, steps: undefined, stepCount: runDoc.steps.length } });
+    return runDoc;
+  }
+
+  const staticPages = new Map([
+    ['/', path.join(REPO_ROOT, 'serve.html')],
+    ['/serve', path.join(REPO_ROOT, 'serve.html')],
+    ['/serve.html', path.join(REPO_ROOT, 'serve.html')],
+    ['/lab', path.join(REPO_ROOT, 'lab.html')],
+    ['/lab.html', path.join(REPO_ROOT, 'lab.html')],
+    ['/inference.html', path.join(REPO_ROOT, 'lab.html')],
+    ['/forge', path.join(REPO_ROOT, 'forge.html')],
+    ['/forge.html', path.join(REPO_ROOT, 'forge.html')],
+  ]);
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const u = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
+      const pathname = u.pathname;
+
+      res.setHeader('access-control-allow-origin', '*');
+      res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
+      res.setHeader('access-control-allow-headers', 'content-type');
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/monitor/stream') {
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache, no-transform',
+          connection: 'keep-alive',
+        });
+        const hello = {
+          event: 'hello',
+          sessionActive: Boolean(session),
+          modal: session?.modalManager?.status() || { state: 'detached' },
+          forgeJobsCount: listForgeJobs(home).length,
+        };
+        res.write(`data: ${JSON.stringify(hello)}\n\n`);
+        for (const old of recentRing.slice(-30)) {
+          res.write(`data: ${JSON.stringify(old)}\n\n`);
+        }
+        sseClients.add(res);
+        req.on('close', () => sseClients.delete(res));
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/monitor/status') {
+        const jobs = listForgeJobs(home);
+        const sessions = listBaffleSessions(home).slice(0, 15);
+        const body = {
+          ok: true,
+          home,
+          sqliteEnabled: Boolean(db),
+          session: session
+            ? {
+                id: session.id,
+                provider: session.router.name,
+                model: session.router.model,
+                cwd: session.sandbox.writeRoot,
+              }
+            : null,
+          modal: session?.modalManager?.status() || { state: 'detached' },
+          forgeJobs: jobs.slice(0, 12).map(({ dir: _d, ...rest }) => rest),
+          recentSessions: sessions.map(({ dir: _d, ...rest }) => rest),
+        };
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify(body));
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/monitor/runs') {
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, runs: listAllRuns() }));
+        return;
+      }
+      if (req.method === 'GET' && pathname.startsWith('/api/monitor/runs/')) {
+        const id = decodeURIComponent(pathname.slice('/api/monitor/runs/'.length));
+        const run = loadRunById(id);
+        if (!run) {
+          res.writeHead(404, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'Run not found' }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, run }));
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/forge/jobs') {
+        const jobs = listForgeJobs(home).map((j) => {
+          const sum = summarizeForgeTelemetry(j.dir);
+          return {
+            jobId: j.jobId,
+            adapterName: j.adapterName || sum.meta?.adapterName || 'inkling2_26b_bf_ops_v1',
+            gpu: j.gpu || sum.meta?.gpu || '-',
+            sftSteps: j.sftSteps ?? sum.sft?.steps ?? 0,
+            sftLoss: j.sftLoss ?? sum.sft?.lastEma ?? null,
+            costUsd: j.costUsd ?? sum.meta?.costUsd ?? null,
+            mergedPath: j.mergedPath ?? sum.meta?.mergedPath ?? null,
+          };
+        });
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, jobs }));
+        return;
+      }
+      if (req.method === 'GET' && pathname.startsWith('/api/forge/jobs/')) {
+        const jid = path.basename(decodeURIComponent(pathname.slice('/api/forge/jobs/'.length)));
+        const jdir = path.join(home, 'forge_jobs', jid);
+        const tf = path.join(jdir, 'telemetry.jsonl');
+        if (!fs.existsSync(tf)) {
+          res.writeHead(404, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'Forge telemetry not found' }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': MIME['.jsonl'] });
+        fs.createReadStream(tf).pipe(res);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/monitor/probe') {
+        const body = await readJsonBody(req);
+        const run = await runConstrainingProbe(body.scenario || 'wall1-memory-floor');
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, run }));
+        return;
+      }
+
+      const pageFile = staticPages.get(pathname);
+      if (req.method === 'GET' && pageFile && fs.existsSync(pageFile)) {
+        const ext = path.extname(pageFile);
+        res.writeHead(200, {
+          'content-type': MIME[ext] || 'text/html; charset=utf-8',
+          'cache-control': 'no-cache',
+        });
+        fs.createReadStream(pageFile).pipe(res);
+        return;
+      }
+
+      res.writeHead(404, { 'content-type': MIME['.json'] });
+      res.end(JSON.stringify({ ok: false, error: `Not found: ${pathname}` }));
+    } catch (err) {
+      res.writeHead(500, { 'content-type': MIME['.json'] });
+      res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+    }
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, host, resolve);
+  });
+
+  const addr = server.address();
+  const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+  const displayHost = host === '0.0.0.0' ? '127.0.0.1' : host;
+  const url = `http://${displayHost}:${actualPort}`;
+
+  return {
+    host,
+    port: actualPort,
+    url,
+    serveUrl: `${url}/serve.html`,
+    labUrl: `${url}/lab.html`,
+    forgeUrl: `${url}/forge.html`,
+    broadcast,
+    attachSession,
+    close: async () => {
+      if (pollTimer) clearInterval(pollTimer);
+      unsubModal?.();
+      for (const c of sseClients) {
+        try {
+          c.end();
+        } catch {
+          /* ignore */
+        }
+      }
+      sseClients.clear();
+      try {
+        db?.close?.();
+      } catch {
+        /* ignore */
+      }
+      await new Promise((resolve) => server.close(() => resolve()));
+    },
+  };
+}

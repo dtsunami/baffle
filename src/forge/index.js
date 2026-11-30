@@ -17,6 +17,13 @@ export {
   unpackMultiHarnessSyncArchive,
 } from './multi_harvest.js';
 export { runForgeEval, BENCHMARK_TASKS } from './eval.js';
+export {
+  ForgeTrainController,
+  pushForgeControl,
+  listForgeJobs,
+  summarizeForgeTelemetry,
+  makeForgeJobId,
+} from './client.js';
 
 export const SOVEREIGN_MODEL_PROFILES = {
   'inkling-2-mini': {
@@ -28,7 +35,7 @@ export const SOVEREIGN_MODEL_PROFILES = {
     activeParams: '3.4B (1 pass) / 5.4B (default 3 passes)',
     diskFootprint: '~20 GB single checkpoint (NVFP4 layers 1-20 + MXFP8 layers 21-24)',
     kvCache: '48 caches up to 1M ctx (8 full-attention + 40 × 1,024-token SWA)',
-    recommendedGpu: '1xb200 or 1xh100 (or 32GB+ Apple Silicon / local GPU)',
+    recommendedGpu: 'rtx-pro-6000 ($3.03/hr 96GB Blackwell) or 1xb200 (or 16GB+ local GPU + DDR5 MoE offload)',
     strengths: 'DeepSWE 48.2%, SWE-bench Pro Hard 77.9%, BrowseComp 79.0%, <50% thinking token burn at 3 loops',
     watchouts:
       'Less eager to emit tool actions out-of-the-box (AutomationBench 41.8%) & GGUF loop quantization sensitive; run native weights in vLLM/SGLang or pair as Architect w/ Qwen3.8-27B / LoRA-Without-Regret adapter.',

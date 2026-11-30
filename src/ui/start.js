@@ -11,6 +11,13 @@ export async function startBaffleTui(opts = {}) {
   ]);
 
   const session = await createBaffleSession(opts);
+  if (opts.lora) session.modalManager.activeLora = opts.lora;
+  if (opts.monitorSrv) {
+    opts.monitorSrv.attachSession(session);
+    session.agent.on('turn-start', (info) => opts.monitorSrv.broadcast({ event: 'agent_turn_start', ...info }));
+    session.agent.on('ops-parsed', (ops) => opts.monitorSrv.broadcast({ event: 'agent_ops', count: ops.length }));
+    session.agent.on('usage', (u) => opts.monitorSrv.broadcast({ event: 'agent_usage', ...u }));
+  }
 
   process.stdout.write(
     `\n  \x1b[36mbaffle\x1b[0m  \x1b[2mephemeral security repl · ${process.platform}/${process.arch}\x1b[0m\n` +

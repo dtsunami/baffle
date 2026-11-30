@@ -36,6 +36,8 @@ OPTIONS
       --obfuscate <level>  off | pii | full-ast (default: pii)
       --shard              rotate turns across uncorrelated ZDR providers
       --chaff <0..4>       dispatch k synthetic decoy queries per turn
+      --port <port>        serve Baffle Studio & Live Telemetry Monitor (/serve.html, /lab.html, /forge.html)
+      --host <addr>        bind address for --port monitor server (default: 127.0.0.1)
       --pocket             start ephemeral LAN server + QR for offline iPhone PWA install
       --sessions           list local sentinel-redacted sessions
       --resume [id]        reopen prior session
@@ -184,6 +186,24 @@ export function parseBaffleArgs(argv) {
       case '--resume':
         out.resume = argv[i + 1] && !argv[i + 1].startsWith('-') ? next() : true;
         break;
+      case '--lora':
+        out.lora = next();
+        break;
+      case '--pad-context':
+        out.padContext = true;
+        break;
+      case '--port': {
+        const rawPort = next();
+        const p = Number(rawPort);
+        if (!Number.isInteger(p) || p < 0 || p > 65535) {
+          throw new UsageError(`Invalid --port value: ${rawPort}`);
+        }
+        out.port = p;
+        break;
+      }
+      case '--host':
+        out.host = next() || '127.0.0.1';
+        break;
       case '-C':
       case '--cwd':
         out.cwd = next();
@@ -238,17 +258,51 @@ async function main() {
       );
       return 0;
     }
-    if (sub === 'train') {
-      const { spawn } = await import('node:child_process');
+    if (sub === 'jobs' || sub === 'list') {
+      const { listForgeJobs } = await import('../src/forge/index.js');
+      const jobs = listForgeJobs(resolveBaffleHome());
+      if (!jobs.length) {
+        process.stdout.write('No local Forge jobs yet.\n');
+        return 0;
+      }
+      for (const j of jobs) {
+        process.stdout.write(
+          `${(j.jobId || '?').padEnd(34)} adapter=${j.adapterName || '-'}  sft=${j.sftSteps ?? '-'} steps (loss=${j.sftLoss?.toFixed?.(4) ?? '-'})  $${j.costUsd ?? '-'}\n`,
+        );
+      }
+      return 0;
+    }
+    if (sub === 'diag') {
+      const { listForgeJobs, summarizeForgeTelemetry } = await import('../src/forge/index.js');
+      const jobs = listForgeJobs(resolveBaffleHome());
+      const target = rawArgv[2] ? jobs.find((j) => (j.jobId || '').includes(rawArgv[2])) : jobs[0];
+      if (!target) {
+        process.stderr.write('No matching Forge job telemetry found.\n');
+        return 1;
+      }
+      process.stdout.write(JSON.stringify(summarizeForgeTelemetry(target.dir), null, 2) + '\n');
+      return 0;
+    }
+    if (sub === 'train' || sub === 'resume') {
       const { resolveModalRunner, resolveHfModelId } = await import('../src/baffle/modal_ephemeral.js');
+      const { ForgeTrainController } = await import('../src/forge/index.js');
       const home = resolveBaffleHome();
       const dataDir = path.join(home, 'forge_data');
       let sftFile = path.join(dataDir, 'sft_trajectories.jsonl');
       let dpoFile = path.join(dataDir, 'dpo_pairs.jsonl');
       let baseModel = 'thinkingmachines/Inkling-2-Mini';
       let adapterName = 'inkling2_26b_bf_ops_v1';
-      let gpu = 'B200';
-      let loraRank = '32';
+      let gpu = 'RTX-PRO-6000';
+      let loraRank = '16';
+      let maxSeqLen = '8192';
+      let epochs = '1';
+      let smokeSteps = 0;
+      let addSteps = 0;
+      let dpoOnly = false;
+      let resumeAdapter = sub === 'resume';
+      let merge16bit = false;
+      let exportGguf = '';
+      let noTui = false;
       let dryRun = false;
 
       const restArgs = rawArgv.slice(2);
@@ -258,10 +312,27 @@ async function main() {
         else if (a === '--adapter') adapterName = restArgs[++i] || adapterName;
         else if (a === '--gpu') gpu = restArgs[++i] || gpu;
         else if (a === '--rank') loraRank = restArgs[++i] || loraRank;
+        else if (a === '--max-seq-length' || a === '--ctx') maxSeqLen = restArgs[++i] || maxSeqLen;
+        else if (a === '--epochs') epochs = restArgs[++i] || epochs;
+        else if (a === '--add-steps') {
+          addSteps = Number(restArgs[++i] || 100);
+          resumeAdapter = true;
+        } else if (a === '--smoke-steps' || a === '--steps') smokeSteps = Number(restArgs[++i] || 5);
+        else if (a === '--smoke') smokeSteps = 5;
+        else if (a === '--dpo-only') dpoOnly = true;
+        else if (a === '--resume') resumeAdapter = true;
+        else if (a === '--merge' || a === '--merge-16bit') merge16bit = true;
+        else if (a === '--export-gguf') exportGguf = restArgs[++i] || 'q4_k_m';
         else if (a === '--sft-file') sftFile = restArgs[++i] || sftFile;
         else if (a === '--dpo-file') dpoFile = restArgs[++i] || dpoFile;
         else if (a === '--no-dpo') dpoFile = '';
+        else if (a === '--plain' || a === '--no-tui') noTui = true;
         else if (a === '--dry-run') dryRun = true;
+      }
+      // On `baffle forge resume --steps N` OR `baffle forge train --resume --steps N`, treat `--steps` as `--add-steps N`!
+      if (resumeAdapter && smokeSteps > 0 && addSteps === 0) {
+        addSteps = smokeSteps;
+        smokeSteps = 0;
       }
 
       if (!fs.existsSync(sftFile)) {
@@ -271,7 +342,6 @@ async function main() {
 
       const trainerScript = path.join(HERE, '..', 'baffle_modal', 'forge_trainer.py');
       const runner = resolveModalRunner();
-      // Swap `ephemeral_vllm.py` in `runner.prefixArgs` for `forge_trainer.py`
       const modalArgs = runner.prefixArgs.map((x) => (x.endsWith('ephemeral_vllm.py') ? trainerScript : x));
       const fullArgs = [
         ...modalArgs,
@@ -286,36 +356,146 @@ async function main() {
         gpu,
         '--lora-rank',
         String(loraRank),
+        '--max-seq-length',
+        String(maxSeqLen),
+        '--num-epochs',
+        String(epochs),
+        ...(smokeSteps > 0 ? ['--smoke-steps', String(smokeSteps)] : []),
+        ...(addSteps > 0 ? ['--add-steps', String(addSteps)] : []),
+        ...(dpoOnly ? ['--dpo-only'] : []),
+        ...(resumeAdapter ? ['--resume-adapter'] : []),
+        ...(merge16bit ? ['--merge-16bit'] : []),
+        ...(exportGguf ? ['--export-gguf', exportGguf] : []),
       ];
 
-      process.stdout.write(
-        `Baffle Forge LoRA SFT + DPO Trainer\n` +
-          `  Base Model : ${baseModel}\n` +
-          `  Adapter    : /cache/loras/${adapterName} (rank=${loraRank}, Attention + MLP/MoE)\n` +
-          `  GPU        : ${gpu}\n` +
-          `  SFT Data   : ${sftFile} (${(fs.statSync(sftFile).size / (1024 * 1024)).toFixed(2)} MB)\n` +
-          `  DPO Data   : ${dpoFile && fs.existsSync(dpoFile) ? `${dpoFile} (${(fs.statSync(dpoFile).size / (1024 * 1024)).toFixed(2)} MB)` : 'none'}\n` +
-          `  Command    : ${runner.cmd} ${fullArgs.join(' ')}\n`,
-      );
-      if (dryRun) return 0;
+      if (dryRun) {
+        process.stdout.write(
+          `Baffle Forge LoRA SFT + DPO Trainer\n` +
+            `  Base Model : ${baseModel}\n` +
+            `  Adapter    : /cache/loras/${adapterName} (rank=${loraRank}, maxSeq=${maxSeqLen}, Attention + MLP/MoE)\n` +
+            `  GPU        : ${gpu}${addSteps > 0 ? ` (+${addSteps} burst steps)` : smokeSteps > 0 ? ` (${smokeSteps} steps)` : ` (${epochs} epoch)`}${resumeAdapter ? ' [RESUME]' : ''}${dpoOnly ? ' [DPO-ONLY]' : ''}\n` +
+            `  Exports    : merge16bit=${merge16bit} · gguf=${exportGguf || 'none'}\n` +
+            `  SFT Data   : ${sftFile} (${(fs.statSync(sftFile).size / (1024 * 1024)).toFixed(2)} MB)\n` +
+            `  DPO Data   : ${dpoFile && fs.existsSync(dpoFile) ? `${dpoFile} (${(fs.statSync(dpoFile).size / (1024 * 1024)).toFixed(2)} MB)` : 'none'}\n` +
+            `  Command    : ${runner.cmd} ${fullArgs.join(' ')}\n`,
+        );
+        return 0;
+      }
 
-      const exitCode = await new Promise((resolve, reject) => {
-        const child = spawn(runner.cmd, fullArgs, {
-          stdio: 'inherit',
-          env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
-        });
-        child.on('error', reject);
-        child.on('close', (code) => resolve(code ?? 1));
+      const ctl = new ForgeTrainController({
+        home,
+        model: baseModel,
+        adapterName,
+        gpu,
+        loraRank: Number(loraRank),
+        maxSeqLength: Number(maxSeqLen),
+        numEpochs: Number(epochs),
+        smokeSteps,
+        addSteps,
+        dpoOnly,
+        resumeAdapter,
+        merge16bit,
+        exportGguf,
+        sftFile,
+        dpoFile,
+        noDpo: !dpoFile,
       });
-      return exitCode;
+
+      if (process.stdout.isTTY && process.stdin.isTTY && !noTui) {
+        const [{ default: React }, { render }, { ForgeTrainPane }] = await Promise.all([
+          import('react'),
+          import('ink'),
+          import('../src/ui/ForgeTrainPane.js'),
+        ]);
+        let appInst;
+        const closeUi = () => appInst?.unmount();
+        appInst = render(React.createElement(ForgeTrainPane, { controller: ctl, onClose: closeUi }), {
+          exitOnCtrlC: false,
+        });
+        const sigHandler = () => {
+          ctl.hardKill().finally(() => {
+            closeUi();
+            process.exit(130);
+          });
+        };
+        process.once('SIGINT', sigHandler);
+        process.once('SIGTERM', sigHandler);
+        try {
+          await ctl.start();
+          await appInst.waitUntilExit();
+          return 0;
+        } catch (err) {
+          process.stderr.write(`\n✗ Forge train failed: ${err.message}\n`);
+          closeUi();
+          return 1;
+        } finally {
+          process.off('SIGINT', sigHandler);
+          process.off('SIGTERM', sigHandler);
+        }
+      }
+
+      // Non-TTY / `--plain` structured stream mode (with explicit SIGINT/SIGTERM remote GPU reaper!)
+      const plainSig = () => {
+        ctl.hardKill().finally(() => process.exit(130));
+      };
+      process.once('SIGINT', plainSig);
+      process.once('SIGTERM', plainSig);
+      ctl.on('event', (ev) => {
+        if (ev.event === 'stage') {
+          process.stdout.write(`[forge:${ev.stage}] ${JSON.stringify(ev)}\n`);
+        } else if (ev.event === 'telemetry') {
+          process.stdout.write(
+            `[${ev.phase.toUpperCase()} ${ev.step}/${ev.total_steps}] loss=${ev.loss} (ema=${ev.loss_ema}) ` +
+              `‖∇‖=${ev.grad_norm} ${ev.step_ms}ms/it vram=${ev.vram_gib}GiB $${ev.cost_usd}\n`,
+          );
+        }
+      });
+      try {
+        await ctl.start();
+        process.stdout.write(`BAFFLE_FORGE_DONE ${JSON.stringify(ctl.doneMeta)}\n`);
+        return 0;
+      } finally {
+        process.off('SIGINT', plainSig);
+        process.off('SIGTERM', plainSig);
+      }
     }
     if (sub === 'eval') {
-      const arm = (rawArgv[2] || 'A1').toUpperCase() === 'A0' ? 'A0' : 'A1';
-      const s = await createBaffleSession({ overrides: parseBaffleArgs(rawArgv.slice(3)).overrides });
+      const hasArmWord = rawArgv[2] && !rawArgv[2].startsWith('-');
+      const arm = hasArmWord && rawArgv[2].toUpperCase() === 'A0' ? 'A0' : 'A1';
+      const parsedEvalArgs = parseBaffleArgs(rawArgv.slice(hasArmWord ? 3 : 2));
+      let loraArg = null;
+      const rawTail = rawArgv.slice(hasArmWord ? 3 : 2);
+      for (let i = 0; i < rawTail.length; i++) {
+        if (rawTail[i] === '--lora') loraArg = rawTail[++i] || null;
+      }
+      const s = await createBaffleSession({ overrides: parsedEvalArgs.overrides });
+      const evalSig = async (sig) => {
+        await s.teardown(`eval-signal:${sig}`);
+        process.exit(130);
+      };
+      process.once('SIGINT', evalSig);
+      process.once('SIGTERM', evalSig);
       try {
-        const rep = await runForgeEval({ adapter: s.router, arm });
+        if (parsedEvalArgs.modalGpu) {
+          const targetModel = parsedEvalArgs.overrides.BAFFLE_MODEL || 'inkling-2-mini';
+          process.stderr.write(
+            `[forge eval] Spawning ephemeral Modal ${parsedEvalArgs.modalGpu.toUpperCase()} for ${targetModel}${loraArg ? ` (lora=${loraArg})` : ''}…\n`,
+          );
+          const st = await s.modalManager.spawn({
+            gpu: parsedEvalArgs.modalGpu,
+            model: targetModel,
+            lora: loraArg,
+            onLog: (l) => process.stderr.write(`  [modal] ${l}\n`),
+          });
+          process.stderr.write(
+            `[forge eval] ✓ E2EE worker ready in ${(st.timings.spinupTotalMs / 1000).toFixed(1)}s — running [${arm}] benchmark…\n`,
+          );
+        }
+        const rep = await runForgeEval({ adapter: s.router, arm, padContext: rawTail.includes('--pad-context') });
         process.stdout.write(JSON.stringify(rep, null, 2) + '\n');
       } finally {
+        process.off('SIGINT', evalSig);
+        process.off('SIGTERM', evalSig);
         await s.teardown('forge-eval');
       }
       return 0;
@@ -444,31 +624,87 @@ async function main() {
     return 0;
   }
 
+  // Start local static Studio & SSE Monitor server whenever `--port` is supplied!
+  let monitorSrv = null;
+  if (args.port !== undefined) {
+    const { startMonitorServer } = await import('../src/server/monitor_server.js');
+    monitorSrv = await startMonitorServer({
+      host: args.host || '127.0.0.1',
+      port: args.port,
+    });
+    process.stderr.write(
+      `\n  [baffle-monitor] Live Studio & Telemetry Server listening on ${monitorSrv.url}\n` +
+        `    · Modal Launchpad & CLI : ${monitorSrv.serveUrl}\n` +
+        `    · Inference Theory/Lab  : ${monitorSrv.labUrl}\n` +
+        `    · Forge LoRA Workbench  : ${monitorSrv.forgeUrl}\n\n`,
+    );
+  }
+
   const interactive = !args.print && process.stdout.isTTY && process.stdin.isTTY;
   if (!interactive) {
+    // If `--port` was passed without `-p <prompt>` in a non-TTY / daemon invocation, keep serving
+    // the monitor studio (and optional `--modal` worker!) cleanly until SIGINT/SIGTERM!
+    if (!args.input && monitorSrv) {
+      const { createBaffleSession } = await import('../src/session/bootstrap.js');
+      const daemonSession = await createBaffleSession({
+        cwd: args.cwd,
+        overrides: args.overrides,
+        resume: args.resume,
+      });
+      if (args.lora) daemonSession.modalManager.activeLora = args.lora;
+      monitorSrv.attachSession(daemonSession);
+      if (args.modalGpu) {
+        process.stderr.write(`  [baffle-monitor] Spawning E2EE Modal ${args.modalGpu.toUpperCase()} worker…\n`);
+        await daemonSession.modalManager.spawn({
+          gpu: args.modalGpu,
+          lora: args.lora || null,
+          onLog: (l) => process.stderr.write(`    ${l}\n`),
+        });
+      }
+      await new Promise((resolve) => {
+        process.once('SIGINT', resolve);
+        process.once('SIGTERM', resolve);
+      });
+      await monitorSrv.close();
+      await daemonSession.teardown('monitor-stop');
+      return 0;
+    }
     if (!args.input) {
+      await monitorSrv?.close();
       process.stderr.write('Pass a prompt or run interactively in a terminal.\n');
       return 2;
     }
     const { runBaffleHeadless } = await import('../src/headless.js');
-    return runBaffleHeadless(args.input, {
-      json: args.json,
-      yes: args.yes,
+    try {
+      return await runBaffleHeadless(args.input, {
+        json: args.json,
+        yes: args.yes,
+        cwd: args.cwd,
+        overrides: args.overrides,
+        resume: args.resume,
+        modalGpu: args.modalGpu,
+        lora: args.lora,
+        monitorSrv,
+      });
+    } finally {
+      await monitorSrv?.close();
+    }
+  }
+
+  const { startBaffleTui } = await import('../src/ui/start.js');
+  try {
+    return await startBaffleTui({
+      input: args.input,
       cwd: args.cwd,
       overrides: args.overrides,
       resume: args.resume,
       modalGpu: args.modalGpu,
+      lora: args.lora,
+      monitorSrv,
     });
+  } finally {
+    await monitorSrv?.close();
   }
-
-  const { startBaffleTui } = await import('../src/ui/start.js');
-  return startBaffleTui({
-    input: args.input,
-    cwd: args.cwd,
-    overrides: args.overrides,
-    resume: args.resume,
-    modalGpu: args.modalGpu,
-  });
 }
 
 function normExecPath(p) {

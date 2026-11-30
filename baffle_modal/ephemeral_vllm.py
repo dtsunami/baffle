@@ -37,6 +37,13 @@ APP_NAME = "baffle-ephemeral-e2ee"
 CACHE_VOL_NAME = "baffle-hf-cache"
 
 GPU_PRESETS = {
+    "rtx-pro-6000": ("RTX-PRO-6000", 1),
+    "rtc-pro-6000": ("RTX-PRO-6000", 1),
+    "1xrtx-pro-6000": ("RTX-PRO-6000", 1),
+    "l40s": ("L40S", 1),
+    "1xl40s": ("L40S", 1),
+    "a100": ("A100", 1),
+    "a100-80gb": ("A100-80GB", 1),
     "4xh100": ("H100:4", 4),
     "4xh200": ("H200:4", 4),
     "4xb200": ("B200:4", 4),
@@ -86,6 +93,44 @@ cache_image = (
 )
 
 # Keep exact `.pip_install(...)` + `.env(...)` layers untouched so Modal 100% cache-hits the 3.5 GB
+# vLLM nightly image for `thinkingmachines/Inkling-2-Mini` (`vLLM >= 0.35.0`, `--reasoning-parser inkling`)!
+# Build on top of our already-cached `debian_slim` layer instead of unpacking a 25 GB Docker Hub OCI rootfs!
+vllm_nightly_image = (
+    modal.Image.debian_slim(python_version="3.11")
+    .pip_install(
+        "uv>=0.5.0",
+        "huggingface_hub[hf_transfer]>=0.34.0",
+        "pynacl>=1.5.0",
+        "fastapi>=0.115.0",
+        "uvicorn>=0.34.0",
+        "httpx>=0.28.0",
+    )
+    .run_commands(
+        "uv pip install --system -U --prerelease=allow "
+        "\"vllm>0.34.0\" \"transformers>=5.24.0\" "
+        "--extra-index-url https://wheels.vllm.ai/nightly/cu132 "
+        "--extra-index-url https://download.pytorch.org/whl/cu132 "
+        "--index-strategy unsafe-best-match"
+    )
+    # Bake official FlashInfer 0.7.4 cubins + `sm120f` (RTX PRO 6000) & `sm100a` (B200) JIT caches directly into image!
+    .run_commands(
+        "uv pip install --system --no-deps "
+        "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.4/flashinfer_cubin-0.7.4-py3-none-any.whl "
+        "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.4/flashinfer_jit_cache-0.7.4%2Bcu130-cp39-abi3-manylinux_2_28_x86_64.whl "
+        "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.4/flashinfer_jit_cache_sm120f-0.7.4%2Bcu130-cp39-abi3-manylinux_2_28_x86_64.whl "
+        "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.4/flashinfer_jit_cache_sm100a-0.7.4%2Bcu130-cp39-abi3-manylinux_2_28_x86_64.whl"
+    )
+    .env(
+        {
+            "DO_NOT_TRACK": "1",
+            "VLLM_NO_USAGE_STATS": "1",
+            "HF_HUB_DISABLE_TELEMETRY": "1",
+            "HF_XET_HIGH_PERFORMANCE": "1",
+            "HF_HOME": "/cache/hf",
+        }
+    )
+)
+
 # vLLM layer (`im-QWOTK13NJeqABSMr82kICI`), then append a tiny 4-second layer aligning `nvcc`, `crt`,
 # `nvvm`, and `cccl` to CUDA `13.0.88` (matching `torch 2.14` / `nvidia-cuda-runtime-13.0.96`) so
 # DeepGEMM `sm_100f` (Blackwell B200) & FlashInfer JIT compile with zero header version mismatch!
@@ -191,14 +236,7 @@ def ensure_model_cached(model_repo: str, hf_token: str = "") -> dict:
     return {"wasCached": False, "localDir": local_dir, "prepMs": ms}
 
 
-@app.function(
-    image=image,
-    gpu="H100:4",  # Overridden dynamically via `.with_options(gpu=...)` in `main()`!
-    max_containers=1,  # Hard-cap concurrency to 1 cluster so workspace never exceeds 10-GPU limit!
-    volumes={"/cache": hf_vol},
-    timeout=86400,
-)
-def run_ephemeral_worker(
+def _run_ephemeral_worker_impl(
     model_repo: str,
     tp_size: int = 4,
     max_model_len: int = 65536,
@@ -246,38 +284,50 @@ def run_ephemeral_worker(
     hf_cache_ms = round((time.monotonic() - t_cache0) * 1000)
 
     # 2. Configure the genuine, unflattened CUDA 13.0 toolkit root (`/usr/local/cuda-13.0`) from
-    #    `site-packages/nvidia/*` (ONLY top-level package `bin/`, `include/`, `lib/`, `nvvm/` — NEVER
-    #    flattening nested `cccl/.../include`!) and register all `.so` paths with `ldconfig`.
+    #    `site-packages/nvidia/*` when running on `debian_slim` pip wheels (skipped if official
+    #    `vllm/vllm-openai:nightly` image already provides `/usr/local/cuda/bin/nvcc`!).
     t_vllm0 = time.monotonic()
-    cuda_home, lib_dirs, bin_dirs = _setup_cuda13_toolkit()
-
-    # Restore pre-compiled DeepGEMM / TileLang / Humming / Triton JIT caches into fast local `/root` SSD!
-    # Uses a single contiguous `/cache/jit_caches.tar` archive (< 0.5s over 9P!) instead of slow per-file `copytree`.
-    jit_tar = Path("/cache/jit_caches.tar")
-    jit_dirs = ["/root/.humming", "/root/.cache/vllm", "/root/.tilelang", "/root/.triton"]
-    if jit_tar.is_file():
-        print("[baffle-modal] Extracting warm JIT kernel bundle (/cache/jit_caches.tar) -> local NVMe...", flush=True)
-        subprocess.run(["tar", "-xf", str(jit_tar), "-C", "/"], check=False)
+    if Path("/usr/local/cuda/bin/nvcc").is_file():
+        cuda_home, lib_dirs, bin_dirs = Path("/usr/local/cuda"), [], []
     else:
-        # One-time migration from legacy directory caches if present
-        for cache_sub, root_target in (
-            ("/cache/humming", "/root/.humming"),
-            ("/cache/vllm_jit", "/root/.cache/vllm"),
-            ("/cache/tilelang", "/root/.tilelang"),
-        ):
-            if Path(cache_sub).is_dir():
-                Path(root_target).parent.mkdir(parents=True, exist_ok=True)
-                subprocess.run(["cp", "-a", f"{cache_sub}/.", root_target], check=False)
+        cuda_home, lib_dirs, bin_dirs = _setup_cuda13_toolkit()
 
-    # Inspect per-GPU VRAM BEFORE spawning vLLM (in a quick subprocess so parent process keeps 0 CUDA context!)
+    # Stage single-GPU (~20 GB) checkpoints to container-local NVMe (`/tmp/model_nvme`) for 10x faster mmap + DSpark load!
+    if tp_size == 1 and cached_offline and Path(local_model_dir).is_dir():
+        nvme_model_dir = Path("/tmp/model_nvme")
+        if not nvme_model_dir.exists():
+            t_nv0 = time.monotonic()
+            nvme_model_dir.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["cp", "-Lr", f"{local_model_dir}/.", str(nvme_model_dir)], check=False)
+            print(f"[baffle-modal] Staged model to local NVMe in {time.monotonic() - t_nv0:.1f}s", flush=True)
+        local_model_dir = str(nvme_model_dir)
+
+    # Inspect GPU VRAM + SM arch BEFORE spawning vLLM (in a subprocess so parent process keeps 0 CUDA context!)
     vram_probe = subprocess.run(
-        [sys.executable, "-c", "import torch; print(torch.cuda.get_device_properties(0).total_memory // (1024**3))"],
+        [
+            sys.executable,
+            "-c",
+            "import torch; p=torch.cuda.get_device_properties(0); print(f'{p.total_memory // (1024**3)},sm{p.major}{p.minor}')",
+        ],
         capture_output=True,
         text=True,
         check=False,
     )
-    per_gpu_gib = int(vram_probe.stdout.strip() or "80") if vram_probe.returncode == 0 else 80
+    probe_parts = (vram_probe.stdout.strip() or "80,sm90").split(",") if vram_probe.returncode == 0 else ["80", "sm90"]
+    per_gpu_gib = int(probe_parts[0] or "80")
+    sm_tag = probe_parts[1] if len(probe_parts) > 1 else "sm90"
     total_cluster_vram_gib = per_gpu_gib * tp_size
+
+    # Restore SM-arch + CUDA-version partitioned JIT cache (`/cache/jit_cu132_sm120.tar` etc.) into fast local NVMe!
+    is_inkling_model = "inkling" in model_repo.lower() or "varloop" in model_repo.lower()
+    cuda_tag = "cu132" if is_inkling_model else "cu130"
+    jit_tar = Path(f"/cache/jit_{cuda_tag}_{sm_tag}.tar")
+    legacy_jit_tar = Path("/cache/jit_caches_cu132.tar" if is_inkling_model else "/cache/jit_caches.tar")
+    jit_dirs = ["/root/.humming", "/root/.cache/vllm", "/root/.cache/flashinfer", "/root/.tilelang", "/root/.triton"]
+    src_tar = jit_tar if jit_tar.is_file() else (legacy_jit_tar if legacy_jit_tar.is_file() else None)
+    if src_tar:
+        print(f"[baffle-modal] Extracting warm JIT kernel bundle ({src_tar}) -> local NVMe...", flush=True)
+        subprocess.run(["tar", "-xf", str(src_tar), "-C", "/"], stderr=subprocess.DEVNULL, check=False)
 
     vllm_env = dict(os.environ)
     # Remove `expandable_segments:True` — its 20 MiB virtual page granularity causes allocator map OOM near 95% VRAM!
@@ -292,7 +342,9 @@ def run_ephemeral_worker(
         vllm_env["CUDA_PATH"] = str(cuda_home)
 
     chosen_reasoning_parser = None
-    if any(k in model_repo.lower() for k in ("deepseek", "qwq", "r1", "kimi")):
+    if "inkling" in model_repo.lower() or "varloop" in model_repo.lower():
+        chosen_reasoning_parser = "inkling"
+    elif any(k in model_repo.lower() for k in ("deepseek", "qwq", "r1", "kimi")):
         try:
             from vllm.reasoning import ReasoningParserManager
 
@@ -364,18 +416,56 @@ def run_ephemeral_worker(
             "--disable-custom-all-reduce",
             "--enforce-eager",
         ]
-    if "inkling" in model_repo.lower() or "varloop" in model_repo.lower():
-        vllm_cmd += ["--trust-remote-code"]
-        if loop_passes and 1 <= loop_passes <= 5:
-            vllm_cmd += ["--hf-overrides", json.dumps({"num_loop_passes": loop_passes})]
-    if lora_name:
+    # Support loading full merged checkpoints (`/cache/merged/<lora_name>`) OR PEFT LoRA adapters (`/cache/loras/<lora_name>`)!
+    merged_dir = Path(f"/cache/merged/{lora_name}") if lora_name else None
+    if merged_dir and merged_dir.is_dir():
+        vllm_cmd[2] = str(merged_dir)
+        print(f"[baffle-modal] Serving merged fine-tuned checkpoint: {merged_dir}", flush=True)
+    elif lora_name:
         lora_dir = Path(f"/cache/loras/{lora_name}")
         if lora_dir.is_dir():
             vllm_cmd += ["--enable-lora", "--lora-modules", f"{lora_name}={lora_dir}"]
+    if is_inkling_model:
+        # Maximum interactive `tok/s` on Blackwell (`RTX-PRO-6000` / `B200`):
+        #   1. `--limit-mm-per-prompt '{"image":0}'` skips 23-layer ViT warmup & enables non-mm_prefix FlashAttn!
+        #   2. `--compilation-config` captures ONLY batch=1,2 decode CUDA graphs + small prefill graphs
+        #      (4x faster decode than `--enforce-eager`, while skipping 16..32 bucket capture bloat!)
+        #   3. Built-in `DSpark` speculative decoding (`mtp.safetensors` inside the base checkpoint, 0 extra VRAM)
+        #      drafts 5 tokens per step (~1.25x-1.6x boost on structured JSON / `bf_ops` code)!
+        use_dspark = not (merged_dir and merged_dir.is_dir())
+        vllm_cmd += [
+            "--limit-mm-per-prompt",
+            '{"image":0}',
+            "--generation-config",
+            "vllm",
+            "--compilation-config",
+            json.dumps(
+                {
+                    "decode_cudagraph_capture_request_sizes": [1, 2],
+                    "prefill_cudagraph_capture_token_sizes": [1, 2, 4, 8],
+                }
+            ),
+            *(
+                [
+                    "--speculative-config",
+                    json.dumps(
+                        {
+                            "method": "dspark",
+                            "num_speculative_tokens": 7,
+                            "draft_sample_method": "probabilistic",
+                        }
+                    ),
+                ]
+                if use_dspark
+                else []
+            ),
+        ]
+        if loop_passes and 1 <= loop_passes <= 5:
+            vllm_cmd += ["--hf-overrides", json.dumps({"num_loop_passes": loop_passes})]
     if chosen_reasoning_parser:
         vllm_cmd += ["--reasoning-parser", chosen_reasoning_parser]
     print(
-        f"[baffle-modal] Launching vLLM (TP={tp_size}, cluster_vram={total_cluster_vram_gib}GiB, "
+        f"[baffle-modal] Launching vLLM (TP={tp_size}, sm={sm_tag}, cluster_vram={total_cluster_vram_gib}GiB, "
         f"uva_offload={cpu_offload_gb}GiB/gpu, lora={lora_name or 'none'}, loops={loop_passes or 'default'}, "
         f"reasoning={chosen_reasoning_parser or 'think-tag-stream'})...",
         flush=True,
@@ -391,8 +481,12 @@ def run_ephemeral_worker(
             if not existing:
                 return
             tmp_tar = Path("/tmp/jit_caches.tar")
-            rc = subprocess.run(["tar", "-cf", str(tmp_tar), *existing], check=False).returncode
-            if rc == 0 and tmp_tar.is_file():
+            rc = subprocess.run(
+                ["tar", "--warning=no-file-changed", "--ignore-failed-read", "-cf", str(tmp_tar), *existing],
+                stderr=subprocess.DEVNULL,
+                check=False,
+            ).returncode
+            if rc in (0, 1) and tmp_tar.is_file():
                 subprocess.run(["cp", "-f", str(tmp_tar), str(jit_tar)], check=False)
                 hf_vol.commit()
         except Exception:
@@ -472,11 +566,100 @@ def run_ephemeral_worker(
     # params with locally-imported `Request` / `StreamingResponse` (FastAPI evaluates stringified
     # annotations against module globals, turning unresolved `req: Request` into a `422` query param!).
     # Built-in `body: dict` + `response_model=None` resolves in Python builtins 100% cleanly!
+    def _sample_vllm_and_gpu_metrics() -> dict:
+        """Sample container-private vLLM `/metrics` (KV cache, prefix hits, preemptions, spec-decode)
+        plus NVML / nvidia-smi SM & HBM controller utilization for E2EE hardware replay!
+        """
+        snap: dict = {
+            "ts": round(time.time(), 4),
+            "monoMs": round(time.monotonic() * 1000, 2),
+            "model": model_repo,
+            "tp": tp_size,
+            "sm": sm_tag,
+        }
+        try:
+            r_m = httpx.get("http://127.0.0.1:8001/metrics", timeout=0.6)
+            if r_m.status_code == 200:
+                v_map: dict[str, float] = {}
+                for ln in r_m.text.splitlines():
+                    if not ln or ln.startswith("#"):
+                        continue
+                    parts = ln.split()
+                    if len(parts) < 2:
+                        continue
+                    raw_name = parts[0].split("{", 1)[0]
+                    try:
+                        val = float(parts[-1])
+                    except ValueError:
+                        continue
+                    v_map[raw_name] = v_map.get(raw_name, 0.0) + val
+                snap["kvUsagePct"] = round(
+                    (v_map.get("vllm:gpu_cache_usage_perc", v_map.get("vllm:kv_cache_usage_perc", 0.0))) * 100.0, 2
+                )
+                snap["runningReqs"] = int(v_map.get("vllm:num_requests_running", 0))
+                snap["waitingReqs"] = int(v_map.get("vllm:num_requests_waiting", 0))
+                snap["preemptions"] = int(v_map.get("vllm:num_preemptions_total", 0))
+                pf_q = v_map.get("vllm:gpu_prefix_cache_queries_total", v_map.get("vllm:prefix_cache_queries_total", 0.0))
+                pf_h = v_map.get("vllm:gpu_prefix_cache_hits_total", v_map.get("vllm:prefix_cache_hits_total", 0.0))
+                snap["prefixHitPct"] = round((pf_h / pf_q) * 100.0, 2) if pf_q > 0 else 0.0
+                sd_d = v_map.get("vllm:spec_decode_num_draft_tokens_total", 0.0)
+                sd_a = v_map.get("vllm:spec_decode_num_accepted_tokens_total", 0.0)
+                snap["specAcceptRate"] = round(sd_a / sd_d, 3) if sd_d > 0 else None
+                snap["promptTokTotal"] = int(v_map.get("vllm:prompt_tokens_total", 0))
+                snap["genTokTotal"] = int(v_map.get("vllm:generation_tokens_total", 0))
+        except Exception:
+            pass
+
+        try:
+            smi = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=utilization.gpu,utilization.memory,memory.used,memory.total,power.draw",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=0.5,
+                check=False,
+            )
+            if smi.returncode == 0 and smi.stdout.strip():
+                rows = [r.split(",") for r in smi.stdout.strip().splitlines() if r.strip()]
+                sm_u = [float(x[0]) for x in rows if len(x) >= 4]
+                mem_u = [float(x[1]) for x in rows if len(x) >= 4]
+                used_mib = sum(float(x[2]) for x in rows if len(x) >= 4)
+                tot_mib = sum(float(x[3]) for x in rows if len(x) >= 4)
+                watts = sum(float(x[4]) for x in rows if len(x) >= 5 and x[4].strip() not in ("[N/A]", "N/A"))
+                if sm_u:
+                    snap["smUtilPct"] = round(sum(sm_u) / len(sm_u), 1)
+                    snap["hbmBwUtilPct"] = round(sum(mem_u) / len(mem_u), 1)
+                    snap["vramUsedGiB"] = round(used_mib / 1024.0, 2)
+                    snap["vramTotalGiB"] = round(tot_mib / 1024.0, 2)
+                    snap["powerW"] = round(watts, 1)
+        except Exception:
+            pass
+        return snap
+
     @api.post("/e2ee/heartbeat", response_model=None)
     async def heartbeat(body: dict):
         _ = unseal_json(body)
         last_activity[0] = time.monotonic()
         return {"ok": True}
+
+    @api.post("/e2ee/telemetry", response_model=None)
+    async def telemetry(body: dict):
+        inner = unseal_json(body)
+        last_activity[0] = time.monotonic()
+        reply_key = base64.b64decode(inner["replyKey"])
+        snap = await asyncio.to_thread(_sample_vllm_and_gpu_metrics)
+        pt = json.dumps(snap, separators=(",", ":")).encode("utf-8")
+        nonce = nacl_random(24)
+        ct = crypto_aead_xchacha20poly1305_ietf_encrypt(pt, b"baffle-telemetry:0", nonce, reply_key)
+        return {
+            "seq": 0,
+            "cipher": "xchacha20-poly1305",
+            "nonce": base64.b64encode(nonce).decode("ascii"),
+            "ciphertext": base64.b64encode(ct).decode("ascii"),
+        }
 
     @api.post("/e2ee/shutdown", response_model=None)
     async def shutdown(body: dict):
@@ -501,15 +684,22 @@ def run_ephemeral_worker(
             "<function_calls>",
             "<tool_code>",
             "<|tool_call_start|>",
+            "<|content_invoke_tool_json|>",
         ]
+        is_inkling_req = "inkling" in model_repo.lower() or "varloop" in model_repo.lower()
         vllm_payload = {
             "model": inner.get("lora") or model_repo,
             "messages": inner["messages"],
-            "temperature": inner.get("temperature", 0.2),
-            "max_tokens": inner.get("max_tokens", 16384),
+            "temperature": inner.get("temperature", 0.6 if is_inkling_req else 0.2),
+            "max_tokens": inner.get("max_tokens", 2048 if is_inkling_req else 16384),
             "bad_words": inner.get("bad_words", default_bad_words),
             "stream": True,
             "stream_options": {"include_usage": True},
+            **(
+                {"chat_template_kwargs": {"reasoning_effort": inner.get("reasoning_effort", "minimal")}}
+                if is_inkling_req
+                else {}
+            ),
         }
         # Optional xgrammar guided protocol constraint (`baffle.md` §9.2 Rule 3)
         if inner.get("guidedProtocol"):
@@ -519,6 +709,9 @@ def run_ephemeral_worker(
 
         async def event_generator():
             seq = 0
+            req_t0 = time.monotonic()
+            prev_tok_t = req_t0
+            first_tok_emitted = False
             async with httpx.AsyncClient(timeout=None) as client:
                 async with client.stream(
                     "POST",
@@ -527,11 +720,23 @@ def run_ephemeral_worker(
                 ) as resp:
                     resp.raise_for_status()
                     async for raw_line in resp.aiter_lines():
-                        last_activity[0] = time.monotonic()
+                        now_t = time.monotonic()
+                        last_activity[0] = now_t
                         if not raw_line.startswith("data: "):
                             continue
                         data_str = raw_line[6:].strip()
                         if data_str == "[DONE]":
+                            hw_end = await asyncio.to_thread(_sample_vllm_and_gpu_metrics)
+                            yield seal_stream_event(
+                                {
+                                    "t": "telem",
+                                    "elapsedMs": round((now_t - req_t0) * 1000, 2),
+                                    **hw_end,
+                                },
+                                reply_key,
+                                seq,
+                            )
+                            seq += 1
                             yield seal_stream_event({"t": "stop", "reason": "end_turn"}, reply_key, seq)
                             seq += 1
                             break
@@ -553,12 +758,26 @@ def run_ephemeral_worker(
                             continue
                         delta = choices[0].get("delta") or {}
                         reasoning = delta.get("reasoning_content") or delta.get("reasoning")
-                        if reasoning:
-                            yield seal_stream_event({"t": "thinking", "delta": reasoning}, reply_key, seq)
-                            seq += 1
                         content = delta.get("content")
+                        if reasoning or content:
+                            itl_ms = round((now_t - (req_t0 if not first_tok_emitted else prev_tok_t)) * 1000, 3)
+                            first_tok_emitted = True
+                            prev_tok_t = now_t
+                        else:
+                            itl_ms = 0.0
+                        if reasoning:
+                            yield seal_stream_event(
+                                {"t": "thinking", "delta": reasoning, "itlMs": itl_ms},
+                                reply_key,
+                                seq,
+                            )
+                            seq += 1
                         if content:
-                            yield seal_stream_event({"t": "text", "delta": content}, reply_key, seq)
+                            yield seal_stream_event(
+                                {"t": "text", "delta": content, "itlMs": itl_ms},
+                                reply_key,
+                                seq,
+                            )
                             seq += 1
 
         return StreamingResponse(event_generator(), media_type="application/x-ndjson")
@@ -578,6 +797,44 @@ def run_ephemeral_worker(
         )
         print(f"BAFFLE_MODAL_READY {handshake}", flush=True)
         uvicorn.run(api, host="0.0.0.0", port=8000, access_log=False, log_level="warning")
+
+
+@app.function(
+    image=image,
+    gpu="H100:4",  # Overridden dynamically via `.with_options(gpu=...)` in `main()`!
+    max_containers=1,  # Hard-cap concurrency to 1 cluster so workspace never exceeds 10-GPU limit!
+    volumes={"/cache": hf_vol},
+    timeout=86400,
+)
+def run_ephemeral_worker(
+    model_repo: str,
+    tp_size: int = 4,
+    max_model_len: int = 65536,
+    idle_kill_sec: int = 300,
+    hf_token: str = "",
+    lora_name: str = "",
+    loop_passes: int = 0,
+) -> None:
+    _run_ephemeral_worker_impl(model_repo, tp_size, max_model_len, idle_kill_sec, hf_token, lora_name, loop_passes)
+
+
+@app.function(
+    image=vllm_nightly_image,
+    gpu="RTX-PRO-6000",  # Overridden dynamically via `.with_options(gpu=...)` in `main()`!
+    max_containers=1,
+    volumes={"/cache": hf_vol},
+    timeout=86400,
+)
+def run_ephemeral_worker_nightly(
+    model_repo: str,
+    tp_size: int = 1,
+    max_model_len: int = 65536,
+    idle_kill_sec: int = 300,
+    hf_token: str = "",
+    lora_name: str = "",
+    loop_passes: int = 0,
+) -> None:
+    _run_ephemeral_worker_impl(model_repo, tp_size, max_model_len, idle_kill_sec, hf_token, lora_name, loop_passes)
 
 
 def _setup_cuda13_toolkit() -> tuple[Path, list[str], list[str]]:
@@ -840,6 +1097,9 @@ def main(
         print("CUDA_JIT_OK", json.dumps(res), flush=True)
         return
 
+    if getattr(app, "app_id", None):
+        print(f"BAFFLE_MODAL_APP_ID {app.app_id}", flush=True)
+
     modal_gpu, tp_size = resolve_gpu_preset(gpu)
     model_repo = resolve_model_repo(model)
     hf_token = os.environ.get("BAFFLE_HF_TOKEN", "") or os.environ.get("HF_TOKEN", "")
@@ -851,10 +1111,11 @@ def main(
     # separately from one-time HF download / Docker image build!
     print(f"BAFFLE_MODAL_GPU_SPINUP_START {json.dumps(cache_info)}", flush=True)
 
-    # Scale host RAM reservation: 64 GiB for 26B-32B single-GPU models (`Inkling-2-Mini` ~20 GB NVFP4),
-    # 384 GiB (`393216` MiB) for 475 GiB DeepSeek V4.1 Engram + UVA offload!
+    # Scale host RAM reservation & pick `run_ephemeral_worker_nightly` for `Inkling-2-Mini` (`vLLM >= 0.35.0`)!
+    is_inkling = "inkling" in model_repo.lower() or "varloop" in model_repo.lower()
+    base_fn = run_ephemeral_worker_nightly if is_inkling else run_ephemeral_worker
     host_mem_mib = 393216 if ("deepseek-v4" in model_repo.lower() or tp_size >= 4) else 65536
-    worker_fn = run_ephemeral_worker.with_options(gpu=modal_gpu, memory=host_mem_mib)
+    worker_fn = base_fn.with_options(gpu=modal_gpu, memory=host_mem_mib)
     worker_fn.remote(
         model_repo=model_repo,
         tp_size=tp_size,

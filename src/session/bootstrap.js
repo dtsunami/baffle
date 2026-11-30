@@ -290,10 +290,11 @@ export async function createBaffleSession(opts = {}) {
   /** @type {import('../channels/modem/rendezvous.js').EncryptedP2pSession|null} */
   let p2pSession = null;
   let tornDown = false;
+  let sessionObj = null;
 
   /**
    * Ephemeral teardown: wipes unlocked RAM keys, unregisters SIP (`Expires: 0`), terminates
-   * Modal E2EE GPU container, and closes P2P SRTP/UDP sockets!
+   * Modal E2EE GPU container & any active Forge training container, and closes P2P SRTP/UDP sockets!
    */
   const teardown = async (reason = 'exit') => {
     if (tornDown) return;
@@ -304,12 +305,20 @@ export async function createBaffleSession(opts = {}) {
     writeMeta(reason);
     p2pSession?.close();
     p2pSession = null;
-    await Promise.allSettled([voice.close(), modalManager.kill()]);
+    await Promise.allSettled([
+      voice.close(),
+      modalManager.kill(),
+      sessionObj?.activeForgeJob &&
+      sessionObj.activeForgeJob.state !== 'done' &&
+      sessionObj.activeForgeJob.state !== 'error'
+        ? sessionObj.activeForgeJob.hardKill()
+        : Promise.resolve(),
+    ]);
     sanitizer.wipe();
     vault.wipe();
   };
 
-  return {
+  sessionObj = {
     id: sessionId,
     dir: sessionDir,
     cfg,
@@ -333,4 +342,5 @@ export async function createBaffleSession(opts = {}) {
     },
     teardown,
   };
+  return sessionObj;
 }
