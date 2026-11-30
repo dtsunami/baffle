@@ -12,6 +12,7 @@ Looped MoE) and `Qwen/Qwen3.8-27B`:
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import time
@@ -61,6 +62,36 @@ LORA_TARGET_MODULES = [
 
 @app.function(
     image=train_image,
+    cpu=8.0,
+    memory=16384,
+    volumes={"/cache": hf_vol},
+    timeout=1800,
+)
+def ensure_base_model_cached(base_model: str, hf_token: str = "") -> dict:
+    """Pre-download base model weights on a $0-GPU CPU container before allocating a B200/H100!"""
+    from huggingface_hub import snapshot_download
+
+    t0 = time.monotonic()
+    hf_vol.reload()
+    local_dir = snapshot_download(
+        repo_id=base_model,
+        cache_dir="/cache/hf/hub",
+        token=hf_token or None,
+        max_workers=16,
+    )
+    hf_vol.commit()
+    return {"baseModel": base_model, "cachePath": local_dir, "elapsedSec": round(time.monotonic() - t0, 1)}
+
+
+def _unpack_jsonl_arg(val: str | bytes) -> list[dict]:
+    if not val:
+        return []
+    raw_str = gzip.decompress(val).decode("utf-8") if isinstance(val, (bytes, bytearray)) else val
+    return [json.loads(line) for line in raw_str.splitlines() if line.strip()]
+
+
+@app.function(
+    image=train_image,
     gpu="B200",
     memory=65536,
     volumes={"/cache": hf_vol},
@@ -68,8 +99,8 @@ LORA_TARGET_MODULES = [
 )
 def run_lora_training(
     base_model: str,
-    sft_jsonl: str,
-    dpo_jsonl: str = "",
+    sft_jsonl: str | bytes,
+    dpo_jsonl: str | bytes = b"",
     adapter_name: str = "inkling2_26b_bf_ops_v1",
     lora_rank: int = 32,
     max_seq_length: int = 16384,
@@ -88,7 +119,7 @@ def run_lora_training(
     out_dir = Path(f"/cache/loras/{adapter_name}")
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    sft_rows = [json.loads(line) for line in sft_jsonl.splitlines() if line.strip()]
+    sft_rows = _unpack_jsonl_arg(sft_jsonl)
     if not sft_rows:
         raise ValueError("No SFT rows provided to run_lora_training")
 
@@ -136,42 +167,39 @@ def run_lora_training(
     )
     sft_res = trainer.train()
 
+    dpo_rows = _unpack_jsonl_arg(dpo_jsonl)
     dpo_loss = None
-    if dpo_jsonl.strip():
-        dpo_rows = [json.loads(line) for line in dpo_jsonl.splitlines() if line.strip()]
-        if dpo_rows:
-            dpo_ds = Dataset.from_list(
-                [
-                    {
-                        "prompt": tokenizer.apply_chat_template(r["prompt"], tokenize=False, add_generation_prompt=True),
-                        "chosen": r["chosen"],
-                        "rejected": r["rejected"],
-                    }
-                    for r in dpo_rows
-                ]
-            )
-            dpo_args = DPOConfig(
-                output_dir=str(out_dir / "dpo_ckpt"),
-                num_train_epochs=1,
-                per_device_train_batch_size=1,
-                gradient_accumulation_steps=4,
-                learning_rate=learning_rate * 0.25,
-                bf16=True,
-                logging_steps=5,
-                save_strategy="no",
-                report_to=[],
-            )
-            dpo_trainer = DPOTrainer(
-                model=trainer.model,
-                args=dpo_args,
-                train_dataset=dpo_ds,
-                processing_class=tokenizer,
-            )
-            dpo_out = dpo_trainer.train()
-            dpo_loss = float(getattr(dpo_out, "training_loss", 0.0))
-            dpo_trainer.model.save_pretrained(str(out_dir))
-        else:
-            trainer.model.save_pretrained(str(out_dir))
+    if dpo_rows:
+        dpo_ds = Dataset.from_list(
+            [
+                {
+                    "prompt": tokenizer.apply_chat_template(r["prompt"], tokenize=False, add_generation_prompt=True),
+                    "chosen": r["chosen"],
+                    "rejected": r["rejected"],
+                }
+                for r in dpo_rows
+            ]
+        )
+        dpo_args = DPOConfig(
+            output_dir=str(out_dir / "dpo_ckpt"),
+            num_train_epochs=1,
+            per_device_train_batch_size=1,
+            gradient_accumulation_steps=4,
+            learning_rate=learning_rate * 0.25,
+            bf16=True,
+            logging_steps=5,
+            save_strategy="no",
+            report_to=[],
+        )
+        dpo_trainer = DPOTrainer(
+            model=trainer.model,
+            args=dpo_args,
+            train_dataset=dpo_ds,
+            processing_class=tokenizer,
+        )
+        dpo_out = dpo_trainer.train()
+        dpo_loss = float(getattr(dpo_out, "training_loss", 0.0))
+        dpo_trainer.model.save_pretrained(str(out_dir))
     else:
         trainer.model.save_pretrained(str(out_dir))
 
@@ -182,6 +210,7 @@ def run_lora_training(
         "loraRank": lora_rank,
         "targetModules": LORA_TARGET_MODULES,
         "sftCount": len(sft_rows),
+        "dpoCount": len(dpo_rows),
         "sftLoss": float(getattr(sft_res, "training_loss", 0.0)),
         "dpoLoss": dpo_loss,
         "elapsedSec": round(time.monotonic() - t0, 1),
@@ -202,13 +231,24 @@ def main(
 ) -> None:
     if not sft_file or not Path(sft_file).is_file():
         raise SystemExit("Pass --sft-file <path/to/sft_trajectories.jsonl> generated by `baffle forge dataset`")
-    sft_jsonl = Path(sft_file).read_text(encoding="utf-8")
-    dpo_jsonl = Path(dpo_file).read_text(encoding="utf-8") if dpo_file and Path(dpo_file).is_file() else ""
+
+    hf_token = os.environ.get("BAFFLE_HF_TOKEN", "") or os.environ.get("HF_TOKEN", "")
+    cache_res = ensure_base_model_cached.remote(base_model=base_model, hf_token=hf_token)
+    print("BAFFLE_FORGE_CACHE_READY", json.dumps(cache_res), flush=True)
+
+    # Gzip-compress JSONL payloads (~244 MB -> ~15 MB) so Modal gRPC call arguments stay tiny & fast!
+    sft_gz = gzip.compress(Path(sft_file).read_bytes(), compresslevel=6)
+    dpo_gz = gzip.compress(Path(dpo_file).read_bytes(), compresslevel=6) if dpo_file and Path(dpo_file).is_file() else b""
+    print(
+        f"BAFFLE_FORGE_UPLOAD sft_gz={len(sft_gz) / 1048576:.2f}MB dpo_gz={len(dpo_gz) / 1048576:.2f}MB gpu={gpu}",
+        flush=True,
+    )
+
     fn = run_lora_training.with_options(gpu=gpu)
     res = fn.remote(
         base_model=base_model,
-        sft_jsonl=sft_jsonl,
-        dpo_jsonl=dpo_jsonl,
+        sft_jsonl=sft_gz,
+        dpo_jsonl=dpo_gz,
         adapter_name=adapter_name,
         lora_rank=lora_rank,
     )

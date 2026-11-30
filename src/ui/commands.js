@@ -56,7 +56,7 @@ export const BAFFLE_HELP = `Baffle Slash Commands
   /sovereign <on|off>              block ALL 3rd-party cloud APIs (allow ONLY local / E2EE Modal!)
   /chaff <0..4>                    fire k synthetic decoy queries per real turn
   /model <id | pair <arch> <exec>> switch model or set Inkling-2-Mini -> Qwen3.8-27B handoff pair!
-  /forge <profiles|dataset|eval>   multi-harness (.baffle/.davai/.davag/.blenderbot) dataset & eval
+  /forge <profiles|dataset|train|eval> multi-harness (.baffle/.davai/.davag/.blenderbot) SFT/DPO & LoRA
   /modal spawn [gpu] [mdl] [lora]  spawn E2EE Modal GPU (e.g. /modal spawn 1xb200 inkling-2-mini)
   /modal <hf-token <tok>|status|kill> save @vault:hf/token, inspect cluster, or destroy container
   /sip setup api <email> <apiPass> 1-step automated voip.ms sub-account + fastest POP setup!
@@ -337,6 +337,7 @@ export async function handleSlashCommand(rawLine, deps) {
             importedRootDir,
             includeSiblingHarnesses: !baffleOnly,
             outDir,
+            returnRows: false,
           });
           const breakdown = Object.entries(ds.byHarness || {})
             .map(([h, n]) => `${h}=${n}`)
@@ -347,8 +348,8 @@ export async function handleSlashCommand(rawLine, deps) {
               `✓ Synthesized sentinel-safe multi-harness Forge dataset in ${outDir}\n` +
               `  Scanned sessions : ${ds.scannedSessions} (skipped ${ds.skippedRawSecretTurns} raw-secret turns)\n` +
               `  Harness SFT breakdown : ${breakdown || 'seeds only'}\n` +
-              `  SFT trajectories : ${ds.sftCount} -> sft_trajectories.jsonl\n` +
-              `  5-way DPO pairs  : ${ds.dpoCount} -> dpo_pairs.jsonl`,
+              `  SFT trajectories : ${ds.sftCount} (${(ds.sftBytes / (1024 * 1024)).toFixed(2)} MB) -> sft_trajectories.jsonl\n` +
+              `  5-way DPO pairs  : ${ds.dpoCount} (${(ds.dpoBytes / (1024 * 1024)).toFixed(2)} MB) -> dpo_pairs.jsonl`,
           });
           return true;
         }
@@ -369,7 +370,21 @@ export async function handleSlashCommand(rawLine, deps) {
           });
           return true;
         }
-        push({ role: 'info', text: 'Usage: /forge <profiles | dataset [outDir] | eval [A0|A1]>' });
+        if (sub === 'train') {
+          const dataDir = pathMod.join(session.cfg.home, 'forge_data');
+          const modelArg = rest[1] || 'inkling-2-mini';
+          const adapterArg = rest[2] || 'inkling2_26b_bf_ops_v1';
+          push({
+            role: 'system',
+            text:
+              `Staged Forge LoRA SFT + DPO run (data dir: ${dataDir}):\n` +
+              `  Dry-run check : node ./bin/baffle.js forge train --model ${modelArg} --adapter ${adapterArg} --dry-run\n` +
+              `  Launch Modal  : node ./bin/baffle.js forge train --model ${modelArg} --adapter ${adapterArg} --gpu B200\n` +
+              `  Hot-load E2EE : /modal spawn 1xb200 ${modelArg} ${adapterArg}`,
+          });
+          return true;
+        }
+        push({ role: 'info', text: 'Usage: /forge <profiles | dataset [outDir] | train [model] [adapter] | eval [A0|A1]>' });
         return true;
       }
 

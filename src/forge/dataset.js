@@ -228,6 +228,40 @@ function buildSystemPromptForDialect(dialect, defaultBaffleSys) {
  *   includeSeeds?: boolean
  * }} [opts]
  */
+/**
+ * Bound a multi-turn conversation history to `maxPromptChars` (matching `max_seq_length = 16384`
+ * tokens ≈ `~56k` chars in `baffle_modal/forge_trainer.py`), always keeping the initial user goal
+ * (`history[0]`) plus the most recent turns ending with a `user` turn!
+ */
+function boundPromptHistory(history, maxPromptChars) {
+  if (!maxPromptChars || maxPromptChars <= 0 || history.length <= 2) return history;
+  let total = 0;
+  for (const m of history) total += m.content.length;
+  if (total <= maxPromptChars) return history;
+
+  const first = history[0];
+  let budget = Math.max(4000, maxPromptChars - first.content.length - 120);
+  let startIdx = history.length;
+  let tailChars = 0;
+  for (let i = history.length - 1; i >= 1; i--) {
+    const len = history[i].content.length;
+    if (tailChars + len > budget && startIdx < history.length) break;
+    tailChars += len;
+    startIdx = i;
+  }
+  // Ensure the kept tail starts cleanly on a `user` turn after `[first]` if `first` is `user`
+  while (startIdx < history.length - 1 && history[startIdx].role === 'user' && first.role === 'user') {
+    // Insert a compact ellipsis assistant bridge so roles strictly alternate user/assistant!
+    return [
+      first,
+      { role: 'assistant', content: '[…earlier turns omitted for context window…]' },
+      ...history.slice(startIdx),
+    ];
+  }
+  if (startIdx <= 1) return history;
+  return [first, ...history.slice(startIdx)];
+}
+
 export function buildForgeDataset({
   sessionsDir = null,
   importedRootDir = null,
@@ -237,177 +271,251 @@ export function buildForgeDataset({
   unifyCoreOpsToBaffle = true,
   outDir = null,
   includeSeeds = true,
+  returnRows = true,
+  maxSessionBytes = 6_000_000,
+  maxPromptChars = 56_000,
+  maxSingleTurnChars = 32_000,
+  maxTurnsPerSession = 40,
 } = {}) {
   const sftRows = [];
   const dpoPairs = [];
   let scannedSessions = 0;
+  let skippedOversizedSessions = 0;
   let skippedRawSecretTurns = 0;
+  let sftCount = 0;
+  let dpoCount = 0;
   const byHarness = {};
+  const dpoByMode = {};
 
-  /** @type {Array<{harness: string, sessionsDir: string}>} */
-  const rootsToScan = [];
-  const seenDirs = new Set();
-  const pushRoot = (harness, dir) => {
-    if (!dir || !fs.existsSync(dir)) return;
-    const abs = path.resolve(dir);
-    const k = process.platform === 'win32' ? abs.toLowerCase() : abs;
-    if (seenDirs.has(k)) return;
-    seenDirs.add(k);
-    rootsToScan.push({ harness, sessionsDir: abs });
-  };
-
-  if (sessionsDir) {
-    pushRoot(inferHarnessFromPath(sessionsDir), sessionsDir);
-  }
-  if (importedRootDir && fs.existsSync(importedRootDir)) {
-    for (const ent of fs.readdirSync(importedRootDir, { withFileTypes: true })) {
-      if (ent.isDirectory()) {
-        pushRoot(inferHarnessFromPath(ent.name), path.join(importedRootDir, ent.name));
-      }
-    }
-  }
-  if (includeSiblingHarnesses) {
-    for (const r of discoverHarnessSessionRoots({ homeRoot, extraRoots })) {
-      pushRoot(r.harness, r.sessionsDir);
-    }
-  }
-
-  const baffleSys = buildBaffleSystemPrompt();
-
-  for (const { harness, sessionsDir: rootDir } of rootsToScan) {
-    if (!fs.existsSync(rootDir)) continue;
-    for (const dirName of fs.readdirSync(rootDir)) {
-      const tf = path.join(rootDir, dirName, 'transcript.jsonl');
-      if (!fs.existsSync(tf)) continue;
-      let rawText;
-      try {
-        rawText = fs.readFileSync(tf, 'utf8');
-      } catch {
-        continue;
-      }
-      if (!rawText.trim()) continue;
-      scannedSessions++;
-
-      // Scrub non-baffle raw transcripts into `@sym:*` sentinels automatically!
-      const sanitizer = new SentinelSanitizer({ level: 'pii' });
-      const turns = parseAnyHarnessTranscript(rawText);
-      const history = [];
-      let sessionAdded = 0;
-
-      for (const turn of turns) {
-        const scrubbedContent = sanitizer.scrub(turn.content);
-        if (!scanForRawSecrets(scrubbedContent).clean) {
-          skippedRawSecretTurns++;
-          continue;
-        }
-
-        if (turn.role === 'user') {
-          history.push({ role: 'user', content: scrubbedContent });
-          continue;
-        }
-
-        // Assistant turn: inspect across all 4 harness dialects (`bf_ops`, `da_ops`, `dr_ops`, `bl_ops`)
-        const multiCheck = inspectMultiHarnessTurn(scrubbedContent);
-        if (!multiCheck.valid || history.length < 1) {
-          history.push({ role: 'assistant', content: scrubbedContent });
-          continue;
-        }
-
-        // Core file/shell/search turns (`read`, `replace`, `grep`, `glob`, `write`, `shell`, etc.)
-        // from `davai`/`davag`/`blenderbot` translate 1:1 into `bf_ops` + `--baffle:ID--`!
-        // Domain-specific turns (e.g. Blender `bpy.tx`, `splat.*`, `mesh.*`) keep their native dialect
-        // (`bl_ops` / `dr_ops`) so the model ALSO learns domain-specialized in-band ops without schema collision!
-        const convertToBfOps =
-          unifyCoreOpsToBaffle &&
-          (multiCheck.dialect === 'bf_ops' || !multiCheck.hasOps || multiCheck.allCoreOps);
-
-        const targetDialect = convertToBfOps ? 'bf_ops' : multiCheck.dialect;
-        const sysPrompt = buildSystemPromptForDialect(targetDialect, baffleSys);
-        const normHistory = [
-          { role: 'system', content: sysPrompt },
-          ...history.map((m) => ({
-            role: m.role,
-            content: convertToBfOps ? translateOpsFenceDialect(m.content, 'bf_ops') : m.content,
-          })),
-        ];
-        const finalAssistant = convertToBfOps
-          ? translateOpsFenceDialect(scrubbedContent, 'bf_ops')
-          : scrubbedContent;
-
-        // If converted to `bf_ops`, also run strict `scoreCompletion` verifier check!
-        if (convertToBfOps) {
-          const strict = scoreCompletion(finalAssistant, { requireOps: multiCheck.hasOps });
-          if (!strict.validProtocol) {
-            history.push({ role: 'assistant', content: scrubbedContent });
-            continue;
-          }
-        }
-
-        sftRows.push({
-          source: `${harness}:${dirName}`,
-          harness,
-          dialect: targetDialect || 'prose',
-          messages: [...normHistory, { role: 'assistant', content: finalAssistant }],
-        });
-        sessionAdded++;
-
-        if (multiCheck.hasOps) {
-          const mode = FAILURE_MODES[dpoPairs.length % FAILURE_MODES.length];
-          const chosenForDpo = translateOpsFenceDialect(finalAssistant, 'bf_ops');
-          dpoPairs.push({
-            source: `${harness}:${dirName}`,
-            harness,
-            failureMode: mode,
-            prompt: normHistory,
-            chosen: chosenForDpo,
-            rejected: synthesizeNegativeVariant(chosenForDpo, mode),
-          });
-        }
-
-        history.push({ role: 'assistant', content: scrubbedContent });
-      }
-
-      if (sessionAdded > 0) {
-        byHarness[harness] = (byHarness[harness] || 0) + sessionAdded;
-      }
-    }
-  }
-
-  if (includeSeeds) {
-    for (const seed of buildSeedPositiveExamples()) {
-      sftRows.push({
-        source: seed.id,
-        harness: 'seed',
-        dialect: 'bf_ops',
-        messages: [...seed.messages, { role: 'assistant', content: seed.chosen }],
-      });
-      for (const mode of FAILURE_MODES) {
-        dpoPairs.push({
-          source: seed.id,
-          harness: 'seed',
-          failureMode: mode,
-          prompt: seed.messages,
-          chosen: seed.chosen,
-          rejected: synthesizeNegativeVariant(seed.chosen, mode),
-        });
-      }
-    }
-  }
+  let sftFd = null;
+  let dpoFd = null;
+  let sftBytes = 0;
+  let dpoBytes = 0;
 
   if (outDir) {
     fs.mkdirSync(outDir, { recursive: true });
-    const sftPath = path.join(outDir, 'sft_trajectories.jsonl');
-    const dpoPath = path.join(outDir, 'dpo_pairs.jsonl');
-    fs.writeFileSync(sftPath, sftRows.map((r) => JSON.stringify(r)).join('\n') + '\n');
-    fs.writeFileSync(dpoPath, dpoPairs.map((r) => JSON.stringify(r)).join('\n') + '\n');
+    sftFd = fs.openSync(path.join(outDir, 'sft_trajectories.jsonl'), 'w');
+    dpoFd = fs.openSync(path.join(outDir, 'dpo_pairs.jsonl'), 'w');
+  }
+
+  const emitSft = (row) => {
+    sftCount++;
+    if (sftFd !== null) {
+      const line = JSON.stringify(row) + '\n';
+      sftBytes += Buffer.byteLength(line, 'utf8');
+      fs.writeSync(sftFd, line);
+    }
+    if (returnRows) sftRows.push(row);
+  };
+
+  const emitDpo = (pair) => {
+    dpoCount++;
+    dpoByMode[pair.failureMode] = (dpoByMode[pair.failureMode] || 0) + 1;
+    if (dpoFd !== null) {
+      const line = JSON.stringify(pair) + '\n';
+      dpoBytes += Buffer.byteLength(line, 'utf8');
+      fs.writeSync(dpoFd, line);
+    }
+    if (returnRows) dpoPairs.push(pair);
+  };
+
+  try {
+    /** @type {Array<{harness: string, sessionsDir: string}>} */
+    const rootsToScan = [];
+    const seenDirs = new Set();
+    const pushRoot = (harness, dir) => {
+      if (!dir || !fs.existsSync(dir)) return;
+      const abs = path.resolve(dir);
+      const k = process.platform === 'win32' ? abs.toLowerCase() : abs;
+      if (seenDirs.has(k)) return;
+      seenDirs.add(k);
+      rootsToScan.push({ harness, sessionsDir: abs });
+    };
+
+    if (sessionsDir) {
+      pushRoot(inferHarnessFromPath(sessionsDir), sessionsDir);
+    }
+    if (importedRootDir && fs.existsSync(importedRootDir)) {
+      for (const ent of fs.readdirSync(importedRootDir, { withFileTypes: true })) {
+        if (ent.isDirectory()) {
+          pushRoot(inferHarnessFromPath(ent.name), path.join(importedRootDir, ent.name));
+        }
+      }
+    }
+    if (includeSiblingHarnesses) {
+      for (const r of discoverHarnessSessionRoots({ homeRoot, extraRoots })) {
+        pushRoot(r.harness, r.sessionsDir);
+      }
+    }
+
+    const baffleSys = buildBaffleSystemPrompt();
+    const seenSessionIds = new Set();
+
+    for (const { harness, sessionsDir: rootDir } of rootsToScan) {
+      if (!fs.existsSync(rootDir)) continue;
+      for (const dirName of fs.readdirSync(rootDir)) {
+        // Deduplicate if the same session exists in both `~/.davai/sessions/<dir>` and `~/.baffle/imported_sessions/davai/<dir>`!
+        const dedupeKey = `${harness}:${dirName}`;
+        if (seenSessionIds.has(dedupeKey)) continue;
+
+        const tf = path.join(rootDir, dirName, 'transcript.jsonl');
+        if (!fs.existsSync(tf)) continue;
+        let stat;
+        try {
+          stat = fs.statSync(tf);
+        } catch {
+          continue;
+        }
+        if (stat.size === 0) continue;
+        if (maxSessionBytes > 0 && stat.size > maxSessionBytes) {
+          skippedOversizedSessions++;
+          continue;
+        }
+        let rawText;
+        try {
+          rawText = fs.readFileSync(tf, 'utf8');
+        } catch {
+          continue;
+        }
+        if (!rawText.trim()) continue;
+        seenSessionIds.add(dedupeKey);
+        scannedSessions++;
+
+        // Scrub non-baffle raw transcripts into `@sym:*` sentinels automatically!
+        const sanitizer = new SentinelSanitizer({ level: 'pii' });
+        const turns = parseAnyHarnessTranscript(rawText);
+        const history = [];
+        let sessionAdded = 0;
+
+        for (const turn of turns) {
+          const clippedRaw =
+            maxSingleTurnChars > 0 && turn.content.length > maxSingleTurnChars && turn.isOpResult
+              ? turn.content.slice(0, maxSingleTurnChars) + '\n…[truncated op output]…\n```'
+              : turn.content;
+          const scrubbedContent = sanitizer.scrub(clippedRaw);
+          if (!scanForRawSecrets(scrubbedContent).clean) {
+            skippedRawSecretTurns++;
+            continue;
+          }
+
+          if (turn.role === 'user') {
+            history.push({ role: 'user', content: scrubbedContent });
+            continue;
+          }
+
+          if (maxSingleTurnChars > 0 && scrubbedContent.length > maxSingleTurnChars) {
+            history.push({ role: 'assistant', content: scrubbedContent.slice(0, maxSingleTurnChars) });
+            continue;
+          }
+
+          // Assistant turn: inspect across all 4 harness dialects (`bf_ops`, `da_ops`, `dr_ops`, `bl_ops`)
+          const multiCheck = inspectMultiHarnessTurn(scrubbedContent);
+          if (!multiCheck.valid || history.length < 1 || history[history.length - 1].role !== 'user') {
+            history.push({ role: 'assistant', content: scrubbedContent });
+            continue;
+          }
+
+          if (maxTurnsPerSession > 0 && sessionAdded >= maxTurnsPerSession) {
+            history.push({ role: 'assistant', content: scrubbedContent });
+            continue;
+          }
+
+          // Core file/shell/search turns (`read`, `replace`, `grep`, `glob`, `write`, `shell`, etc.)
+          // from `davai`/`davag`/`blenderbot` translate 1:1 into `bf_ops` + `--baffle:ID--`!
+          // Domain-specific turns (e.g. Blender `bpy.tx`, `splat.*`, `mesh.*`) keep their native dialect
+          // (`bl_ops` / `dr_ops`) so the model ALSO learns domain-specialized in-band ops without schema collision!
+          const convertToBfOps =
+            unifyCoreOpsToBaffle &&
+            (multiCheck.dialect === 'bf_ops' || !multiCheck.hasOps || multiCheck.allCoreOps);
+
+          const targetDialect = convertToBfOps ? 'bf_ops' : multiCheck.dialect;
+          const sysPrompt = buildSystemPromptForDialect(targetDialect, baffleSys);
+          const boundedHistory = boundPromptHistory(history, maxPromptChars);
+          const normHistory = [
+            { role: 'system', content: sysPrompt },
+            ...boundedHistory.map((m) => ({
+              role: m.role,
+              content: convertToBfOps ? translateOpsFenceDialect(m.content, 'bf_ops') : m.content,
+            })),
+          ];
+          const finalAssistant = convertToBfOps
+            ? translateOpsFenceDialect(scrubbedContent, 'bf_ops')
+            : scrubbedContent;
+
+          // If converted to `bf_ops`, also run strict `scoreCompletion` verifier check!
+          if (convertToBfOps) {
+            const strict = scoreCompletion(finalAssistant, { requireOps: multiCheck.hasOps });
+            if (!strict.validProtocol) {
+              history.push({ role: 'assistant', content: scrubbedContent });
+              continue;
+            }
+          }
+
+          emitSft({
+            source: `${harness}:${dirName}`,
+            harness,
+            dialect: targetDialect || 'prose',
+            messages: [...normHistory, { role: 'assistant', content: finalAssistant }],
+          });
+          sessionAdded++;
+
+          if (multiCheck.hasOps) {
+            const mode = FAILURE_MODES[dpoCount % FAILURE_MODES.length];
+            const chosenForDpo = translateOpsFenceDialect(finalAssistant, 'bf_ops');
+            emitDpo({
+              source: `${harness}:${dirName}`,
+              harness,
+              failureMode: mode,
+              prompt: normHistory,
+              chosen: chosenForDpo,
+              rejected: synthesizeNegativeVariant(chosenForDpo, mode),
+            });
+          }
+
+          history.push({ role: 'assistant', content: scrubbedContent });
+        }
+
+        if (sessionAdded > 0) {
+          byHarness[harness] = (byHarness[harness] || 0) + sessionAdded;
+        }
+      }
+    }
+
+    if (includeSeeds) {
+      for (const seed of buildSeedPositiveExamples()) {
+        emitSft({
+          source: seed.id,
+          harness: 'seed',
+          dialect: 'bf_ops',
+          messages: [...seed.messages, { role: 'assistant', content: seed.chosen }],
+        });
+        for (const mode of FAILURE_MODES) {
+          emitDpo({
+            source: seed.id,
+            harness: 'seed',
+            failureMode: mode,
+            prompt: seed.messages,
+            chosen: seed.chosen,
+            rejected: synthesizeNegativeVariant(seed.chosen, mode),
+          });
+        }
+      }
+    }
+  } finally {
+    if (sftFd !== null) fs.closeSync(sftFd);
+    if (dpoFd !== null) fs.closeSync(dpoFd);
   }
 
   return {
     scannedSessions,
+    skippedOversizedSessions,
     skippedRawSecretTurns,
     byHarness,
-    sftCount: sftRows.length,
-    dpoCount: dpoPairs.length,
+    dpoByMode,
+    sftCount,
+    dpoCount,
+    sftBytes,
+    dpoBytes,
     sftRows,
     dpoPairs,
   };

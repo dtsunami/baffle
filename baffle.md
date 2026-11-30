@@ -164,7 +164,11 @@ Watch how clean a **100% Air-Gapped, Radio-Off Session Sync** becomes when you c
    * **Move to your MacBook / Windows rig:** Point the iPhone screen's animated Fountain-QR at the other machine's webcam (or beam `keymap.enc` via spread-spectrum audio if no webcam) and `--resume` instantly!
 
 * **Zero App-Store Gatekeeping (`src/ui/pocket/` Offline iOS PWA + Optional Swift Shell):**
-  * iOS Safari PWA ("Add to Home Screen") natively provides **60fps `BarcodeDetector` / WASM `zxing` camera scanning**, **raw `WebAudio` mic/speaker (`echoCancellation: false, noiseSuppression: false`)**, **WASM `libsodium` + DSSS/CSS + `ggwave`**, and **offline `OPFS` encrypted storage**—100% free, offline forever, zero Apple Developer account or App Store review required.
+  * iOS Safari PWA ("Add to Home Screen") natively provides **`jsQR` + `BarcodeDetector` camera scanning**, **raw `WebAudio` mic/speaker (`echoCancellation: false, noiseSuppression: false`)**, **pure-JS `dsss_chirp.js` + `rs_fec.js` (`RS(255,223)` Reed-Solomon FEC)**, and **offline `IndexedDB` + `crypto.subtle` (`AES-256-GCM` + `PBKDF2`) encrypted storage**—100% free, offline forever, zero Apple Developer account or App Store review required.
+  * **Field-Verified Single-Chirp Air-Gap Re-Seal (`/sync pickup` $\rightarrow$ `/sync dropoff`):**
+    1. **Named Per-Rig Root CA (`pocket_tls.js`, `pocket_server.js`, `sw.js`):** Single-port HTTPS + HTTP mux (`:45959`) mints an Apple-compliant ECDSA P-256 Root CA (`Baffle Pocket Root CA (<rig-name>)`) + 30-day SAN leaf; `/ca.crt` serves `inline` DER over plain `http://` and bypasses `sw.js` (`FetchEvent.respondWith`) so iOS Safari launches the native Configuration Profile installer cleanly.
+    2. **Pickup on Rig A (`/sync pickup`):** Packages and sentinel-scrubs all `.baffle`, `.davai`, `.davag`, and `.blenderbot` sessions into an `AES-256-GCM` fleet archive (`0xBF5A`) under a random 256-bit `K_A`, waits for `/api/mic-listening`, and chirps `K_A` (`0xBF59` + `RS(255,223)` FEC, upsampled to bandlimited 48 kHz FL+FR stereo via `ffplay` WASAPI so 4-channel USB interfaces output cleanly). iPhone captures `K_A` over room air and pulls the burn-on-first-read ciphertext.
+    3. **Single-Chirp Dropoff on Rig B (`/sync dropoff`):** Rig B generates a fresh 256-bit `K_B` and beams it in its acoustic dropoff beacon (`Rig B speaker -> iPhone mic`). As soon as the iPhone hears `K_B`, `reencryptFleetArchiveWeb()` decrypts under `K_A` and re-seals under `K_B` in RAM via WebCrypto `AES-256-GCM` (`~40 ms`), then POSTs the re-sealed ciphertext (`x-baffle-reencrypted: 1`). Rig B unlocks immediately—**neither `K_A` nor `K_B` ever crosses Wi-Fi/LAN, and zero iPhone speaker chirp or PC microphone is required on Rig B!**
 
 ---
 
@@ -224,7 +228,8 @@ Hard-won lessons from bringing up `DeepSeek-V4.1-Flash-1017` (`475.25 GiB`, MXFP
 | `/chaff <0..4>` | Fire $k$ jittered synthetic decoy prompts per real turn |
 | `/sip <listen \| call <num> \| takeover \| hangup>` | Register ephemeral SIP line, place automated call, warm-bridge to local mic/headset, or drop |
 | `/rendezvous <init \| join>` | Acoustic speakerphone handshake over a live cell call $\rightarrow$ spawns direct P2P DTLS-SRTP/Opus link |
-| `/sync <fountain \| dsss \| chirp \| pocket>` | Animated TUI Fountain-QR (`▀▄█`) + PSK Spread-Spectrum (`DSSS`/`CSS`) acoustic sync with iPhone Pocket PWA |
+| `/sync <pickup \| dropoff \| fountain \| pocket \| dsss-tx \| dsss-rx>` | Single-chirp air-gap fleet courier (`pickup`/`dropoff`), animated TUI Fountain-QR (`▀▄█`), and iOS Root CA / PWA onboarding (`pocket`) |
+| `/forge <profiles \| dataset \| train \| eval>` | Harvest multi-harness SFT + 5-way DPO trajectories, launch Modal `1×B200` LoRA training, and run `A0`/`A1` ablations |
 | `/modem <send \| listen \| devices>` | Send/receive XChaCha20-encrypted AFSK/BPSK/QPSK/acoustic frames on SIP or Bluetooth audio |
 | `/vault <unlock \| set <slug> \| list>` | Manage Argon2id secretbox entries (`@vault:slug`) |
 | `/tps` · `/context` · `/artifacts` | Inherited directly from `davai` (sentinel-safe token, TTFT & cost telemetry) |
@@ -276,8 +281,9 @@ baffle/
     ui/                           # Ported from `davai/src/ui/` (Ink TUI + `/sip`, `/modem`, `/sync` panes)
       pocket/                     # Offline-first iOS Safari PWA ("Baffle Pocket"): WebAudio ggwave + WASM libsodium + OPFS vault!
   ios/                            # Optional native SwiftUI + Secure Enclave / FaceID wrapper around `pocket` protocol
-  modal/
-    ephemeral_vllm.py             # Self-destructing Modal H100 vLLM Sandbox w/ RAM-only X25519 key
+  baffle_modal/
+    ephemeral_vllm.py             # Self-destructing Modal H100/B200 vLLM Sandbox w/ RAM-only X25519 key + `--enable-lora`
+    forge_trainer.py              # Ephemeral Modal `1×B200` "LoRA Without Regret" SFT + 5-way DPO trainer
   maneuvers/                      # Apache-2.0 YAML maneuver definitions
   test/                           # Runs identically via `npm test` on Windows, macOS & Linux/Pi
 ```
@@ -479,6 +485,8 @@ baffle doctor — 18 checks · 15 ok · 2 warn · 0 fail · 1 skip
 | `test/harness.test.js` | Realpath sandbox jail, `.bfignore`, op classification, NANP toll-fraud guard, planner validation, journal atomic writes |
 | `test/doctor.test.js` | Report shape, actionable warn/fail states, and the read-only guarantee (no session dir, vault bytes unchanged) |
 | `test/doctor-fix.test.js` | Probe-hardening (inconclusive → warn, not fail) and the `--fix` approval gate: never runs on a pipe, on `n`/Enter/`yes`/EOF, or without an explicit `-y` |
+| `test/pocket-ios.test.js` | Named per-rig Apple X.509v3 Root CA + 30-day SAN leaf, single-port HTTPS + HTTP `/ca.crt` mux, ESM `jsQR`, and Service Worker `.crt` bypass |
+| `test/sync-handlers.test.js` | Real `/sync pickup` + `/sync dropoff` handlers, single-chirp WebCrypto AES-256-GCM re-seal, RS(255,223) FEC burst recovery, 300 ppm skew, and 16k→48k stereo polyphase upsampler |
 | `test/baffle.test.js` | End-to-end: sentinel-only `transcript.jsonl` + `--resume`, DSSS/CSS/PSTN modem, Fountain-QR sync, SRTP rendezvous, Pocket PWA, Modal E2EE wire compat, forge ablations |
 
 Helpers live in `test/helpers/tmp.js` (`isolatedHome()` gives each test a throwaway `BAFFLE_HOME` + workspace so no test can touch the real vault).
@@ -503,18 +511,21 @@ The Dragos / Pivot-to-AI failure modes are each answered by a specific, testable
 node ./bin/baffle.js doctor
 node ./bin/baffle.js doctor --json          # CI gate: exit 1 on any failing check
 
-# 2. Full test matrix
+# 2. Full test matrix (105 tests across 9 suites)
 npm test
 
 # 3. Inspect sovereign model profiles (Inkling-2-Mini, varloop, Qwen3.8-27B, DeepSeek-V4.1)
 node ./bin/baffle.js forge profiles
 
-# 4. Synthesize sentinel-safe SFT + 5-way DPO data from local sessions
+# 4. Synthesize sentinel-safe SFT + 5-way DPO data across local + imported sessions
 node ./bin/baffle.js forge dataset
 
-# 5. Launch locked to sovereign inference (blocks all third-party cloud APIs)
-node ./bin/baffle.js --sovereign --modal 1xb200 -m inkling-2-mini   # E2EE Modal, native NVFP4+MXFP8
-node ./bin/baffle.js --sovereign --provider llamacpp                # 100% offline local llama.cpp
+# 5. Train "LoRA Without Regret" SFT + DPO adapter on Modal 1xB200 (saves to /cache/loras/<adapter>)
+node ./bin/baffle.js forge train --model inkling-2-mini --adapter inkling2_26b_bf_ops_v1 --dry-run
+node ./bin/baffle.js forge train --model inkling-2-mini --adapter inkling2_26b_bf_ops_v1 --gpu B200
+
+# 6. Launch locked to sovereign E2EE Modal inference with hot-loaded LoRA
+node ./bin/baffle.js --sovereign --modal 1xb200 -m inkling-2-mini
 ```
 
 Inside the REPL: `/doctor` · `/status` · `/audit` · `/model pair <architect> <executor>` · `/forge eval A1` · `/modal spawn 1xb200 inkling-2-mini <lora>`.

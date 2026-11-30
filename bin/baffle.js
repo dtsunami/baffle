@@ -22,7 +22,7 @@ USAGE
   baffle --resume [id]             resume sentinel-redacted session (hydrates w/ vault unlock)
   baffle doctor [--json]           check environment, keys, vault, sandbox, audit chain & audio (also /doctor)
       --fix [-y]                   print a fix command for each failing check and run it only on explicit "y"
-  baffle forge <profiles|dataset|eval>  Section 9 Inkling-2-Mini / Qwen3.8-27B tuning & ablation CLI
+  baffle forge <profiles|dataset|train|eval>  Section 9 Inkling-2-Mini / Qwen3.8-27B tuning & ablation CLI
 
 OPTIONS
   -p, --print              headless stdout mode (no TUI)
@@ -223,14 +223,91 @@ async function main() {
         importedRootDir: path.join(home, 'imported_sessions'),
         includeSiblingHarnesses: !baffleOnly,
         outDir,
+        returnRows: false,
       });
       const byH = Object.entries(ds.byHarness || {})
         .map(([h, n]) => `${h}=${n}`)
         .join(', ');
+      const mbSft = (ds.sftBytes / (1024 * 1024)).toFixed(2);
+      const mbDpo = (ds.dpoBytes / (1024 * 1024)).toFixed(2);
       process.stdout.write(
-        `✓ Baffle Forge dataset written to ${outDir} (${ds.scannedSessions} sessions -> ${ds.sftCount} SFT rows [${byH || 'seeds'}], ${ds.dpoCount} DPO pairs, ${ds.skippedRawSecretTurns} raw-secret turns skipped)\n`,
+        `✓ Baffle Forge dataset written to ${outDir}\n` +
+          `  Sessions scanned : ${ds.scannedSessions} (deduped across local + imported; ${ds.skippedRawSecretTurns} raw-secret turns skipped)\n` +
+          `  SFT trajectories : ${ds.sftCount} (${mbSft} MB) -> sft_trajectories.jsonl [${byH || 'seeds'}]\n` +
+          `  5-way DPO pairs  : ${ds.dpoCount} (${mbDpo} MB) -> dpo_pairs.jsonl\n`,
       );
       return 0;
+    }
+    if (sub === 'train') {
+      const { spawn } = await import('node:child_process');
+      const { resolveModalRunner, resolveHfModelId } = await import('../src/baffle/modal_ephemeral.js');
+      const home = resolveBaffleHome();
+      const dataDir = path.join(home, 'forge_data');
+      let sftFile = path.join(dataDir, 'sft_trajectories.jsonl');
+      let dpoFile = path.join(dataDir, 'dpo_pairs.jsonl');
+      let baseModel = 'thinkingmachines/Inkling-2-Mini';
+      let adapterName = 'inkling2_26b_bf_ops_v1';
+      let gpu = 'B200';
+      let loraRank = '32';
+      let dryRun = false;
+
+      const restArgs = rawArgv.slice(2);
+      for (let i = 0; i < restArgs.length; i++) {
+        const a = restArgs[i];
+        if (a === '--model' || a === '-m') baseModel = resolveHfModelId(restArgs[++i] || baseModel);
+        else if (a === '--adapter') adapterName = restArgs[++i] || adapterName;
+        else if (a === '--gpu') gpu = restArgs[++i] || gpu;
+        else if (a === '--rank') loraRank = restArgs[++i] || loraRank;
+        else if (a === '--sft-file') sftFile = restArgs[++i] || sftFile;
+        else if (a === '--dpo-file') dpoFile = restArgs[++i] || dpoFile;
+        else if (a === '--no-dpo') dpoFile = '';
+        else if (a === '--dry-run') dryRun = true;
+      }
+
+      if (!fs.existsSync(sftFile)) {
+        process.stderr.write(`Missing ${sftFile} — run \`baffle forge dataset\` first.\n`);
+        return 1;
+      }
+
+      const trainerScript = path.join(HERE, '..', 'baffle_modal', 'forge_trainer.py');
+      const runner = resolveModalRunner();
+      // Swap `ephemeral_vllm.py` in `runner.prefixArgs` for `forge_trainer.py`
+      const modalArgs = runner.prefixArgs.map((x) => (x.endsWith('ephemeral_vllm.py') ? trainerScript : x));
+      const fullArgs = [
+        ...modalArgs,
+        '--base-model',
+        baseModel,
+        '--sft-file',
+        sftFile,
+        ...(dpoFile && fs.existsSync(dpoFile) ? ['--dpo-file', dpoFile] : []),
+        '--adapter-name',
+        adapterName,
+        '--gpu',
+        gpu,
+        '--lora-rank',
+        String(loraRank),
+      ];
+
+      process.stdout.write(
+        `Baffle Forge LoRA SFT + DPO Trainer\n` +
+          `  Base Model : ${baseModel}\n` +
+          `  Adapter    : /cache/loras/${adapterName} (rank=${loraRank}, Attention + MLP/MoE)\n` +
+          `  GPU        : ${gpu}\n` +
+          `  SFT Data   : ${sftFile} (${(fs.statSync(sftFile).size / (1024 * 1024)).toFixed(2)} MB)\n` +
+          `  DPO Data   : ${dpoFile && fs.existsSync(dpoFile) ? `${dpoFile} (${(fs.statSync(dpoFile).size / (1024 * 1024)).toFixed(2)} MB)` : 'none'}\n` +
+          `  Command    : ${runner.cmd} ${fullArgs.join(' ')}\n`,
+      );
+      if (dryRun) return 0;
+
+      const exitCode = await new Promise((resolve, reject) => {
+        const child = spawn(runner.cmd, fullArgs, {
+          stdio: 'inherit',
+          env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+        });
+        child.on('error', reject);
+        child.on('close', (code) => resolve(code ?? 1));
+      });
+      return exitCode;
     }
     if (sub === 'eval') {
       const arm = (rawArgv[2] || 'A1').toUpperCase() === 'A0' ? 'A0' : 'A1';
@@ -243,7 +320,7 @@ async function main() {
       }
       return 0;
     }
-    process.stderr.write('Usage: baffle forge <profiles | dataset [outDir] | eval [A0|A1]>\n');
+    process.stderr.write('Usage: baffle forge <profiles | dataset [outDir] | train [--dry-run] | eval [A0|A1]>\n');
     return 2;
   }
 
