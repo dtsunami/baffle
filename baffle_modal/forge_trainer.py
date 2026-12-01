@@ -223,6 +223,7 @@ def run_lora_training(
     max_steps: int = -1,
     add_steps: int = 0,
     dpo_only: bool = False,
+    merge_only: bool = False,
     learning_rate: float = 1e-4,
     reasoning_effort: str = "low",
     resume_adapter: bool = False,
@@ -293,8 +294,11 @@ def run_lora_training(
         except OSError:
             pass
 
-    sft_rows = _unpack_jsonl_arg(sft_jsonl)
-    if not sft_rows:
+    if merge_only:
+        resume_adapter = True
+        merge_16bit = True
+    sft_rows = _unpack_jsonl_arg(sft_jsonl) if not (merge_only or dpo_only) else []
+    if not sft_rows and not (merge_only or dpo_only):
         raise ValueError("No SFT rows provided to run_lora_training")
 
     is_inkling = _is_inkling_model(base_model)
@@ -350,21 +354,61 @@ def run_lora_training(
     )
     t_load0 = time.monotonic()
 
-    # Load base weights once, then attach saved PEFT weights or initialize PEFT so
-    # `trainer.train(resume_from_checkpoint=...)` restores exact LoRA + 8-bit AdamW + LR schedule!
-    model, tokenizer = FastModel.from_pretrained(
-        model_name=load_repo,
-        max_seq_length=max_seq_length,
-        load_in_4bit=True,
-        full_finetuning=False,
+    # CRITICAL for Unsloth `save_pretrained_merged`: NEVER attach an adapter via `peft.PeftModel.from_pretrained(...)`!
+    # Unsloth requires loading saved adapters directly via `FastModel.from_pretrained(model_name=str(out_dir), ...)`
+    # so its internal LoRA hooks are registered on `model` for `save_pretrained_merged` / `save_pretrained_gguf`!
+    load_saved_peft_directly = (
+        has_existing_adapter
+        and (out_dir / "adapter_config.json").is_file()
+        and (merge_only or (latest_dpo_ckpt is None if dpo_only else latest_sft_ckpt is None))
     )
-    if has_existing_adapter and latest_sft_ckpt is None and (out_dir / "adapter_config.json").is_file():
-        from peft import PeftModel
+    if load_saved_peft_directly:
+        import shutil
 
+        # If `merge_only` runs and `dpo_ckpt/checkpoint-<N>` exists while `rolling_ckpt_meta.json` in `out_dir`
+        # was overwritten by a 0-step `sft_complete` save, restore the trained DPO adapter from `latest_dpo_ckpt`!
+        if merge_only and latest_dpo_ckpt is not None and (latest_dpo_ckpt / "adapter_model.safetensors").is_file():
+            rmeta_p = out_dir / "rolling_ckpt_meta.json"
+            rmeta = json.loads(rmeta_p.read_text(encoding="utf-8")) if rmeta_p.is_file() else {}
+            if rmeta.get("phase") == "sft_complete":
+                _record_ev({"event": "stage", "stage": "restoring_dpo_ckpt", "job_id": job_id, "dpo_ckpt": str(latest_dpo_ckpt)})
+                for fn in ("adapter_config.json", "adapter_model.safetensors"):
+                    if (latest_dpo_ckpt / fn).is_file():
+                        shutil.copy2(latest_dpo_ckpt / fn, out_dir / fn)
+                rmeta.update({"phase": "dpo_complete", "lastSavedStep": prev_dpo_step, "restoredFrom": str(latest_dpo_ckpt)})
+                rmeta_p.write_text(json.dumps(rmeta, indent=2) + "\n", encoding="utf-8")
+                hf_vol.commit()
+
+        out_acfg = out_dir / "adapter_config.json"
+        try:
+            acfg_obj = json.loads(out_acfg.read_text(encoding="utf-8"))
+            if acfg_obj.get("base_model_name_or_path") != target_repo:
+                acfg_obj["base_model_name_or_path"] = target_repo
+                out_acfg.write_text(json.dumps(acfg_obj, indent=2) + "\n", encoding="utf-8")
+        except Exception:
+            pass
+        if dpo_only and not merge_only and not (out_dir / "sft_final_backup" / "adapter_config.json").is_file():
+            sft_bak = out_dir / "sft_final_backup"
+            sft_bak.mkdir(parents=True, exist_ok=True)
+            for fn in ("adapter_config.json", "adapter_model.safetensors", "baffle_forge_meta.json"):
+                if (out_dir / fn).is_file():
+                    shutil.copy2(out_dir / fn, sft_bak / fn)
         _record_ev({"event": "stage", "stage": "resuming_adapter", "job_id": job_id, "adapter_dir": str(out_dir)})
-        model = PeftModel.from_pretrained(model, str(out_dir), is_trainable=True)
-        FastModel.for_training(model)
+        model, tokenizer = FastModel.from_pretrained(
+            model_name=str(out_dir),
+            max_seq_length=max_seq_length,
+            load_in_4bit=True,
+            full_finetuning=False,
+        )
+        if not merge_only:
+            FastModel.for_training(model)
     else:
+        model, tokenizer = FastModel.from_pretrained(
+            model_name=load_repo,
+            max_seq_length=max_seq_length,
+            load_in_4bit=True,
+            full_finetuning=False,
+        )
         if latest_sft_ckpt is not None:
             # Rewrite stale `/tmp/local_model_nvme` in `base_model_name_or_path` inside the checkpoint's
             # `adapter_config.json` so PEFT/Unsloth never loses track of the canonical Hub repo ID!
@@ -615,8 +659,8 @@ def run_lora_training(
             tpl_kwargs["reasoning_effort"] = reasoning_effort
         return tokenizer.apply_chat_template(messages, **tpl_kwargs)
 
-    formatted_texts = [{"text": _render_chat(r["messages"], add_gen=False)} for r in sft_rows]
-    sft_ds = Dataset.from_list(formatted_texts)
+    formatted_texts = [{"text": _render_chat(r["messages"], add_gen=False)} for r in sft_rows] if sft_rows else []
+    sft_ds = Dataset.from_list(formatted_texts) if formatted_texts else None
 
     # Compute target `max_steps` cleanly for `--add-steps N` bursts (`blenderbot` 3DGS burst style!):
     #   e.g. saved at step 300 + `--resume --add-steps 200` -> `target_sft_steps = 500`, picking up at step 301
@@ -641,7 +685,7 @@ def run_lora_training(
     sec_per_step = 0.0
     sft_final_loss = 0.0
 
-    if not dpo_only:
+    if not dpo_only and not merge_only:
         sft_cfg_kwargs = dict(
             output_dir=str(out_dir / "sft_ckpt"),
             dataset_text_field="text",
@@ -705,10 +749,10 @@ def run_lora_training(
         trainer.save_model(str(end_ckpt))
         _save_rolling_latest("sft_complete", sft_steps, reason="end_of_sft")
 
-    dpo_rows = _unpack_jsonl_arg(dpo_jsonl)
+    dpo_rows = _unpack_jsonl_arg(dpo_jsonl) if not merge_only else []
     dpo_loss = None
     dpo_sec = 0.0
-    if dpo_rows and not ctl_state["stopped_all"]:
+    if dpo_rows and not merge_only and not ctl_state["stopped_all"]:
         _record_ev({"event": "stage", "stage": "dpo_train", "job_id": job_id, "pairs": len(dpo_rows)})
         dpo_ds = Dataset.from_list(
             [
@@ -720,17 +764,25 @@ def run_lora_training(
                 for r in dpo_rows
             ]
         )
-        eff_dpo_steps = (
-            (prev_dpo_step + max(2, add_steps // 2))
-            if add_steps > 0
-            else (max(2, max_steps // 2) if (max_steps and max_steps > 0) else -1)
-        )
+        if dpo_only:
+            eff_dpo_steps = (
+                (prev_dpo_step + add_steps)
+                if add_steps > 0
+                else (max_steps if (max_steps and max_steps > 0) else -1)
+            )
+        else:
+            eff_dpo_steps = (
+                (prev_dpo_step + max(2, add_steps // 2))
+                if add_steps > 0
+                else (max(2, max_steps // 2) if (max_steps and max_steps > 0) else -1)
+            )
         dpo_cfg_kwargs = dict(
             output_dir=str(out_dir / "dpo_ckpt"),
+            beta=0.1,
             max_length=max_seq_length,
             per_device_train_batch_size=1,
             gradient_accumulation_steps=4,
-            learning_rate=learning_rate * 0.25,
+            learning_rate=learning_rate * 0.1,
             optim="adamw_8bit",
             logging_steps=1,
             disable_tqdm=True,
@@ -745,6 +797,13 @@ def run_lora_training(
         else:
             dpo_cfg_kwargs["num_train_epochs"] = 1
 
+        try:
+            from unsloth import PatchDPOTrainer
+
+            PatchDPOTrainer()
+        except Exception:
+            pass
+
         t_dpo0 = time.monotonic()
         dpo_trainer = DPOTrainer(
             model=model,
@@ -758,12 +817,14 @@ def run_lora_training(
         dpo_loss = float(getattr(dpo_out, "training_loss", 0.0))
     _jit_stop.set()
 
-    _record_ev({"event": "stage", "stage": "saving_adapter", "job_id": job_id, "out_dir": str(out_dir)})
-    model.save_pretrained(str(out_dir))
-    tokenizer.save_pretrained(str(out_dir))
-    hf_vol.commit()
+    if not merge_only:
+        _record_ev({"event": "stage", "stage": "saving_adapter", "job_id": job_id, "out_dir": str(out_dir)})
+        model.save_pretrained(str(out_dir))
+        tokenizer.save_pretrained(str(out_dir))
+        hf_vol.commit()
 
     merged_path = None
+    quant_meta = None
     if merge_16bit:
         merged_dir = Path(f"/cache/merged/{adapter_name}")
         merged_dir.mkdir(parents=True, exist_ok=True)
@@ -773,15 +834,208 @@ def run_lora_training(
         if is_inkling and not (unsloth_bf16_snap and Path(unsloth_bf16_snap).exists()):
             os.environ.pop("HF_HUB_OFFLINE", None)
             os.environ.pop("TRANSFORMERS_OFFLINE", None)
-        # Ensure `model.config._name_or_path` points to the canonical Hub ID (not `/tmp/local_model_nvme`
-        # inherited from a resumed checkpoint's `adapter_config.json`) before Unsloth resolves 16-bit weights!
-        if hasattr(model, "config") and str(getattr(model.config, "_name_or_path", "")).startswith("/tmp/"):
+        # Ensure `model.config._name_or_path` points to the canonical Hub ID (not `/tmp/...` or `/cache/...`)
+        # before Unsloth resolves 16-bit base weights!
+        if hasattr(model, "config") and str(getattr(model.config, "_name_or_path", "")).startswith(("/tmp/", "/cache/")):
             model.config._name_or_path = target_repo
         if hasattr(model, "base_model") and hasattr(model.base_model, "model") and hasattr(model.base_model.model, "config"):
-            if str(getattr(model.base_model.model.config, "_name_or_path", "")).startswith("/tmp/"):
+            if str(getattr(model.base_model.model.config, "_name_or_path", "")).startswith(("/tmp/", "/cache/")):
                 model.base_model.model.config._name_or_path = target_repo
-        model.save_pretrained_merged(str(merged_dir), tokenizer, save_method="merged_16bit")
+        try:
+            model.save_pretrained_merged(str(merged_dir), tokenizer, save_method="merged_16bit")
+        except RuntimeError as merge_err:
+            if gpu_total_gib < 90 or not (unsloth_bf16_snap and Path(unsloth_bf16_snap).exists()):
+                raise
+            import gc
+            from peft import PeftModel
+            from transformers import AutoModelForImageTextToText
+
+            _record_ev({"event": "stage", "stage": "merging_bf16_fallback", "job_id": job_id, "reason": str(merge_err)[:160]})
+            del model
+            gc.collect()
+            torch.cuda.empty_cache()
+            bf16_base = AutoModelForImageTextToText.from_pretrained(
+                unsloth_bf16_snap,
+                torch_dtype=torch.bfloat16,
+                device_map="cuda:0",
+                trust_remote_code=True,
+            )
+            model = PeftModel.from_pretrained(bf16_base, str(out_dir)).merge_and_unload()
+            model.save_pretrained(str(merged_dir), safe_serialization=True)
+            tokenizer.save_pretrained(str(merged_dir))
         merged_path = str(merged_dir)
+
+        # Post-merge native `NVFP4 + MXFP8` expert quantization for `Inkling-2` (`vllm/models/inkling2` rejects BF16 experts!)
+        if is_inkling and "varloop" not in base_model.lower():
+            base_snap = (cached_repos or {}).get(base_model)
+            if not base_snap or not Path(base_snap).is_dir():
+                snaps = sorted(Path("/cache/hf/hub/models--thinkingmachines--Inkling-2-Mini/snapshots").glob("*"))
+                base_snap = str(snaps[-1]) if snaps else None
+            if base_snap and Path(base_snap).is_dir():
+                import gc
+                import re
+                import shutil
+                from safetensors import safe_open
+                from safetensors.torch import save_file
+
+                _record_ev({"event": "stage", "stage": "quantizing_nvfp4", "job_id": job_id, "merged_dir": str(merged_dir)})
+                if not export_gguf:
+                    del model
+                    gc.collect()
+                torch.cuda.empty_cache()
+
+                base_p = Path(base_snap)
+                qcfg = json.loads((base_p / "hf_quant_config.json").read_text(encoding="utf-8"))
+                mxfp8_keys: set[str] = set()
+                for g in qcfg.get("model", {}).get("parameter_groups", []):
+                    if g.get("compute_dtype") == "mxfp8":
+                        mxfp8_keys.update(g.get("tensors", []))
+
+                sf_dt = {
+                    "F32": torch.float32,
+                    "BF16": torch.bfloat16,
+                    "F16": torch.float16,
+                    "F8_E4M3": torch.float8_e4m3fn,
+                    "U8": torch.uint8,
+                }
+                base_hdrs: dict[str, dict] = {}
+                for bsf in sorted(p for p in base_p.glob("*.safetensors") if p.name != "mtp.safetensors"):
+                    with open(bsf, "rb") as fbh:
+                        hlen = int.from_bytes(fbh.read(8), "little")
+                        hdr = json.loads(fbh.read(hlen).decode("utf-8"))
+                    hdr.pop("__metadata__", None)
+                    for hk, hv in hdr.items():
+                        base_hdrs[hk] = {"shard": bsf, "dtype": hv["dtype"], "shape": list(hv["shape"])}
+
+                stage_q = Path("/tmp/baffle_post_merge_quant")
+                shutil.rmtree(stage_q, ignore_errors=True)
+                stage_q.mkdir(parents=True, exist_ok=True)
+                midx = merged_dir / "model.safetensors.index.json"
+                src_sfs = (
+                    sorted({merged_dir / sh for sh in json.loads(midx.read_text(encoding="utf-8"))["weight_map"].values()})
+                    if midx.is_file()
+                    else sorted(p for p in merged_dir.glob("*.safetensors") if p.name != "mtp.safetensors")
+                )
+
+                exp_pat = re.compile(r"^model\.llm\.layers\.(\d+)\.mlp\.experts\.(w13|w2)_weight$")
+                cur_d: dict[str, torch.Tensor] = {}
+                cur_b = 0
+                tot_b = 0
+                parts: list[tuple[Path, list[str]]] = []
+                seen_keys: set[str] = set()
+
+                def _flush_q() -> None:
+                    nonlocal cur_d, cur_b
+                    if not cur_d:
+                        return
+                    tp = stage_q / f"_p_{len(parts) + 1:05d}.safetensors"
+                    save_file(cur_d, str(tp), metadata={"format": "pt"})
+                    parts.append((tp, list(cur_d.keys())))
+                    cur_d = {}
+                    cur_b = 0
+
+                def _put_q(kname: str, tval: torch.Tensor) -> None:
+                    nonlocal cur_b, tot_b
+                    nb = tval.numel() * tval.element_size()
+                    if cur_d and (cur_b + nb > 4_800_000_000):
+                        _flush_q()
+                    cur_d[kname] = tval.contiguous()
+                    cur_b += nb
+                    tot_b += nb
+                    seen_keys.add(kname)
+
+                for sf_in in src_sfs:
+                    with safe_open(str(sf_in), framework="pt", device="cpu") as fin:
+                        for tk in fin.keys():
+                            if exp_pat.match(tk):
+                                wg = fin.get_tensor(tk).cuda()
+                                e_n, r_n, c_n = wg.shape
+                                if tk in mxfp8_keys:
+                                    gr = wg.float().view(e_n, r_n, c_n // 32, 32)
+                                    rs = gr.abs().amax(dim=-1) * (1.0 / 448.0)
+                                    ex = ((rs.view(torch.int32) + 0x007FFFFF) & 0x7F800000) >> 23
+                                    ex = torch.where(rs <= 2.0**-127, torch.zeros_like(ex), torch.clamp(ex, max=254))
+                                    sf = torch.where(ex == 0, torch.full_like(rs, 2.0**-127), (ex << 23).view(torch.float32))
+                                    qw = (gr / sf[..., None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(e_n, r_n, c_n).cpu()
+                                    qs = ex.to(torch.uint8).cpu()
+                                    del wg
+                                    _put_q(tk, qw)
+                                    _put_q(f"{tk}_scale", qs)
+                                else:
+                                    wf = wg.float()
+                                    wa = wf.abs().amax(dim=(1, 2))
+                                    sa = torch.clamp(wa, min=1e-12)
+                                    bl = wf.view(e_n, r_n, c_n // 16, 16)
+                                    bm = bl.abs().amax(dim=-1)
+                                    rws = torch.where(
+                                        wa[:, None, None] > 0,
+                                        (bm * (448.0 / sa[:, None, None])).clamp(max=448.0),
+                                        torch.zeros_like(bm),
+                                    )
+                                    ws8 = rws.to(torch.float8_e4m3fn)
+                                    efs = ws8.float() * (wa / 2688.0)[:, None, None]
+                                    nm = torch.where(efs[..., None] > 0, bl / efs[..., None], torch.zeros_like(bl))
+                                    ab = nm.abs()
+                                    cd = torch.zeros(ab.shape, dtype=torch.uint8, device=ab.device)
+                                    for thr, val in ((0.25, 1), (0.75, 2), (1.25, 3), (1.75, 4), (2.5, 5), (3.5, 6), (5.0, 7)):
+                                        cond = (ab >= thr) if val in (2, 4, 6) else (ab > thr)
+                                        cd = torch.where(cond, torch.full_like(cd, val), cd)
+                                    sg = torch.signbit(nm).to(torch.uint8) << 3
+                                    e2 = (cd | sg).view(e_n, r_n, c_n // 2, 2)
+                                    pk = (e2[..., 0] | (e2[..., 1] << 4)).cpu()
+                                    del wg
+                                    _put_q(tk, pk)
+                                    _put_q(f"{tk}_scale", ws8.cpu())
+                                    _put_q(f"{tk}_amax", wa.cpu())
+                                    _put_q(f"{tk}_outer_scale_denominator", torch.tensor([2688.0], dtype=torch.float32))
+                            elif tk in base_hdrs:
+                                tc = fin.get_tensor(tk)
+                                edt = sf_dt[base_hdrs[tk]["dtype"]]
+                                if tc.dtype != edt:
+                                    tc = tc.to(edt)
+                                _put_q(tk, tc)
+
+                for mk in sorted(set(base_hdrs.keys()) - seen_keys):
+                    with safe_open(str(base_hdrs[mk]["shard"]), framework="pt", device="cpu") as fb:
+                        _put_q(mk, fb.get_tensor(mk))
+                _flush_q()
+
+                wmap_out: dict[str, str] = {}
+                for i_p, (tp, ks) in enumerate(parts, 1):
+                    fname = f"model-{i_p:05d}-of-{len(parts):05d}.safetensors"
+                    tp.rename(stage_q / fname)
+                    for k in ks:
+                        wmap_out[k] = fname
+                (stage_q / "model.safetensors.index.json").write_text(
+                    json.dumps({"metadata": {"total_size": tot_b}, "weight_map": wmap_out}, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+                shutil.copy2(base_p / "hf_quant_config.json", stage_q / "hf_quant_config.json")
+                for aux in ("mtp.safetensors", "tiktoken"):
+                    s_aux = base_p / aux
+                    if s_aux.exists() and not (merged_dir / aux).exists():
+                        if s_aux.is_dir():
+                            shutil.copytree(s_aux, stage_q / aux, dirs_exist_ok=True)
+                        else:
+                            shutil.copy2(s_aux, stage_q / aux)
+                m_cfg_p = merged_dir / "config.json"
+                b_cfg = json.loads((base_p / "config.json").read_text(encoding="utf-8"))
+                m_cfg = json.loads(m_cfg_p.read_text(encoding="utf-8")) if m_cfg_p.is_file() else dict(b_cfg)
+                m_cfg.pop("unsloth_version", None)
+                if "quantization_config" in b_cfg:
+                    m_cfg["quantization_config"] = b_cfg["quantization_config"]
+                (stage_q / "config.json").write_text(json.dumps(m_cfg, indent=2) + "\n", encoding="utf-8")
+                quant_meta = {"quantMethod": "inkling2_nvfp4_mxfp8", "totalGiB": round(tot_b / (1024**3), 2), "numShards": len(parts)}
+                (stage_q / "baffle_quant_meta.json").write_text(json.dumps(quant_meta, indent=2) + "\n", encoding="utf-8")
+
+                for old_sf in merged_dir.glob("model-*.safetensors"):
+                    old_sf.unlink()
+                for st_item in stage_q.iterdir():
+                    dst_i = merged_dir / st_item.name
+                    if dst_i.exists():
+                        shutil.rmtree(dst_i) if dst_i.is_dir() else dst_i.unlink()
+                    shutil.move(str(st_item), str(dst_i))
+                shutil.rmtree(stage_q, ignore_errors=True)
 
     gguf_path = None
     if export_gguf:
@@ -816,6 +1070,7 @@ def run_lora_training(
         "dpoSec": dpo_sec,
         "dpoLoss": dpo_loss,
         "mergedPath": merged_path,
+        "quantMeta": quant_meta,
         "ggufPath": gguf_path,
         "elapsedSec": wall_total,
         "costUsd": total_cost_usd,
@@ -841,6 +1096,7 @@ def main(
     smoke_steps: int = 0,
     add_steps: int = 0,
     dpo_only: bool = False,
+    merge_only: bool = False,
     resume_adapter: bool = False,
     merge_16bit: bool = False,
     export_gguf: str = "",
@@ -858,7 +1114,10 @@ def main(
         print("BAFFLE_FORGE_CTL_ACK", json.dumps(merged), flush=True)
         return
 
-    if not sft_file or not Path(sft_file).is_file():
+    if merge_only:
+        resume_adapter = True
+        merge_16bit = True
+    elif not sft_file or not Path(sft_file).is_file():
         raise SystemExit("Pass --sft-file <path/to/sft_trajectories.jsonl> generated by `baffle forge dataset`")
 
     if getattr(app, "app_id", None):
@@ -892,23 +1151,27 @@ def main(
     # whose saved dataloader state at step N > 40 expects the full dataset length!).
     is_resuming = bool(resume_adapter or (add_steps > 0))
     slice_n = (smoke_steps * 8) if (0 < smoke_steps <= 25 and not is_resuming) else 0
-    sft_gz = gzip.compress(_read_maybe_slice(sft_file, slice_n), compresslevel=6)
-    dpo_gz = (
-        gzip.compress(_read_maybe_slice(dpo_file, slice_n), compresslevel=6)
-        if dpo_file and Path(dpo_file).is_file()
-        else b""
-    )
-    _emit_ev(
-        {
-            "event": "stage",
-            "stage": "uploading_dataset",
-            "job_id": eff_job_id,
-            "sft_mb": round(len(sft_gz) / 1048576, 2),
-            "dpo_mb": round(len(dpo_gz) / 1048576, 2),
-            "gpu": modal_gpu,
-            "smoke_steps": smoke_steps,
-        }
-    )
+    if merge_only:
+        sft_gz = b""
+        dpo_gz = b""
+    else:
+        sft_gz = gzip.compress(_read_maybe_slice(sft_file, slice_n), compresslevel=6) if not dpo_only else b""
+        dpo_gz = (
+            gzip.compress(_read_maybe_slice(dpo_file, slice_n), compresslevel=6)
+            if dpo_file and Path(dpo_file).is_file()
+            else b""
+        )
+        _emit_ev(
+            {
+                "event": "stage",
+                "stage": "uploading_dataset",
+                "job_id": eff_job_id,
+                "sft_mb": round(len(sft_gz) / 1048576, 2),
+                "dpo_mb": round(len(dpo_gz) / 1048576, 2),
+                "gpu": modal_gpu,
+                "smoke_steps": smoke_steps,
+            }
+        )
 
     fn = run_lora_training.with_options(gpu=modal_gpu)
     res = fn.remote(
@@ -923,6 +1186,7 @@ def main(
         max_steps=smoke_steps if smoke_steps > 0 else -1,
         add_steps=add_steps,
         dpo_only=dpo_only,
+        merge_only=merge_only,
         resume_adapter=resume_adapter or (add_steps > 0),
         merge_16bit=merge_16bit,
         export_gguf=export_gguf,

@@ -292,8 +292,16 @@ def _run_ephemeral_worker_impl(
     else:
         cuda_home, lib_dirs, bin_dirs = _setup_cuda13_toolkit()
 
+    # Resolve fine-tuned merged checkpoint (`/cache/merged/<lora_name>`) BEFORE local NVMe staging
+    # so single-GPU Blackwell containers stage the active 18.6 GiB NVFP4+MXFP8 merged model directly to `/tmp/model_nvme`!
+    merged_dir = Path(f"/cache/merged/{lora_name}") if lora_name else None
+    serving_merged = bool(merged_dir and merged_dir.is_dir())
+    if serving_merged:
+        local_model_dir = str(merged_dir)
+        print(f"[baffle-modal] Resolved merged fine-tuned checkpoint: {merged_dir}", flush=True)
+
     # Stage single-GPU (~20 GB) checkpoints to container-local NVMe (`/tmp/model_nvme`) for 10x faster mmap + DSpark load!
-    if tp_size == 1 and cached_offline and Path(local_model_dir).is_dir():
+    if tp_size == 1 and (cached_offline or serving_merged) and Path(local_model_dir).is_dir():
         nvme_model_dir = Path("/tmp/model_nvme")
         if not nvme_model_dir.exists():
             t_nv0 = time.monotonic()
@@ -416,11 +424,10 @@ def _run_ephemeral_worker_impl(
             "--disable-custom-all-reduce",
             "--enforce-eager",
         ]
-    # Support loading full merged checkpoints (`/cache/merged/<lora_name>`) OR PEFT LoRA adapters (`/cache/loras/<lora_name>`)!
-    merged_dir = Path(f"/cache/merged/{lora_name}") if lora_name else None
-    if merged_dir and merged_dir.is_dir():
-        vllm_cmd[2] = str(merged_dir)
-        print(f"[baffle-modal] Serving merged fine-tuned checkpoint: {merged_dir}", flush=True)
+    # Support loading full merged checkpoints (`/cache/merged/<lora_name>`, already staged to `local_model_dir`)
+    # OR PEFT LoRA adapters (`/cache/loras/<lora_name>`)!
+    if serving_merged:
+        print(f"[baffle-modal] Serving merged fine-tuned checkpoint from {local_model_dir} (source: {merged_dir})", flush=True)
     elif lora_name:
         lora_dir = Path(f"/cache/loras/{lora_name}")
         if lora_dir.is_dir():
@@ -432,7 +439,7 @@ def _run_ephemeral_worker_impl(
         #      (4x faster decode than `--enforce-eager`, while skipping 16..32 bucket capture bloat!)
         #   3. Built-in `DSpark` speculative decoding (`mtp.safetensors` inside the base checkpoint, 0 extra VRAM)
         #      drafts 5 tokens per step (~1.25x-1.6x boost on structured JSON / `bf_ops` code)!
-        use_dspark = not (merged_dir and merged_dir.is_dir())
+        use_dspark = not serving_merged
         vllm_cmd += [
             "--limit-mm-per-prompt",
             '{"image":0}',
@@ -688,7 +695,7 @@ def _run_ephemeral_worker_impl(
         ]
         is_inkling_req = "inkling" in model_repo.lower() or "varloop" in model_repo.lower()
         vllm_payload = {
-            "model": inner.get("lora") or model_repo,
+            "model": model_repo if serving_merged else (inner.get("lora") or model_repo),
             "messages": inner["messages"],
             "temperature": inner.get("temperature", 0.6 if is_inkling_req else 0.2),
             "max_tokens": inner.get("max_tokens", 2048 if is_inkling_req else 16384),

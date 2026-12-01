@@ -161,8 +161,9 @@ export class ForgeTrainController extends EventEmitter {
     this.smokeSteps = Number(opts.smokeSteps || 0);
     this.addSteps = Number(opts.addSteps || 0);
     this.dpoOnly = Boolean(opts.dpoOnly);
-    this.resumeAdapter = Boolean(opts.resumeAdapter || this.addSteps > 0);
-    this.merge16bit = Boolean(opts.merge16bit);
+    this.mergeOnly = Boolean(opts.mergeOnly);
+    this.resumeAdapter = Boolean(opts.resumeAdapter || this.addSteps > 0 || this.mergeOnly);
+    this.merge16bit = Boolean(opts.merge16bit || this.mergeOnly);
     this.exportGguf = opts.exportGguf || '';
     this.sftFile = opts.sftFile || path.join(dataDir, 'sft_trajectories.jsonl');
     this.dpoFile = opts.noDpo ? '' : opts.dpoFile || path.join(dataDir, 'dpo_pairs.jsonl');
@@ -313,6 +314,7 @@ export class ForgeTrainController extends EventEmitter {
       ...(this.smokeSteps > 0 ? ['--smoke-steps', String(this.smokeSteps)] : []),
       ...(this.addSteps > 0 ? ['--add-steps', String(this.addSteps)] : []),
       ...(this.dpoOnly ? ['--dpo-only'] : []),
+      ...(this.mergeOnly ? ['--merge-only'] : []),
       ...(this.resumeAdapter ? ['--resume-adapter'] : []),
       ...(this.merge16bit ? ['--merge-16bit'] : []),
       ...(this.exportGguf ? ['--export-gguf', this.exportGguf] : []),

@@ -22,7 +22,7 @@ USAGE
   baffle --resume [id]             resume sentinel-redacted session (hydrates w/ vault unlock)
   baffle doctor [--json]           check environment, keys, vault, sandbox, audit chain & audio (also /doctor)
       --fix [-y]                   print a fix command for each failing check and run it only on explicit "y"
-  baffle forge <profiles|dataset|train|eval>  Section 9 Inkling-2-Mini / Qwen3.8-27B tuning & ablation CLI
+  baffle forge <profiles|dataset|train|resume|merge|quantize|eval|jobs|diag>  Sovereign LoRA SFT/DPO & NVFP4 CLI
 
 OPTIONS
   -p, --print              headless stdout mode (no TUI)
@@ -283,7 +283,7 @@ async function main() {
       process.stdout.write(JSON.stringify(summarizeForgeTelemetry(target.dir), null, 2) + '\n');
       return 0;
     }
-    if (sub === 'train' || sub === 'resume') {
+    if (sub === 'train' || sub === 'resume' || sub === 'merge') {
       const { resolveModalRunner, resolveHfModelId } = await import('../src/baffle/modal_ephemeral.js');
       const { ForgeTrainController } = await import('../src/forge/index.js');
       const home = resolveBaffleHome();
@@ -299,8 +299,9 @@ async function main() {
       let smokeSteps = 0;
       let addSteps = 0;
       let dpoOnly = false;
-      let resumeAdapter = sub === 'resume';
-      let merge16bit = false;
+      let mergeOnly = sub === 'merge';
+      let resumeAdapter = sub === 'resume' || mergeOnly;
+      let merge16bit = mergeOnly;
       let exportGguf = '';
       let noTui = false;
       let dryRun = false;
@@ -320,7 +321,11 @@ async function main() {
         } else if (a === '--smoke-steps' || a === '--steps') smokeSteps = Number(restArgs[++i] || 5);
         else if (a === '--smoke') smokeSteps = 5;
         else if (a === '--dpo-only') dpoOnly = true;
-        else if (a === '--resume') resumeAdapter = true;
+        else if (a === '--merge-only') {
+          mergeOnly = true;
+          resumeAdapter = true;
+          merge16bit = true;
+        } else if (a === '--resume') resumeAdapter = true;
         else if (a === '--merge' || a === '--merge-16bit') merge16bit = true;
         else if (a === '--export-gguf') exportGguf = restArgs[++i] || 'q4_k_m';
         else if (a === '--sft-file') sftFile = restArgs[++i] || sftFile;
@@ -363,6 +368,7 @@ async function main() {
         ...(smokeSteps > 0 ? ['--smoke-steps', String(smokeSteps)] : []),
         ...(addSteps > 0 ? ['--add-steps', String(addSteps)] : []),
         ...(dpoOnly ? ['--dpo-only'] : []),
+        ...(mergeOnly ? ['--merge-only'] : []),
         ...(resumeAdapter ? ['--resume-adapter'] : []),
         ...(merge16bit ? ['--merge-16bit'] : []),
         ...(exportGguf ? ['--export-gguf', exportGguf] : []),
@@ -393,6 +399,7 @@ async function main() {
         smokeSteps,
         addSteps,
         dpoOnly,
+        mergeOnly,
         resumeAdapter,
         merge16bit,
         exportGguf,
@@ -459,6 +466,44 @@ async function main() {
         process.off('SIGTERM', plainSig);
       }
     }
+    if (sub === 'quantize') {
+      const { spawn } = await import('node:child_process');
+      const { resolveModalRunner } = await import('../src/baffle/modal_ephemeral.js');
+      let adapterName = 'inkling2_26b_bf_ops_v1';
+      let gpu = 'RTX-PRO-6000';
+      let force = false;
+      const qArgs = rawArgv.slice(2);
+      for (let i = 0; i < qArgs.length; i++) {
+        const a = qArgs[i];
+        if (a === '--adapter') adapterName = qArgs[++i] || adapterName;
+        else if (a === '--gpu') gpu = qArgs[++i] || gpu;
+        else if (a === '--force') force = true;
+        else if (!a.startsWith('-')) adapterName = a;
+      }
+      const quantScript = path.join(HERE, '..', 'baffle_modal', 'inkling_quant.py');
+      const runner = resolveModalRunner();
+      const modalArgs = runner.prefixArgs.map((x) => (x.endsWith('ephemeral_vllm.py') ? quantScript : x));
+      const fullArgs = [
+        ...(runner.prefixArgs[0] === '-m' ? ['-W', 'ignore'] : []),
+        ...modalArgs,
+        '--adapter-name',
+        adapterName,
+        '--gpu',
+        gpu,
+        ...(force ? ['--force'] : []),
+      ];
+      process.stdout.write(`[forge quantize] Converting /cache/merged/${adapterName} -> Inkling2 NVFP4+MXFP8 on Modal ${gpu}…\n`);
+      const code = await new Promise((resolve, reject) => {
+        const child = spawn(runner.cmd, fullArgs, {
+          stdio: 'inherit',
+          windowsHide: true,
+          env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+        });
+        child.on('error', reject);
+        child.on('close', (c) => resolve(c ?? 0));
+      });
+      return code;
+    }
     if (sub === 'eval') {
       const hasArmWord = rawArgv[2] && !rawArgv[2].startsWith('-');
       const arm = hasArmWord && rawArgv[2].toUpperCase() === 'A0' ? 'A0' : 'A1';
@@ -500,7 +545,9 @@ async function main() {
       }
       return 0;
     }
-    process.stderr.write('Usage: baffle forge <profiles | dataset [outDir] | train [--dry-run] | eval [A0|A1]>\n');
+    process.stderr.write(
+      'Usage: baffle forge <profiles | dataset [outDir] | train | resume | merge | quantize | eval [A0|A1] | jobs | diag>\n',
+    );
     return 2;
   }
 

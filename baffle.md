@@ -383,6 +383,11 @@ Before promoting a tuned adapter, `baffle forge eval` runs a fixed **200-turn So
 | **A4 — SFT + Verifier-GRPO** | `Inkling-2-Mini` (26B) & `DeepSeek-V4.1` (`4×B200` MLA LoRA) | 150–300 steps of online RL against live `bf_ops` parser + byte-exact `replace` reward | Pushing protocol compliance to `>99.5%` + byte-accurate `replace` spans | `~$15–$25` (`1×B200` for 26B) |
 | **A5 — Quantization & Local Export** | Best `Inkling-2-Mini` (26B) adapter | Merge LoRA $\rightarrow$ export `BF16`, `FP8`, `NVFP4` (Modal `1×H100`/`B200`), and `Q4_K_M` / `Q6_K` `GGUF` (`llama.cpp` / Ollama) | Verifying zero protocol degradation when quantized for **100% offline local sovereign inference**! | `~$2` |
 
+#### Verified Production Benchmark (`inkling2_26b_bf_ops_v1` on `1×B200` E2EE)
+Trained on `2,847` sentinel-redacted multi-harness SFT trajectories (`712` steps, `r=16, α=32`, `405.1M` params across Attention + all `128` routed experts, final loss `0.4789`) + `150` steps of 5-way DPO (`beta=0.1, lr=1e-5`, `100%` preference accuracy), merged to BF16 and post-quantized via `baffle_modal/inkling_quant.py` into native `18.18 GiB` `NVFP4` (layers `0..19`) + `MXFP8` (layers `20..23`) for `vllm/models/inkling2`:
+* **Arm `A2` (SFT-only, `712` steps):** `66.7%` Protocol Pass@1 / Action Eagerness (`1.1/1.1` on `edit-sentinel-config` & `multiline-payload-fn`, `0.0` prose-hesitation on `long-ctx-swa-edit`; mean reward `0.733`).
+* **Arm `A3 + A5` (SFT `712` + DPO `150` + Native `NVFP4/MXFP8` `18.18 GiB`):** **`100.0%` Protocol Pass@1 · `100.0%` Action Eagerness · `100.0%` Unique `replace` Hit Rate · `100.0%` Sentinel Hygiene · `1.100 / 1.100` max reward** (`retried: false` on every task) at **`200–224 tok/s`** single-stream (`17.64 GiB` weights VRAM, `141.2 GiB` KV cache).
+
 #### Step 4: Sovereign Tiered Routing Inside `baffle` (`/model` & `router.js`)
 Once `Inkling-2-Mini-26B-baffle-v1` passes `>99.5%` protocol compliance in `A4/A5`:
 * **Local / `1×GPU` Fast Tier (Default Workhorse):** Routes routine file exploration, multi-file edits, test loops, SIP/IVR scripting, and sentinel maneuvers to `Inkling-2-Mini-26B-baffle` (locally via `llama.cpp` at `$0.00` or on an ephemeral `1×H100`/`1×B200` booting in `~10s` with `--lora-modules bf_ops=/cache/loras/inkling2_26b_v1`).
