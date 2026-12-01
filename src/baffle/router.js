@@ -40,14 +40,34 @@ export class BaffleRouter {
   }
 
   get name() {
+    if (this.executorProvider) {
+      const archName =
+        this.primary?.isModalRef && this.modalManager?.isReady()
+          ? `modal-e2ee(${this.modalManager.gpuConfig.gpu})`
+          : this.primary.name;
+      const execName =
+        this.executorProvider?.isModalRef && this.modalManager?.isReady()
+          ? `modal-e2ee(${this.modalManager.gpuConfig.gpu})`
+          : this.executorProvider.name;
+      return `pair(${archName}->${execName})`;
+    }
     if (this.modalManager?.isReady()) return `modal-e2ee(${this.modalManager.gpuConfig.gpu})`;
-    if (this.executorProvider) return `pair(${this.primary.name}->${this.executorProvider.name})`;
     return this.sharding ? `shard(${this.targets.length || 1})` : this.primary.name;
   }
 
   get model() {
-    if (this.modalManager?.isReady()) return this.modalManager.model;
-    if (this.executorProvider) return `${this.primary.model} + ${this.executorProvider.model}`;
+    if (this.executorProvider) {
+      const archM = this.modalManager?.isReady() && this.primary?.isModalRef ? this.modalManager.model : this.primary.model;
+      const execM =
+        this.executorProvider?.isModalRef && this.modalManager?.isReady()
+          ? this.modalManager.model
+          : this.executorProvider.model;
+      return `${archM} + ${execM}`;
+    }
+    if (this.modalManager?.isReady()) {
+      const ckpt = this.modalManager.activeLora ? `+${this.modalManager.activeLora}` : '';
+      return `${this.modalManager.model}${ckpt}`;
+    }
     return this.primary.model;
   }
 
@@ -77,16 +97,20 @@ export class BaffleRouter {
 
   /**
    * Pick the adapter for the next turn.
-   * Supports Architect -> Executor split (`Inkling-2-Mini` plans/diagnoses on turn 0 -> `Qwen3.8-27B` or tuned LoRA executes follow-up op turns).
+   * Supports Architect -> Executor split (e.g. frontier Architect on Turn 0 -> 479 tok/s Modal E2EE Inkling Executor on follow-up steps, or vice versa!).
    */
   pickAdapter({ isFollowUpStep = false } = {}) {
+    if (this.executorProvider) {
+      const chosen = isFollowUpStep ? this.executorProvider : this.primary;
+      if (chosen?.isModalRef && this.modalManager?.isReady()) {
+        return this.modalManager.asProviderAdapter();
+      }
+      return chosen;
+    }
+
     // If an ephemeral E2EE Modal worker is spawned & active, route confidential turns to it first.
     if (this.modalManager?.isReady()) {
       return this.modalManager.asProviderAdapter();
-    }
-
-    if (this.executorProvider && isFollowUpStep) {
-      return this.executorProvider;
     }
 
     if (!this.sharding || !this.poolFactory || this.targets.length <= 1) {

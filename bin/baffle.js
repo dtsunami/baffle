@@ -22,6 +22,7 @@ USAGE
   baffle --resume [id]             resume sentinel-redacted session (hydrates w/ vault unlock)
   baffle doctor [--json]           check environment, keys, vault, sandbox, audit chain & audio (also /doctor)
       --fix [-y]                   print a fix command for each failing check and run it only on explicit "y"
+  baffle model teardown [--all|--dry-run|--json|<ap-...>]  destroy active Modal app instances (also baffle modal ...)
   baffle forge <profiles|dataset|train|resume|merge|quantize|eval|jobs|diag>  Sovereign LoRA SFT/DPO & NVFP4 CLI
 
 OPTIONS
@@ -32,6 +33,7 @@ OPTIONS
   -m, --model <id>         override model id (e.g. inkling-2-mini | deepseek-v4.1-flash-1017)
       --provider <name>    anthropic | openrouter | gemini | openai | grok | ollama | llamacpp
       --modal [gpu]        spawn ephemeral E2EE Modal cluster (1xb200 | 4xh100 | 4xb200) on launch!
+      --ctx <tokens>       override Modal vLLM --max-model-len (Inkling-2-Mini default: 262144 on B200, up to 1048576 / 1M!)
       --sovereign          block all 3rd-party cloud APIs (allow ONLY local or E2EE Modal)
       --obfuscate <level>  off | pii | full-ast (default: pii)
       --shard              rotate turns across uncorrelated ZDR providers
@@ -189,6 +191,19 @@ export function parseBaffleArgs(argv) {
       case '--lora':
         out.lora = next();
         break;
+      case '--ctx':
+      case '--max-model-len': {
+        const rawCtx = next();
+        const parsedCtx = /^\d+[km]$/i.test(rawCtx)
+          ? Number(rawCtx.slice(0, -1)) * (rawCtx.toLowerCase().endsWith('m') ? 1048576 : 1024)
+          : Number(rawCtx);
+        if (!Number.isInteger(parsedCtx) || parsedCtx < 4096 || parsedCtx > 1048576) {
+          throw new UsageError(`Invalid --ctx value: ${rawCtx} (expected 4096..1048576 or e.g. 256k / 1m)`);
+        }
+        out.maxModelLen = parsedCtx;
+        out.overrides.BAFFLE_MAX_MODEL_LEN = String(parsedCtx);
+        break;
+      }
       case '--pad-context':
         out.padContext = true;
         break;
@@ -217,10 +232,170 @@ export function parseBaffleArgs(argv) {
   return out;
 }
 
+/**
+ * `baffle model <teardown|list>` (also `baffle modal <teardown|list|kill|down|stop>`) —
+ * enumerate and destroy active Modal app instances (`modal app list --json` + `modal app stop -y <id>`).
+ *
+ * Defaults to destroying active Baffle ephemeral apps (`baffle-*` / `ephemeral_vllm.py` /
+ * `forge_trainer.py` / `inkling_quant.py`) without touching unrelated deployed apps (e.g.
+ * `blenderbot-splat`), unless `--all` or explicit `ap-...` IDs are supplied.
+ */
+export async function runModelCli(
+  argv = [],
+  { stdout = process.stdout, stderr = process.stderr, modalCli } = {},
+) {
+  const { resolveModalCli } = await import('../src/baffle/modal_ephemeral.js');
+  const { teardownModalApps, listModalAppsSync, isBaffleModalApp } = await import('../src/baffle/modal_reaper.js');
+
+  let sub = 'teardown';
+  let startIdx = 0;
+  if (argv[0] && !argv[0].startsWith('-')) {
+    const candidate = argv[0].toLowerCase();
+    if (['teardown', 'kill', 'down', 'stop', 'destroy', 'list', 'status', 'ps', 'help'].includes(candidate)) {
+      sub = candidate;
+      startIdx = 1;
+    } else if (!/^ap-[A-Za-z0-9]+$/.test(argv[0])) {
+      throw new UsageError(
+        `Unknown subcommand for \`baffle model\`: ${argv[0]}\n` +
+          `Usage: baffle model <teardown | list> [--all] [--dry-run] [--json] [ap-...]`,
+      );
+    }
+  }
+
+  if (sub === 'help') {
+    stdout.write(
+      `Usage: baffle model <teardown | list> [options] [ap-...]\n\n` +
+        `Subcommands:\n` +
+        `  teardown (aliases: kill, down, stop)  destroy active Modal app instances\n` +
+        `  list     (aliases: status, ps)        list Modal app instances\n\n` +
+        `Options:\n` +
+        `  --all       include all non-stopped Modal apps in workspace (incl. deployed apps)\n` +
+        `  --dry-run   list matching active app instances without stopping them\n` +
+        `  --json      emit machine-readable JSON summary\n`,
+    );
+    return 0;
+  }
+
+  let includeAll = false;
+  let dryRun = false;
+  let json = false;
+  const appIds = [];
+
+  for (let i = startIdx; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--all' || a === '-a') includeAll = true;
+    else if (a === '--dry-run' || a === '-n') dryRun = true;
+    else if (a === '--json') json = true;
+    else if (a === '-h' || a === '--help') {
+      return runModelCli(['help'], { stdout, stderr, modalCli });
+    } else if (a.startsWith('-')) {
+      throw new UsageError(`Unknown flag for \`baffle model ${sub}\`: ${a}`);
+    } else {
+      appIds.push(a);
+    }
+  }
+
+  const cli = modalCli || resolveModalCli();
+
+  if (sub === 'list' || sub === 'status' || sub === 'ps') {
+    const listed = listModalAppsSync({ cmd: cli.cmd, prefixArgs: cli.prefixArgs });
+    if (!listed.ok) {
+      if (json) stdout.write(JSON.stringify({ ok: false, error: listed.error, apps: [] }, null, 2) + '\n');
+      else stderr.write(`✗ Failed to query Modal apps: ${listed.error}\n`);
+      return 1;
+    }
+    const active = listed.apps.filter((r) => r && r.app_id && r.state !== 'stopped');
+    const filtered = includeAll ? active : active.filter((r) => isBaffleModalApp(r));
+    if (json) {
+      stdout.write(JSON.stringify({ ok: true, count: filtered.length, apps: filtered }, null, 2) + '\n');
+      return 0;
+    }
+    if (!filtered.length) {
+      stdout.write(
+        includeAll
+          ? 'No active Modal app instances in workspace.\n'
+          : 'No active Baffle Modal app instances (pass `--all` to inspect all workspace apps).\n',
+      );
+      return 0;
+    }
+    for (const r of filtered) {
+      stdout.write(
+        `${String(r.app_id).padEnd(28)} ${String(r.state || '?').padEnd(12)} ${r.description || '-'}\n`,
+      );
+    }
+    return 0;
+  }
+
+  const res = teardownModalApps({
+    cmd: cli.cmd,
+    prefixArgs: cli.prefixArgs,
+    appIds,
+    includeAll,
+    dryRun,
+  });
+
+  if (!res.ok) {
+    if (json) {
+      stdout.write(JSON.stringify(res, null, 2) + '\n');
+    } else {
+      stderr.write(`✗ Modal teardown failed: ${res.error}\n`);
+    }
+    return 1;
+  }
+
+  if (json) {
+    stdout.write(JSON.stringify(res, null, 2) + '\n');
+    return res.failed.length ? 1 : 0;
+  }
+
+  if (dryRun) {
+    if (!res.matched.length) {
+      stdout.write(
+        includeAll || appIds.length
+          ? 'Dry run: 0 matching active Modal app instances.\n'
+          : 'Dry run: 0 active Baffle Modal app instances (use `--all` to match non-Baffle apps).\n',
+      );
+      return 0;
+    }
+    stdout.write(`Dry run — would destroy ${res.matched.length} Modal app instance(s):\n`);
+    for (const r of res.matched) {
+      stdout.write(`  ${r.app_id}  [${r.state || 'active'}]  ${r.description || '-'}\n`);
+    }
+    return 0;
+  }
+
+  if (!res.stopped.length && !res.failed.length) {
+    const skippedNote =
+      !includeAll && !appIds.length && res.skippedNonBaffle.length
+        ? ` (${res.skippedNonBaffle.length} non-Baffle app(s) untouched; pass \`--all\` to destroy those too)`
+        : '';
+    stdout.write(`✓ No active Modal app instances to tear down${skippedNote}.\n`);
+    return 0;
+  }
+
+  for (const r of res.stopped) {
+    stdout.write(`✓ Destroyed Modal app ${r.app_id}${r.description ? ` (${r.description})` : ''}${r.state ? ` [${r.state}]` : ''}\n`);
+  }
+  for (const f of res.failed) {
+    stderr.write(`✗ Failed to stop ${f.app_id}: ${f.error || `exit ${f.exitCode}`}\n`);
+  }
+  if (!includeAll && !appIds.length && res.skippedNonBaffle.length) {
+    stdout.write(
+      `  (${res.skippedNonBaffle.length} non-Baffle app(s) left untouched; pass \`--all\` to include all workspace apps)\n`,
+    );
+  }
+  if (res.failed.length) return 1;
+  stdout.write(`✓ Modal teardown complete: ${res.stopped.length} app instance(s) destroyed.\n`);
+  return 0;
+}
+
 async function main() {
   const rawArgv = process.argv.slice(2);
   if (rawArgv[0] === 'doctor') {
     return runDoctorCli(rawArgv.slice(1));
+  }
+  if (rawArgv[0] === 'model' || rawArgv[0] === 'modal') {
+    return runModelCli(rawArgv.slice(1));
   }
   if (rawArgv[0] === 'forge') {
     const sub = (rawArgv[1] || 'profiles').toLowerCase();
@@ -300,6 +475,13 @@ async function main() {
       let addSteps = 0;
       let dpoOnly = false;
       let mergeOnly = sub === 'merge';
+      let sftOnlyBackup = false;
+      let fromAdapter = '';
+      let mergedName = '';
+      let dpoBeta = 0.25;
+      let dpoLr = 5e-6;
+      let dpoMaxMargin = 4.0;
+      let noHesitantDpo = false;
       let resumeAdapter = sub === 'resume' || mergeOnly;
       let merge16bit = mergeOnly;
       let exportGguf = '';
@@ -311,6 +493,22 @@ async function main() {
         const a = restArgs[i];
         if (a === '--model' || a === '-m') baseModel = resolveHfModelId(restArgs[++i] || baseModel);
         else if (a === '--adapter') adapterName = restArgs[++i] || adapterName;
+        else if (a === '--from' || a === '--from-adapter') {
+          fromAdapter = restArgs[++i] || '';
+        } else if (a === '--beta' || a === '--dpo-beta') {
+          dpoBeta = Number(restArgs[++i] || dpoBeta);
+        } else if (a === '--dpo-lr') {
+          dpoLr = Number(restArgs[++i] || dpoLr);
+        } else if (a === '--max-margin' || a === '--dpo-max-margin') {
+          dpoMaxMargin = Number(restArgs[++i] ?? dpoMaxMargin);
+        } else if (a === '--no-hesitant-dpo' || a === '--syntax-dpo-only') {
+          noHesitantDpo = true;
+        } else if (a === '--sft-only' || a === '--unwrap-dpo' || a === '--sft-backup') {
+          sftOnlyBackup = true;
+          mergeOnly = true;
+          resumeAdapter = true;
+          merge16bit = true;
+        } else if (a === '--out-name' || a === '--merged-name') mergedName = restArgs[++i] || '';
         else if (a === '--gpu') gpu = restArgs[++i] || gpu;
         else if (a === '--rank') loraRank = restArgs[++i] || loraRank;
         else if (a === '--max-seq-length' || a === '--ctx') maxSeqLen = restArgs[++i] || maxSeqLen;
@@ -334,14 +532,22 @@ async function main() {
         else if (a === '--plain' || a === '--no-tui') noTui = true;
         else if (a === '--dry-run') dryRun = true;
       }
-      // On `baffle forge resume --steps N` OR `baffle forge train --resume --steps N`, treat `--steps` as `--add-steps N`!
-      if (resumeAdapter && smokeSteps > 0 && addSteps === 0) {
+      // On `baffle forge resume --steps N` OR `baffle forge train --resume --steps N` (when NOT branching
+      // a fresh v2 adapter via `--from-adapter`), treat `--steps` as `--add-steps N`!
+      if (resumeAdapter && !fromAdapter && smokeSteps > 0 && addSteps === 0) {
         addSteps = smokeSteps;
         smokeSteps = 0;
       }
+      if (fromAdapter) {
+        resumeAdapter = true;
+      }
 
-      if (!fs.existsSync(sftFile)) {
+      if (!mergeOnly && !dpoOnly && !fs.existsSync(sftFile)) {
         process.stderr.write(`Missing ${sftFile} — run \`baffle forge dataset\` first.\n`);
+        return 1;
+      }
+      if (dpoOnly && (!dpoFile || !fs.existsSync(dpoFile))) {
+        process.stderr.write(`Missing ${dpoFile} — run \`baffle forge dataset\` first.\n`);
         return 1;
       }
 
@@ -352,8 +558,7 @@ async function main() {
         ...modalArgs,
         '--base-model',
         baseModel,
-        '--sft-file',
-        sftFile,
+        ...(sftFile && fs.existsSync(sftFile) ? ['--sft-file', sftFile] : []),
         ...(dpoFile && fs.existsSync(dpoFile) ? ['--dpo-file', dpoFile] : []),
         '--adapter-name',
         adapterName,
@@ -369,20 +574,31 @@ async function main() {
         ...(addSteps > 0 ? ['--add-steps', String(addSteps)] : []),
         ...(dpoOnly ? ['--dpo-only'] : []),
         ...(mergeOnly ? ['--merge-only'] : []),
+        ...(sftOnlyBackup ? ['--sft-only-backup'] : []),
+        ...(fromAdapter ? ['--from-adapter', fromAdapter] : []),
+        ...(mergedName ? ['--merged-name', mergedName] : []),
+        '--dpo-beta',
+        String(dpoBeta),
+        '--dpo-lr',
+        String(dpoLr),
+        '--dpo-max-margin',
+        String(dpoMaxMargin),
+        ...(noHesitantDpo ? ['--no-hesitant-dpo'] : []),
         ...(resumeAdapter ? ['--resume-adapter'] : []),
         ...(merge16bit ? ['--merge-16bit'] : []),
         ...(exportGguf ? ['--export-gguf', exportGguf] : []),
       ];
 
       if (dryRun) {
+        const targetMergedLabel = mergedName || (sftOnlyBackup ? `${adapterName}_sft_only` : adapterName);
         process.stdout.write(
           `Baffle Forge LoRA SFT + DPO Trainer\n` +
             `  Base Model : ${baseModel}\n` +
-            `  Adapter    : /cache/loras/${adapterName} (rank=${loraRank}, maxSeq=${maxSeqLen}, Attention + MLP/MoE)\n` +
-            `  GPU        : ${gpu}${addSteps > 0 ? ` (+${addSteps} burst steps)` : smokeSteps > 0 ? ` (${smokeSteps} steps)` : ` (${epochs} epoch)`}${resumeAdapter ? ' [RESUME]' : ''}${dpoOnly ? ' [DPO-ONLY]' : ''}\n` +
-            `  Exports    : merge16bit=${merge16bit} · gguf=${exportGguf || 'none'}\n` +
-            `  SFT Data   : ${sftFile} (${(fs.statSync(sftFile).size / (1024 * 1024)).toFixed(2)} MB)\n` +
-            `  DPO Data   : ${dpoFile && fs.existsSync(dpoFile) ? `${dpoFile} (${(fs.statSync(dpoFile).size / (1024 * 1024)).toFixed(2)} MB)` : 'none'}\n` +
+            `  Adapter    : /cache/loras/${adapterName}${fromAdapter ? ` (branched from /cache/loras/${fromAdapter}/sft_final_backup!)` : sftOnlyBackup ? '/sft_final_backup [UNWRAP DPO -> SFT-ONLY]' : ''} (rank=${loraRank}, maxSeq=${maxSeqLen})\n` +
+            `  GPU        : ${gpu}${mergeOnly ? ' [MERGE + NVFP4/MXFP8 QUANT ONLY]' : addSteps > 0 ? ` (+${addSteps} burst steps)` : smokeSteps > 0 ? ` (${smokeSteps} steps)` : ` (${epochs} epoch)`}${resumeAdapter ? ' [RESUME]' : ''}${dpoOnly ? ` [DPO-ONLY · beta=${dpoBeta} · lr=${dpoLr} · maxMargin=${dpoMaxMargin}${noHesitantDpo ? ' · syntax-only' : ''}]` : ''}\n` +
+            `  Exports    : merge16bit=${merge16bit} (-> /cache/merged/${targetMergedLabel}) · gguf=${exportGguf || 'none'}\n` +
+            `  SFT Data   : ${mergeOnly || dpoOnly ? '(skipped)' : `${sftFile} (${(fs.statSync(sftFile).size / (1024 * 1024)).toFixed(2)} MB)`}\n` +
+            `  DPO Data   : ${mergeOnly ? '(none needed — merge only)' : dpoFile && fs.existsSync(dpoFile) ? `${dpoFile} (${(fs.statSync(dpoFile).size / (1024 * 1024)).toFixed(2)} MB)` : 'none'}\n` +
             `  Command    : ${runner.cmd} ${fullArgs.join(' ')}\n`,
         );
         return 0;
@@ -392,6 +608,7 @@ async function main() {
         home,
         model: baseModel,
         adapterName,
+        fromAdapter,
         gpu,
         loraRank: Number(loraRank),
         maxSeqLength: Number(maxSeqLen),
@@ -400,6 +617,12 @@ async function main() {
         addSteps,
         dpoOnly,
         mergeOnly,
+        sftOnlyBackup,
+        mergedName,
+        dpoBeta,
+        dpoLr,
+        dpoMaxMargin,
+        noHesitantDpo,
         resumeAdapter,
         merge16bit,
         exportGguf,
@@ -469,6 +692,12 @@ async function main() {
     if (sub === 'quantize') {
       const { spawn } = await import('node:child_process');
       const { resolveModalRunner } = await import('../src/baffle/modal_ephemeral.js');
+      const {
+        setModalPythonCmd,
+        trackModalChildPid,
+        untrackModalChildPid,
+        reapAllTrackedModalResourcesSync,
+      } = await import('../src/baffle/modal_reaper.js');
       let adapterName = 'inkling2_26b_bf_ops_v1';
       let gpu = 'RTX-PRO-6000';
       let force = false;
@@ -482,6 +711,7 @@ async function main() {
       }
       const quantScript = path.join(HERE, '..', 'baffle_modal', 'inkling_quant.py');
       const runner = resolveModalRunner();
+      if (runner.prefixArgs[0] === '-m') setModalPythonCmd(runner.cmd);
       const modalArgs = runner.prefixArgs.map((x) => (x.endsWith('ephemeral_vllm.py') ? quantScript : x));
       const fullArgs = [
         ...(runner.prefixArgs[0] === '-m' ? ['-W', 'ignore'] : []),
@@ -493,16 +723,31 @@ async function main() {
         ...(force ? ['--force'] : []),
       ];
       process.stdout.write(`[forge quantize] Converting /cache/merged/${adapterName} -> Inkling2 NVFP4+MXFP8 on Modal ${gpu}…\n`);
-      const code = await new Promise((resolve, reject) => {
-        const child = spawn(runner.cmd, fullArgs, {
-          stdio: 'inherit',
-          windowsHide: true,
-          env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+      const quantSig = () => {
+        reapAllTrackedModalResourcesSync();
+        process.exit(130);
+      };
+      process.once('SIGINT', quantSig);
+      process.once('SIGTERM', quantSig);
+      try {
+        const code = await new Promise((resolve, reject) => {
+          const child = spawn(runner.cmd, fullArgs, {
+            stdio: 'inherit',
+            windowsHide: true,
+            env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+          });
+          if (child.pid) trackModalChildPid(child.pid);
+          child.on('error', reject);
+          child.on('close', (c) => {
+            if (child.pid) untrackModalChildPid(child.pid);
+            resolve(c ?? 0);
+          });
         });
-        child.on('error', reject);
-        child.on('close', (c) => resolve(c ?? 0));
-      });
-      return code;
+        return code;
+      } finally {
+        process.off('SIGINT', quantSig);
+        process.off('SIGTERM', quantSig);
+      }
     }
     if (sub === 'eval') {
       const hasArmWord = rawArgv[2] && !rawArgv[2].startsWith('-');
@@ -699,12 +944,14 @@ async function main() {
         resume: args.resume,
       });
       if (args.lora) daemonSession.modalManager.activeLora = args.lora;
+      if (args.maxModelLen) daemonSession.modalManager.configuredMaxModelLen = args.maxModelLen;
       monitorSrv.attachSession(daemonSession);
       if (args.modalGpu) {
         process.stderr.write(`  [baffle-monitor] Spawning E2EE Modal ${args.modalGpu.toUpperCase()} worker…\n`);
         await daemonSession.modalManager.spawn({
           gpu: args.modalGpu,
           lora: args.lora || null,
+          maxModelLen: args.maxModelLen,
           onLog: (l) => process.stderr.write(`    ${l}\n`),
         });
       }
@@ -731,6 +978,7 @@ async function main() {
         resume: args.resume,
         modalGpu: args.modalGpu,
         lora: args.lora,
+        maxModelLen: args.maxModelLen,
         monitorSrv,
       });
     } finally {
@@ -747,6 +995,7 @@ async function main() {
       resume: args.resume,
       modalGpu: args.modalGpu,
       lora: args.lora,
+      maxModelLen: args.maxModelLen,
       monitorSrv,
     });
   } finally {

@@ -224,7 +224,14 @@ def run_lora_training(
     add_steps: int = 0,
     dpo_only: bool = False,
     merge_only: bool = False,
+    sft_only_backup: bool = False,
+    from_adapter: str = "",
+    merged_name: str = "",
     learning_rate: float = 1e-4,
+    dpo_beta: float = 0.25,
+    dpo_lr: float = 5e-6,
+    dpo_max_margin: float = 4.0,
+    no_hesitant_dpo: bool = False,
     reasoning_effort: str = "low",
     resume_adapter: bool = False,
     merge_16bit: bool = False,
@@ -294,6 +301,45 @@ def run_lora_training(
         except OSError:
             pass
 
+    # Support branching a new adapter (`--adapter inkling2_26b_bf_ops_v2 --from-adapter inkling2_26b_bf_ops_v1`!)
+    # Directly seeds `out_dir` from `src_adapter_dir/sft_final_backup` (clean 712-step pre-DPO SFT!) so you can
+    # re-run calibrated DPO (`v2`) in 2 minutes without re-running SFT AND without touching `v1`!
+    if from_adapter and from_adapter.strip() and from_adapter.strip() != adapter_name:
+        import shutil as _sh_seed
+
+        src_root = Path(f"/cache/loras/{from_adapter.strip()}")
+        src_sft_bak = src_root / "sft_final_backup"
+        seed_dir = (
+            src_sft_bak
+            if (src_sft_bak / "adapter_config.json").is_file() and (src_sft_bak / "adapter_model.safetensors").is_file()
+            else src_root
+        )
+        if not (seed_dir / "adapter_config.json").is_file():
+            raise FileNotFoundError(f"--from-adapter source not found on Volume: {seed_dir}")
+        _sh_seed.rmtree(out_dir / "dpo_ckpt", ignore_errors=True)
+        for fn in ("adapter_config.json", "adapter_model.safetensors", "baffle_forge_meta.json"):
+            if (seed_dir / fn).is_file():
+                _sh_seed.copy2(seed_dir / fn, out_dir / fn)
+        for tok_fn in ("tokenizer_config.json", "tokenizer.json", "special_tokens_map.json", "chat_template.jinja"):
+            if (src_root / tok_fn).is_file():
+                _sh_seed.copy2(src_root / tok_fn, out_dir / tok_fn)
+        v2_bak = out_dir / "sft_final_backup"
+        v2_bak.mkdir(parents=True, exist_ok=True)
+        for fn in ("adapter_config.json", "adapter_model.safetensors", "baffle_forge_meta.json"):
+            if (seed_dir / fn).is_file():
+                _sh_seed.copy2(seed_dir / fn, v2_bak / fn)
+        resume_adapter = True
+        _record_ev(
+            {
+                "event": "stage",
+                "stage": "seeded_from_sft_backup",
+                "job_id": job_id,
+                "from_adapter": from_adapter.strip(),
+                "seed_source": str(seed_dir),
+                "target_adapter": adapter_name,
+            }
+        )
+
     if merge_only:
         resume_adapter = True
         merge_16bit = True
@@ -362,12 +408,40 @@ def run_lora_training(
         and (out_dir / "adapter_config.json").is_file()
         and (merge_only or (latest_dpo_ckpt is None if dpo_only else latest_sft_ckpt is None))
     )
+    # Resolve which PEFT directory to load when `sft_only_backup=True` ("unwrap DPO"!):
+    #   1. `/cache/loras/<adapter>/sft_final_backup` (snapshotted automatically before `--dpo-only`!)
+    #   2. Fallback: latest `/cache/loras/<adapter>/sft_ckpt/checkpoint-<N>`
+    peft_source_dir = out_dir
+    if sft_only_backup:
+        sft_bak_dir = out_dir / "sft_final_backup"
+        if (sft_bak_dir / "adapter_config.json").is_file() and (sft_bak_dir / "adapter_model.safetensors").is_file():
+            peft_source_dir = sft_bak_dir
+        elif latest_sft_ckpt is not None and (latest_sft_ckpt / "adapter_model.safetensors").is_file():
+            peft_source_dir = latest_sft_ckpt
+        else:
+            raise FileNotFoundError(
+                f"No pre-DPO SFT backup found in {sft_bak_dir} or {out_dir / 'sft_ckpt'} — cannot unwrap DPO."
+            )
+        _record_ev(
+            {
+                "event": "stage",
+                "stage": "unwrapping_dpo_to_sft_backup",
+                "job_id": job_id,
+                "sft_source": str(peft_source_dir),
+            }
+        )
+
     if load_saved_peft_directly:
         import shutil
 
-        # If `merge_only` runs and `dpo_ckpt/checkpoint-<N>` exists while `rolling_ckpt_meta.json` in `out_dir`
+        # If `merge_only` (without `sft_only_backup`) runs and `dpo_ckpt/checkpoint-<N>` exists while `rolling_ckpt_meta.json`
         # was overwritten by a 0-step `sft_complete` save, restore the trained DPO adapter from `latest_dpo_ckpt`!
-        if merge_only and latest_dpo_ckpt is not None and (latest_dpo_ckpt / "adapter_model.safetensors").is_file():
+        if (
+            merge_only
+            and not sft_only_backup
+            and latest_dpo_ckpt is not None
+            and (latest_dpo_ckpt / "adapter_model.safetensors").is_file()
+        ):
             rmeta_p = out_dir / "rolling_ckpt_meta.json"
             rmeta = json.loads(rmeta_p.read_text(encoding="utf-8")) if rmeta_p.is_file() else {}
             if rmeta.get("phase") == "sft_complete":
@@ -379,7 +453,14 @@ def run_lora_training(
                 rmeta_p.write_text(json.dumps(rmeta, indent=2) + "\n", encoding="utf-8")
                 hf_vol.commit()
 
-        out_acfg = out_dir / "adapter_config.json"
+        # If `peft_source_dir != out_dir` (e.g. `sft_final_backup`), stage tokenizer files alongside it if missing so
+        # `FastModel.from_pretrained(model_name=str(peft_source_dir))` loads cleanly without touching `out_dir`!
+        if peft_source_dir != out_dir:
+            for tok_fn in ("tokenizer_config.json", "tokenizer.json", "special_tokens_map.json", "chat_template.jinja"):
+                if (out_dir / tok_fn).is_file() and not (peft_source_dir / tok_fn).is_file():
+                    shutil.copy2(out_dir / tok_fn, peft_source_dir / tok_fn)
+
+        out_acfg = peft_source_dir / "adapter_config.json"
         try:
             acfg_obj = json.loads(out_acfg.read_text(encoding="utf-8"))
             if acfg_obj.get("base_model_name_or_path") != target_repo:
@@ -393,9 +474,9 @@ def run_lora_training(
             for fn in ("adapter_config.json", "adapter_model.safetensors", "baffle_forge_meta.json"):
                 if (out_dir / fn).is_file():
                     shutil.copy2(out_dir / fn, sft_bak / fn)
-        _record_ev({"event": "stage", "stage": "resuming_adapter", "job_id": job_id, "adapter_dir": str(out_dir)})
+        _record_ev({"event": "stage", "stage": "resuming_adapter", "job_id": job_id, "adapter_dir": str(peft_source_dir)})
         model, tokenizer = FastModel.from_pretrained(
-            model_name=str(out_dir),
+            model_name=str(peft_source_dir),
             max_seq_length=max_seq_length,
             load_in_4bit=True,
             full_finetuning=False,
@@ -542,8 +623,28 @@ def run_lora_training(
             if "mean_token_accuracy" in logs:
                 ev["token_acc"] = round(float(logs["mean_token_accuracy"]), 4)
             if "rewards/margins" in logs:
-                ev["reward_margin"] = round(float(logs["rewards/margins"]), 4)
+                margin_val = round(float(logs["rewards/margins"]), 4)
+                ev["reward_margin"] = margin_val
                 ev["reward_acc"] = round(float(logs.get("rewards/accuracies", 0.0)), 4)
+                # Early-stop guard against DPO margin saturation / KL collapse!
+                # In `v1`, 150 steps at beta=0.1 drove loss -> 0.0017 and margin >> 6, causing the policy to
+                # over-suppress prose conclusions. Capping EMA reward margin at `dpo_max_margin` (default 4.0)
+                # keeps syntax crisp without lobotomizing natural stopping!
+                if self.phase == "dpo" and dpo_max_margin > 0 and int(state.global_step) >= 15:
+                    prev_m_ema = getattr(self, "margin_ema", None)
+                    self.margin_ema = margin_val if prev_m_ema is None else (0.8 * prev_m_ema + 0.2 * margin_val)
+                    if self.margin_ema >= dpo_max_margin:
+                        control.should_training_stop = True
+                        _record_ev(
+                            {
+                                "event": "stage",
+                                "stage": "dpo_margin_guard_stop",
+                                "job_id": job_id,
+                                "step": int(state.global_step),
+                                "margin_ema": round(self.margin_ema, 3),
+                                "cap": dpo_max_margin,
+                            }
+                        )
             _record_ev(ev)
             return control
 
@@ -753,7 +854,29 @@ def run_lora_training(
     dpo_loss = None
     dpo_sec = 0.0
     if dpo_rows and not merge_only and not ctl_state["stopped_all"]:
-        _record_ev({"event": "stage", "stage": "dpo_train", "job_id": job_id, "pairs": len(dpo_rows)})
+        if no_hesitant_dpo:
+            before_n = len(dpo_rows)
+            dpo_rows = [r for r in dpo_rows if r.get("failureMode") != "hesitant-prose-no-op"]
+            _record_ev(
+                {
+                    "event": "stage",
+                    "stage": "filtered_dpo_modes",
+                    "job_id": job_id,
+                    "kept": len(dpo_rows),
+                    "dropped_hesitant_prose": before_n - len(dpo_rows),
+                }
+            )
+        _record_ev(
+            {
+                "event": "stage",
+                "stage": "dpo_train",
+                "job_id": job_id,
+                "pairs": len(dpo_rows),
+                "beta": dpo_beta,
+                "dpo_lr": dpo_lr,
+                "max_margin": dpo_max_margin,
+            }
+        )
         dpo_ds = Dataset.from_list(
             [
                 {
@@ -768,26 +891,30 @@ def run_lora_training(
             eff_dpo_steps = (
                 (prev_dpo_step + add_steps)
                 if add_steps > 0
-                else (max_steps if (max_steps and max_steps > 0) else -1)
+                else (max_steps if (max_steps and max_steps > 0) else 50)
             )
         else:
             eff_dpo_steps = (
                 (prev_dpo_step + max(2, add_steps // 2))
                 if add_steps > 0
-                else (max(2, max_steps // 2) if (max_steps and max_steps > 0) else -1)
+                else (max(2, max_steps // 2) if (max_steps and max_steps > 0) else 50)
             )
+        eff_dpo_lr = dpo_lr if dpo_lr > 0 else (learning_rate * 0.05)
         dpo_cfg_kwargs = dict(
             output_dir=str(out_dir / "dpo_ckpt"),
-            beta=0.1,
+            beta=dpo_beta,
+            label_smoothing=0.1,  # Conservative DPO (cDPO): prevents log-prob margin from collapsing to infinity!
             max_length=max_seq_length,
             per_device_train_batch_size=1,
             gradient_accumulation_steps=4,
-            learning_rate=learning_rate * 0.1,
+            warmup_steps=min(5, max(1, eff_dpo_steps // 8)),
+            learning_rate=eff_dpo_lr,
+            lr_scheduler_type="cosine",
             optim="adamw_8bit",
             logging_steps=1,
             disable_tqdm=True,
             save_strategy="steps",
-            save_steps=50,
+            save_steps=25,
             save_total_limit=2,
             seed=3407,
             report_to="none",
@@ -826,9 +953,14 @@ def run_lora_training(
     merged_path = None
     quant_meta = None
     if merge_16bit:
-        merged_dir = Path(f"/cache/merged/{adapter_name}")
+        eff_merged_name = (
+            merged_name.strip()
+            if merged_name and merged_name.strip()
+            else (f"{adapter_name}_sft_only" if sft_only_backup else adapter_name)
+        )
+        merged_dir = Path(f"/cache/merged/{eff_merged_name}")
         merged_dir.mkdir(parents=True, exist_ok=True)
-        _record_ev({"event": "stage", "stage": "merging_16bit", "job_id": job_id, "merged_dir": str(merged_dir)})
+        _record_ev({"event": "stage", "stage": "merging_16bit", "job_id": job_id, "merged_dir": str(merged_dir), "peft_source": str(peft_source_dir)})
         # Allow Hub fallback if Unsloth needs any uncached 16-bit base shard metadata during merge
         unsloth_bf16_snap = (cached_repos or {}).get("unsloth/Inkling-2-Mini")
         if is_inkling and not (unsloth_bf16_snap and Path(unsloth_bf16_snap).exists()):
@@ -860,7 +992,7 @@ def run_lora_training(
                 device_map="cuda:0",
                 trust_remote_code=True,
             )
-            model = PeftModel.from_pretrained(bf16_base, str(out_dir)).merge_and_unload()
+            model = PeftModel.from_pretrained(bf16_base, str(peft_source_dir)).merge_and_unload()
             model.save_pretrained(str(merged_dir), safe_serialization=True)
             tokenizer.save_pretrained(str(merged_dir))
         merged_path = str(merged_dir)
@@ -1097,6 +1229,13 @@ def main(
     add_steps: int = 0,
     dpo_only: bool = False,
     merge_only: bool = False,
+    sft_only_backup: bool = False,
+    from_adapter: str = "",
+    merged_name: str = "",
+    dpo_beta: float = 0.25,
+    dpo_lr: float = 5e-6,
+    dpo_max_margin: float = 4.0,
+    no_hesitant_dpo: bool = False,
     resume_adapter: bool = False,
     merge_16bit: bool = False,
     export_gguf: str = "",
@@ -1117,6 +1256,9 @@ def main(
     if merge_only:
         resume_adapter = True
         merge_16bit = True
+    elif dpo_only:
+        if not dpo_file or not Path(dpo_file).is_file():
+            raise SystemExit("Pass --dpo-file <path/to/dpo_pairs.jsonl> generated by `baffle forge dataset`")
     elif not sft_file or not Path(sft_file).is_file():
         raise SystemExit("Pass --sft-file <path/to/sft_trajectories.jsonl> generated by `baffle forge dataset`")
 
@@ -1147,10 +1289,10 @@ def main(
                         break
         return b"".join(kept)
 
-    # Only slice the dataset down for tiny fresh smoke checks (`<= 25` steps, NOT `--resume` bursts
-    # whose saved dataloader state at step N > 40 expects the full dataset length!).
-    is_resuming = bool(resume_adapter or (add_steps > 0))
-    slice_n = (smoke_steps * 8) if (0 < smoke_steps <= 25 and not is_resuming) else 0
+    # Slice dataset cleanly when running fresh bounded bursts (`--steps 50` on a new `--from-adapter` v2 run:
+    # 50 steps * grad_accum 4 = 200 pairs; uploading 400 pairs is ~4 MB instead of uploading 26 MB over home uplink!).
+    is_continuing_same_ckpt = bool((resume_adapter or (add_steps > 0)) and not from_adapter)
+    slice_n = (smoke_steps * 8) if (0 < smoke_steps <= 100 and not is_continuing_same_ckpt) else 0
     if merge_only:
         sft_gz = b""
         dpo_gz = b""
@@ -1173,6 +1315,16 @@ def main(
             }
         )
 
+    _emit_ev(
+        {
+            "event": "stage",
+            "stage": "allocating_gpu_and_uploading",
+            "job_id": eff_job_id,
+            "gpu": modal_gpu,
+            "upload_mb": round((len(sft_gz) + len(dpo_gz)) / 1048576, 2),
+        }
+    )
+
     fn = run_lora_training.with_options(gpu=modal_gpu)
     res = fn.remote(
         job_id=eff_job_id,
@@ -1187,7 +1339,14 @@ def main(
         add_steps=add_steps,
         dpo_only=dpo_only,
         merge_only=merge_only,
-        resume_adapter=resume_adapter or (add_steps > 0),
+        sft_only_backup=sft_only_backup,
+        from_adapter=from_adapter,
+        merged_name=merged_name,
+        dpo_beta=dpo_beta,
+        dpo_lr=dpo_lr,
+        dpo_max_margin=dpo_max_margin,
+        no_hesitant_dpo=no_hesitant_dpo,
+        resume_adapter=resume_adapter or (add_steps > 0) or sft_only_backup or bool(from_adapter),
         merge_16bit=merge_16bit,
         export_gguf=export_gguf,
         gpu_spec=modal_gpu,

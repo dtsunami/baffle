@@ -162,7 +162,16 @@ export class ForgeTrainController extends EventEmitter {
     this.addSteps = Number(opts.addSteps || 0);
     this.dpoOnly = Boolean(opts.dpoOnly);
     this.mergeOnly = Boolean(opts.mergeOnly);
-    this.resumeAdapter = Boolean(opts.resumeAdapter || this.addSteps > 0 || this.mergeOnly);
+    this.sftOnlyBackup = Boolean(opts.sftOnlyBackup);
+    this.fromAdapter = opts.fromAdapter || '';
+    this.mergedName = opts.mergedName || '';
+    this.dpoBeta = Number(opts.dpoBeta || 0.25);
+    this.dpoLr = Number(opts.dpoLr || 5e-6);
+    this.dpoMaxMargin = opts.dpoMaxMargin !== undefined ? Number(opts.dpoMaxMargin) : 4.0;
+    this.noHesitantDpo = Boolean(opts.noHesitantDpo);
+    this.resumeAdapter = Boolean(
+      opts.resumeAdapter || this.addSteps > 0 || this.mergeOnly || this.sftOnlyBackup || this.fromAdapter,
+    );
     this.merge16bit = Boolean(opts.merge16bit || this.mergeOnly);
     this.exportGguf = opts.exportGguf || '';
     this.sftFile = opts.sftFile || path.join(dataDir, 'sft_trajectories.jsonl');
@@ -282,8 +291,11 @@ export class ForgeTrainController extends EventEmitter {
   }
 
   start() {
-    if (!fs.existsSync(this.sftFile)) {
+    if (!this.mergeOnly && !this.dpoOnly && !fs.existsSync(this.sftFile)) {
       throw new Error(`Missing ${this.sftFile} — run \`baffle forge dataset\` first.`);
+    }
+    if (this.dpoOnly && (!this.dpoFile || !fs.existsSync(this.dpoFile))) {
+      throw new Error(`Missing ${this.dpoFile} — run \`baffle forge dataset\` first.`);
     }
     fs.mkdirSync(this.jobDir, { recursive: true });
     this.state = 'starting';
@@ -298,8 +310,7 @@ export class ForgeTrainController extends EventEmitter {
       this.jobId,
       '--base-model',
       this.baseModel,
-      '--sft-file',
-      this.sftFile,
+      ...(this.sftFile && fs.existsSync(this.sftFile) ? ['--sft-file', this.sftFile] : []),
       ...(this.dpoFile && fs.existsSync(this.dpoFile) ? ['--dpo-file', this.dpoFile] : []),
       '--adapter-name',
       this.adapterName,
@@ -315,6 +326,16 @@ export class ForgeTrainController extends EventEmitter {
       ...(this.addSteps > 0 ? ['--add-steps', String(this.addSteps)] : []),
       ...(this.dpoOnly ? ['--dpo-only'] : []),
       ...(this.mergeOnly ? ['--merge-only'] : []),
+      ...(this.sftOnlyBackup ? ['--sft-only-backup'] : []),
+      ...(this.fromAdapter ? ['--from-adapter', this.fromAdapter] : []),
+      ...(this.mergedName ? ['--merged-name', this.mergedName] : []),
+      '--dpo-beta',
+      String(this.dpoBeta),
+      '--dpo-lr',
+      String(this.dpoLr),
+      '--dpo-max-margin',
+      String(this.dpoMaxMargin),
+      ...(this.noHesitantDpo ? ['--no-hesitant-dpo'] : []),
       ...(this.resumeAdapter ? ['--resume-adapter'] : []),
       ...(this.merge16bit ? ['--merge-16bit'] : []),
       ...(this.exportGguf ? ['--export-gguf', this.exportGguf] : []),

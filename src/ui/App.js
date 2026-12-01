@@ -55,7 +55,10 @@ export function App({ session, initialInput, modalAutoSpawn }) {
       .replace(/\r/g, '')
       .trim();
     if (!clean || clean.includes('DeprecationWarning') || clean.includes('WindowsSelectorEventLoopPolicy')) return;
-    setModalLogs((prev) => [...prev.slice(-7), clean]);
+    // Drop decorative Rich traceback box-drawing filler lines (`│   │`, `┌───┐`, `└───┘`) so the
+    // actual root-cause Python / vLLM error message is NEVER scrolled off the 8-line overlay!
+    if (/^[│┌┐└┘├┤─\s]+$/.test(clean)) return;
+    setModalLogs((prev) => [...prev.slice(-15), clean]);
   }, []);
   const [, forceTick] = useState(0);
 
@@ -153,6 +156,15 @@ export function App({ session, initialInput, modalAutoSpawn }) {
       forceTick((t) => t + 1);
     };
     const onApproval = (req) => setApproval(req);
+    const onCompact = ({ evictedCount, freedChars }) =>
+      push({
+        role: 'dim',
+        text: `  ⚡ [auto-compact: evicted ${evictedCount} older op-result payload(s), freed ~${Math.round(freedChars / 3.5).toLocaleString()} tokens]`,
+      });
+    const onNudge = ({ attempt, reason }) =>
+      push({ role: 'dim', text: `  ↻ [nudge #${attempt}: ${reason} — continuing…]` });
+    const onRepair = ({ error }) =>
+      push({ role: 'dim', text: `  ↻ [protocol repair: ${error} — retrying…]` });
     const onError = ({ message }) => push({ role: 'error', text: `Error: ${message}` });
     const onCancelled = () => {
       liveRef.current = '';
@@ -170,6 +182,9 @@ export function App({ session, initialInput, modalAutoSpawn }) {
     agent.on('ops-parsed', onOpsParsed);
     agent.on('ops-result', onOpsResult);
     agent.on('approval-request', onApproval);
+    agent.on('compact', onCompact);
+    agent.on('nudge', onNudge);
+    agent.on('repair', onRepair);
     agent.on('error', onError);
     agent.on('cancelled', onCancelled);
 
@@ -182,6 +197,9 @@ export function App({ session, initialInput, modalAutoSpawn }) {
       agent.off('ops-parsed', onOpsParsed);
       agent.off('ops-result', onOpsResult);
       agent.off('approval-request', onApproval);
+      agent.off('compact', onCompact);
+      agent.off('nudge', onNudge);
+      agent.off('repair', onRepair);
       agent.off('error', onError);
       agent.off('cancelled', onCancelled);
     };
@@ -252,13 +270,14 @@ export function App({ session, initialInput, modalAutoSpawn }) {
     ranInit.current = true;
     (async () => {
       if (modalAutoSpawn) {
-        await submitLine(`/modal spawn ${modalAutoSpawn}`);
+        const loraSuffix = session.modalManager.activeLora ? ` ${session.modalManager.activeLora}` : '';
+        await submitLine(`/modal spawn ${modalAutoSpawn}${loraSuffix ? ` ${session.modalManager.model}${loraSuffix}` : ''}`);
       }
       if (initialInput) {
         await submitLine(initialInput);
       }
     })();
-  }, [initialInput, modalAutoSpawn, submitLine]);
+  }, [initialInput, modalAutoSpawn, session.modalManager, submitLine]);
 
   const vStatus = voice.status();
   const mStatus = modalManager.status();
@@ -361,15 +380,19 @@ export function App({ session, initialInput, modalAutoSpawn }) {
               Text,
               { bold: true, color: mStatus.state === 'ready' ? 'cyan' : mStatus.state === 'spawning' ? 'yellow' : 'red' },
               mStatus.state === 'ready'
-                ? `📡 Live Modal Engine Stream · ${mStatus.gpu.toUpperCase()} · ${mStatus.model}`
+                ? `📡 Live Modal Engine Stream · ${mStatus.gpu.toUpperCase()} · ${mStatus.model}${mStatus.lora ? ` [${mStatus.servingMerged ? 'merged:' : 'lora:'}${mStatus.lora}]` : ''}`
                 : mStatus.state === 'spawning'
                   ? `⏳ Spawning Modal ${mStatus.gpu.toUpperCase()} · ${mStatus.model}…`
                   : `✗ Modal Worker Stopped (${mStatus.gpu.toUpperCase()}) — Last Container Logs:`,
             ),
             h(Text, { color: 'gray' }, 'Ctrl+L hide/show · /modal logs'),
           ),
-          ...modalLogs.slice(mStatus.state === 'ready' ? -4 : -6).map((ln, idx) =>
-            h(Text, { key: idx, color: 'gray', wrap: 'truncate-end' }, ln),
+          ...modalLogs.slice(mStatus.state === 'ready' ? -4 : -10).map((ln, idx) =>
+            h(
+              Text,
+              { key: idx, color: ln.includes('BAFFLE_VLLM_FATAL') || ln.includes('Error') ? 'red' : 'gray', wrap: 'truncate-end' },
+              ln,
+            ),
           ),
         )
       : null,

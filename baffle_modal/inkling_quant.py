@@ -508,6 +508,8 @@ def main(
     gpu: str = "RTX-PRO-6000",
     force: bool = False,
 ) -> None:
+    if getattr(app, "app_id", None):
+        print(f"BAFFLE_MODAL_APP_ID {app.app_id}", flush=True)
     modal_gpu = GPU_ALIASES.get(gpu.strip().lower(), gpu.strip())
     fn = run_post_merge_quant.with_options(gpu=modal_gpu)
     res = fn.remote(adapter_name=adapter_name, force=force)

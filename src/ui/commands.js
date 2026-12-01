@@ -55,10 +55,10 @@ export const BAFFLE_HELP = `Baffle Slash Commands
   /shard <on|off>                  rotate turns across uncorrelated ZDR providers
   /sovereign <on|off>              block ALL 3rd-party cloud APIs (allow ONLY local / E2EE Modal!)
   /chaff <0..4>                    fire k synthetic decoy queries per real turn
-  /model <id | pair <arch> <exec>> switch model or set Inkling-2-Mini -> Qwen3.8-27B handoff pair!
+  /model <id | pair <arch> <exec> | teardown> switch model, set handoff pair, or destroy Modal app instances
   /forge <profiles|dataset|train|eval> multi-harness (.baffle/.davai/.davag/.blenderbot) SFT/DPO & LoRA
   /modal spawn [gpu] [mdl] [lora]  spawn E2EE Modal GPU (e.g. /modal spawn 1xb200 inkling-2-mini)
-  /modal <hf-token <tok>|status|kill> save @vault:hf/token, inspect cluster, or destroy container
+  /modal <hf-token <tok>|status|kill|teardown> save @vault:hf/token, inspect cluster, or destroy Modal apps
   /sip setup api <email> <apiPass> 1-step automated voip.ms sub-account + fastest POP setup!
   /sip setup direct <user> <pass>  configure existing SIP sub-account + fastest POP probe
   /sip <listen|call <num>|takeover|hangup|status> control ephemeral cross-platform SIP line
@@ -266,13 +266,113 @@ export async function handleSlashCommand(rawLine, deps) {
         if (!sub) {
           push({
             role: 'info',
-            text: `Active route: ${session.router.name} · ${session.router.model}\nUsage: /model <provider:model | inkling-2-mini | pair <architect> <executor> | unpair>`,
+            text: `Active route: ${session.router.name} · ${session.router.model}\nUsage: /model <provider:model | inkling-2-mini | pair <architect> <executor> | unpair | teardown [--all]>`,
+          });
+          return true;
+        }
+        if (sub === 'teardown') {
+          const { resolveModalCli } = await import('../baffle/modal_ephemeral.js');
+          const { teardownModalApps } = await import('../baffle/modal_reaper.js');
+          const includeAll = rest.includes('--all') || rest.includes('-a');
+          const dryRun = rest.includes('--dry-run') || rest.includes('-n');
+          const explicitIds = rest.slice(1).filter((x) => !x.startsWith('-'));
+          if (!dryRun) {
+            await session.modalManager.kill();
+            if (
+              session.activeForgeJob &&
+              session.activeForgeJob.state !== 'done' &&
+              session.activeForgeJob.state !== 'error'
+            ) {
+              await session.activeForgeJob.hardKill();
+            }
+          }
+          const cli = resolveModalCli();
+          const res = teardownModalApps({
+            cmd: cli.cmd,
+            prefixArgs: cli.prefixArgs,
+            appIds: explicitIds,
+            includeAll,
+            dryRun,
+          });
+          if (!res.ok) {
+            push({ role: 'error', text: `Modal teardown error: ${res.error}` });
+            return true;
+          }
+          if (dryRun) {
+            push({
+              role: 'system',
+              text: res.matched.length
+                ? `Dry run — would destroy ${res.matched.length} Modal app(s): ${res.matched.map((r) => `${r.app_id} (${r.description || r.state})`).join(', ')}`
+                : 'Dry run — 0 active Modal app instances matched.',
+            });
+            return true;
+          }
+          push({
+            role: 'system',
+            text: res.stopped.length
+              ? `✓ Destroyed ${res.stopped.length} Modal app instance(s): ${res.stopped.map((r) => `${r.app_id}${r.description ? ` (${r.description})` : ''}`).join(', ')}`
+              : '✓ Local session Modal state cleared; 0 active remote Modal app instances found.',
           });
           return true;
         }
         if (sub === 'unpair') {
           session.router.setExecutor(null);
           push({ role: 'system', text: '✓ Cleared Architect -> Executor handoff pair.' });
+          return true;
+        }
+        if (sub === 'effort' && rest[1]) {
+          const eff = rest[1].toLowerCase();
+          if (!['minimal', 'low', 'medium', 'high'].includes(eff)) {
+            push({ role: 'error', text: 'Usage: /model effort <minimal | low | medium | high>' });
+            return true;
+          }
+          session.modalManager.reasoningEffort = eff;
+          push({ role: 'system', text: `✓ Set Modal reasoning_effort = "${eff}"` });
+          return true;
+        }
+        const makePairSlotAdapter = (specStr) => {
+          const low = specStr.toLowerCase();
+          if (low === 'modal' || low.startsWith('modal:')) {
+            if (!session.modalManager?.isReady()) {
+              throw new Error('Modal E2EE worker is not running — spawn it first (`/modal spawn 1xb200 inkling-2-mini`)');
+            }
+            const ad = session.modalManager.asProviderAdapter();
+            ad.isModalRef = true;
+            return ad;
+          }
+          if (specStr.includes(':')) {
+            const [prov, ...mParts] = specStr.split(':');
+            const pLower = prov.toLowerCase();
+            if (['anthropic', 'openrouter', 'gemini', 'openai', 'grok', 'ollama', 'llamacpp'].includes(pLower)) {
+              return createProviderAdapter({ provider: pLower, model: mParts.join(':'), apiKey: session.cfg.keys[pLower] });
+            }
+          }
+          if (low.includes('gguf')) {
+            return createProviderAdapter({ provider: 'llamacpp', model: specStr });
+          }
+          if ((low.startsWith('inkling') || low.startsWith('deepseek')) && session.modalManager?.isReady()) {
+            const ad = session.modalManager.asProviderAdapter();
+            ad.isModalRef = true;
+            return ad;
+          }
+          if (low.startsWith('inkling') || low.startsWith('qwen')) {
+            return createProviderAdapter({ provider: 'ollama', model: specStr });
+          }
+          return createProviderAdapter({
+            provider: session.cfg.provider,
+            model: specStr,
+            apiKey: session.cfg.keys[session.cfg.provider],
+          });
+        };
+        if (sub === 'pair' && rest[1] && rest[2]) {
+          const archAdapter = makePairSlotAdapter(rest[1]);
+          const execAdapter = makePairSlotAdapter(rest[2]);
+          session.router.setPrimary(archAdapter);
+          session.router.setExecutor(execAdapter);
+          push({
+            role: 'system',
+            text: `✓ Configured Architect -> Executor handoff: Turn 0 [${archAdapter.name}/${archAdapter.model}] -> Follow-Up Ops [${execAdapter.name}/${execAdapter.model}]`,
+          });
           return true;
         }
         const parseSpec = (specStr) => {
@@ -289,21 +389,6 @@ export async function handleSlashCommand(rawLine, deps) {
           }
           return { provider: session.cfg.provider, model: specStr };
         };
-        if (sub === 'pair' && rest[1] && rest[2]) {
-          const archSpec = parseSpec(rest[1]);
-          const execSpec = parseSpec(rest[2]);
-          session.router.setPrimary(
-            createProviderAdapter({ ...archSpec, apiKey: session.cfg.keys[archSpec.provider] }),
-          );
-          session.router.setExecutor(
-            createProviderAdapter({ ...execSpec, apiKey: session.cfg.keys[execSpec.provider] }),
-          );
-          push({
-            role: 'system',
-            text: `✓ Configured Architect -> Executor handoff: Turn 0 [${archSpec.provider}/${archSpec.model}] -> Op Execution [${execSpec.provider}/${execSpec.model}]`,
-          });
-          return true;
-        }
         const spec = parseSpec(rest[0]);
         session.router.setPrimary(
           createProviderAdapter({ ...spec, apiKey: session.cfg.keys[spec.provider] }),
@@ -565,9 +650,13 @@ export async function handleSlashCommand(rawLine, deps) {
           }
           const targetModel = model ? resolveHfModelId(model) : session.modalManager.model;
           const targetGpu = gpu || (model ? defaultGpuForModel(targetModel) : session.modalManager.gpuConfig.gpu);
+          const effLora =
+            lora ||
+            session.modalManager.activeLora ||
+            (targetModel.toLowerCase() === 'thinkingmachines/inkling-2-mini' ? 'inkling2_26b_bf_ops_v2' : undefined);
           push({
             role: 'system',
-            text: `Spawning ephemeral E2EE Modal cluster [${targetGpu.toUpperCase()}] for ${targetModel}${lora ? ` (LoRA: ${lora})` : ''}…`,
+            text: `Spawning ephemeral E2EE Modal cluster [${targetGpu.toUpperCase()}] for ${targetModel}${effLora && effLora !== 'none' && effLora !== 'base' ? ` (checkpoint: ${effLora})` : ''}…`,
           });
           const logSink = deps.pushModalLog || ((l) => push({ role: 'dim', text: `  [modal] ${l}` }));
           const st = await session.modalManager.spawn({
@@ -576,12 +665,14 @@ export async function handleSlashCommand(rawLine, deps) {
             lora,
             onLog: logSink,
           });
+          const ckptBadge = st.lora ? ` · ${st.servingMerged ? 'merged' : 'lora'}=${st.lora}` : '';
+          const ctxBadge = st.maxModelLen ? ` · ctx=${Math.round(st.maxModelLen / 1024)}k` : '';
           push({
             role: 'system',
             text:
               `✓ Modal E2EE READY in ${(st.timings.spinupTotalMs / 1000).toFixed(2)}s ` +
               `(alloc ${st.timings.containerAllocMs}ms · hfCache ${st.timings.hfCacheMs}ms [offline=${st.timings.cachedOffline}] · vllmInit ${st.timings.vllmInitMs}ms)\n` +
-              `  ${st.gpuLabel} (TP=${st.tensorParallel}) · ${st.model} · RAM X25519 fp=${st.workerPubKeyFp}`,
+              `  ${st.gpuLabel} (TP=${st.tensorParallel}) · ${st.model}${ckptBadge}${ctxBadge} · RAM X25519 fp=${st.workerPubKeyFp}`,
           });
           return true;
         }
@@ -608,8 +699,36 @@ export async function handleSlashCommand(rawLine, deps) {
           });
           return true;
         }
-        if (sub === 'kill' || sub === 'down') {
+        if (sub === 'kill' || sub === 'down' || sub === 'teardown') {
           const td = await session.modalManager.kill();
+          if (sub === 'teardown') {
+            const { resolveModalCli } = await import('../baffle/modal_ephemeral.js');
+            const { teardownModalApps } = await import('../baffle/modal_reaper.js');
+            const includeAll = rest.includes('--all') || rest.includes('-a');
+            const explicitIds = rest.slice(1).filter((x) => !x.startsWith('-'));
+            if (
+              session.activeForgeJob &&
+              session.activeForgeJob.state !== 'done' &&
+              session.activeForgeJob.state !== 'error'
+            ) {
+              await session.activeForgeJob.hardKill();
+            }
+            const cli = resolveModalCli();
+            const res = teardownModalApps({
+              cmd: cli.cmd,
+              prefixArgs: cli.prefixArgs,
+              appIds: explicitIds,
+              includeAll,
+            });
+            const extra = res.stopped?.length
+              ? ` · swept ${res.stopped.length} remote app(s): ${res.stopped.map((r) => r.app_id).join(', ')}`
+              : '';
+            push({
+              role: 'system',
+              text: `✓ Destroyed ephemeral Modal GPU cluster & wiped X25519 keys in ${td.teardownTotalMs}ms${extra}.`,
+            });
+            return true;
+          }
           push({
             role: 'system',
             text: `✓ Destroyed ephemeral Modal GPU cluster & wiped X25519 keys in ${td.teardownTotalMs}ms (RPC ${td.shutdownRpcMs}ms + exit ${td.procExitMs}ms).`,

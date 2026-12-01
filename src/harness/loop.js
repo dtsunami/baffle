@@ -13,8 +13,103 @@ import { normalizeBfBatch } from './planner.js';
 import { executeBfBatch, formatBfResults } from './executor.js';
 import { SWA_SYNTAX_ANCHOR } from './prompt.js';
 
-const MAX_STEPS = 40;
+const MAX_STEPS = 48;
 const MAX_REPAIRS = 2;
+const MAX_NUDGES = 2;
+// Soft exploration ceiling: after this many consecutive read-only turns (`read`/`grep`/`glob`/`list` with
+// zero mutations), inject a convergence directive so DPO-eager small models synthesize their answer instead
+// of reading slices until `MAX_STEPS`!
+const READ_ONLY_CONVERGE_SOFT = 12;
+const READ_ONLY_CONVERGE_HARD = 18;
+const READ_ONLY_OPS = new Set(['read', 'list', 'grep', 'glob', 'voice.status', 'modem.devices']);
+// Default context compaction threshold (~160k chars ≈ ~46k tokens), keeping multi-file reads well under
+// Modal vLLM's 65,536-token `--max-model-len` ceiling (with 8k–16k generation headroom)!
+const DEFAULT_MAX_CONTEXT_CHARS = 160_000;
+
+/**
+ * Evict the oldest large `bf_results` payloads from `messages` when accumulated `read`/`grep` outputs
+ * approach the model's context ceiling — preserving the initial user goal (`messages[0]`), all assistant
+ * reasoning/decisions, and the most recent 2 turns verbatim (`davai/src/context/compact.js` Rule 1!).
+ */
+export function compactMessagesInPlace(messages, maxChars = DEFAULT_MAX_CONTEXT_CHARS) {
+  const measure = () =>
+    messages.reduce((sum, m) => sum + (m.content?.[0]?.text?.length || 0), 0);
+
+  const beforeChars = measure();
+  if (beforeChars <= maxChars || messages.length <= 4) {
+    return { compacted: false, freedChars: 0, evictedCount: 0 };
+  }
+
+  const targetChars = Math.floor(maxChars * 0.72);
+  const protectedFrom = Math.max(1, messages.length - 4); // protect first user goal + latest 2 exchanges
+  let evictedCount = 0;
+
+  for (let i = 1; i < protectedFrom && measure() > targetChars; i++) {
+    const m = messages[i];
+    const txt = m.content?.[0]?.text || '';
+    if (m.role === 'user' && txt.includes('```bf_results') && txt.length > 900) {
+      // Extract the header lines (`[0] read: baffle/foo.js lines 1-500...`) so the model still knows WHAT it read!
+      const headerLines = txt
+        .split('\n')
+        .filter((ln) => /^\[\d+\]\s+\w+/.test(ln.trim()))
+        .slice(0, 8)
+        .map((ln) => `  ${ln.slice(0, 140)}`)
+        .join('\n');
+      const stub =
+        `[earlier bf_results compacted to free context (~${Math.round(txt.length / 1024)} KB); re-read specific line ranges if needed]\n` +
+        (headerLines || '  (op results omitted)');
+      m.content = [{ type: 'text', text: stub }];
+      evictedCount++;
+    }
+  }
+
+  // Second pass if still over target: trim huge older assistant outputs (> 8 KB) outside the protected tail
+  for (let i = 1; i < protectedFrom && measure() > targetChars; i++) {
+    const m = messages[i];
+    const txt = m.content?.[0]?.text || '';
+    if (m.role === 'assistant' && txt.length > 8000) {
+      m.content = [
+        {
+          type: 'text',
+          text: `${txt.slice(0, 2000)}\n…[earlier assistant turn truncated by auto-compact]…\n${txt.slice(-1200)}`,
+        },
+      ];
+      evictedCount++;
+    }
+  }
+
+  const afterChars = measure();
+  return {
+    compacted: evictedCount > 0,
+    freedChars: Math.max(0, beforeChars - afterChars),
+    evictedCount,
+  };
+}
+
+/**
+ * Detect premature small-model stalls where the turn emitted ZERO ops (`!extracted.ops`) yet:
+ *   1. Ends on an announcement of immediate intent ("I'll scan...", "Let me check..."), OR
+ *   2. Drops an unfenced `bf_ops` / `{"ops":[...]}` attempt that `scanBlocks` didn't catch, OR
+ *   3. Ends with a solicitation to perform an obvious read-only follow-up ("Want me to run/check/inspect...?").
+ */
+const STALL_INTENT_RE =
+  /\b(?:i'?ll|i will|i'?m going to|i am going to|let me|let'?s|first,? i|next,? i|now i'?ll)\b/i;
+
+export function detectPrematureStall(prose) {
+  const text = String(prose || '').trim();
+  if (!text) return 'empty turn';
+  if (/(?:^|\s)(?:bf_ops|da_ops)\s*\{\s*"ops"\s*:/s.test(text) || /--baffle:[A-Za-z0-9_-]+--/.test(text)) {
+    return 'unfenced bf_ops attempt';
+  }
+  const paragraphs = text.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
+  const lastPara = paragraphs[paragraphs.length - 1] || text;
+  const sentences = lastPara.split(/(?<=[.!?])\s+/).filter((s) => s.trim());
+  const tail = sentences[sentences.length - 1] || lastPara;
+  if (STALL_INTENT_RE.test(tail) && !tail.endsWith('?')) {
+    return 'announced intent without ops';
+  }
+  return null;
+}
 
 export class BaffleAgent extends EventEmitter {
   /**
@@ -76,6 +171,9 @@ export class BaffleAgent extends EventEmitter {
       this.logEvent?.('user', { text: safeInput });
 
       let repairs = 0;
+      let nudges = 0;
+      let consecutiveReadOnlySteps = 0;
+      const seenReadRanges = new Set();
 
       for (let step = 0; step < MAX_STEPS; step++) {
         if (signal.aborted) {
@@ -96,6 +194,20 @@ export class BaffleAgent extends EventEmitter {
             ],
           });
           this.logEvent?.('steered', { text: combined });
+        }
+
+        // Auto-compact older multi-file `bf_results` payloads ONLY when approaching ~80% of the active
+        // context window (e.g. ~680 KB / ~210k tokens on 256k B200, or ~2.5 MB on `--ctx 1m`!).
+        const modalCtxToks = this.router?.modalManager?.isReady()
+          ? this.router.modalManager.maxModelLen || 262144
+          : 0;
+        const maxCtxChars = modalCtxToks > 0
+          ? Math.max(48_000, Math.floor((modalCtxToks - Math.min(36_000, Math.floor(modalCtxToks * 0.2))) * 3.1))
+          : this.cfg?.maxContextChars || 550_000;
+        const comp = compactMessagesInPlace(this.messages, maxCtxChars);
+        if (comp.compacted) {
+          this.logEvent?.('compact', comp);
+          this.emit('compact', comp);
         }
 
         this.stats.turns++;
@@ -166,20 +278,37 @@ export class BaffleAgent extends EventEmitter {
           return;
         }
 
-        // Remove any transient `[PROTOCOL_ERROR]` nudge once a clean turn succeeds
+        // Remove any transient `[PROTOCOL_ERROR]` or `[STALL_NUDGE]` prompt once a clean turn succeeds
         if (
           this.messages.length >= 2 &&
           this.messages[this.messages.length - 2]?.role === 'user' &&
-          this.messages[this.messages.length - 2]?.content?.[0]?.text?.startsWith('[PROTOCOL_ERROR]')
+          (this.messages[this.messages.length - 2]?.content?.[0]?.text?.startsWith('[PROTOCOL_ERROR]') ||
+            this.messages[this.messages.length - 2]?.content?.[0]?.text?.startsWith('[STALL_NUDGE]'))
         ) {
           this.messages.splice(this.messages.length - 2, 1);
         }
 
-        // No ops emitted -> model reached its conclusion!
+        // No ops emitted -> check whether the model prematurely stalled (announced intent without
+        // emitting a `bf_ops` block, or emitted empty output) before treating it as done!
         if (!extracted.ops) {
+          if (this.steers.length > 0) {
+            nudges = 0;
+            continue;
+          }
+          const stallReason = detectPrematureStall(extracted.prose || safeAssistantText);
+          if (stallReason && nudges++ < MAX_NUDGES) {
+            const nudgeMsg =
+              `[STALL_NUDGE] Your turn ended without a \`\`\`bf_ops block (${stallReason}). ` +
+              `Emit ONE valid \`\`\`bf_ops block now to execute the step, or state your final conclusion plainly if all work is truly finished.`;
+            this.messages.push({ role: 'user', content: [{ type: 'text', text: nudgeMsg }] });
+            this.emit('nudge', { attempt: nudges, reason: stallReason });
+            continue;
+          }
           this.emit('done', { stats: this.stats });
           return;
         }
+        repairs = 0;
+        nudges = 0;
 
         const norm = normalizeBfBatch(extracted.ops);
         if (norm.errors.length > 0) {
@@ -217,6 +346,43 @@ export class BaffleAgent extends EventEmitter {
         this.logEvent?.('ops-result', { status: outcome.status, results: outcome.results, errors: outcome.errors });
         this.emit('ops-result', outcome);
 
+        const allReadOnly = norm.ops.length > 0 && norm.ops.every((o) => READ_ONLY_OPS.has(o.op));
+        let duplicateReadCount = 0;
+        for (const o of norm.ops) {
+          if (o.op === 'read') {
+            const rk = `${o.path}:${o.lines ? `${o.lines[0]}-${o.lines[1]}` : 'ALL'}`;
+            if (seenReadRanges.has(rk) || seenReadRanges.has(`${o.path}:ALL`)) {
+              duplicateReadCount++;
+            }
+            seenReadRanges.add(rk);
+          }
+        }
+        if (allReadOnly) {
+          consecutiveReadOnlySteps++;
+        } else {
+          consecutiveReadOnlySteps = 0;
+          seenReadRanges.clear(); // file mutations invalidate prior read cache
+        }
+
+        // Hard convergence synthesis: if the model spent `READ_ONLY_CONVERGE_HARD` consecutive turns purely
+        // reading/grepping (or hit `step === MAX_STEPS - 2`), force a synthesis turn so the run NEVER exits
+        // silently at `MAX_STEPS` without delivering its answer!
+        const forceSynthesisNow =
+          consecutiveReadOnlySteps >= READ_ONLY_CONVERGE_HARD ||
+          step >= MAX_STEPS - 2 ||
+          (duplicateReadCount > 0 && consecutiveReadOnlySteps >= 6);
+
+        let convergenceHint = '';
+        if (forceSynthesisNow) {
+          convergenceHint =
+            `\n\n[CONVERGENCE_REQUIRED] You have executed ${consecutiveReadOnlySteps} consecutive read-only inspection turns` +
+            (duplicateReadCount > 0 ? ' (including duplicate reads of files already in context)' : '') +
+            `. Do NOT emit any more \`bf_ops\` blocks — synthesize everything you have gathered and write your complete, concrete answer/plan in prose right now.`;
+        } else if (consecutiveReadOnlySteps >= READ_ONLY_CONVERGE_SOFT) {
+          convergenceHint =
+            `\n\n[Note: ${consecutiveReadOnlySteps} read-only turns elapsed. Batch any final essential reads into at most ONE more turn, or stop emitting \`bf_ops\` and deliver your conclusion now.]`;
+        }
+
         if (outcome.status === 'denied') {
           this.messages.push({
             role: 'user',
@@ -233,12 +399,19 @@ export class BaffleAgent extends EventEmitter {
             content: [
               {
                 type: 'text',
-                text: `Results of your bf_ops batch — continue or state your conclusion:\n\n${formatted}\n${SWA_SYNTAX_ANCHOR}`,
+                text:
+                  `Results of your bf_ops batch — continue or state your conclusion:\n\n${formatted}\n` +
+                  (forceSynthesisNow ? convergenceHint.trimStart() : `${SWA_SYNTAX_ANCHOR}${convergenceHint}`),
               },
             ],
           });
         }
       }
+
+      // Safety net if `MAX_STEPS` is ever reached: surface a clear message instead of exiting silently!
+      this.emit('error', {
+        message: `Stopped after ${MAX_STEPS} turns without a final prose conclusion (try narrowing the prompt or steering with follow-up instructions).`,
+      });
     } finally {
       this.busy = false;
       this.controller = null;

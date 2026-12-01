@@ -529,8 +529,12 @@ node ./bin/baffle.js forge dataset
 node ./bin/baffle.js forge train --model inkling-2-mini --adapter inkling2_26b_bf_ops_v1 --dry-run
 node ./bin/baffle.js forge train --model inkling-2-mini --adapter inkling2_26b_bf_ops_v1 --gpu B200
 
-# 6. Launch locked to sovereign E2EE Modal inference with hot-loaded LoRA
+# 6. Launch locked to sovereign E2EE Modal inference (auto-loads inkling2_26b_bf_ops_v2 @ 256k–1M ctx)
 node ./bin/baffle.js --sovereign --modal 1xb200 -m inkling-2-mini
+
+# 7. Enumerate or destroy any active Modal app instances
+node ./bin/baffle.js model list
+node ./bin/baffle.js model teardown
 ```
 
 Inside the REPL: `/doctor` · `/status` · `/audit` · `/model pair <architect> <executor>` · `/forge eval A1` · `/modal spawn 1xb200 inkling-2-mini <lora>`.

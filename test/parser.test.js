@@ -113,4 +113,29 @@ describe('parser: malformed model output', () => {
     const res = extractBfOps(`${block}\n${block}`);
     expect(res.ops).toHaveLength(1);
   });
+
+  it('recovers unfenced Inkling-2-Mini bf_ops blocks and drops empty template payload blocks', () => {
+    // Exact Turn-1 pattern from live Inkling-2-Mini transcript:
+    //   prose ending in `.bf_ops` without ``` fences + empty `--baffle:1--\n--baffle:end--` + duplicate block
+    const rawTurn1 = [
+      "I'll scan the baffle project.bf_ops",
+      '{"ops": [',
+      '  {"op": "list", "path": "baffle", "max": 50}',
+      ']}',
+      '--baffle:1--',
+      '--baffle:end--',
+      '--baffle:2--',
+      '--baffle:end--',
+      "I'll keep it simple—list the directory.bf_ops",
+      '{"ops": [',
+      '  {"op": "list", "path": "baffle", "max": 50}',
+      ']}',
+    ].join('\n');
+
+    const res = extractBfOps(rawTurn1);
+    expect(res.parseError).toBeNull();
+    expect(res.ops).toEqual([{ op: 'list', path: 'baffle', max: 50 }]);
+    expect(res.recovered).toContain('unfenced bf_ops marker');
+    expect(res.recovered).toContain('dropped empty unused payload');
+  });
 });

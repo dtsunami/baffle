@@ -11,6 +11,7 @@
 
 const FENCE = /^([ \t]*)(`{3,}|~{3,})[ \t]*([^\s`]*)[ \t]*$/;
 const INLINE_BF_OPS_FENCE = /^(.*\S)[ \t]*(`{3,}|~{3,})[ \t]*(bf_ops|da_ops)[ \t]*$/i;
+const UNFENCED_BF_OPS_MARKER = /^(.*?)(?:^|(?<=[.!?:;\s]))(bf_ops|da_ops)[ \t]*$/i;
 const PAYLOAD_OPEN = /^--(?:baffle|davai):([A-Za-z0-9_-]+)--[ \t]*$/;
 const PAYLOAD_CLOSE = /^--(?:baffle|davai):end--[ \t]*$/;
 
@@ -38,6 +39,62 @@ export function scanBlocks(text) {
         m = [lines[i], '', inline[2], inline[3]];
         inlineFence = true;
       } else {
+        // Recover unfenced small-model emission like `I'll scan the project.bf_ops\n{"ops": [`
+        const unfenced = lines[i].match(UNFENCED_BF_OPS_MARKER);
+        const nextTrim = (lines[i + 1] || '').trim();
+        if (unfenced && (nextTrim.startsWith('{"ops"') || nextTrim.startsWith('{'))) {
+          if (unfenced[1].trim()) prose.push(unfenced[1].trim());
+          const body = [];
+          const start = i;
+          i++;
+          let braceDepth = 0;
+          let sawOpenBrace = false;
+          let inPayload = false;
+          while (i < lines.length) {
+            const cur = lines[i];
+            if (!inPayload && PAYLOAD_OPEN.test(cur)) {
+              inPayload = true;
+              body.push(cur);
+              i++;
+              continue;
+            }
+            if (inPayload) {
+              body.push(cur);
+              if (PAYLOAD_CLOSE.test(cur)) inPayload = false;
+              i++;
+              continue;
+            }
+            if (!sawOpenBrace) {
+              if (!cur.trim().startsWith('{') && !cur.trim().startsWith('[')) break;
+              sawOpenBrace = true;
+            }
+            // If JSON envelope already closed (`braceDepth === 0`) and next line is neither a payload nor fence, stop!
+            if (sawOpenBrace && braceDepth === 0 && body.length > 0) {
+              if (/^[ \t]*`{3,}[ \t]*$/.test(cur)) {
+                i++;
+              }
+              break;
+            }
+            body.push(cur);
+            for (let ci = 0; ci < cur.length; ci++) {
+              const ch = cur[ci];
+              if (ch === '{' || ch === '[') braceDepth++;
+              else if (ch === '}' || ch === ']') braceDepth = Math.max(0, braceDepth - 1);
+            }
+            i++;
+          }
+          if (body.length > 0) {
+            blocks.push({
+              kind: 'bf_ops',
+              lang: unfenced[2].toLowerCase(),
+              body: body.join('\n'),
+              start,
+              unterminated: false,
+              unfenced: true,
+            });
+            continue;
+          }
+        }
         prose.push(lines[i]);
         i++;
         continue;
@@ -207,10 +264,18 @@ export function parseBfOps(body, recoveryNotes = null) {
 
   const unused = [...payloads.keys()].filter((k) => !seen.has(k));
   if (unused.length) {
-    throw new ParseError(
-      `payload block(s) --baffle:${unused.join('--, --baffle:')}-- are never referenced. ` +
-        `Reference one with "@${unused[0]}" as a field value.`,
-    );
+    // Auto-drop completely empty template placeholder blocks (`--baffle:1--\n--baffle:end--`)
+    // that small models occasionally copy from the system prompt example on non-multiline ops!
+    const nonEmptyUnused = unused.filter((k) => (payloads.get(k) || '').trim().length > 0);
+    if (nonEmptyUnused.length) {
+      throw new ParseError(
+        `payload block(s) --baffle:${nonEmptyUnused.join('--, --baffle:')}-- are never referenced. ` +
+          `Reference one with "@${nonEmptyUnused[0]}" as a field value.`,
+      );
+    }
+    if (Array.isArray(recoveryNotes)) {
+      recoveryNotes.push(`dropped empty unused payload(s) --baffle:${unused.join(', ')}--`);
+    }
   }
 
   return resolved;
@@ -226,38 +291,50 @@ export function extractBfOps(text) {
   }
 
   const reasons = [];
-  const merged = [];
-  try {
-    for (const b of opBlocks) merged.push(...parseBfOps(b.body, reasons));
-  } catch (err) {
+  const validBlocks = [];
+  let firstErr = null;
+  for (const b of opBlocks) {
+    try {
+      const parsedOps = parseBfOps(b.body, reasons);
+      validBlocks.push({ block: b, ops: parsedOps });
+    } catch (err) {
+      if (!firstErr) firstErr = err;
+    }
+  }
+
+  if (!validBlocks.length) {
     const cut = opBlocks.some((b) => b.unterminated);
     return {
       ops: null,
       parseError: cut
         ? 'a bf_ops block was never closed — resend the complete block.'
-        : err.message,
+        : firstErr?.message || 'invalid bf_ops block',
       artifacts,
       prose,
       recovered: null,
     };
   }
-
-  const deduped = [];
-  for (const b of opBlocks) {
-    const prev = deduped[deduped.length - 1];
-    if (prev && prev.body.trim() === b.body.trim()) continue;
-    deduped.push(b);
+  if (firstErr && validBlocks.length > 0) {
+    reasons.push('discarded malformed duplicate block');
   }
-  const finalOps = deduped.length < opBlocks.length
-    ? deduped.flatMap((b) => parseBfOps(b.body))
-    : merged;
 
+  // Deduplicate identical JSON op sequences emitted twice in the same turn
+  const dedupedOps = [];
+  let prevJson = '';
+  for (const vb of validBlocks) {
+    const curJson = JSON.stringify(vb.ops);
+    if (curJson === prevJson) continue;
+    prevJson = curJson;
+    dedupedOps.push(...vb.ops);
+  }
+
+  if (opBlocks.some((b) => b.unfenced)) reasons.push('unfenced bf_ops marker');
   if (opBlocks.some((b) => b.inlineFence)) reasons.push('inline opening fence');
   if (opBlocks.some((b) => b.inlineCloseFence)) reasons.push('inline closing fence');
   if (opBlocks.some((b) => b.unterminated)) reasons.push('no closing fence');
 
   return {
-    ops: finalOps,
+    ops: dedupedOps,
     parseError: null,
     artifacts,
     prose,

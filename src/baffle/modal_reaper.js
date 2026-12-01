@@ -14,7 +14,21 @@
 import { spawnSync } from 'node:child_process';
 
 const WIN = process.platform === 'win32';
-const BAFFLE_EPHEMERAL_DESCRIPTIONS = new Set(['baffle-ephemeral-e2ee', 'baffle-forge-ephemeral']);
+export const BAFFLE_EPHEMERAL_DESCRIPTIONS = new Set([
+  'baffle-ephemeral-e2ee',
+  'baffle-forge-ephemeral',
+  'baffle-inkling-quant',
+]);
+
+export function isBaffleModalApp(row) {
+  if (!row || typeof row !== 'object') return false;
+  const desc = String(row.description || '').trim();
+  if (!desc) return false;
+  if (BAFFLE_EPHEMERAL_DESCRIPTIONS.has(desc)) return true;
+  if (desc.startsWith('baffle-')) return true;
+  const low = desc.toLowerCase();
+  return low.includes('ephemeral_vllm.py') || low.includes('forge_trainer.py') || low.includes('inkling_quant.py');
+}
 
 const trackedPids = new Set();
 const trackedAppIds = new Set();
@@ -99,7 +113,7 @@ export function stopModalAppsSync({
           if (
             r &&
             r.app_id &&
-            BAFFLE_EPHEMERAL_DESCRIPTIONS.has(r.description) &&
+            isBaffleModalApp(r) &&
             r.state !== 'stopped' &&
             !stopped.includes(r.app_id)
           ) {
@@ -120,6 +134,185 @@ export function stopModalAppsSync({
   }
 
   return { stopped };
+}
+
+/**
+ * Query `modal app list --json` synchronously and return parsed app rows or structured error.
+ */
+export function listModalAppsSync({
+  cmd = modalPyCmd,
+  prefixArgs = ['-W', 'ignore', '-m', 'modal'],
+  timeoutMs = 15000,
+} = {}) {
+  const effectiveCmd = cmd || modalPyCmd;
+  if (!effectiveCmd) {
+    return { ok: false, error: 'No Modal CLI or Python runner found', apps: [] };
+  }
+  const env = { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' };
+  const res = spawnSync(effectiveCmd, [...prefixArgs, 'app', 'list', '--json'], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: timeoutMs,
+    windowsHide: true,
+    env,
+  });
+  if (res.error) {
+    return {
+      ok: false,
+      error: `Failed to execute '${effectiveCmd}': ${res.error.message}`,
+      apps: [],
+    };
+  }
+  if (res.status !== 0) {
+    const detail = (res.stderr || res.stdout || '').trim() || `exit code ${res.status}`;
+    return { ok: false, error: detail, apps: [] };
+  }
+  try {
+    const raw = (res.stdout || '').trim();
+    const parsed = raw ? JSON.parse(raw) : [];
+    return { ok: true, apps: Array.isArray(parsed) ? parsed : [] };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `Invalid JSON from \`modal app list --json\`: ${err.message}`,
+      apps: [],
+    };
+  }
+}
+
+/**
+ * Enumerate and destroy active Modal app instances (`baffle model teardown` / `baffle modal teardown`).
+ *
+ * - If explicit `appIds` (`ap-...` or app names) are passed, stops those targets directly
+ *   (enriching metadata from `modal app list --json` when available).
+ * - Otherwise queries `modal app list --json` and destroys all non-stopped Baffle apps
+ *   (or ALL non-stopped workspace apps when `includeAll: true`).
+ */
+export function teardownModalApps({
+  cmd = modalPyCmd,
+  prefixArgs = ['-W', 'ignore', '-m', 'modal'],
+  appIds = [],
+  includeAll = false,
+  dryRun = false,
+  timeoutMs = 15000,
+} = {}) {
+  const effectiveCmd = cmd || modalPyCmd;
+  if (!effectiveCmd) {
+    return {
+      ok: false,
+      error: 'No Modal CLI or Python runner found (install via `pip install modal && modal setup`)',
+      matched: [],
+      stopped: [],
+      failed: [],
+      skippedNonBaffle: [],
+    };
+  }
+
+  const env = { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' };
+  const stopOne = (id) => {
+    // Modal CLI >= 0.73 supports `modal app stop <app_id>` directly; try plain `app stop <id>`
+    // first, and fall back to `-y` only if an older/newer Modal CLI requires confirmation flags,
+    // or vice versa if `-y` is rejected as an unknown option.
+    const tryArgs = [
+      [...prefixArgs, 'app', 'stop', id],
+      [...prefixArgs, 'app', 'stop', '-y', id],
+    ];
+    let lastErr = '';
+    let lastCode = 1;
+    for (const argv of tryArgs) {
+      const r = spawnSync(effectiveCmd, argv, {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: timeoutMs,
+        windowsHide: true,
+        env,
+      });
+      if (r.error) {
+        return { ok: false, exitCode: -1, error: r.error.message };
+      }
+      if (r.status === 0) {
+        trackedAppIds.delete(id);
+        return { ok: true, exitCode: 0 };
+      }
+      lastCode = r.status ?? 1;
+      lastErr = (r.stderr || r.stdout || '').trim();
+      // Only retry with `-y` if the CLI complained about confirmation; if `-y` wasn't needed
+      // and it failed for another reason (e.g. No such Option / not found), only retry when appropriate.
+      if (!/confirm|--yes|-y/i.test(lastErr)) break;
+    }
+    return { ok: false, exitCode: lastCode, error: lastErr || `exit code ${lastCode}` };
+  };
+
+  const uniqueExplicit = [...new Set(appIds.map((s) => String(s || '').trim()).filter(Boolean))];
+  if (uniqueExplicit.length > 0) {
+    const listed = listModalAppsSync({ cmd: effectiveCmd, prefixArgs, timeoutMs });
+    const byId = new Map(
+      (listed.ok ? listed.apps : []).map((r) => [r.app_id, r]),
+    );
+    const matched = uniqueExplicit.map((id) => {
+      const row = byId.get(id) || (listed.ok ? listed.apps.find((r) => r.description === id && r.state !== 'stopped') : null);
+      return {
+        app_id: row?.app_id || id,
+        description: row?.description || null,
+        state: row?.state || null,
+      };
+    });
+
+    if (dryRun) {
+      return { ok: true, dryRun: true, matched, stopped: [], failed: [], skippedNonBaffle: [] };
+    }
+
+    const stopped = [];
+    const failed = [];
+    for (const target of matched) {
+      const r = stopOne(target.app_id);
+      if (r.ok) stopped.push(target);
+      else failed.push({ ...target, exitCode: r.exitCode, error: r.error });
+    }
+    return { ok: true, dryRun: false, matched, stopped, failed, skippedNonBaffle: [] };
+  }
+
+  const listed = listModalAppsSync({ cmd: effectiveCmd, prefixArgs, timeoutMs });
+  if (!listed.ok) {
+    return {
+      ok: false,
+      error: listed.error,
+      matched: [],
+      stopped: [],
+      failed: [],
+      skippedNonBaffle: [],
+    };
+  }
+
+  const activeRows = listed.apps.filter((r) => r && r.app_id && r.state !== 'stopped');
+  const matched = [];
+  const skippedNonBaffle = [];
+  for (const r of activeRows) {
+    const entry = {
+      app_id: r.app_id,
+      description: r.description || '',
+      state: r.state || 'active',
+    };
+    if (includeAll || isBaffleModalApp(r)) {
+      matched.push(entry);
+    } else {
+      skippedNonBaffle.push(entry);
+    }
+  }
+
+  if (dryRun) {
+    return { ok: true, dryRun: true, matched, stopped: [], failed: [], skippedNonBaffle };
+  }
+
+  const stopped = [];
+  const failed = [];
+  for (const target of matched) {
+    const r = stopOne(target.app_id);
+    if (r.ok) stopped.push(target);
+    else failed.push({ ...target, exitCode: r.exitCode, error: r.error });
+  }
+  pendingDescriptionSweep = false;
+  return { ok: true, dryRun: false, matched, stopped, failed, skippedNonBaffle };
 }
 
 /**

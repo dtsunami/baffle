@@ -73,6 +73,22 @@ export function resolveModalRunner() {
   return { cmd: WIN ? 'modal.exe' : 'modal', prefixArgs: ['run', MODAL_SCRIPT] };
 }
 
+/**
+ * Resolve the Modal CLI command + prefix args (without `run <script>`) so callers like
+ * `baffle model teardown` / `modal_reaper.js` can invoke `modal app list --json` and
+ * `modal app stop -y <id>` whether Modal is installed in `.venv`, `VIRTUAL_ENV`, system
+ * `python -m modal`, or as a standalone `modal` binary on PATH.
+ *
+ * @returns {{ cmd: string, prefixArgs: string[] }}
+ */
+export function resolveModalCli() {
+  const runner = resolveModalRunner();
+  if (runner.prefixArgs[0] === '-m') {
+    return { cmd: runner.cmd, prefixArgs: ['-W', 'ignore', '-m', 'modal'] };
+  }
+  return { cmd: runner.cmd, prefixArgs: [] };
+}
+
 export const MODAL_GPU_CONFIGS = {
   'rtx-pro-6000': { gpu: 'rtx-pro-6000', modalSpec: 'RTX-PRO-6000', tp: 1, label: '1× NVIDIA RTX PRO 6000 Blackwell (96 GB GDDR7)' },
   'rtc-pro-6000': { gpu: 'rtx-pro-6000', modalSpec: 'RTX-PRO-6000', tp: 1, label: '1× NVIDIA RTX PRO 6000 Blackwell (96 GB GDDR7)' },
@@ -94,6 +110,8 @@ export const MODAL_GPU_CONFIGS = {
   '8xh200': { gpu: '8xh200', modalSpec: 'H200:8', tp: 8, label: '8× NVIDIA H200 (1.13 TB HBM3e)' },
   '8xb200': { gpu: '8xb200', modalSpec: 'B200:8', tp: 8, label: '8× NVIDIA Blackwell B200 (1.44 TB HBM3e)' },
 };
+
+export const DEFAULT_INKLING_ADAPTER = 'inkling2_26b_bf_ops_v2';
 
 export const MODAL_MODEL_ALIASES = {
   'inkling-2-mini': 'thinkingmachines/Inkling-2-Mini',
@@ -119,6 +137,28 @@ export function defaultGpuForModel(modelId) {
     return '1xb200';
   }
   return '4xh100';
+}
+
+/**
+ * Compute the optimal default `--max-model-len` for a given `(model, gpuPreset)` pair:
+ *   - `Inkling-2-Mini` natively supports **1,048,576 tokens (1M)** with 48 KV caches where
+ *     40 layers use tiny 1,024-token SWA and only **8 layers** use full attention (`~368 KB/tok` BF16 KV!).
+ *     - On `1xB200` (`180 GiB` HBM3e, `~141 GiB` free KV pool after `18.2 GiB` NVFP4/MXFP8 weights):
+ *       comfortably fits **393,216 – 1,048,576 tokens** (default `262144` = 256k native, up to `1048576` w/ `--ctx 1048576`!).
+ *     - On `RTX-PRO-6000` (`96 GiB` GDDR7, `~64 GiB` free KV pool): fits **131,072 tokens** (128k).
+ *     - On `1xH100` / `A100-80GB` (`80 GiB`, `~50 GiB` free KV pool): fits **131,072 tokens** (128k).
+ *     - On `L40S` (`48 GiB`): `65536` tokens.
+ */
+export function defaultMaxModelLenForConfig(modelId, gpuPreset) {
+  const m = String(modelId || '').toLowerCase();
+  const g = String(gpuPreset || '').toLowerCase();
+  if (m.includes('inkling') || m.includes('varloop')) {
+    if (g.includes('b200') || g.includes('h200')) return 262144;
+    if (g.includes('6000') || g.includes('h100') || g.includes('80gb')) return 131072;
+    return 65536;
+  }
+  if (m.includes('deepseek-v4') && g.includes('b200')) return 131072;
+  return 65536;
 }
 
 export function normalizeGpuPreset(raw = '4xh100') {
@@ -227,6 +267,8 @@ export class ModalEphemeralManager {
     this.workerPubKey = null;
     this.clientKeypair = null;
     this.startedAt = null;
+    this.maxModelLen = defaultMaxModelLenForConfig(this.model, this.gpuConfig.gpu);
+    this.configuredMaxModelLen = null;
     this.state = 'stopped'; // 'stopped' | 'spawning' | 'ready' | 'error'
     this.lastError = null;
     this.heartbeatTimer = null;
@@ -255,6 +297,10 @@ export class ModalEphemeralManager {
     return {
       state: this.state,
       model: this.model,
+      lora: this.activeLora || null,
+      servingMerged: Boolean(this.servingMerged),
+      maxModelLen: this.maxModelLen || 65536,
+      reasoningEffort: this.reasoningEffort || null,
       gpu: this.gpuConfig.gpu,
       gpuLabel: this.gpuConfig.label,
       tensorParallel: this.gpuConfig.tp,
@@ -324,7 +370,7 @@ export class ModalEphemeralManager {
     lora = null,
     loopPasses = 0,
     guidedProtocol = false,
-    maxModelLen = 65536,
+    maxModelLen = undefined,
     stallTimeoutMs = 900_000, // 15 min without ANY log progress = stalled; resets on active HF/vLLM progress!
     maxWallMs = 3_600_000, // 60 min absolute ceiling for huge 400B+ cold downloads
     onLog,
@@ -337,7 +383,23 @@ export class ModalEphemeralManager {
       if (!gpu) this.gpuConfig = normalizeGpuPreset(defaultGpuForModel(this.model));
     }
     if (gpu) this.gpuConfig = normalizeGpuPreset(gpu);
-    this.activeLora = lora || null;
+    // Preserve any pre-configured `activeLora` (e.g. from `--lora` CLI flag) when `spawn()` is
+    // called without an explicit `lora` override, and auto-prefer our fine-tuned Inkling-2
+    // `bf_ops` checkpoint (`inkling2_26b_bf_ops_v1` if present on Volume) unless `'none'`/'base' is passed!
+    const isInklingTarget = String(this.model || '').toLowerCase() === 'thinkingmachines/inkling-2-mini';
+    if (lora === 'none' || lora === 'base' || lora === false) {
+      this.activeLora = null;
+    } else if (lora !== undefined && lora !== null) {
+      this.activeLora = lora;
+    } else if (!this.activeLora && isInklingTarget) {
+      this.activeLora = process.env.BAFFLE_MODAL_LORA || DEFAULT_INKLING_ADAPTER;
+    }
+    const resolvedCtxLen =
+      maxModelLen ||
+      this.configuredMaxModelLen ||
+      Number(process.env.BAFFLE_MAX_MODEL_LEN || 0) ||
+      defaultMaxModelLenForConfig(this.model, this.gpuConfig.gpu);
+    this.maxModelLen = resolvedCtxLen;
     this.loopPasses = Number(loopPasses) || 0;
     this.guidedProtocol = Boolean(guidedProtocol);
 
@@ -359,7 +421,7 @@ export class ModalEphemeralManager {
         '--gpu',
         this.gpuConfig.gpu,
         '--max-model-len',
-        String(maxModelLen),
+        String(resolvedCtxLen),
         '--idle-kill-sec',
         String(this.idleKillSec),
         ...(this.activeLora ? ['--lora', this.activeLora] : []),
@@ -461,6 +523,9 @@ export class ModalEphemeralManager {
             };
             this.workerUrl = info.url;
             this.workerPubKey = Buffer.from(info.pubkey, 'base64');
+            this.servingMerged = Boolean(info.servingMerged);
+            if (typeof info.maxModelLen === 'number' && info.maxModelLen > 0) this.maxModelLen = info.maxModelLen;
+            if (info.lora !== undefined) this.activeLora = info.lora || null;
             this.startedAt = Date.now();
             this.state = 'ready';
             clearAllTimers();
@@ -767,19 +832,33 @@ export class ModalEphemeralManager {
 
         try {
           const isInkling = String(self.model || '').toLowerCase().includes('inkling') || String(self.model || '').toLowerCase().includes('varloop');
+          const effReasoning = self.reasoningEffort || process.env.BAFFLE_REASONING_EFFORT || 'low';
+          const flatMessages = [
+            { role: 'system', content: system },
+            ...messages.map((m) => ({
+              role: m.role,
+              content: m.content.map((p) => p.text || '').join('\n'),
+            })),
+          ];
+          // Dynamically clamp `max_tokens` against estimated input tokens so `prompt_tokens + max_tokens`
+          // NEVER exceeds vLLM's `--max-model-len` (`65536`) and triggers `400 Bad Request -> Error: terminated`!
+          const totalPromptChars = flatMessages.reduce((acc, m) => acc + (m.content?.length || 0) + 16, 0);
+          const estPromptTokens = Math.ceil(totalPromptChars / 3.2);
+          const ctxCeiling = self.maxModelLen || 262144;
+          // Inkling-2-Mini supports up to 65,536 completion tokens (including internal reasoning tokens!):
+          // give it 32,768 output budget when ctx >= 131k (or 65,536 when ctx >= 524k), clamped cleanly below ctxCeiling!
+          const desiredMax = isInkling ? (ctxCeiling >= 524288 ? 65536 : ctxCeiling >= 131072 ? 32768 : 16384) : 16384;
+          const safeMaxTokens = Math.max(512, Math.min(desiredMax, ctxCeiling - estPromptTokens - 512));
+
           const inner = {
             model: self.model,
             ...(self.activeLora ? { lora: self.activeLora } : {}),
             ...(self.guidedProtocol ? { guidedProtocol: true } : {}),
-            ...(isInkling ? { reasoning_effort: 'minimal', max_tokens: 2048, temperature: 0.6 } : { max_tokens: 16384, temperature: 0.2 }),
+            ...(isInkling
+              ? { reasoning_effort: effReasoning, max_tokens: safeMaxTokens, temperature: 0.1 }
+              : { max_tokens: safeMaxTokens, temperature: 0.2 }),
             replyKey: replyKey.toString('base64'),
-            messages: [
-              { role: 'system', content: system },
-              ...messages.map((m) => ({
-                role: m.role,
-                content: m.content.map((p) => p.text || '').join('\n'),
-              })),
-            ],
+            messages: flatMessages,
           };
           const sealed = await sealToPublicKey(JSON.stringify(inner), self.workerPubKey);
           const res = await fetch(`${self.workerUrl}/e2ee/chat/stream`, {
@@ -835,6 +914,8 @@ export class ModalEphemeralManager {
                   cacheWrite: 0,
                   contextIn: ev.in || 0,
                 };
+              } else if (ev.t === 'error') {
+                throw new Error(ev.message || `Modal E2EE worker error (${ev.status || 'unknown'})`);
               } else if (ev.t === 'stop') {
                 for (const tail of splitter.flush()) {
                   if (tail.delta) yield tail;

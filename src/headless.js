@@ -6,6 +6,7 @@ import { createBaffleSession } from './session/bootstrap.js';
 export async function runBaffleHeadless(input, opts = {}) {
   const session = await createBaffleSession(opts);
   if (opts.lora) session.modalManager.activeLora = opts.lora;
+  if (opts.maxModelLen) session.modalManager.configuredMaxModelLen = opts.maxModelLen;
   if (opts.monitorSrv) opts.monitorSrv.attachSession(session);
   const { agent, sanitizer } = session;
 
@@ -58,7 +59,7 @@ export async function runBaffleHeadless(input, opts = {}) {
 
   try {
     if (opts.modalGpu) {
-      await session.modalManager.spawn({ gpu: opts.modalGpu });
+      await session.modalManager.spawn({ gpu: opts.modalGpu, lora: opts.lora });
     }
     await agent.run(input);
   } finally {

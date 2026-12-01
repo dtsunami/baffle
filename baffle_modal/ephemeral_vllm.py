@@ -295,10 +295,15 @@ def _run_ephemeral_worker_impl(
     # Resolve fine-tuned merged checkpoint (`/cache/merged/<lora_name>`) BEFORE local NVMe staging
     # so single-GPU Blackwell containers stage the active 18.6 GiB NVFP4+MXFP8 merged model directly to `/tmp/model_nvme`!
     merged_dir = Path(f"/cache/merged/{lora_name}") if lora_name else None
+    lora_peft_dir = Path(f"/cache/loras/{lora_name}") if lora_name else None
     serving_merged = bool(merged_dir and merged_dir.is_dir())
+    serving_lora = bool(not serving_merged and lora_peft_dir and lora_peft_dir.is_dir())
     if serving_merged:
         local_model_dir = str(merged_dir)
         print(f"[baffle-modal] Resolved merged fine-tuned checkpoint: {merged_dir}", flush=True)
+    elif lora_name and not serving_lora:
+        print(f"[baffle-modal] Note: checkpoint '{lora_name}' not found on Volume; serving base '{model_repo}'.", flush=True)
+        lora_name = ""
 
     # Stage single-GPU (~20 GB) checkpoints to container-local NVMe (`/tmp/model_nvme`) for 10x faster mmap + DSpark load!
     if tp_size == 1 and (cached_offline or serving_merged) and Path(local_model_dir).is_dir():
@@ -374,109 +379,117 @@ def _run_ephemeral_worker_impl(
     #     `kv_b_proj`, `o_proj`, `embed_tokens`, `lm_head`) are NEVER reallocated onto GPU!
     #     Targeting `--cpu-offload-params` strictly at non-MoE projections keeps ~20 GiB/GPU
     #     permanently in UVA pinned DDR5 while leaving HBM3 headroom for Humming MoE repack + KV cache!
+    # Field-measured `Inkling-2-Mini` KV cache physics on `1xB200` (`178.36 GiB` HBM3e, `vllm 0.34.1+`):
+    #   - Weights + CUDA graphs + peak activations consume ONLY `17.85 + 0.15 + 3.56 = 21.56 GiB`!
+    #   - Because 40 of its 48 KV layers are 1,024-token SWA (`conv_state` + SWA) and only 8 layers are full
+    #     attention, `141.22 GiB` (at `0.92` util) ALREADY holds **995,434 tokens** (`3.80x` concurrency at 262k)!
+    #   - At `gpu_memory_utilization = 0.96` (`~149 GiB` KV pool), a SINGLE `1xB200` natively holds the FULL
+    #     **1,048,576-token (1M)** BF16 KV cache (`~142 KB/token` effective) with ZERO FP8 KV quantization needed!
     cpu_offload_gb = 0
     effective_max_len = max_model_len
-    if "deepseek-v4" in model_repo.lower() and total_cluster_vram_gib < 400:
+    use_fp8_kv = False
+    if is_inkling_model:
+        if effective_max_len <= 0:
+            effective_max_len = 262144 if total_cluster_vram_gib >= 140 else (131072 if total_cluster_vram_gib >= 75 else 65536)
+    elif "deepseek-v4" in model_repo.lower() and total_cluster_vram_gib < 400:
         cpu_offload_gb = 24
-        effective_max_len = min(max_model_len, 32768)
+        effective_max_len = min(max_model_len if max_model_len > 0 else 32768, 32768)
+    elif effective_max_len <= 0:
+        effective_max_len = 65536
 
-    vllm_cmd = [
-        "vllm",
-        "serve",
-        local_model_dir,
-        "--host",
-        "127.0.0.1",
-        "--port",
-        "8001",
-        "--served-model-name",
-        model_repo,
-        "--tensor-parallel-size",
-        str(tp_size),
-        "--max-model-len",
-        str(effective_max_len),
-        "--gpu-memory-utilization",
-        "0.92",
-        "--max-num-seqs",
-        "16",
-        "--safetensors-load-strategy",
-        "prefetch",
-        "--safetensors-prefetch-num-threads",
-        "16",
-        "--disable-flashinfer-autotune",
-        "--enable-prefix-caching",
-        "--disable-log-requests",
-        "--disable-uvicorn-access-log",
-    ]
-    if cpu_offload_gb > 0:
-        vllm_cmd += [
-            "--cpu-offload-gb",
-            str(cpu_offload_gb),
-            "--offload-backend",
-            "uva",
-            "--cpu-offload-params",
-            "q_a_proj",
-            "q_b_proj",
-            "kv_a_proj_with_mqa",
-            "kv_b_proj",
-            "o_proj",
-            "embed_tokens",
-            "lm_head",
-            "--disable-custom-all-reduce",
-            "--enforce-eager",
+    eff_gpu_util = "0.96" if (is_inkling_model and effective_max_len >= 524288) else "0.92"
+    eff_max_seqs = "2" if (is_inkling_model and effective_max_len >= 524288) else ("4" if is_inkling_model else "16")
+
+    def _build_vllm_cmd(ctx_len: int, enable_dspark: bool, fp8_kv: bool = False) -> list[str]:
+        cmd = [
+            "vllm",
+            "serve",
+            local_model_dir,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8001",
+            "--served-model-name",
+            model_repo,
+            "--tensor-parallel-size",
+            str(tp_size),
+            "--max-model-len",
+            str(ctx_len),
+            "--gpu-memory-utilization",
+            eff_gpu_util,
+            "--max-num-seqs",
+            eff_max_seqs,
+            "--safetensors-load-strategy",
+            "prefetch",
+            "--safetensors-prefetch-num-threads",
+            "16",
+            "--disable-flashinfer-autotune",
+            "--enable-prefix-caching",
+            "--disable-log-requests",
+            "--disable-uvicorn-access-log",
+            *(["--kv-cache-dtype", "fp8"] if fp8_kv else []),
         ]
-    # Support loading full merged checkpoints (`/cache/merged/<lora_name>`, already staged to `local_model_dir`)
-    # OR PEFT LoRA adapters (`/cache/loras/<lora_name>`)!
+        if cpu_offload_gb > 0:
+            cmd += [
+                "--cpu-offload-gb",
+                str(cpu_offload_gb),
+                "--offload-backend",
+                "uva",
+                "--cpu-offload-params",
+                "q_a_proj",
+                "q_b_proj",
+                "kv_a_proj_with_mqa",
+                "kv_b_proj",
+                "o_proj",
+                "embed_tokens",
+                "lm_head",
+                "--disable-custom-all-reduce",
+                "--enforce-eager",
+            ]
+        if not serving_merged and lora_name:
+            lora_dir = Path(f"/cache/loras/{lora_name}")
+            if lora_dir.is_dir():
+                cmd += ["--enable-lora", "--lora-modules", f"{lora_name}={lora_dir}"]
+        if is_inkling_model:
+            cmd += [
+                "--limit-mm-per-prompt",
+                '{"image":0}',
+                "--generation-config",
+                "vllm",
+                "--compilation-config",
+                json.dumps(
+                    {
+                        "decode_cudagraph_capture_request_sizes": [1, 2],
+                        "prefill_cudagraph_capture_token_sizes": [1, 2, 4, 8],
+                    }
+                ),
+                *(
+                    [
+                        "--speculative-config",
+                        json.dumps(
+                            {
+                                "method": "dspark",
+                                "num_speculative_tokens": 7,
+                                "draft_sample_method": "probabilistic",
+                            }
+                        ),
+                    ]
+                    if enable_dspark
+                    else []
+                ),
+            ]
+            if loop_passes and 1 <= loop_passes <= 5:
+                cmd += ["--hf-overrides", json.dumps({"num_loop_passes": loop_passes})]
+        if chosen_reasoning_parser:
+            cmd += ["--reasoning-parser", chosen_reasoning_parser]
+        return cmd
+
     if serving_merged:
         print(f"[baffle-modal] Serving merged fine-tuned checkpoint from {local_model_dir} (source: {merged_dir})", flush=True)
-    elif lora_name:
-        lora_dir = Path(f"/cache/loras/{lora_name}")
-        if lora_dir.is_dir():
-            vllm_cmd += ["--enable-lora", "--lora-modules", f"{lora_name}={lora_dir}"]
-    if is_inkling_model:
-        # Maximum interactive `tok/s` on Blackwell (`RTX-PRO-6000` / `B200`):
-        #   1. `--limit-mm-per-prompt '{"image":0}'` skips 23-layer ViT warmup & enables non-mm_prefix FlashAttn!
-        #   2. `--compilation-config` captures ONLY batch=1,2 decode CUDA graphs + small prefill graphs
-        #      (4x faster decode than `--enforce-eager`, while skipping 16..32 bucket capture bloat!)
-        #   3. Built-in `DSpark` speculative decoding (`mtp.safetensors` inside the base checkpoint, 0 extra VRAM)
-        #      drafts 5 tokens per step (~1.25x-1.6x boost on structured JSON / `bf_ops` code)!
-        use_dspark = not serving_merged
-        vllm_cmd += [
-            "--limit-mm-per-prompt",
-            '{"image":0}',
-            "--generation-config",
-            "vllm",
-            "--compilation-config",
-            json.dumps(
-                {
-                    "decode_cudagraph_capture_request_sizes": [1, 2],
-                    "prefill_cudagraph_capture_token_sizes": [1, 2, 4, 8],
-                }
-            ),
-            *(
-                [
-                    "--speculative-config",
-                    json.dumps(
-                        {
-                            "method": "dspark",
-                            "num_speculative_tokens": 7,
-                            "draft_sample_method": "probabilistic",
-                        }
-                    ),
-                ]
-                if use_dspark
-                else []
-            ),
-        ]
-        if loop_passes and 1 <= loop_passes <= 5:
-            vllm_cmd += ["--hf-overrides", json.dumps({"num_loop_passes": loop_passes})]
-    if chosen_reasoning_parser:
-        vllm_cmd += ["--reasoning-parser", chosen_reasoning_parser]
-    print(
-        f"[baffle-modal] Launching vLLM (TP={tp_size}, sm={sm_tag}, cluster_vram={total_cluster_vram_gib}GiB, "
-        f"uva_offload={cpu_offload_gb}GiB/gpu, lora={lora_name or 'none'}, loops={loop_passes or 'default'}, "
-        f"reasoning={chosen_reasoning_parser or 'think-tag-stream'})...",
-        flush=True,
-    )
+
+    # Keep `serving_merged` with `use_dspark = False` by default (known verified 100% stable on `inkling2_26b_bf_ops_v1`,
+    # see `serve.html` & previous 322s boot!), while keeping DSpark enabled on the base checkpoint!
+    use_dspark = bool(is_inkling_model and not serving_merged and not serving_lora and (Path(local_model_dir) / "mtp.safetensors").exists())
 
     _tar_lock = threading.Lock()
 
@@ -501,29 +514,86 @@ def _run_ephemeral_worker_impl(
         finally:
             _tar_lock.release()
 
-    vllm_proc = subprocess.Popen(vllm_cmd, env=vllm_env)
+    def _boot_vllm_and_wait(cmd: list[str]) -> tuple[subprocess.Popen | None, str]:
+        """Spawn vLLM, tee its stdout/stderr BOTH to console AND a ring buffer so the real Python
+        `ValueError` / KV memory hint is preserved above Modal's Rich traceback if vLLM exits!
+        """
+        from collections import deque
 
-    # Wait for local vLLM `/health` on 127.0.0.1:8001 (60-min ceiling + incremental 60s JIT cache checkpoints!)
-    deadline = time.monotonic() + 3600
-    last_jit_checkpoint = time.monotonic()
-    while time.monotonic() < deadline:
-        if vllm_proc.poll() is not None:
-            _sync_jit_to_volume()
-            raise RuntimeError(f"vLLM server exited prematurely (code {vllm_proc.returncode})")
-        try:
-            r = httpx.get("http://127.0.0.1:8001/health", timeout=2.0)
-            if r.status_code == 200:
-                break
-        except Exception:
-            pass
-        if time.monotonic() - last_jit_checkpoint >= 60.0:
-            last_jit_checkpoint = time.monotonic()
-            threading.Thread(target=_sync_jit_to_volume, daemon=True).start()
-        time.sleep(1.5)
-    else:
+        ring: deque[str] = deque(maxlen=60)
+        proc = subprocess.Popen(
+            cmd,
+            env=vllm_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+
+        def _pump() -> None:
+            assert proc.stdout is not None
+            for ln in proc.stdout:
+                sys.stdout.write(ln)
+                sys.stdout.flush()
+                s = ln.strip()
+                if s:
+                    ring.append(s)
+
+        threading.Thread(target=_pump, daemon=True).start()
+
+        deadline = time.monotonic() + 3600
+        last_jit_checkpoint = time.monotonic()
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                time.sleep(0.25)  # let _pump drain final error line!
+                return None, "\n".join(ring)
+            try:
+                r = httpx.get("http://127.0.0.1:8001/health", timeout=2.0)
+                if r.status_code == 200:
+                    return proc, ""
+            except Exception:
+                pass
+            if time.monotonic() - last_jit_checkpoint >= 60.0:
+                last_jit_checkpoint = time.monotonic()
+                threading.Thread(target=_sync_jit_to_volume, daemon=True).start()
+            time.sleep(1.5)
+        proc.kill()
+        return None, "Timed out waiting for vLLM /health"
+
+    print(
+        f"[baffle-modal] Launching vLLM (TP={tp_size}, sm={sm_tag}, cluster_vram={total_cluster_vram_gib}GiB, "
+        f"ctx={effective_max_len}, dspark={use_dspark}, lora={lora_name or 'none'}, loops={loop_passes or 'default'}, "
+        f"reasoning={chosen_reasoning_parser or 'think-tag-stream'})...",
+        flush=True,
+    )
+    vllm_proc, err_tail = _boot_vllm_and_wait(_build_vllm_cmd(effective_max_len, use_dspark, fp8_kv=False))
+
+    # Automatic self-healing KV ceiling fallback!
+    # If the user asked for `--ctx 1m` (`1048576`) on a single 180 GiB B200 and vLLM reported its exact maximum
+    # supported BF16 KV length (e.g. `estimated maximum model length is 393216` or `KV cache memory` shortfall),
+    # clamp `effective_max_len` to the exact hardware ceiling on that GPU and immediately reboot vLLM in the SAME
+    # already-warmed container (<15s) instead of crashing the Modal run!
+    if vllm_proc is None and effective_max_len > 262144:
+        import re as _re
+
+        m_est = _re.search(r"estimated maximum model length is (\d+)", err_tail)
+        fallback_ctx = (int(m_est.group(1)) & ~1023) if m_est else (393216 if total_cluster_vram_gib >= 140 else 131072)
+        fallback_ctx = max(65536, min(fallback_ctx, effective_max_len - 16384))
+        print(
+            f"[baffle-modal] Note: ctx={effective_max_len} exceeded single-GPU BF16 KV budget on {total_cluster_vram_gib}GiB; "
+            f"auto-clamping to max hardware-supported ctx={fallback_ctx} and restarting vLLM in-container...",
+            flush=True,
+        )
+        effective_max_len = fallback_ctx
+        vllm_proc, err_tail = _boot_vllm_and_wait(_build_vllm_cmd(effective_max_len, use_dspark, fp8_kv=False))
+
+    if vllm_proc is None:
         _sync_jit_to_volume()
-        vllm_proc.kill()
-        raise TimeoutError("Timed out waiting for vLLM multi-GPU engine to initialize")
+        last_err_lines = " | ".join(
+            ln for ln in err_tail.splitlines()[-12:] if any(k in ln for k in ("Error", "Exception", "ValueError", "RuntimeError", "OOM", "memory", "kv_cache"))
+        ) or (err_tail.splitlines()[-1] if err_tail else "unknown error")
+        print(f"BAFFLE_VLLM_FATAL {last_err_lines}", flush=True)
+        raise RuntimeError(f"vLLM exited prematurely: {last_err_lines}")
     vllm_init_ms = round((time.monotonic() - t_vllm0) * 1000)
 
     # Final background commit of all compiled DeepGEMM / TileLang / Inductor / Humming caches!
@@ -535,7 +605,13 @@ def _run_ephemeral_worker_impl(
     unseal_box = SealedBox(priv_key)
     last_activity = [time.monotonic()]
 
+    first_turn_jit_synced = [False]
+
     def kill_everything() -> None:
+        try:
+            _sync_jit_to_volume()
+        except Exception:
+            pass
         try:
             vllm_proc.terminate()
         except Exception:
@@ -697,13 +773,13 @@ def _run_ephemeral_worker_impl(
         vllm_payload = {
             "model": model_repo if serving_merged else (inner.get("lora") or model_repo),
             "messages": inner["messages"],
-            "temperature": inner.get("temperature", 0.6 if is_inkling_req else 0.2),
-            "max_tokens": inner.get("max_tokens", 2048 if is_inkling_req else 16384),
+            "temperature": inner.get("temperature", 0.1 if is_inkling_req else 0.2),
+            "max_tokens": inner.get("max_tokens", 32768 if is_inkling_req else 16384),
             "bad_words": inner.get("bad_words", default_bad_words),
             "stream": True,
             "stream_options": {"include_usage": True},
             **(
-                {"chat_template_kwargs": {"reasoning_effort": inner.get("reasoning_effort", "minimal")}}
+                {"chat_template_kwargs": {"reasoning_effort": inner.get("reasoning_effort", "low")}}
                 if is_inkling_req
                 else {}
             ),
@@ -720,72 +796,107 @@ def _run_ephemeral_worker_impl(
             prev_tok_t = req_t0
             first_tok_emitted = False
             async with httpx.AsyncClient(timeout=None) as client:
-                async with client.stream(
-                    "POST",
-                    "http://127.0.0.1:8001/v1/chat/completions",
-                    json=vllm_payload,
-                ) as resp:
-                    resp.raise_for_status()
-                    async for raw_line in resp.aiter_lines():
-                        now_t = time.monotonic()
-                        last_activity[0] = now_t
-                        if not raw_line.startswith("data: "):
-                            continue
-                        data_str = raw_line[6:].strip()
-                        if data_str == "[DONE]":
-                            hw_end = await asyncio.to_thread(_sample_vllm_and_gpu_metrics)
+                def _clamp_max_tokens_from_400(err_text: str) -> int | None:
+                    # vLLM HTTP 400 format:
+                    #   "'max_tokens' or 'max_completion_tokens' is too large: 8192. This model's maximum context length is 65536 tokens and your request has 59120 input tokens (8192 > 65536 - 59120)."
+                    import re as _re
+
+                    m_ctx = _re.search(r"maximum context length is (\d+)\s+tokens.*?(\d+)\s+input tokens", err_text)
+                    if m_ctx:
+                        avail = int(m_ctx.group(1)) - int(m_ctx.group(2)) - 64
+                        if avail >= 256:
+                            return avail
+                    return None
+
+                active_payload = dict(vllm_payload)
+                for _attempt in range(2):
+                    async with client.stream(
+                        "POST",
+                        "http://127.0.0.1:8001/v1/chat/completions",
+                        json=active_payload,
+                    ) as resp:
+                        if resp.status_code >= 400:
+                            err_body = (await resp.aread()).decode("utf-8", errors="replace")
+                            clamped = _clamp_max_tokens_from_400(err_body) if (_attempt == 0 and resp.status_code == 400) else None
+                            if clamped is not None and clamped < int(active_payload.get("max_tokens", 8192)):
+                                active_payload["max_tokens"] = clamped
+                                continue
                             yield seal_stream_event(
                                 {
-                                    "t": "telem",
-                                    "elapsedMs": round((now_t - req_t0) * 1000, 2),
-                                    **hw_end,
+                                    "t": "error",
+                                    "status": resp.status_code,
+                                    "message": f"vLLM HTTP {resp.status_code}: {err_body[:600]}",
                                 },
                                 reply_key,
                                 seq,
                             )
-                            seq += 1
-                            yield seal_stream_event({"t": "stop", "reason": "end_turn"}, reply_key, seq)
-                            seq += 1
-                            break
-                        chunk = json.loads(data_str)
-                        if chunk.get("usage"):
-                            u = chunk["usage"]
-                            yield seal_stream_event(
-                                {
-                                    "t": "usage",
-                                    "in": u.get("prompt_tokens", 0),
-                                    "out": u.get("completion_tokens", 0),
-                                },
-                                reply_key,
-                                seq,
-                            )
-                            seq += 1
-                        choices = chunk.get("choices") or []
-                        if not choices:
-                            continue
-                        delta = choices[0].get("delta") or {}
-                        reasoning = delta.get("reasoning_content") or delta.get("reasoning")
-                        content = delta.get("content")
-                        if reasoning or content:
-                            itl_ms = round((now_t - (req_t0 if not first_tok_emitted else prev_tok_t)) * 1000, 3)
-                            first_tok_emitted = True
-                            prev_tok_t = now_t
-                        else:
-                            itl_ms = 0.0
-                        if reasoning:
-                            yield seal_stream_event(
-                                {"t": "thinking", "delta": reasoning, "itlMs": itl_ms},
-                                reply_key,
-                                seq,
-                            )
-                            seq += 1
-                        if content:
-                            yield seal_stream_event(
-                                {"t": "text", "delta": content, "itlMs": itl_ms},
-                                reply_key,
-                                seq,
-                            )
-                            seq += 1
+                            return
+                        async for raw_line in resp.aiter_lines():
+                            now_t = time.monotonic()
+                            last_activity[0] = now_t
+                            if not raw_line.startswith("data: "):
+                                continue
+                            data_str = raw_line[6:].strip()
+                            if data_str == "[DONE]":
+                                # Archive the 7 first-request Triton MoE routing kernels (`_route_tokens_kernel`,
+                                # `_situ_quantize_kernel`, etc.) into `jit_cu132_sm100.tar` once after Turn 1!
+                                if not first_turn_jit_synced[0]:
+                                    first_turn_jit_synced[0] = True
+                                    threading.Thread(target=_sync_jit_to_volume, daemon=True).start()
+                                hw_end = await asyncio.to_thread(_sample_vllm_and_gpu_metrics)
+                                yield seal_stream_event(
+                                    {
+                                        "t": "telem",
+                                        "elapsedMs": round((now_t - req_t0) * 1000, 2),
+                                        **hw_end,
+                                    },
+                                    reply_key,
+                                    seq,
+                                )
+                                seq += 1
+                                yield seal_stream_event({"t": "stop", "reason": "end_turn"}, reply_key, seq)
+                                seq += 1
+                                break
+                            chunk = json.loads(data_str)
+                            if chunk.get("usage"):
+                                u = chunk["usage"]
+                                yield seal_stream_event(
+                                    {
+                                        "t": "usage",
+                                        "in": u.get("prompt_tokens", 0),
+                                        "out": u.get("completion_tokens", 0),
+                                    },
+                                    reply_key,
+                                    seq,
+                                )
+                                seq += 1
+                            choices = chunk.get("choices") or []
+                            if not choices:
+                                continue
+                            delta = choices[0].get("delta") or {}
+                            reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                            content = delta.get("content")
+                            if reasoning or content:
+                                itl_ms = round((now_t - (req_t0 if not first_tok_emitted else prev_tok_t)) * 1000, 3)
+                                first_tok_emitted = True
+                                prev_tok_t = now_t
+                            else:
+                                itl_ms = 0.0
+                            if reasoning:
+                                yield seal_stream_event(
+                                    {"t": "thinking", "delta": reasoning, "itlMs": itl_ms},
+                                    reply_key,
+                                    seq,
+                                )
+                                seq += 1
+                            if content:
+                                yield seal_stream_event(
+                                    {"t": "text", "delta": content, "itlMs": itl_ms},
+                                    reply_key,
+                                    seq,
+                                )
+                                seq += 1
+                        break
 
         return StreamingResponse(event_generator(), media_type="application/x-ndjson")
 
@@ -796,6 +907,10 @@ def _run_ephemeral_worker_impl(
                 "url": tunnel.url,
                 "pubkey": pub_key_b64,
                 "model": model_repo,
+                "lora": lora_name,
+                "servingMerged": serving_merged,
+                "dspark": bool(is_inkling_model and use_dspark),
+                "maxModelLen": effective_max_len,
                 "tp": tp_size,
                 "cachedOffline": cached_offline,
                 "hfCacheMs": hf_cache_ms,

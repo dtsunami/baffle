@@ -12,6 +12,7 @@ export async function startBaffleTui(opts = {}) {
 
   const session = await createBaffleSession(opts);
   if (opts.lora) session.modalManager.activeLora = opts.lora;
+  if (opts.maxModelLen) session.modalManager.configuredMaxModelLen = opts.maxModelLen;
   if (opts.monitorSrv) {
     opts.monitorSrv.attachSession(session);
     session.agent.on('turn-start', (info) => opts.monitorSrv.broadcast({ event: 'agent_turn_start', ...info }));
