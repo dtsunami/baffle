@@ -29,6 +29,12 @@ from typing import Any
 
 import modal
 
+from baffle_modal.model_specs import (
+    detect_response_delimiters,
+    get_model_family_spec,
+    resolve_model_repo,
+)
+
 APP_NAME = "baffle-forge-ephemeral"
 CACHE_VOL_NAME = "baffle-hf-cache"
 CTL_DICT_NAME = "baffle-forge-ctl"
@@ -65,6 +71,9 @@ GPU_HOURLY_USD: dict[str, float] = {
 hf_vol = modal.Volume.from_name(CACHE_VOL_NAME, create_if_missing=True)
 ctl_dict = modal.Dict.from_name(CTL_DICT_NAME, create_if_missing=True)
 
+# CRITICAL (`modal >= 1.0`): `modal run baffle_modal/forge_trainer.py` only mounts `forge_trainer.py`
+# unless `.add_local_python_source("baffle_modal")` is attached (with `copy=False` default, Modal mounts
+# `baffle_modal/` at container startup with ZERO Docker image layer rebuild!).
 cache_image = (
     modal.Image.debian_slim(python_version="3.11")
     .pip_install("huggingface_hub[hf_transfer]>=0.34.0")
@@ -76,6 +85,7 @@ cache_image = (
             "HF_HOME": "/cache/hf",
         }
     )
+    .add_local_python_source("baffle_modal")
 )
 
 train_image = (
@@ -95,6 +105,9 @@ train_image = (
         '"unsloth @ git+https://github.com/unslothai/unsloth" && '
         "(unsloth install-kernels --without-gpu causal_conv1d flash_attn || true)"
     )
+    # Append fast Gated DeltaNet (`Qwen3.8-27B` / `BAAI/AREX-2`) `flash-linear-attention` (`fla`)
+    # Triton layer ON TOP of the cached Unsloth image so prior image layers stay 100% cache-hit!
+    .run_commands('uv pip install --system --no-deps "flash-linear-attention>=0.4.0"')
     .env(
         {
             "DO_NOT_TRACK": "1",
@@ -105,6 +118,7 @@ train_image = (
             "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         }
     )
+    .add_local_python_source("baffle_modal")
 )
 
 app = modal.App(APP_NAME)
@@ -163,13 +177,15 @@ def ensure_base_model_cached(base_model: str, hf_token: str = "", need_16bit_mer
     t0 = time.monotonic()
     hf_vol.reload()
 
+    base_model = resolve_model_repo(base_model)
+    spec = get_model_family_spec(base_model)
     repos_to_cache = [base_model]
-    if _is_inkling_model(base_model) and "varloop" not in base_model.lower():
-        repos_to_cache.append("unsloth/Inkling-2-Mini-unsloth-bnb-4bit")
-        if need_16bit_merge:
-            # Unsloth's `save_pretrained_merged` / `save_pretrained_gguf` maps `unsloth/Inkling-2-Mini-unsloth-bnb-4bit`
-            # -> `unsloth/Inkling-2-Mini` (bf16 safetensors) because `thinkingmachines/Inkling-2-Mini` ships NVFP4+MXFP8!
-            repos_to_cache.append("unsloth/Inkling-2-Mini")
+    if spec.unsloth_4bit_hub_override:
+        repos_to_cache.append(spec.unsloth_4bit_hub_override)
+    if need_16bit_merge and spec.unsloth_16bit_merge_repo:
+        # Unsloth's `save_pretrained_merged` / `save_pretrained_gguf` maps `unsloth/Inkling-2-Mini-unsloth-bnb-4bit`
+        # -> `unsloth/Inkling-2-Mini` (bf16 safetensors) because `thinkingmachines/Inkling-2-Mini` ships NVFP4+MXFP8!
+        repos_to_cache.append(spec.unsloth_16bit_merge_repo)
 
     cached_paths = {}
     for repo in dict.fromkeys(repos_to_cache):
@@ -233,6 +249,8 @@ def run_lora_training(
     dpo_max_margin: float = 4.0,
     no_hesitant_dpo: bool = False,
     reasoning_effort: str = "low",
+    load_in_4bit_mode: str = "auto",  # 'auto' | 'true' | 'false'
+    inspect_only: bool = False,
     resume_adapter: bool = False,
     merge_16bit: bool = False,
     export_gguf: str = "",
@@ -340,18 +358,36 @@ def run_lora_training(
             }
         )
 
+    base_model = resolve_model_repo(base_model)
+    family_spec = get_model_family_spec(base_model)
+    is_inkling = _is_inkling_model(base_model)
+
     if merge_only:
         resume_adapter = True
         merge_16bit = True
-    sft_rows = _unpack_jsonl_arg(sft_jsonl) if not (merge_only or dpo_only) else []
-    if not sft_rows and not (merge_only or dpo_only):
+    sft_rows = _unpack_jsonl_arg(sft_jsonl) if not (merge_only or dpo_only or inspect_only) else []
+    if not sft_rows and not (merge_only or dpo_only or inspect_only):
         raise ValueError("No SFT rows provided to run_lora_training")
 
-    is_inkling = _is_inkling_model(base_model)
+    # Resolve 4-bit QLoRA vs native 16-bit BF16 LoRA (`load_in_4bit`):
+    #   - `Inkling-2-Mini` uses `unsloth/Inkling-2-Mini-unsloth-bnb-4bit` (`load_in_4bit=True`).
+    #   - `BAAI/AREX-2` / `Qwen/Qwen3.8-27B` (~54.4 GiB BF16) defaults to `load_in_4bit=False` on >= 88 GiB GPUs
+    #     (`RTX-PRO-6000` 96 GiB, `H200` 141 GiB, `B200` 180 GiB) for lossless Gated DeltaNet gate precision +
+    #     direct `--enable-lora` / 16-bit merge, while auto-falling back to 4-bit QLoRA on <= 80 GiB GPUs!
+    mode_clean = str(load_in_4bit_mode or "auto").strip().lower()
+    if mode_clean in ("true", "1", "4bit", "qlora", "yes"):
+        use_4bit = True
+    elif mode_clean in ("false", "0", "16bit", "bf16", "no"):
+        use_4bit = False
+    else:
+        use_4bit = bool(
+            family_spec.default_load_in_4bit or (gpu_total_gib < family_spec.min_vram_gib_for_16bit_lora)
+        )
+
     needs_merged_export = bool(merge_16bit or export_gguf)
     target_repo = (
-        "unsloth/Inkling-2-Mini-unsloth-bnb-4bit"
-        if (is_inkling and "varloop" not in base_model.lower())
+        family_spec.unsloth_4bit_hub_override
+        if (use_4bit and family_spec.unsloth_4bit_hub_override)
         else base_model
     )
     local_snapshot = (cached_repos or {}).get(target_repo)
@@ -360,10 +396,9 @@ def run_lora_training(
         os.environ["HF_HUB_OFFLINE"] = "1"
         os.environ["TRANSFORMERS_OFFLINE"] = "1"
         # CRITICAL: Unsloth's `save_pretrained_merged` / `save_pretrained_gguf` rejects anonymous local
-        # paths (`/tmp/local_model_nvme`) for pre-quantized 4-bit Inkling-2 checkpoints because it needs
-        # the canonical Hub repo ID (`unsloth/Inkling-2-Mini-unsloth-bnb-4bit`) to locate the cached
-        # 16-bit base safetensors (`unsloth/Inkling-2-Mini`) in `/cache/hf/hub`!
-        if needs_merged_export and is_inkling:
+        # paths (`/tmp/local_model_nvme`) when merging a pre-quantized 4-bit checkpoint because it needs
+        # the canonical Hub repo ID to locate the cached 16-bit base safetensors in `/cache/hf/hub`!
+        if needs_merged_export and use_4bit:
             load_repo = target_repo
         else:
             nvme_copy = Path("/tmp/local_model_nvme")
@@ -474,11 +509,19 @@ def run_lora_training(
             for fn in ("adapter_config.json", "adapter_model.safetensors", "baffle_forge_meta.json"):
                 if (out_dir / fn).is_file():
                     shutil.copy2(out_dir / fn, sft_bak / fn)
-        _record_ev({"event": "stage", "stage": "resuming_adapter", "job_id": job_id, "adapter_dir": str(peft_source_dir)})
+        _record_ev(
+            {
+                "event": "stage",
+                "stage": "resuming_adapter",
+                "job_id": job_id,
+                "adapter_dir": str(peft_source_dir),
+                "load_in_4bit": use_4bit,
+            }
+        )
         model, tokenizer = FastModel.from_pretrained(
             model_name=str(peft_source_dir),
             max_seq_length=max_seq_length,
-            load_in_4bit=True,
+            load_in_4bit=use_4bit,
             full_finetuning=False,
         )
         if not merge_only:
@@ -487,7 +530,7 @@ def run_lora_training(
         model, tokenizer = FastModel.from_pretrained(
             model_name=load_repo,
             max_seq_length=max_seq_length,
-            load_in_4bit=True,
+            load_in_4bit=use_4bit,
             full_finetuning=False,
         )
         if latest_sft_ckpt is not None:
@@ -511,28 +554,46 @@ def run_lora_training(
                     "prev_step": prev_sft_step,
                 }
             )
-        if is_inkling:
-            model = FastModel.get_peft_model(
-                model,
-                finetune_vision_layers=False,
-                finetune_language_layers=True,
-                finetune_attention_modules=True,
-                finetune_mlp_modules=True,
-                r=lora_rank,
-                lora_alpha=lora_rank * 2,
-                lora_dropout=0,
-                bias="none",
-                use_gradient_checkpointing="unsloth",
-                random_state=3407,
-            )
+        # Attach LoRA across ALL language attention + hybrid linear-attention (`in_proj_qkvz`/`in_proj_ba`/`out_proj`
+        # on `Qwen3.8-27B` / `BAAI/AREX-2`!) + MLP/MoE projections via `family_spec`!
+        if family_spec.use_unsloth_auto_lora_modules:
+            try:
+                model = FastModel.get_peft_model(
+                    model,
+                    finetune_vision_layers=False,
+                    finetune_language_layers=True,
+                    finetune_attention_modules=True,
+                    finetune_mlp_modules=True,
+                    r=lora_rank,
+                    lora_alpha=lora_rank * 2,
+                    lora_dropout=0,
+                    bias="none",
+                    use_gradient_checkpointing="unsloth",
+                    random_state=3407,
+                )
+            except Exception:
+                present_leaves = {name.rsplit(".", 1)[-1] for name, _ in model.named_modules() if "." in name}
+                matched_targets = [m for m in (family_spec.lora_target_modules or tuple(QWEN_LORA_TARGETS)) if m in present_leaves]
+                model = FastModel.get_peft_model(
+                    model,
+                    r=lora_rank,
+                    lora_alpha=lora_rank * 2,
+                    lora_dropout=0,
+                    bias="none",
+                    target_modules=matched_targets or QWEN_LORA_TARGETS,
+                    use_gradient_checkpointing="unsloth",
+                    random_state=3407,
+                )
         else:
+            present_leaves = {name.rsplit(".", 1)[-1] for name, _ in model.named_modules() if "." in name}
+            matched_targets = [m for m in (family_spec.lora_target_modules or tuple(QWEN_LORA_TARGETS)) if m in present_leaves]
             model = FastModel.get_peft_model(
                 model,
                 r=lora_rank,
                 lora_alpha=lora_rank * 2,
                 lora_dropout=0,
                 bias="none",
-                target_modules=QWEN_LORA_TARGETS,
+                target_modules=matched_targets or QWEN_LORA_TARGETS,
                 use_gradient_checkpointing="unsloth",
                 random_state=3407,
             )
@@ -546,6 +607,8 @@ def run_lora_training(
             "event": "stage",
             "stage": "model_loaded",
             "job_id": job_id,
+            "family": family_spec.family,
+            "load_in_4bit": use_4bit,
             "load_sec": load_sec,
             "vram_reserved_gib": base_reserved_gib,
             "trainable_params": trainable_params,
@@ -553,6 +616,56 @@ def run_lora_training(
             "resumed": has_existing_adapter,
         }
     )
+
+    # Zero-thrash preflight inspection (`baffle forge inspect -m BAAI/AREX-2`):
+    # Verifies cached snapshot, model architecture, exact LoRA module hits (incl. Gated DeltaNet `in_proj_*`),
+    # VRAM footprint, and rendered chat-template response-masking delimiters in <20s without running steps!
+    if inspect_only:
+        probe_msgs = [
+            {"role": "system", "content": "System anchor."},
+            {"role": "user", "content": "Inspect workspace."},
+            {"role": "assistant", "content": '```bf_ops\n{"ops":[{"op":"list","path":"."}]}\n```'},
+        ]
+        tpl_kw = {"tokenize": False, "add_generation_prompt": False}
+        if family_spec.supports_reasoning_effort_kwarg:
+            tpl_kw["reasoning_effort"] = reasoning_effort
+        rendered_probe = tokenizer.apply_chat_template(probe_msgs, **tpl_kw)
+        detected_delim = detect_response_delimiters(rendered_probe, family_spec)
+        lora_leaf_hits = sorted(
+            {
+                n.split(".lora_A")[0].rsplit(".", 1)[-1]
+                for n, p in model.named_parameters()
+                if p.requires_grad and "lora_" in n
+            }
+        )
+        cfg_obj = getattr(model, "config", None)
+        inspect_meta = {
+            "mode": "inspect_only",
+            "jobId": job_id,
+            "baseModel": base_model,
+            "family": family_spec.family,
+            "modelType": getattr(cfg_obj, "model_type", None),
+            "architectures": getattr(cfg_obj, "architectures", None),
+            "numHiddenLayers": getattr(cfg_obj, "num_hidden_layers", None),
+            "layerTypesSummary": (
+                {lt: list(getattr(cfg_obj, "layer_types", [])).count(lt) for lt in set(getattr(cfg_obj, "layer_types", []))}
+                if getattr(cfg_obj, "layer_types", None)
+                else None
+            ),
+            "loadIn4bit": use_4bit,
+            "gpu": gpu_name,
+            "gpuTotalGiB": gpu_total_gib,
+            "reservedGiB": base_reserved_gib,
+            "trainableParams": trainable_params,
+            "totalParams": total_params,
+            "loraLeafModules": lora_leaf_hits,
+            "responseDelimiters": list(detected_delim) if detected_delim else None,
+            "renderedPreview": rendered_probe[:420],
+            "elapsedSec": round(time.monotonic() - t0, 2),
+        }
+        hf_vol.commit()
+        _record_ev({"event": "done", **inspect_meta})
+        return inspect_meta
 
     # Shared mid-run control state + rolling auto-checkpointing so a container timeout NEVER loses weights!
     ctl_state = {"last_seq": 0, "stopped_all": False, "lr_scale": 1.0}
@@ -756,7 +869,7 @@ def run_lora_training(
 
     def _render_chat(messages: list[dict], add_gen: bool = False) -> str:
         tpl_kwargs = {"tokenize": False, "add_generation_prompt": add_gen}
-        if is_inkling:
+        if family_spec.supports_reasoning_effort_kwarg:
             tpl_kwargs["reasoning_effort"] = reasoning_effort
         return tokenizer.apply_chat_template(messages, **tpl_kwargs)
 
@@ -819,11 +932,31 @@ def run_lora_training(
             callbacks=[BaffleLiveTelemetryCallback("sft")],
         )
 
-        if is_inkling:
+        sample_rendered = formatted_texts[0]["text"] if formatted_texts else ""
+        resp_delims = detect_response_delimiters(sample_rendered, family_spec) if sample_rendered else None
+        if resp_delims:
             trainer = train_on_responses_only(
                 trainer,
-                instruction_part="<|message_user|>",
-                response_part="<|message_model|>",
+                instruction_part=resp_delims[0],
+                response_part=resp_delims[1],
+            )
+            _record_ev(
+                {
+                    "event": "stage",
+                    "stage": "response_loss_mask_enabled",
+                    "job_id": job_id,
+                    "instruction_part": resp_delims[0],
+                    "response_part": resp_delims[1],
+                }
+            )
+        else:
+            _record_ev(
+                {
+                    "event": "stage",
+                    "stage": "response_loss_mask_skipped",
+                    "job_id": job_id,
+                    "reason": "chat template delimiters not matched in rendered sample",
+                }
             )
 
         _record_ev(
@@ -998,7 +1131,7 @@ def run_lora_training(
         merged_path = str(merged_dir)
 
         # Post-merge native `NVFP4 + MXFP8` expert quantization for `Inkling-2` (`vllm/models/inkling2` rejects BF16 experts!)
-        if is_inkling and "varloop" not in base_model.lower():
+        if family_spec.post_merge_quant == "inkling2_nvfp4_mxfp8":
             base_snap = (cached_repos or {}).get(base_model)
             if not base_snap or not Path(base_snap).is_dir():
                 snaps = sorted(Path("/cache/hf/hub/models--thinkingmachines--Inkling-2-Mini/snapshots").glob("*"))
@@ -1225,6 +1358,10 @@ def main(
     lora_rank: int = 16,
     max_seq_length: int = 8192,
     num_epochs: int = 1,
+    learning_rate: float = 1e-4,
+    load_in_4bit_mode: str = "auto",
+    inspect_only: bool = False,
+    cache_only: bool = False,
     smoke_steps: int = 0,
     add_steps: int = 0,
     dpo_only: bool = False,
@@ -1253,14 +1390,17 @@ def main(
         print("BAFFLE_FORGE_CTL_ACK", json.dumps(merged), flush=True)
         return
 
+    base_model = resolve_model_repo(base_model)
+
     if merge_only:
         resume_adapter = True
         merge_16bit = True
-    elif dpo_only:
-        if not dpo_file or not Path(dpo_file).is_file():
-            raise SystemExit("Pass --dpo-file <path/to/dpo_pairs.jsonl> generated by `baffle forge dataset`")
-    elif not sft_file or not Path(sft_file).is_file():
-        raise SystemExit("Pass --sft-file <path/to/sft_trajectories.jsonl> generated by `baffle forge dataset`")
+    elif not (inspect_only or cache_only):
+        if dpo_only:
+            if not dpo_file or not Path(dpo_file).is_file():
+                raise SystemExit("Pass --dpo-file <path/to/dpo_pairs.jsonl> generated by `baffle forge dataset`")
+        elif not sft_file or not Path(sft_file).is_file():
+            raise SystemExit("Pass --sft-file <path/to/sft_trajectories.jsonl> generated by `baffle forge dataset`")
 
     if getattr(app, "app_id", None):
         print(f"BAFFLE_MODAL_APP_ID {app.app_id}", flush=True)
@@ -1276,6 +1416,13 @@ def main(
         need_16bit_merge=bool(merge_16bit or export_gguf),
     )
     _emit_ev({"event": "stage", "stage": "cache_ready", "job_id": eff_job_id, **cache_res})
+
+    # Zero-GPU pre-staging (`baffle forge cache -m BAAI/AREX-2`): warms `baffle-hf-cache` at $0 GPU burn!
+    if cache_only:
+        done_cache = {"mode": "cache_only", "jobId": eff_job_id, **cache_res}
+        _emit_ev({"event": "done", **done_cache})
+        print("BAFFLE_FORGE_DONE", json.dumps(done_cache), flush=True)
+        return
 
     def _read_maybe_slice(file_path: str, limit_lines: int) -> bytes:
         if limit_lines <= 0:
@@ -1293,7 +1440,7 @@ def main(
     # 50 steps * grad_accum 4 = 200 pairs; uploading 400 pairs is ~4 MB instead of uploading 26 MB over home uplink!).
     is_continuing_same_ckpt = bool((resume_adapter or (add_steps > 0)) and not from_adapter)
     slice_n = (smoke_steps * 8) if (0 < smoke_steps <= 100 and not is_continuing_same_ckpt) else 0
-    if merge_only:
+    if merge_only or inspect_only:
         sft_gz = b""
         dpo_gz = b""
     else:
@@ -1335,6 +1482,9 @@ def main(
         lora_rank=lora_rank,
         max_seq_length=max_seq_length,
         num_epochs=num_epochs,
+        learning_rate=learning_rate,
+        load_in_4bit_mode=load_in_4bit_mode,
+        inspect_only=inspect_only,
         max_steps=smoke_steps if smoke_steps > 0 else -1,
         add_steps=add_steps,
         dpo_only=dpo_only,

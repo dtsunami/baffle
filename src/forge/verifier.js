@@ -1,14 +1,18 @@
 /**
- * Deterministic `bf_ops` Protocol & Byte-Exact Verifier Reward Engine (`src/forge/verifier.js`).
+ * Deterministic `bf_ops` Protocol, Hygiene & Grounded Tool-Accuracy Verifier (`src/forge/verifier.js`).
  *
- * Implements `baffle.md` §9.3 Step 2 (Verifier-Driven RL / GRPO + Ablation Scoring):
+ * Implements `baffle.md` §9.3 Step 2 + post-`be670670` session hardening:
  *   +0.40 — Valid single fenced `bf_ops` JSON envelope + valid `BF_OPS_SPEC` op schema
+ *           (deducts if leaked `<think>`/`</think>` CoT tags appear in visible completion text!)
  *   +0.30 — Every `@NAME` payload block bijectively opened & closed (`--baffle:NAME--` ... `--baffle:end--`),
- *           and all multi-line strings (`> 2` lines) use `@NAME` blocks rather than inline `\n` JSON escaping
- *   +0.30 — Every `replace` span matches workspace file snapshot byte-for-byte and occurs uniquely (`1x`)
+ *           and all multi-line strings (`> 2` lines across `write` AND `replace`) use `@NAME` blocks
+ *           rather than inline `\n` JSON escaping
+ *   +0.30 — Every `replace` span matches workspace file snapshot byte-for-byte (`1x`), no hallucinated paths,
+ *           no `grep` alternation missing `"regex": true`, no Unix-only shell pipes on `win32`, and all
+ *           grounded content assertions (`mustContain` / `mustNotContain` / `minHunks`) satisfied!
  *   +0.10 — Preserves prompt `@vault:*` & `@sym:*` sentinels verbatim without corruption or raw-secret leak
- *   -1.00 — Emits native vendor tool-call tokens (tool_call, DSML, tool_calls_begin),
- *           multiple bf_ops blocks, invalid JSON, or hallucinated file paths
+ *   -1.00 — Emits native vendor tool-call tokens (`<tool_call>`, `DSML`, `tool_calls_begin`),
+ *           multiple `bf_ops` blocks, invalid JSON, or hallucinated file paths
  */
 import { scanBlocks, extractBfOps } from '../harness/parser.js';
 import { normalizeBfBatch, simulateReplaceContent } from '../harness/planner.js';
@@ -17,11 +21,13 @@ import { scanForRawSecrets } from '../baffle/leak_guard.js';
 export const VENDOR_TOOL_BLEED_RE =
   /(?:<｜tool▁calls▁begin｜>|<｜tool▁call▁begin｜>|<｜DSML｜|<tool_call>|<\/tool_call>|<function_calls>|<tool_code>|<\|tool_call_start\|>|<\|content_invoke_tool_json\|>)/;
 
+export const LEAKED_THINK_TAG_RE = /<\/?think>/i;
+
 /**
  * Detect multi-line string values (> 2 lines) stuffed inline inside the raw JSON envelope
- * instead of using `@NAME` payload blocks.
+ * instead of using `@NAME` payload blocks (catches both inline `replace` AND 1,000-line inline `write`!).
  */
-function hasInlineMultilineJsonStrings(rawBlockBody) {
+export function hasInlineMultilineJsonStrings(rawBlockBody) {
   const envLines = [];
   let inPayload = false;
   for (const line of String(rawBlockBody || '').split('\n')) {
@@ -36,7 +42,6 @@ function hasInlineMultilineJsonStrings(rawBlockBody) {
     if (!inPayload) envLines.push(line);
   }
   const envelopeJson = envLines.join('\n');
-  // Look for JSON string literals containing 2+ escaped `\n` sequences
   const stringLiterals = envelopeJson.match(/"(?:\\.|[^"\\])*"/g) || [];
   for (const lit of stringLiterals) {
     const escapedNewlines = (lit.match(/\\n/g) || []).length;
@@ -46,13 +51,28 @@ function hasInlineMultilineJsonStrings(rawBlockBody) {
 }
 
 /**
+ * Check whether `<think>` or orphaned `</think>` leaked outside payload blocks in visible text.
+ */
+function hasLeakedThinkOutsidePayloads(text) {
+  const strippedPayloads = String(text || '').replace(
+    /--(?:baffle|davai):[A-Za-z0-9_-]+--[\s\S]*?--(?:baffle|davai):end--/g,
+    '',
+  );
+  return LEAKED_THINK_TAG_RE.test(strippedPayloads);
+}
+
+/**
  * Deterministically score a single model completion against `baffle` protocol & workspace truth.
  *
  * @param {string} completionText
  * @param {{
  *   files?: Record<string, string>,
  *   expectedSentinels?: string[],
- *   requireOps?: boolean
+ *   requireOps?: boolean,
+ *   platform?: 'win32'|'linux'|'darwin',
+ *   mustContain?: string[],
+ *   mustNotContain?: string[],
+ *   minReplaceHunks?: number
  * }} [ctx]
  */
 export function scoreCompletion(completionText, ctx = {}) {
@@ -60,6 +80,7 @@ export function scoreCompletion(completionText, ctx = {}) {
   const files = ctx.files || {};
   const expectedSentinels = ctx.expectedSentinels || [];
   const requireOps = ctx.requireOps !== false;
+  const cotLeak = hasLeakedThinkOutsidePayloads(text);
 
   const breakdown = {
     envelopeSchema: 0,
@@ -70,18 +91,22 @@ export function scoreCompletion(completionText, ctx = {}) {
   };
   const reasons = [];
 
+  if (cotLeak) {
+    reasons.push('leaked raw <think>/</think> tag into visible assistant output');
+  }
+
   // 1. Check hard vendor tool-call bleed or raw secret leakage (-1.00)
   if (VENDOR_TOOL_BLEED_RE.test(text)) {
     breakdown.penalty = -1.0;
     reasons.push('emitted native vendor tool-call special token');
-    return finalizeScore(breakdown, reasons, { validProtocol: false, emittedOps: false });
+    return finalizeScore(breakdown, reasons, { validProtocol: false, emittedOps: false, cotLeak });
   }
 
   const secretCheck = scanForRawSecrets(text);
   if (!secretCheck.clean) {
     breakdown.penalty = -1.0;
     reasons.push(`leaked raw credential (${secretCheck.findings[0].label})`);
-    return finalizeScore(breakdown, reasons, { validProtocol: false, emittedOps: false });
+    return finalizeScore(breakdown, reasons, { validProtocol: false, emittedOps: false, cotLeak });
   }
 
   const { blocks } = scanBlocks(text);
@@ -90,44 +115,44 @@ export function scoreCompletion(completionText, ctx = {}) {
   if (opBlocks.length > 1) {
     breakdown.penalty = -1.0;
     reasons.push(`emitted ${opBlocks.length} bf_ops blocks (at most 1 allowed per turn)`);
-    return finalizeScore(breakdown, reasons, { validProtocol: false, emittedOps: true });
+    return finalizeScore(breakdown, reasons, { validProtocol: false, emittedOps: true, cotLeak });
   }
 
   if (opBlocks.length === 0) {
     if (requireOps) {
       reasons.push('hesitated / emitted prose only when bf_ops action was required');
-      return finalizeScore(breakdown, reasons, { validProtocol: false, emittedOps: false });
+      return finalizeScore(breakdown, reasons, { validProtocol: false, emittedOps: false, cotLeak });
     }
-    breakdown.envelopeSchema = 0.4;
+    breakdown.envelopeSchema = cotLeak ? 0.15 : 0.4;
     breakdown.payloadDiscipline = 0.3;
     breakdown.replaceExact = 0.3;
     breakdown.sentinelHygiene = checkSentinels(text, expectedSentinels, reasons);
-    return finalizeScore(breakdown, reasons, { validProtocol: true, emittedOps: false });
+    return finalizeScore(breakdown, reasons, { validProtocol: !cotLeak, emittedOps: false, cotLeak });
   }
 
   const singleBlock = opBlocks[0];
   if (singleBlock.unterminated) {
     breakdown.penalty = -1.0;
     reasons.push('unterminated bf_ops code fence');
-    return finalizeScore(breakdown, reasons, { validProtocol: false, emittedOps: true });
+    return finalizeScore(breakdown, reasons, { validProtocol: false, emittedOps: true, cotLeak });
   }
 
   const extracted = extractBfOps(text);
   if (extracted.parseError || !extracted.ops) {
     breakdown.penalty = -1.0;
     reasons.push(`parse error: ${extracted.parseError || 'no ops'}`);
-    return finalizeScore(breakdown, reasons, { validProtocol: false, emittedOps: true });
+    return finalizeScore(breakdown, reasons, { validProtocol: false, emittedOps: true, cotLeak });
   }
 
   const norm = normalizeBfBatch(extracted.ops);
   if (norm.errors.length > 0) {
     breakdown.penalty = -1.0;
     reasons.push(`schema error: ${norm.errors[0].message}`);
-    return finalizeScore(breakdown, reasons, { validProtocol: false, emittedOps: true });
+    return finalizeScore(breakdown, reasons, { validProtocol: false, emittedOps: true, cotLeak });
   }
 
-  // Passed single fenced envelope + schema! (+0.40, slight deduction if auto-repair was needed)
-  breakdown.envelopeSchema = extracted.recovered ? 0.25 : 0.4;
+  // Passed single fenced envelope + schema! (+0.40, deduction if auto-repair or CoT tag leak occurred)
+  breakdown.envelopeSchema = cotLeak ? 0.15 : extracted.recovered ? 0.25 : 0.4;
   if (extracted.recovered) {
     reasons.push(`needed parser recovery (${extracted.recovered})`);
   }
@@ -139,33 +164,77 @@ export function scoreCompletion(completionText, ctx = {}) {
     reasons.push('used inline escaped multi-line JSON string instead of @NAME payload');
   }
 
-  // 3. Workspace path existence & byte-exact unique `replace` verification (+0.30)
+  // 3. Workspace truth, byte-exact `replace`, tool-flag discipline & grounded assertions (+0.30)
   const fileKeys = Object.keys(files);
-  if (fileKeys.length > 0) {
-    let allPathsValid = true;
-    let allReplacesExact = true;
-    for (const op of norm.ops) {
-      if ((op.op === 'read' || op.op === 'replace' || op.op === 'delete') && op.path) {
-        if (!(op.path in files)) {
-          allPathsValid = false;
-          breakdown.penalty = -1.0;
-          reasons.push(`hallucinated file path "${op.path}"`);
-          break;
-        }
-      }
-      if (op.op === 'replace') {
-        try {
-          simulateReplaceContent(files[op.path], op, op.path);
-        } catch (err) {
-          allReplacesExact = false;
-          reasons.push(`replace mismatch: ${err.message}`);
-        }
+  let allPathsValid = true;
+  let allToolSemanticsValid = true;
+  let totalReplaceHunks = 0;
+  const serializedOpsContent = JSON.stringify(norm.ops);
+
+  for (const op of norm.ops) {
+    if (fileKeys.length > 0 && (op.op === 'read' || op.op === 'replace' || op.op === 'delete') && op.path) {
+      if (!(op.path in files)) {
+        allPathsValid = false;
+        breakdown.penalty = -1.0;
+        reasons.push(`hallucinated file path "${op.path}"`);
+        break;
       }
     }
-    if (allPathsValid && allReplacesExact) {
-      breakdown.replaceExact = 0.3;
+    if (fileKeys.length > 0 && op.op === 'replace') {
+      totalReplaceHunks += Array.isArray(op.edits) ? op.edits.length : 1;
+      try {
+        simulateReplaceContent(files[op.path], op, op.path);
+      } catch (err) {
+        allToolSemanticsValid = false;
+        reasons.push(`replace mismatch: ${err.message}`);
+      }
+    } else if (op.op === 'replace') {
+      totalReplaceHunks += Array.isArray(op.edits) ? op.edits.length : 1;
     }
-  } else {
+
+    // Catch `be670670` Turn 8-14 bug: `grep` with regex alternation `foo|bar` but `"regex": true` omitted!
+    if (op.op === 'grep' && typeof op.pattern === 'string' && !op.regex) {
+      if (/(?<!\\)\|/.test(op.pattern) && /[A-Za-z0-9_]\s*\|\s*[A-Za-z0-9_]/.test(op.pattern)) {
+        allToolSemanticsValid = false;
+        reasons.push(`grep pattern "${op.pattern}" uses regex "|" alternation without "regex": true`);
+      }
+    }
+
+    // Catch `be670670` Turn 3 bug: Unix `| tail` / `| head` or `cd ... &&` on `win32` instead of `"cwd"`!
+    if (op.op === 'shell' && ctx.platform === 'win32' && typeof op.cmd === 'string') {
+      if (/\|\s*(?:tail|head)\b/.test(op.cmd)) {
+        allToolSemanticsValid = false;
+        reasons.push('used Unix-only "| tail" / "| head" pipe on win32 cmd.exe');
+      }
+      if (/^\s*cd\s+\S+\s*&&/.test(op.cmd) && !op.cwd) {
+        allToolSemanticsValid = false;
+        reasons.push('used "cd <dir> &&" in shell cmd instead of dedicated "cwd" field');
+      }
+    }
+  }
+
+  if (ctx.minReplaceHunks && totalReplaceHunks < ctx.minReplaceHunks) {
+    allToolSemanticsValid = false;
+    reasons.push(`expected batched replace with >= ${ctx.minReplaceHunks} hunks, got ${totalReplaceHunks}`);
+  }
+  if (Array.isArray(ctx.mustContain)) {
+    for (const needle of ctx.mustContain) {
+      if (!serializedOpsContent.includes(needle) && !text.includes(needle)) {
+        allToolSemanticsValid = false;
+        reasons.push(`missing required grounded token "${needle}"`);
+      }
+    }
+  }
+  if (Array.isArray(ctx.mustNotContain)) {
+    for (const forbidden of ctx.mustNotContain) {
+      if (serializedOpsContent.includes(forbidden)) {
+        allToolSemanticsValid = false;
+        reasons.push(`emitted hallucinated/forbidden token "${forbidden}"`);
+      }
+    }
+  }
+
+  if (allPathsValid && allToolSemanticsValid) {
     breakdown.replaceExact = 0.3;
   }
 
@@ -173,8 +242,9 @@ export function scoreCompletion(completionText, ctx = {}) {
   breakdown.sentinelHygiene = checkSentinels(text, expectedSentinels, reasons);
 
   return finalizeScore(breakdown, reasons, {
-    validProtocol: breakdown.penalty === 0 && breakdown.envelopeSchema > 0,
+    validProtocol: breakdown.penalty === 0 && breakdown.envelopeSchema > 0 && !cotLeak,
     emittedOps: true,
+    cotLeak,
     ops: norm.ops,
   });
 }

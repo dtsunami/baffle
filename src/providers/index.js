@@ -11,6 +11,8 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { GoogleGenAI } from '@google/genai';
 import OpenAI from 'openai';
+import { ThinkTagStreamSplitter } from '../baffle/modal_ephemeral.js';
+import { getModelSpec } from '../baffle/model_specs.js';
 
 export const DEFAULT_MODELS = {
   anthropic: 'claude-sonnet-4-5',
@@ -195,6 +197,10 @@ export function createProviderAdapter({
           : {}),
       };
 
+      const modelSpec = getModelSpec(chosenModel);
+      const splitter = new ThinkTagStreamSplitter({
+        startsInThink: Boolean(modelSpec.promptPrefillsThink),
+      });
       const stream = await client.chat.completions.create(body, { signal });
       let usage = null;
       for await (const chunk of stream) {
@@ -202,11 +208,17 @@ export function createProviderAdapter({
         const delta = chunk.choices?.[0]?.delta;
         if (!delta) continue;
         if (delta.reasoning_content || delta.reasoning) {
+          splitter.noteNativeReasoning();
           yield { t: 'thinking', delta: delta.reasoning_content || delta.reasoning };
         }
         if (typeof delta.content === 'string' && delta.content) {
-          yield { t: 'text', delta: delta.content };
+          for (const part of splitter.push(delta.content)) {
+            if (part.delta) yield part;
+          }
         }
+      }
+      for (const tail of splitter.flush()) {
+        if (tail.delta) yield tail;
       }
       if (usage) {
         yield {

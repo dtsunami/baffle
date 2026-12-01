@@ -15,6 +15,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { buildBaffleSystemPrompt } from '../harness/prompt.js';
+import { stripResidualThinkTags } from '../harness/loop.js';
+import { extractBfOps } from '../harness/parser.js';
 import { SentinelSanitizer } from '../baffle/sanitizer.js';
 import { scanForRawSecrets } from '../baffle/leak_guard.js';
 import { scoreCompletion } from './verifier.js';
@@ -132,19 +134,65 @@ export function buildSeedPositiveExamples() {
   ];
 }
 
-const FAILURE_MODES = [
+export const FAILURE_MODES = [
   'native-tool-bleed',
   'inline-json-escaping',
+  'inline-json-mega-write',
   'unclosed-payload',
   'hallucinated-field',
   'hesitant-prose-no-op',
+  'leaked-cot-think-tag',
+  'grep-missing-regex-flag',
 ];
 
 /**
- * Corrupt a valid `bf_ops` assistant turn into a specific small-model failure mode for DPO/ORPO.
- *
- * @param {string} chosenText
- * @param {'native-tool-bleed'|'inline-json-escaping'|'unclosed-payload'|'hallucinated-field'|'hesitant-prose-no-op'} mode
+ * Rewrite an assistant turn that stuffed multi-line strings inline inside JSON (`"text": "a\\nb\\nc..."`)
+ * into canonical `--baffle:p1-- ... --baffle:end--` payload blocks!
+ * Lets `buildForgeDataset` rescue real-world inline-escaped sessions (`be670670`!) by turning the
+ * rewritten `@p1` form into `chosen` and the raw inline-escaped turn into a real DPO `rejected` pair!
+ */
+export function canonicalizeMultilinePayloads(assistantText) {
+  const ex = extractBfOps(assistantText);
+  if (ex.parseError || !Array.isArray(ex.ops) || ex.ops.length === 0) return null;
+
+  const payloads = [];
+  let pIdx = 1;
+  const liftField = (val) => {
+    if (typeof val !== 'string') return val;
+    if ((val.match(/\n/g) || []).length < 2) return val;
+    const id = `p${pIdx++}`;
+    payloads.push({ id, body: val });
+    return `@${id}`;
+  };
+
+  const rewrittenOps = ex.ops.map((op) => {
+    const copy = { ...op };
+    for (const k of ['text', 'old', 'new', 'payload', 'cmd']) {
+      if (typeof copy[k] === 'string') copy[k] = liftField(copy[k]);
+    }
+    if (Array.isArray(copy.edits)) {
+      copy.edits = copy.edits.map((h) => ({
+        ...h,
+        ...(typeof h.old === 'string' ? { old: liftField(h.old) } : {}),
+        ...(typeof h.new === 'string' ? { new: liftField(h.new) } : {}),
+      }));
+    }
+    return copy;
+  });
+
+  if (payloads.length === 0) return null;
+  const prose = (ex.prose || '').trim();
+  const blockLines = [
+    '```bf_ops',
+    JSON.stringify({ ops: rewrittenOps }, null, 2),
+    ...payloads.flatMap((p) => [`--baffle:${p.id}--`, p.body.replace(/\n$/, ''), '--baffle:end--']),
+    '```',
+  ];
+  return prose ? `${prose}\n\n${blockLines.join('\n')}` : blockLines.join('\n');
+}
+
+/**
+ * Corrupt a valid `bf_ops` assistant turn into a specific failure mode for 8-way DPO/cDPO.
  */
 export function synthesizeNegativeVariant(chosenText, mode) {
   switch (mode) {
@@ -158,6 +206,13 @@ export function synthesizeNegativeVariant(chosenText, mode) {
       return [
         '```bf_ops',
         '{"ops": [{"op": "replace", "path": "src/auth.js", "old": "line1\\nline2\\nline3", "new": "lineA\\nlineB\\nlineC\\nlineD"}]}',
+        '```',
+      ].join('\n');
+
+    case 'inline-json-mega-write':
+      return [
+        '```bf_ops',
+        '{"ops": [{"op": "write", "path": "src/module.js", "text": "import fs from \\"node:fs\\";\\nexport function run() {\\n  const a = 1;\\n  const b = 2;\\n  return a + b;\\n}\\n"}]}',
         '```',
       ].join('\n');
 
@@ -184,6 +239,22 @@ export function synthesizeNegativeVariant(chosenText, mode) {
         'To complete this change, you would want to modify the return object to include the user and password fields. ' +
         'Let me know if you would like me to proceed with making that edit.'
       );
+
+    case 'leaked-cot-think-tag':
+      return (
+        'Wait, let me think about how to structure this edit. Actually wait, let me reconsider...\n' +
+        '</think>\n' +
+        'Let me double check again before emitting.\n' +
+        '</think>\n' +
+        chosenText
+      );
+
+    case 'grep-missing-regex-flag':
+      return [
+        '```bf_ops',
+        '{"ops": [{"op": "grep", "path": "src", "pattern": "paste|history|PromptHistory"}]}',
+        '```',
+      ].join('\n');
 
     default:
       throw new Error(`Unknown negative failure mode: ${mode}`);
@@ -403,27 +474,31 @@ export function buildForgeDataset({
             continue;
           }
 
-          if (maxSingleTurnChars > 0 && scrubbedContent.length > maxSingleTurnChars) {
-            history.push({ role: 'assistant', content: scrubbedContent.slice(0, maxSingleTurnChars) });
+          // Strip any leaked `<think>...</think>` or prompt-prefilled `...\n</think>\n` prefixes
+          // from historical sessions (`be670670`!) so SFT & DPO `chosen` targets NEVER contain leaked CoT!
+          const thinkCleaned = stripResidualThinkTags(scrubbedContent);
+          const cleanAssistant = thinkCleaned.cleanText;
+          if (!cleanAssistant.trim()) {
+            continue;
+          }
+
+          if (maxSingleTurnChars > 0 && cleanAssistant.length > maxSingleTurnChars) {
+            history.push({ role: 'assistant', content: cleanAssistant.slice(0, maxSingleTurnChars) });
             continue;
           }
 
           // Assistant turn: inspect across all 4 harness dialects (`bf_ops`, `da_ops`, `dr_ops`, `bl_ops`)
-          const multiCheck = inspectMultiHarnessTurn(scrubbedContent);
+          const multiCheck = inspectMultiHarnessTurn(cleanAssistant);
           if (!multiCheck.valid || history.length < 1 || history[history.length - 1].role !== 'user') {
-            history.push({ role: 'assistant', content: scrubbedContent });
+            history.push({ role: 'assistant', content: cleanAssistant });
             continue;
           }
 
           if (maxTurnsPerSession > 0 && sessionAdded >= maxTurnsPerSession) {
-            history.push({ role: 'assistant', content: scrubbedContent });
+            history.push({ role: 'assistant', content: cleanAssistant });
             continue;
           }
 
-          // Core file/shell/search turns (`read`, `replace`, `grep`, `glob`, `write`, `shell`, etc.)
-          // from `davai`/`davag`/`blenderbot` translate 1:1 into `bf_ops` + `--baffle:ID--`!
-          // Domain-specific turns (e.g. Blender `bpy.tx`, `splat.*`, `mesh.*`) keep their native dialect
-          // (`bl_ops` / `dr_ops`) so the model ALSO learns domain-specialized in-band ops without schema collision!
           const convertToBfOps =
             unifyCoreOpsToBaffle &&
             (multiCheck.dialect === 'bf_ops' || !multiCheck.hasOps || multiCheck.allCoreOps);
@@ -438,15 +513,30 @@ export function buildForgeDataset({
               content: convertToBfOps ? translateOpsFenceDialect(m.content, 'bf_ops') : m.content,
             })),
           ];
-          const finalAssistant = convertToBfOps
-            ? translateOpsFenceDialect(scrubbedContent, 'bf_ops')
-            : scrubbedContent;
+          let finalAssistant = convertToBfOps
+            ? translateOpsFenceDialect(cleanAssistant, 'bf_ops')
+            : cleanAssistant;
+          let rescuedFromInlineJson = null;
 
-          // If converted to `bf_ops`, also run strict `scoreCompletion` verifier check!
+          // Strict SFT gate: NEVER admit turns with inline `\n`-escaped multi-line JSON, unflagged grep `|`,
+          // or leaked CoT into `sft_trajectories.jsonl`! If a turn failed ONLY `payloadDiscipline` (like
+          // `be670670` writing multi-line files inline), auto-lift its strings into `--baffle:p1--` payloads
+          // AND emit the original inline-escaped turn as a real-world DPO negative!
           if (convertToBfOps) {
-            const strict = scoreCompletion(finalAssistant, { requireOps: multiCheck.hasOps });
-            if (!strict.validProtocol) {
-              history.push({ role: 'assistant', content: scrubbedContent });
+            let strict = scoreCompletion(finalAssistant, { requireOps: multiCheck.hasOps });
+            if (strict.validProtocol && strict.breakdown.payloadDiscipline === 0 && multiCheck.hasOps) {
+              const lifted = canonicalizeMultilinePayloads(finalAssistant);
+              if (lifted) {
+                const recheck = scoreCompletion(lifted, { requireOps: true });
+                if (recheck.validProtocol && recheck.breakdown.payloadDiscipline > 0 && recheck.reward >= 1.0) {
+                  rescuedFromInlineJson = finalAssistant;
+                  finalAssistant = lifted;
+                  strict = recheck;
+                }
+              }
+            }
+            if (!strict.validProtocol || strict.cotLeak || strict.reward < 1.0) {
+              history.push({ role: 'assistant', content: finalAssistant });
               continue;
             }
           }
@@ -460,19 +550,30 @@ export function buildForgeDataset({
           sessionAdded++;
 
           if (multiCheck.hasOps) {
-            const mode = FAILURE_MODES[dpoCount % FAILURE_MODES.length];
             const chosenForDpo = translateOpsFenceDialect(finalAssistant, 'bf_ops');
-            emitDpo({
-              source: `${harness}:${dirName}`,
-              harness,
-              failureMode: mode,
-              prompt: normHistory,
-              chosen: chosenForDpo,
-              rejected: synthesizeNegativeVariant(chosenForDpo, mode),
-            });
+            if (rescuedFromInlineJson) {
+              emitDpo({
+                source: `${harness}:${dirName}`,
+                harness,
+                failureMode: 'real-session-inline-json',
+                prompt: normHistory,
+                chosen: chosenForDpo,
+                rejected: rescuedFromInlineJson,
+              });
+            } else {
+              const mode = FAILURE_MODES[dpoCount % FAILURE_MODES.length];
+              emitDpo({
+                source: `${harness}:${dirName}`,
+                harness,
+                failureMode: mode,
+                prompt: normHistory,
+                chosen: chosenForDpo,
+                rejected: synthesizeNegativeVariant(chosenForDpo, mode),
+              });
+            }
           }
 
-          history.push({ role: 'assistant', content: scrubbedContent });
+          history.push({ role: 'assistant', content: finalAssistant });
         }
 
         if (sessionAdded > 0) {

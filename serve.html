@@ -252,7 +252,8 @@
           <label>Model Checkpoint (<code>-m / --model</code>)</label>
           <select id="k-model">
             <option value="inkling-2-mini" selected>thinkingmachines/Inkling-2-Mini (26.4B / 5.4B Looped-MoE)</option>
-            <option value="qwen3.8-27b">Qwen/Qwen3.8-27B (27.2B Dense GQA)</option>
+            <option value="arex-2">BAAI/AREX-2 (27.2B Qwen3.8 3:1 Gated DeltaNet Hybrid)</option>
+            <option value="qwen3.8-27b">Qwen/Qwen3.8-27B (27.2B 3:1 Gated DeltaNet Hybrid)</option>
             <option value="gemma-4-31b">google/gemma-4-31b-it (31B Dense)</option>
             <option value="deepseek-v4.1-flash-1017">deepseek-ai/DeepSeek-V4.1-Flash-1017 (MoE + MLA)</option>
             <option value="deepseek-r1">deepseek-ai/DeepSeek-R1 (671B Reasoning MoE)</option>
@@ -260,9 +261,10 @@
         </div>
         <div class="ctrl">
           <label>Forge LoRA / Merged Checkpoint (<code>--lora</code>) <b id="lbl-lora-src">Detected Jobs</b></label>
-          <input type="text" id="k-lora" list="lora-list" placeholder="none (or e.g. inkling2_26b_bf_ops_v1)" value="" />
+          <input type="text" id="k-lora" list="lora-list" placeholder="none (or e.g. arex2_27b_bf_ops_v1)" value="" />
           <datalist id="lora-list">
-            <option value="inkling2_26b_bf_ops_v1"></option>
+            <option value="inkling2_26b_bf_ops_v2"></option>
+            <option value="arex2_27b_bf_ops_v1"></option>
             <option value="qwen38_27b_bf_ops_v1"></option>
           </datalist>
         </div>
@@ -437,7 +439,8 @@ const GPUS = {
 
 const MODELS = {
   'inkling-2-mini':         { hf: 'thinkingmachines/Inkling-2-Mini',        totalB: 26.4, activeB: 5.4, layers: 24, kvH: 8, hd: 128, looped: true,  moe: true  },
-  'qwen3.8-27b':            { hf: 'Qwen/Qwen3.8-27B',                       totalB: 27.2, activeB: 27.2, layers: 64, kvH: 8, hd: 128, looped: false, moe: false },
+  'arex-2':                 { hf: 'BAAI/AREX-2',                            totalB: 27.2, activeB: 27.2, layers: 64, kvH: 8, hd: 128, looped: false, moe: false, hybridDeltaNet: true },
+  'qwen3.8-27b':            { hf: 'Qwen/Qwen3.8-27B',                       totalB: 27.2, activeB: 27.2, layers: 64, kvH: 8, hd: 128, looped: false, moe: false, hybridDeltaNet: true },
   'gemma-4-31b':            { hf: 'google/gemma-4-31b-it',                  totalB: 31.0, activeB: 31.0, layers: 60, kvH: 8, hd: 128, looped: false, moe: false },
   'deepseek-v4.1-flash-1017': { hf: 'deepseek-ai/DeepSeek-V4.1-Flash-1017', totalB: 540.0, activeB: 37.0, layers: 61, kvH: 1, hd: 576, looped: false, moe: true, mla: true },
   'deepseek-r1':            { hf: 'deepseek-ai/DeepSeek-R1',                totalB: 671.0, activeB: 37.0, layers: 61, kvH: 1, hd: 576, looped: false, moe: true, mla: true },
@@ -574,7 +577,7 @@ function updateAll() {
   const labParams = new URLSearchParams({
     gpu: gpuKey === 'rtx-pro-6000' ? 'rtx6000' : gpuKey === 'a100-80gb' ? 'a100' : gpuKey,
     tp: String(tp),
-    model: modelKey.startsWith('inkling') ? 'inkling2' : modelKey.startsWith('qwen') ? 'qwen27b' : 'deepseekv4',
+    model: modelKey.startsWith('inkling') ? 'inkling2' : (modelKey.startsWith('qwen') || modelKey.startsWith('arex')) ? 'qwen27b' : 'deepseekv4',
     wbits: String(wbits),
     kvbits: kvbits === 'fp8' ? '8' : '16',
     loops: String(loops),

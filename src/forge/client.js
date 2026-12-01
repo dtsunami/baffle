@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveModalRunner, resolveHfModelId } from '../baffle/modal_ephemeral.js';
+import { defaultForgeAdapterName, getModelSpec } from '../baffle/model_specs.js';
 import {
   setModalPythonCmd,
   trackModalChildPid,
@@ -146,18 +147,205 @@ export function pushForgeControl(jobId, updates) {
   });
 }
 
+/**
+ * Unified CLI & REPL `/forge <train|resume|merge|inspect|cache>` flag parser.
+ *
+ * Eliminates the flag drift between `bin/baffle.js` and `src/ui/commands.js`, auto-resolves
+ * model-specific adapter names (`BAAI/AREX-2` -> `arex2_27b_bf_ops_v1`, `Inkling-2-Mini` ->
+ * `inkling2_26b_bf_ops_v1`), and supports zero-thrash `--inspect-only` & `--cache-only` preflights!
+ *
+ * @param {string[]} argv
+ * @param {{ sub?: 'train'|'resume'|'merge'|'inspect'|'cache', home?: string }} [ctx]
+ */
+export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBaffleHome() } = {}) {
+  const dataDir = path.join(home, 'forge_data');
+  let sftFile = path.join(dataDir, 'sft_trajectories.jsonl');
+  let dpoFile = path.join(dataDir, 'dpo_pairs.jsonl');
+  let modelRaw = 'inkling-2-mini';
+  let adapterExplicit = '';
+  let gpuExplicit = '';
+  let loraRank = 16;
+  let maxSeqLength = 8192;
+  let numEpochs = 1;
+  let learningRate = 1e-4;
+  let loadIn4bitMode = 'auto';
+  let smokeSteps = 0;
+  let addSteps = 0;
+  let dpoOnly = false;
+  let mergeOnly = sub === 'merge';
+  let inspectOnly = sub === 'inspect';
+  let cacheOnly = sub === 'cache';
+  let sftOnlyBackup = false;
+  let fromAdapter = '';
+  let mergedName = '';
+  let dpoBeta = 0.25;
+  let dpoLr = 5e-6;
+  let dpoMaxMargin = 4.0;
+  let noHesitantDpo = false;
+  let resumeAdapter = sub === 'resume' || mergeOnly;
+  let merge16bit = mergeOnly;
+  let exportGguf = '';
+  let noDpo = false;
+  let noTui = false;
+  let dryRun = false;
+  const positionals = [];
+
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--model' || a === '-m') modelRaw = argv[++i] || modelRaw;
+    else if (a === '--adapter') adapterExplicit = argv[++i] || adapterExplicit;
+    else if (a === '--from' || a === '--from-adapter') fromAdapter = argv[++i] || '';
+    else if (a === '--beta' || a === '--dpo-beta') dpoBeta = Number(argv[++i] || dpoBeta);
+    else if (a === '--dpo-lr') dpoLr = Number(argv[++i] || dpoLr);
+    else if (a === '--lr' || a === '--learning-rate') learningRate = Number(argv[++i] || learningRate);
+    else if (a === '--max-margin' || a === '--dpo-max-margin') dpoMaxMargin = Number(argv[++i] ?? dpoMaxMargin);
+    else if (a === '--no-hesitant-dpo' || a === '--syntax-dpo-only') noHesitantDpo = true;
+    else if (a === '--4bit' || a === '--qlora') loadIn4bitMode = 'true';
+    else if (a === '--16bit' || a === '--bf16' || a === '--no-4bit') loadIn4bitMode = 'false';
+    else if (a === '--load-in-4bit') loadIn4bitMode = String(argv[++i] || 'auto').toLowerCase();
+    else if (a === '--inspect' || a === '--inspect-only') inspectOnly = true;
+    else if (a === '--cache-only') cacheOnly = true;
+    else if (a === '--sft-only' || a === '--unwrap-dpo' || a === '--sft-backup') {
+      sftOnlyBackup = true;
+      mergeOnly = true;
+      resumeAdapter = true;
+      merge16bit = true;
+    } else if (a === '--out-name' || a === '--merged-name') mergedName = argv[++i] || '';
+    else if (a === '--gpu') gpuExplicit = argv[++i] || '';
+    else if (a === '--rank') loraRank = Number(argv[++i] || loraRank);
+    else if (a === '--max-seq-length' || a === '--ctx') {
+      const rawCtx = String(argv[++i] || maxSeqLength);
+      maxSeqLength = /^\d+k$/i.test(rawCtx) ? Number(rawCtx.slice(0, -1)) * 1024 : Number(rawCtx);
+    } else if (a === '--epochs') numEpochs = Number(argv[++i] || numEpochs);
+    else if (a === '--add-steps') {
+      addSteps = Number(argv[++i] || 100);
+      resumeAdapter = true;
+    } else if (a === '--smoke-steps' || a === '--steps') smokeSteps = Number(argv[++i] || 5);
+    else if (a === '--smoke') smokeSteps = 5;
+    else if (a === '--dpo-only') dpoOnly = true;
+    else if (a === '--merge-only') {
+      mergeOnly = true;
+      resumeAdapter = true;
+      merge16bit = true;
+    } else if (a === '--resume') resumeAdapter = true;
+    else if (a === '--merge' || a === '--merge-16bit') merge16bit = true;
+    else if (a === '--export-gguf') exportGguf = argv[++i] || 'q4_k_m';
+    else if (a === '--sft-file') sftFile = argv[++i] || sftFile;
+    else if (a === '--dpo-file') dpoFile = argv[++i] || dpoFile;
+    else if (a === '--no-dpo') {
+      noDpo = true;
+      dpoFile = '';
+    } else if (a === '--plain' || a === '--no-tui') noTui = true;
+    else if (a === '--dry-run') dryRun = true;
+    else if (!a.startsWith('-')) positionals.push(a);
+  }
+
+  if (positionals[0] && modelRaw === 'inkling-2-mini') modelRaw = positionals[0];
+  if (positionals[1] && !adapterExplicit) adapterExplicit = positionals[1];
+
+  const baseModel = resolveHfModelId(modelRaw);
+  const spec = getModelSpec(baseModel);
+  const adapterName = adapterExplicit || defaultForgeAdapterName(baseModel);
+  const gpu = gpuExplicit || spec.defaultTrainGpu || 'RTX-PRO-6000';
+
+  if (resumeAdapter && !fromAdapter && smokeSteps > 0 && addSteps === 0) {
+    addSteps = smokeSteps;
+    smokeSteps = 0;
+  }
+  if (fromAdapter) {
+    resumeAdapter = true;
+  }
+
+  return {
+    home,
+    model: baseModel,
+    baseModel,
+    adapterName,
+    fromAdapter,
+    mergedName,
+    gpu,
+    loraRank,
+    maxSeqLength,
+    numEpochs,
+    learningRate,
+    loadIn4bitMode,
+    inspectOnly,
+    cacheOnly,
+    smokeSteps,
+    addSteps,
+    dpoOnly,
+    mergeOnly,
+    sftOnlyBackup,
+    dpoBeta,
+    dpoLr,
+    dpoMaxMargin,
+    noHesitantDpo,
+    resumeAdapter,
+    merge16bit,
+    exportGguf,
+    sftFile,
+    dpoFile: noDpo ? '' : dpoFile,
+    noDpo: noDpo || !dpoFile,
+    noTui,
+    dryRun,
+  };
+}
+
+export function formatForgeDryRunSummary(ctl) {
+  const { cmd, args } = ctl.buildModalSpawnSpec({ includeJobId: false });
+  const targetMergedLabel =
+    ctl.mergedName || (ctl.sftOnlyBackup ? `${ctl.adapterName}_sft_only` : ctl.adapterName);
+  const modeTag = ctl.cacheOnly
+    ? ' [CPU WEIGHT CACHE PRE-STAGE ONLY — $0 GPU]'
+    : ctl.inspectOnly
+      ? ' [PREFLIGHT ARCH + LoRA + TEMPLATE INSPECT ONLY — 0 STEPS]'
+      : ctl.mergeOnly
+        ? ' [MERGE ONLY]'
+        : ctl.addSteps > 0
+          ? ` (+${ctl.addSteps} burst steps)`
+          : ctl.smokeSteps > 0
+            ? ` (${ctl.smokeSteps} steps)`
+            : ` (${ctl.numEpochs} epoch)`;
+  const sftDesc =
+    ctl.mergeOnly || ctl.dpoOnly || ctl.inspectOnly || ctl.cacheOnly
+      ? '(skipped)'
+      : fs.existsSync(ctl.sftFile)
+        ? `${ctl.sftFile} (${(fs.statSync(ctl.sftFile).size / (1024 * 1024)).toFixed(2)} MB)`
+        : `${ctl.sftFile} (not generated yet — run \`baffle forge dataset\`)`;
+  const dpoDesc =
+    ctl.mergeOnly || ctl.inspectOnly || ctl.cacheOnly
+      ? '(none needed)'
+      : ctl.dpoFile && fs.existsSync(ctl.dpoFile)
+        ? `${ctl.dpoFile} (${(fs.statSync(ctl.dpoFile).size / (1024 * 1024)).toFixed(2)} MB)`
+        : 'none';
+  return (
+    `Baffle Forge LoRA SFT + DPO Trainer\n` +
+    `  Base Model : ${ctl.baseModel} (family=${getModelSpec(ctl.baseModel).family || 'auto'}, 4bit=${ctl.loadIn4bitMode})\n` +
+    `  Adapter    : /cache/loras/${ctl.adapterName}${ctl.fromAdapter ? ` (branched from /cache/loras/${ctl.fromAdapter}/sft_final_backup!)` : ctl.sftOnlyBackup ? '/sft_final_backup [UNWRAP DPO -> SFT-ONLY]' : ''} (rank=${ctl.loraRank}, maxSeq=${ctl.maxSeqLength}, lr=${ctl.learningRate})\n` +
+    `  GPU        : ${ctl.gpu}${modeTag}${ctl.resumeAdapter ? ' [RESUME]' : ''}${ctl.dpoOnly ? ` [DPO-ONLY · beta=${ctl.dpoBeta} · lr=${ctl.dpoLr} · maxMargin=${ctl.dpoMaxMargin}${ctl.noHesitantDpo ? ' · syntax-only' : ''}]` : ''}\n` +
+    `  Exports    : merge16bit=${ctl.merge16bit} (-> /cache/merged/${targetMergedLabel}) · gguf=${ctl.exportGguf || 'none'}\n` +
+    `  SFT Data   : ${sftDesc}\n` +
+    `  DPO Data   : ${dpoDesc}\n` +
+    `  Command    : ${cmd} ${args.join(' ')}\n`
+  );
+}
+
 export class ForgeTrainController extends EventEmitter {
   constructor(opts = {}) {
     super();
     const home = opts.home || resolveBaffleHome();
     const dataDir = opts.dataDir || path.join(home, 'forge_data');
-    this.baseModel = resolveHfModelId(opts.model || 'inkling-2-mini');
-    this.adapterName = opts.adapterName || 'inkling2_26b_bf_ops_v1';
+    this.baseModel = resolveHfModelId(opts.model || opts.baseModel || 'inkling-2-mini');
+    this.adapterName = opts.adapterName || defaultForgeAdapterName(this.baseModel);
     this.jobId = opts.jobId || makeForgeJobId(this.adapterName);
-    this.gpu = opts.gpu || 'rtx-pro-6000';
+    this.gpu = opts.gpu || getModelSpec(this.baseModel).defaultTrainGpu || 'rtx-pro-6000';
     this.loraRank = Number(opts.loraRank || 16);
     this.maxSeqLength = Number(opts.maxSeqLength || 8192);
     this.numEpochs = Number(opts.numEpochs || 1);
+    this.learningRate = Number(opts.learningRate || 1e-4);
+    this.loadIn4bitMode = opts.loadIn4bitMode || 'auto';
+    this.inspectOnly = Boolean(opts.inspectOnly);
+    this.cacheOnly = Boolean(opts.cacheOnly);
     this.smokeSteps = Number(opts.smokeSteps || 0);
     this.addSteps = Number(opts.addSteps || 0);
     this.dpoOnly = Boolean(opts.dpoOnly);
@@ -175,7 +363,8 @@ export class ForgeTrainController extends EventEmitter {
     this.merge16bit = Boolean(opts.merge16bit || this.mergeOnly);
     this.exportGguf = opts.exportGguf || '';
     this.sftFile = opts.sftFile || path.join(dataDir, 'sft_trajectories.jsonl');
-    this.dpoFile = opts.noDpo ? '' : opts.dpoFile || path.join(dataDir, 'dpo_pairs.jsonl');
+    this.dpoFile = opts.noDpo ? '' : opts.dpoFile !== undefined ? opts.dpoFile : path.join(dataDir, 'dpo_pairs.jsonl');
+    this.vault = opts.vault || null;
 
     this.jobDir = path.join(home, 'forge_jobs', this.jobId);
     this.proc = null;
@@ -227,12 +416,27 @@ export class ForgeTrainController extends EventEmitter {
   #pushLog(rawLine) {
     const clean = String(rawLine || '').replace(ANSI_RE, '').replace(/\r/g, '').trim();
     if (!clean || clean.includes('DeprecationWarning') || clean.includes('WindowsSelectorEventLoopPolicy')) return;
+    // Drop pure Rich box-drawing borders so logs stay crisp
+    if (/^[│┌┐└┘├┤─\s]+$/.test(clean)) return;
     const appM = /\b(ap-[A-Za-z0-9]{12,})\b/.exec(clean);
     if (appM && !this.modalAppId) {
       this.modalAppId = appM[1];
       trackModalAppId(this.modalAppId);
+      try {
+        fs.mkdirSync(this.jobDir, { recursive: true });
+        fs.writeFileSync(path.join(this.jobDir, 'modal_app_id.txt'), `${this.modalAppId}\n`);
+      } catch {
+        /* ignore */
+      }
+    }
+    try {
+      fs.mkdirSync(this.jobDir, { recursive: true });
+      fs.appendFileSync(path.join(this.jobDir, 'console.log'), `${clean}\n`);
+    } catch {
+      /* ignore */
     }
     this.logs = [...this.logs.slice(-24), clean];
+    this.emit('log', clean);
     this.emit('update', this.snapshot());
   }
 
@@ -290,28 +494,18 @@ export class ForgeTrainController extends EventEmitter {
     this.emit('update', this.snapshot());
   }
 
-  start() {
-    if (!this.mergeOnly && !this.dpoOnly && !fs.existsSync(this.sftFile)) {
-      throw new Error(`Missing ${this.sftFile} — run \`baffle forge dataset\` first.`);
-    }
-    if (this.dpoOnly && (!this.dpoFile || !fs.existsSync(this.dpoFile))) {
-      throw new Error(`Missing ${this.dpoFile} — run \`baffle forge dataset\` first.`);
-    }
-    fs.mkdirSync(this.jobDir, { recursive: true });
-    this.state = 'starting';
-    this.stage = 'spawning_modal';
-
+  buildModalSpawnSpec({ includeJobId = true } = {}) {
     const runner = resolveModalRunner();
     const modalArgs = runner.prefixArgs.map((x) => (x.endsWith('ephemeral_vllm.py') ? TRAINER_SCRIPT : x));
-    const fullArgs = [
-      ...(runner.prefixArgs[0] === '-m' ? ['-W', 'ignore'] : []),
+    const skipData = this.mergeOnly || this.inspectOnly || this.cacheOnly;
+    const args = [
+      ...(runner.prefixArgs[0] === '-m' && includeJobId ? ['-W', 'ignore'] : []),
       ...modalArgs,
-      '--job-id',
-      this.jobId,
+      ...(includeJobId ? ['--job-id', this.jobId] : []),
       '--base-model',
       this.baseModel,
-      ...(this.sftFile && fs.existsSync(this.sftFile) ? ['--sft-file', this.sftFile] : []),
-      ...(this.dpoFile && fs.existsSync(this.dpoFile) ? ['--dpo-file', this.dpoFile] : []),
+      ...(!skipData && this.sftFile && fs.existsSync(this.sftFile) ? ['--sft-file', this.sftFile] : []),
+      ...(!skipData && this.dpoFile && fs.existsSync(this.dpoFile) ? ['--dpo-file', this.dpoFile] : []),
       '--adapter-name',
       this.adapterName,
       '--gpu',
@@ -322,6 +516,12 @@ export class ForgeTrainController extends EventEmitter {
       String(this.maxSeqLength),
       '--num-epochs',
       String(this.numEpochs),
+      ...(this.learningRate !== 1e-4 ? ['--learning-rate', String(this.learningRate)] : []),
+      ...(this.loadIn4bitMode && this.loadIn4bitMode !== 'auto'
+        ? ['--load-in-4bit-mode', this.loadIn4bitMode]
+        : []),
+      ...(this.inspectOnly ? ['--inspect-only'] : []),
+      ...(this.cacheOnly ? ['--cache-only'] : []),
       ...(this.smokeSteps > 0 ? ['--smoke-steps', String(this.smokeSteps)] : []),
       ...(this.addSteps > 0 ? ['--add-steps', String(this.addSteps)] : []),
       ...(this.dpoOnly ? ['--dpo-only'] : []),
@@ -340,13 +540,50 @@ export class ForgeTrainController extends EventEmitter {
       ...(this.merge16bit ? ['--merge-16bit'] : []),
       ...(this.exportGguf ? ['--export-gguf', this.exportGguf] : []),
     ];
+    return { cmd: runner.cmd, args, runner };
+  }
+
+  #discoverHfToken() {
+    if (this.vault?.unlocked && this.vault.has('hf/token')) return this.vault.get('hf/token');
+    if (process.env.BAFFLE_HF_TOKEN) return process.env.BAFFLE_HF_TOKEN;
+    if (process.env.HF_TOKEN) return process.env.HF_TOKEN;
+    const osHome = process.env.USERPROFILE || process.env.HOME || '';
+    const hfCacheTok = path.join(osHome, '.cache', 'huggingface', 'token');
+    if (osHome && fs.existsSync(hfCacheTok)) {
+      try {
+        return fs.readFileSync(hfCacheTok, 'utf8').trim();
+      } catch {
+        /* ignore */
+      }
+    }
+    return '';
+  }
+
+  start() {
+    if (!this.mergeOnly && !this.dpoOnly && !this.inspectOnly && !this.cacheOnly && !fs.existsSync(this.sftFile)) {
+      throw new Error(`Missing ${this.sftFile} — run \`baffle forge dataset\` first.`);
+    }
+    if (this.dpoOnly && !this.inspectOnly && !this.cacheOnly && (!this.dpoFile || !fs.existsSync(this.dpoFile))) {
+      throw new Error(`Missing ${this.dpoFile} — run \`baffle forge dataset\` first.`);
+    }
+    fs.mkdirSync(this.jobDir, { recursive: true });
+    this.state = 'starting';
+    this.stage = 'spawning_modal';
+
+    const { cmd, args: fullArgs, runner } = this.buildModalSpawnSpec({ includeJobId: true });
+    const hfTok = this.#discoverHfToken();
 
     if (runner.prefixArgs[0] === '-m') setModalPythonCmd(runner.cmd);
     return new Promise((resolve, reject) => {
-      const child = spawn(runner.cmd, fullArgs, {
+      const child = spawn(cmd, fullArgs, {
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
-        env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+        env: {
+          ...process.env,
+          PYTHONUTF8: '1',
+          PYTHONIOENCODING: 'utf-8',
+          ...(hfTok ? { BAFFLE_HF_TOKEN: hfTok } : {}),
+        },
       });
       this.proc = child;
       if (child.pid) trackModalChildPid(child.pid);
@@ -383,7 +620,9 @@ export class ForgeTrainController extends EventEmitter {
 
       child.stderr.setEncoding('utf8');
       child.stderr.on('data', (chunk) => {
-        for (const ln of chunk.split(/\r?\n/)) {
+        // Split on `\r` as well as `\n` so HuggingFace / Unsloth `tqdm` progress bars (`Fetching 22 files: 86%...`)
+        // stream live tick-by-tick instead of buffering silently until download completion!
+        for (const ln of chunk.split(/[\r\n]+/)) {
           if (ln.trim()) this.#pushLog(ln);
         }
       });

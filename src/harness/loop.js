@@ -92,6 +92,47 @@ export function compactMessagesInPlace(messages, maxChars = DEFAULT_MAX_CONTEXT_
  *   2. Drops an unfenced `bf_ops` / `{"ops":[...]}` attempt that `scanBlocks` didn't catch, OR
  *   3. Ends with a solicitation to perform an obvious read-only follow-up ("Want me to run/check/inspect...?").
  */
+/**
+ * Strip any leaked `<think>...</think>` blocks OR prompt-prefilled `...\n</think>\n` prefixes
+ * (including double `</think>` artifacts from Qwen3.5/3.8 / OpenRouter gateways!) so raw CoT
+ * NEVER enters `this.messages` multi-turn context and triggers degenerative `<think>` loops!
+ *
+ * @param {string} rawText
+ * @returns {{ cleanText: string, extractedThink: string }}
+ */
+export function stripResidualThinkTags(rawText) {
+  let s = String(rawText || '');
+  const extracted = [];
+
+  // 1. Strip complete `<think>...</think>` spans
+  s = s.replace(/<think>([\s\S]*?)<\/think>\s*/gi, (_, body) => {
+    if (body && body.trim()) extracted.push(body.trim());
+    return '';
+  });
+
+  // 2. Strip prompt-prefilled CoT where `<think>` was in the prompt and the output has `...</think>`
+  //    (use `lastIndexOf` so double `...\n</think>\n...\n</think>\n` strips all CoT cleanly up to the real reply!)
+  const lastClose = s.lastIndexOf('</think>');
+  if (lastClose !== -1) {
+    const pre = s.slice(0, lastClose).trim();
+    if (pre) extracted.push(pre);
+    s = s.slice(lastClose + 8).replace(/^\r?\n/, '');
+  }
+
+  // 3. Strip dangling unclosed `<think>...` if generation hit max_tokens mid-thought
+  const danglingOpen = s.indexOf('<think>');
+  if (danglingOpen !== -1) {
+    const tailThink = s.slice(danglingOpen + 7).trim();
+    if (tailThink) extracted.push(tailThink);
+    s = s.slice(0, danglingOpen).trimEnd();
+  }
+
+  return {
+    cleanText: s,
+    extractedThink: extracted.join('\n'),
+  };
+}
+
 const STALL_INTENT_RE =
   /\b(?:i'?ll|i will|i'?m going to|i am going to|let me|let'?s|first,? i|next,? i|now i'?ll)\b/i;
 
@@ -240,6 +281,11 @@ export class BaffleAgent extends EventEmitter {
           }
         } catch (err) {
           if (signal.aborted || err?.cancelled || err?.name === 'AbortError') {
+            this.logEvent?.('cancelled', {
+              step,
+              thinkingChars: fullThinking.length,
+              partialTextChars: fullText.length,
+            });
             this.emit('cancelled');
             return;
           }
@@ -249,13 +295,24 @@ export class BaffleAgent extends EventEmitter {
           return;
         }
 
-        const safeAssistantText = this.sanitizer.scrub(fullText);
+        const stripped = stripResidualThinkTags(fullText);
+        if (stripped.extractedThink) {
+          fullThinking = fullThinking ? `${fullThinking}\n${stripped.extractedThink}` : stripped.extractedThink;
+        }
+        const safeAssistantText = this.sanitizer.scrub(stripped.cleanText);
+        const safeThinking = fullThinking ? this.sanitizer.scrub(fullThinking) : '';
         this.messages.push({ role: 'assistant', content: [{ type: 'text', text: safeAssistantText }] });
         this.logEvent?.('assistant', {
           text: safeAssistantText,
+          ...(safeThinking
+            ? {
+                thinkingChars: safeThinking.length,
+                thinkingTail: safeThinking.slice(-400),
+              }
+            : {}),
           ...(turnUsage ? { usage: turnUsage } : {}),
         });
-        this.emit('turn-end', { text: safeAssistantText, thinking: fullThinking });
+        this.emit('turn-end', { text: safeAssistantText, thinking: safeThinking });
 
         const extracted = extractBfOps(safeAssistantText);
         for (const art of extracted.artifacts) {

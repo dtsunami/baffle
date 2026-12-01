@@ -27,10 +27,13 @@ import { AuditChain } from '../harness/audit.js';
 import { DEFAULT_MANDATE } from '../harness/policy.js';
 import { Sandbox } from '../harness/sandbox.js';
 import { Journal } from '../harness/journal.js';
-import { buildBaffleSystemPrompt } from '../harness/prompt.js';
-import { BaffleAgent } from '../harness/loop.js';
+import { formatBfResults } from '../harness/executor.js';
+import { buildBaffleSystemPrompt, SWA_SYNTAX_ANCHOR } from '../harness/prompt.js';
+import { BaffleAgent, compactMessagesInPlace, stripResidualThinkTags } from '../harness/loop.js';
 import { VoiceManager } from '../channels/voice/transport.js';
 import { createProviderAdapter, DEFAULT_MODELS } from '../providers/index.js';
+import { Pastes } from '../context/pastes.js';
+import { PromptHistory } from './history.js';
 
 export function resolveBaffleHome() {
   if (process.env.BAFFLE_HOME?.trim()) return path.resolve(process.env.BAFFLE_HOME.trim());
@@ -179,6 +182,8 @@ export async function createBaffleSession(opts = {}) {
   const sandbox = new Sandbox({ cwd: prior?.cwd || cfg.cwd, roDirs: cfg.roDirs });
   const journal = new Journal({ dir: sessionDir });
   const voice = new VoiceManager({ vault, audit, mandate: cfg.mandate });
+  const pastes = new Pastes();
+  const history = new PromptHistory({ home: cfg.home, cwd: cfg.cwd });
   const modalManager = new ModalEphemeralManager({
     defaultModel: opts.overrides?.BAFFLE_MODAL_MODEL || process.env.BAFFLE_MODAL_MODEL || 'deepseek-v4.1-flash-1017',
     defaultGpu: opts.overrides?.BAFFLE_MODAL_GPU || process.env.BAFFLE_MODAL_GPU || '4xh100',
@@ -261,21 +266,53 @@ export async function createBaffleSession(opts = {}) {
     logEvent,
   });
 
-  // Restore prior sentinel transcript (and `keymap.enc` if vault is unlocked!) on `--resume`
+  // Restore prior sentinel transcript (including `ops-result` blocks + `steered` notes so strict
+  // user/assistant role alternation AND previously read file slices survive `--resume`!)
   let resumedInfo = null;
   if (prior) {
     const priorTranscript = path.join(prior.dir, 'transcript.jsonl');
     let restoredTurns = 0;
+    let restoredOpsResults = 0;
+    const appendRoleMerged = (role, text) => {
+      if (!text) return;
+      const prev = agent.messages[agent.messages.length - 1];
+      if (prev && prev.role === role) {
+        prev.content[0].text = `${prev.content[0].text}\n\n${text}`;
+      } else {
+        agent.messages.push({ role, content: [{ type: 'text', text }] });
+      }
+    };
     if (fs.existsSync(priorTranscript)) {
-      for (const line of fs.readFileSync(priorTranscript, 'utf8').split('\n').filter(Boolean)) {
-        const ev = JSON.parse(line);
+      for (const line of fs.readFileSync(priorTranscript, 'utf8').split(/\r?\n/).filter(Boolean)) {
+        let ev;
+        try {
+          ev = JSON.parse(line);
+        } catch {
+          continue;
+        }
         if (ev.type === 'user' && ev.text) {
-          agent.messages.push({ role: 'user', content: [{ type: 'text', text: ev.text }] });
+          appendRoleMerged('user', ev.text);
           restoredTurns++;
+        } else if (ev.type === 'steered' && ev.text) {
+          appendRoleMerged('user', `Operator steer (supersedes prior instruction):\n${ev.text}`);
         } else if (ev.type === 'assistant' && ev.text) {
-          agent.messages.push({ role: 'assistant', content: [{ type: 'text', text: ev.text }] });
+          appendRoleMerged('assistant', stripResidualThinkTags(ev.text).cleanText);
+        } else if (ev.type === 'ops-result') {
+          const formatted = formatBfResults({
+            status: ev.status || 'ok',
+            results: Array.isArray(ev.results) ? ev.results : [],
+            errors: Array.isArray(ev.errors) ? ev.errors : [],
+          });
+          const msgText =
+            ev.status === 'denied'
+              ? `${formatted}\nStop or ask the operator before retrying.\n${SWA_SYNTAX_ANCHOR}`
+              : `Results of your bf_ops batch — continue or state your conclusion:\n\n${formatted}\n${SWA_SYNTAX_ANCHOR}`;
+          appendRoleMerged('user', msgText);
+          restoredOpsResults++;
         }
       }
+      // Compact oversized historical `bf_results` payloads on resume so long prior runs never overflow context!
+      compactMessagesInPlace(agent.messages, cfg.maxContextChars || 550_000);
     }
     let hydratedSymbols = 0;
     const priorKeymap = new SessionKeymap({ sessionDir: prior.dir, sessionId: prior.id, vault });
@@ -284,7 +321,13 @@ export async function createBaffleSession(opts = {}) {
       sanitizer.loadMap(map);
       hydratedSymbols = Object.keys(map).length;
     }
-    resumedInfo = { id: prior.id, turns: restoredTurns, hydratedSymbols, keymapPresent: priorKeymap.exists };
+    resumedInfo = {
+      id: prior.id,
+      turns: restoredTurns,
+      opsResults: restoredOpsResults,
+      hydratedSymbols,
+      keymapPresent: priorKeymap.exists,
+    };
   }
 
   /** @type {import('../channels/modem/rendezvous.js').EncryptedP2pSession|null} */
@@ -329,6 +372,8 @@ export async function createBaffleSession(opts = {}) {
     sandbox,
     journal,
     voice,
+    pastes,
+    history,
     modalManager,
     router,
     agent,

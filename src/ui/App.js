@@ -10,13 +10,85 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Box, Text, Static, useApp, useInput } from 'ink';
 import Spinner from 'ink-spinner';
-import TextInput from 'ink-text-input';
 import { handleSlashCommand } from './commands.js';
+import { useLineEditor } from './editor.js';
 import { FountainQrPane } from './FountainQrPane.js';
 import { ForgeTrainPane } from './ForgeTrainPane.js';
 
 const h = React.createElement;
 let nextId = 1;
+
+/** Grounded slash command table for tab completion (strictly matches `commands.js` handlers!). */
+const SLASH_COMMANDS = [
+  { cmd: '/help', desc: 'command reference' },
+  { cmd: '/exit', desc: 'wipe RAM keys, kill GPU & exit' },
+  { cmd: '/quit', desc: 'wipe RAM keys, kill GPU & exit' },
+  { cmd: '/clear', desc: 'drop in-memory conversation context' },
+  { cmd: '/history', desc: 'recent prompts across sessions' },
+  { cmd: '/replay', desc: 're-run a prompt from /history' },
+  { cmd: '/doctor', desc: 'environment & security posture check' },
+  { cmd: '/status', desc: 'session, vault, router, SIP, Modal & P2P state' },
+  { cmd: '/audit', desc: 'verify SHA-256 receipt hash chain' },
+  { cmd: '/vault', desc: 'Argon2id secret vault', subs: ['unlock', 'set', 'list', 'lock', 'wipe'] },
+  { cmd: '/obfuscate', desc: 'sentinel redaction level', subs: ['off', 'pii', 'full-ast', 'term'] },
+  { cmd: '/shard', desc: 'ZDR multi-provider turn rotation', subs: ['on', 'off'] },
+  { cmd: '/sovereign', desc: 'hard-block 3rd-party clouds', subs: ['on', 'off'] },
+  { cmd: '/chaff', desc: 'synthetic decoy queries per turn', subs: ['0', '1', '2', '3', '4'] },
+  { cmd: '/model', desc: 'switch model, pair, effort, or teardown', subs: ['pair', 'unpair', 'effort', 'teardown'] },
+  { cmd: '/modal', desc: 'ephemeral E2EE Modal GPU cluster', subs: ['spawn', 'up', 'status', 'logs', 'bench', 'hf-token', 'kill', 'down', 'teardown'] },
+  { cmd: '/forge', desc: 'sovereign LoRA SFT/cDPO & eval', subs: ['profiles', 'dataset', 'cache', 'inspect', 'train', 'resume', 'merge', 'studio', 'jobs', 'diag', 'ctl', 'eval'] },
+  { cmd: '/sip', desc: 'ephemeral cross-platform SIP line', subs: ['setup', 'listen', 'call', 'say', 'dtmf', 'takeover', 'hangup', 'status'] },
+  { cmd: '/rendezvous', desc: 'speakerphone cell-call -> P2P E2EE link', subs: ['init', 'join', 'status', 'close'] },
+  { cmd: '/sync', desc: 'air-gap iPhone Pocket & Fountain-QR sync', subs: ['pickup', 'dropoff', 'fountain', 'pocket', 'dsss-tx', 'css-tx', 'dsss-rx'] },
+  { cmd: '/modem', desc: 'encrypted AFSK/BPSK/QPSK/DSSS/CSS modem', subs: ['devices', 'test', 'send'] },
+];
+
+/**
+ * Tab completion for slash commands and their subcommands.
+ * Returns the shape `useLineEditor` expects: null, a single replacement,
+ * or a multi-item cycle menu.
+ */
+export function completeSlashCommand(value, cursor) {
+  if (!value.startsWith('/')) return null;
+  const typed = value.slice(0, cursor);
+  const spaceIdx = typed.indexOf(' ');
+
+  if (spaceIdx === -1) {
+    // Top-level command completion.
+    const matches = SLASH_COMMANDS.filter((c) => c.cmd.startsWith(typed));
+    if (matches.length === 0) return null;
+    if (matches.length === 1) {
+      const insert = matches[0].cmd + ' ';
+      return { value: insert + value.slice(cursor), cursor: insert.length };
+    }
+    return {
+      value,
+      cursor,
+      replaceRange: [0, cursor],
+      items: matches.map((c) => ({ label: c.cmd, insert: c.cmd + ' ', desc: c.desc })),
+    };
+  }
+
+  // Subcommand completion.
+  const cmdPart = typed.slice(0, spaceIdx);
+  const subPrefix = typed.slice(spaceIdx + 1);
+  const cmd = SLASH_COMMANDS.find((c) => c.cmd === cmdPart);
+  if (!cmd || !cmd.subs) return null;
+
+  const matches = cmd.subs.filter((s) => s.startsWith(subPrefix));
+  if (matches.length === 0) return null;
+  if (matches.length === 1) {
+    const insert = matches[0] + ' ';
+    const newValue = value.slice(0, spaceIdx + 1) + insert + value.slice(cursor);
+    return { value: newValue, cursor: spaceIdx + 1 + insert.length };
+  }
+  return {
+    value,
+    cursor,
+    replaceRange: [spaceIdx + 1, cursor],
+    items: matches.map((s) => ({ label: s, insert: s + ' ', desc: `${cmd.cmd} subcommand` })),
+  };
+}
 
 function ApprovalGate({ request, onRespond }) {
   useInput((input, key) => {
@@ -38,7 +110,6 @@ export function App({ session, initialInput, modalAutoSpawn }) {
   const { agent, sanitizer, vault, router, voice, modalManager } = session;
 
   const [history, setHistory] = useState([]);
-  const [input, setInput] = useState('');
   const [liveThinking, setLiveThinking] = useState('');
   const [liveText, setLiveText] = useState('');
   const [busy, setBusy] = useState(false);
@@ -48,6 +119,9 @@ export function App({ session, initialInput, modalAutoSpawn }) {
   const [modalLogs, setModalLogs] = useState([]);
   const [showModalLogs, setShowModalLogs] = useState(true);
   const [perfSnap, setPerfSnap] = useState({ ttftMs: null, tps: 0 });
+
+  const composerHasTextRef = useRef(false);
+  const submitLineRef = useRef(null);
 
   const pushModalLog = useCallback((rawLine) => {
     const clean = String(rawLine || '')
@@ -206,16 +280,13 @@ export function App({ session, initialInput, modalAutoSpawn }) {
   }, [agent, push, sanitizer]);
 
   useInput((ch, key) => {
-    if (key.escape && busy && !approval && !fountainState && !forgeController) {
-      agent.cancel();
-    }
     if (key.ctrl && ch === 'l' && !approval && !fountainState && !forgeController) {
       setShowModalLogs((v) => !v);
     }
     if (key.ctrl && ch === 'c' && !forgeController) {
       if (busy) {
         agent.cancel();
-      } else if (!input) {
+      } else if (!composerHasTextRef.current) {
         session.teardown('ctrl-c').finally(() => exit());
       }
     }
@@ -225,7 +296,6 @@ export function App({ session, initialInput, modalAutoSpawn }) {
     async (line) => {
       const text = line.trim();
       if (!text) return;
-      setInput('');
 
       if (text.startsWith('/')) {
         await handleSlashCommand(text, {
@@ -235,27 +305,37 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           toggleModalLogs: () => setShowModalLogs((v) => !v),
           openFountainPane: (st) => setFountainState(st),
           openForgePane: (ctl) => setForgeController(ctl),
+          onReplay: (replayText) => submitLineRef.current(replayText),
           exit,
         });
         forceTick((t) => t + 1);
         return;
       }
 
+      // Expand numbered paste placeholders inline and record the prompt to persistent history.
+      const { text: expanded, referenced } = session.pastes.expand(text);
+      let finalText = expanded;
+      for (const p of referenced) {
+        finalText = finalText.replace(`[paste#${p.n}]`, p.text);
+      }
+      // Always sentinel-scrub before writing `~/.baffle/history.jsonl` so zero raw secrets/PII hit disk!
+      session.history.add(sanitizer.scrub(text));
+
       if (busy) {
-        agent.steer(text);
-        push({ role: 'user', text: `[steer] ${sanitizer.scrub(text)}` });
+        agent.steer(finalText);
+        push({ role: 'user', text: `[steer] ${sanitizer.scrub(finalText)}` });
         return;
       }
 
-      const scrubbed = sanitizer.scrub(text);
+      const scrubbed = sanitizer.scrub(finalText);
       push({
         role: 'user',
-        text: scrubbed !== text ? `${text}\n  ↳ [cloud/log sentinel view]: ${scrubbed}` : text,
+        text: scrubbed !== finalText ? `${finalText}\n  ↳ [cloud/log sentinel view]: ${scrubbed}` : finalText,
       });
 
       setBusy(true);
       try {
-        await agent.run(text);
+        await agent.run(finalText);
       } finally {
         setBusy(false);
         forceTick((t) => t + 1);
@@ -263,6 +343,37 @@ export function App({ session, initialInput, modalAutoSpawn }) {
     },
     [agent, busy, exit, push, sanitizer, session],
   );
+  submitLineRef.current = submitLine;
+
+  const editor = useLineEditor({
+    initialHistory: session.history?.all() ?? [],
+    isActive: !approval && !fountainState && !forgeController,
+    multiline: true,
+    enableHistory: true,
+    enableSearch: true,
+    complete: completeSlashCommand,
+    onPaste: (raw, { insert }) => {
+      const captured = session.pastes.capture(raw);
+      if (captured) {
+        insert(captured.placeholder, `paste#${captured.n} stored — expands on submit`);
+        return true;
+      }
+      insert(raw.replace(/[\r\n]+/g, ' ').trimEnd());
+      return true;
+    },
+    onSubmit: (text) => {
+      if (!text.trim()) return;
+      editor.pushHistory(text);
+      editor.setBuffer('', 0);
+      submitLine(text);
+    },
+    onEscape: () => {
+      if (busy) agent.cancel();
+    },
+    onChange: (next) => {
+      composerHasTextRef.current = Boolean(next.value.length);
+    },
+  });
 
   const ranInit = useRef(false);
   useEffect(() => {
@@ -417,9 +528,38 @@ export function App({ session, initialInput, modalAutoSpawn }) {
     !approval && !fountainState && !forgeController
       ? h(
           Box,
-          { paddingX: 1, marginTop: 1 },
-          h(Text, { color: busy ? 'yellow' : 'cyan', bold: true }, busy ? 'steer❯ ' : 'baffle❯ '),
-          h(TextInput, { value: input, onChange: setInput, onSubmit: submitLine }),
+          { flexDirection: 'column', paddingX: 1, marginTop: 1 },
+          h(
+            Box,
+            {},
+            h(Text, { color: busy ? 'yellow' : 'cyan', bold: true }, busy ? 'steer❯ ' : 'baffle❯ '),
+            editor.value
+              ? h(
+                  Text,
+                  {},
+                  editor.value.slice(0, editor.cursor),
+                  h(
+                    Text,
+                    { inverse: true },
+                    editor.value[editor.cursor] || ' ',
+                  ),
+                  editor.value.slice(editor.cursor + 1),
+                )
+              : h(Text, { inverse: true }, ' '),
+          ),
+          editor.search
+            ? h(
+                Text,
+                { color: 'cyan' },
+                `bck-i-search: "${editor.search.query}"`
+                + (editor.search.matchIndex >= 0 ? '' : ' (no match)')
+                + ' · ctrl+r older · tab/→ edit · enter send · esc cancel',
+              )
+            : null,
+          editor.hint ? h(Text, { color: 'gray' }, `  ${editor.hint}`) : null,
+          busy && editor.value.trim()
+            ? h(Text, { color: 'gray' }, '  enter steers the run in progress')
+            : null,
         )
       : null,
     h(

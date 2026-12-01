@@ -1,0 +1,460 @@
+/**
+ * `/model`, `/forge` & `/modal` Slash Commands (`src/ui/commands/model_forge.js`).
+ *
+ * Uses the unified `parseForgeTrainArgs` & `model_specs.js` registry so CLI `baffle forge ...`
+ * and interactive `/forge ...` share 100% identical flags, defaults, and preflight modes!
+ */
+import path from 'node:path';
+
+export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
+  const { session, push } = deps;
+
+  switch (cmdLower) {
+    case '/model': {
+      const { createProviderAdapter } = await import('../../providers/index.js');
+      const { getModelSpec } = await import('../../baffle/model_specs.js');
+      const sub = (rest[0] || '').toLowerCase();
+      if (!sub) {
+        push({
+          role: 'info',
+          text: `Active route: ${session.router.name} · ${session.router.model}\nUsage: /model <provider:model | inkling-2-mini | arex-2 | pair <architect> <executor> | unpair | teardown [--all]>`,
+        });
+        return true;
+      }
+      if (sub === 'teardown') {
+        const { resolveModalCli } = await import('../../baffle/modal_ephemeral.js');
+        const { teardownModalApps } = await import('../../baffle/modal_reaper.js');
+        const includeAll = rest.includes('--all') || rest.includes('-a');
+        const dryRun = rest.includes('--dry-run') || rest.includes('-n');
+        const explicitIds = rest.slice(1).filter((x) => !x.startsWith('-'));
+        if (!dryRun) {
+          await session.modalManager.kill();
+          if (
+            session.activeForgeJob &&
+            session.activeForgeJob.state !== 'done' &&
+            session.activeForgeJob.state !== 'error'
+          ) {
+            await session.activeForgeJob.hardKill();
+          }
+        }
+        const cli = resolveModalCli();
+        const res = teardownModalApps({
+          cmd: cli.cmd,
+          prefixArgs: cli.prefixArgs,
+          appIds: explicitIds,
+          includeAll,
+          dryRun,
+        });
+        if (!res.ok) {
+          push({ role: 'error', text: `Modal teardown error: ${res.error}` });
+          return true;
+        }
+        if (dryRun) {
+          push({
+            role: 'system',
+            text: res.matched.length
+              ? `Dry run — would destroy ${res.matched.length} Modal app(s): ${res.matched.map((r) => `${r.app_id} (${r.description || r.state})`).join(', ')}`
+              : 'Dry run — 0 active Modal app instances matched.',
+          });
+          return true;
+        }
+        push({
+          role: 'system',
+          text: res.stopped.length
+            ? `✓ Destroyed ${res.stopped.length} Modal app instance(s): ${res.stopped.map((r) => `${r.app_id}${r.description ? ` (${r.description})` : ''}`).join(', ')}`
+            : '✓ Local session Modal state cleared; 0 active remote Modal app instances found.',
+        });
+        return true;
+      }
+      if (sub === 'unpair') {
+        session.router.setExecutor(null);
+        push({ role: 'system', text: '✓ Cleared Architect -> Executor handoff pair.' });
+        return true;
+      }
+      if (sub === 'effort' && rest[1]) {
+        const eff = rest[1].toLowerCase();
+        if (!['minimal', 'low', 'medium', 'high'].includes(eff)) {
+          push({ role: 'error', text: 'Usage: /model effort <minimal | low | medium | high>' });
+          return true;
+        }
+        session.modalManager.reasoningEffort = eff;
+        push({ role: 'system', text: `✓ Set Modal reasoning_effort = "${eff}"` });
+        return true;
+      }
+      const makePairSlotAdapter = (specStr) => {
+        const low = specStr.toLowerCase();
+        if (low === 'modal' || low.startsWith('modal:')) {
+          if (!session.modalManager?.isReady()) {
+            throw new Error('Modal E2EE worker is not running — spawn it first (`/modal spawn 1xb200 inkling-2-mini`)');
+          }
+          const ad = session.modalManager.asProviderAdapter();
+          ad.isModalRef = true;
+          return ad;
+        }
+        if (specStr.includes(':')) {
+          const [prov, ...mParts] = specStr.split(':');
+          const pLower = prov.toLowerCase();
+          if (['anthropic', 'openrouter', 'gemini', 'openai', 'grok', 'ollama', 'llamacpp'].includes(pLower)) {
+            return createProviderAdapter({ provider: pLower, model: mParts.join(':'), apiKey: session.cfg.keys[pLower] });
+          }
+        }
+        if (low.includes('gguf')) {
+          return createProviderAdapter({ provider: 'llamacpp', model: specStr });
+        }
+        const resolvedId = getModelSpec(specStr).id.toLowerCase();
+        if (
+          session.modalManager?.isReady() &&
+          String(session.modalManager.model || '').toLowerCase() === resolvedId
+        ) {
+          const ad = session.modalManager.asProviderAdapter();
+          ad.isModalRef = true;
+          return ad;
+        }
+        if (low.startsWith('inkling') || low.startsWith('qwen') || low.startsWith('arex')) {
+          return createProviderAdapter({ provider: 'ollama', model: specStr });
+        }
+        return createProviderAdapter({
+          provider: session.cfg.provider,
+          model: specStr,
+          apiKey: session.cfg.keys[session.cfg.provider],
+        });
+      };
+      if (sub === 'pair' && rest[1] && rest[2]) {
+        const archAdapter = makePairSlotAdapter(rest[1]);
+        const execAdapter = makePairSlotAdapter(rest[2]);
+        session.router.setPrimary(archAdapter);
+        session.router.setExecutor(execAdapter);
+        push({
+          role: 'system',
+          text: `✓ Configured Architect -> Executor handoff: Turn 0 [${archAdapter.name}/${archAdapter.model}] -> Follow-Up Ops [${execAdapter.name}/${execAdapter.model}]`,
+        });
+        return true;
+      }
+      const parseSpec = (specStr) => {
+        if (specStr.includes(':')) {
+          const [prov, ...mParts] = specStr.split(':');
+          const pLower = prov.toLowerCase();
+          if (['anthropic', 'openrouter', 'gemini', 'openai', 'grok', 'ollama', 'llamacpp'].includes(pLower)) {
+            return { provider: pLower, model: mParts.join(':') };
+          }
+        }
+        if (specStr.toLowerCase().includes('gguf')) return { provider: 'llamacpp', model: specStr };
+        if (
+          specStr.toLowerCase().startsWith('inkling') ||
+          specStr.toLowerCase().startsWith('qwen') ||
+          specStr.toLowerCase().startsWith('arex')
+        ) {
+          return { provider: 'ollama', model: specStr };
+        }
+        return { provider: session.cfg.provider, model: specStr };
+      };
+      const spec = parseSpec(rest[0]);
+      session.router.setPrimary(
+        createProviderAdapter({ ...spec, apiKey: session.cfg.keys[spec.provider] }),
+      );
+      session.router.setExecutor(null);
+      push({ role: 'system', text: `✓ Switched primary model -> ${spec.provider}/${spec.model}` });
+      return true;
+    }
+
+    case '/forge': {
+      const sub = (rest[0] || 'profiles').toLowerCase();
+      const {
+        SOVEREIGN_MODEL_PROFILES,
+        buildForgeDataset,
+        runForgeEval,
+        formatForgeEvalCard,
+        ForgeTrainController,
+        parseForgeTrainArgs,
+        formatForgeDryRunSummary,
+        listForgeJobs,
+        summarizeForgeTelemetry,
+        pushForgeControl,
+      } = await import('../../forge/index.js');
+      if (sub === 'profiles') {
+        const lines = Object.entries(SOVEREIGN_MODEL_PROFILES).map(
+          ([k, p]) =>
+            `  ${k.padEnd(20)} ${p.id} (${p.architecture})\n` +
+            `    ├─ Params/Disk : ${p.totalParams || '-'} · active ${p.activeParams || '-'} · ${p.diskFootprint || 'cloud/local'}\n` +
+            `    └─ Recommended : ${p.recommendedGpu}${p.watchouts ? `\n    ⚠ Watchout     : ${p.watchouts}` : ''}`,
+        );
+        push({ role: 'system', text: `Baffle Forge Sovereign Model Profiles:\n${lines.join('\n')}` });
+        return true;
+      }
+      if (sub === 'dataset') {
+        const outDir = rest[1] && !rest[1].startsWith('--') ? rest[1] : path.join(session.cfg.home, 'forge_data');
+        const sessionsDir = path.join(session.cfg.home, 'sessions');
+        const importedRootDir = path.join(session.cfg.home, 'imported_sessions');
+        const baffleOnly = rest.includes('--baffle-only');
+        const ds = buildForgeDataset({
+          sessionsDir,
+          importedRootDir,
+          includeSiblingHarnesses: !baffleOnly,
+          outDir,
+          returnRows: false,
+        });
+        const breakdown = Object.entries(ds.byHarness || {})
+          .map(([h, n]) => `${h}=${n}`)
+          .join(', ');
+        push({
+          role: 'system',
+          text:
+            `✓ Synthesized sentinel-safe multi-harness Forge dataset in ${outDir}\n` +
+            `  Scanned sessions : ${ds.scannedSessions} (skipped ${ds.skippedRawSecretTurns} raw-secret turns)\n` +
+            `  Harness SFT breakdown : ${breakdown || 'seeds only'}\n` +
+            `  SFT trajectories : ${ds.sftCount} (${(ds.sftBytes / (1024 * 1024)).toFixed(2)} MB) -> sft_trajectories.jsonl\n` +
+            `  5-way DPO pairs  : ${ds.dpoCount} (${(ds.dpoBytes / (1024 * 1024)).toFixed(2)} MB) -> dpo_pairs.jsonl`,
+        });
+        return true;
+      }
+      if (sub === 'eval') {
+        const arm = (rest[1] || 'A1').toUpperCase() === 'A0' ? 'A0' : 'A1';
+        push({ role: 'system', text: `Running Baffle Forge Ablation Eval [${arm}] against ${session.router.name}/${session.router.model}…` });
+        const suite = rest.includes('--core') ? 'core' : 'full';
+        const rep = await runForgeEval({ adapter: session.router, arm, suite, padContext: rest.includes('--pad-context') });
+        push({
+          role: 'system',
+          text: formatForgeEvalCard(rep, {
+            lora: session.modalManager?.activeLora || null,
+            color: false,
+          }),
+        });
+        return true;
+      }
+      if (sub === 'jobs' || sub === 'list') {
+        const jobs = listForgeJobs(session.cfg.home);
+        if (!jobs.length) {
+          push({ role: 'info', text: 'No local Forge training jobs recorded yet.' });
+          return true;
+        }
+        push({
+          role: 'system',
+          text:
+            'Recent Baffle Forge Training Jobs (`~/.baffle/forge_jobs/`):\n' +
+            jobs
+              .slice(0, 12)
+              .map(
+                (j) =>
+                  `  ${(j.jobId || '?').padEnd(32)} adapter=${j.adapterName || '-'} · sft=${j.sftSteps ?? '-'} steps (loss=${j.sftLoss?.toFixed?.(4) ?? '-'}) · $${j.costUsd ?? '-'}`,
+              )
+              .join('\n'),
+        });
+        return true;
+      }
+      if (sub === 'diag') {
+        const jobs = listForgeJobs(session.cfg.home);
+        const target = rest[1] ? jobs.find((j) => (j.jobId || '').includes(rest[1])) : jobs[0];
+        if (!target) {
+          push({ role: 'error', text: 'No matching Forge job telemetry found.' });
+          return true;
+        }
+        const d = summarizeForgeTelemetry(target.dir);
+        push({
+          role: 'system',
+          text: [
+            `Forge Telemetry Diagnostics — ${target.jobId}`,
+            d.sft
+              ? `  SFT (${d.sft.steps} steps): loss ${d.sft.firstLoss} -> ${d.sft.lastLoss} (EMA ${d.sft.lastEma}, min ${d.sft.minLoss}) · steady ${d.sft.steadyStepMs}ms/it · peak ${d.sft.peakVramGiB} GiB`
+              : '  SFT: no ticks',
+            d.dpo
+              ? `  DPO (${d.dpo.steps} steps): loss ${d.dpo.firstLoss} -> ${d.dpo.lastLoss} · margin=${d.dpo.lastRewardMargin ?? '-'} · acc=${d.dpo.lastRewardAcc ?? '-'}`
+              : '  DPO: none',
+          ].join('\n'),
+        });
+        return true;
+      }
+      if (sub === 'ctl' && rest[1] && rest[2]) {
+        const jid = rest[1];
+        const act = rest[2].toLowerCase();
+        const payload =
+          act === 'pause'
+            ? { paused: true }
+            : act === 'resume'
+              ? { paused: false }
+              : act === 'stop'
+                ? { stop_early: true, paused: false }
+                : act === 'ckpt'
+                  ? { save_checkpoint: true }
+                  : act === 'lr'
+                    ? { lr_scale: Number(rest[3] || 1.0) }
+                    : null;
+        if (!payload) {
+          push({ role: 'error', text: 'Usage: /forge ctl <jobId> <pause|resume|stop|ckpt|lr <mult>>' });
+          return true;
+        }
+        const ack = await pushForgeControl(jid, payload);
+        push({ role: 'system', text: `✓ Pushed live control to ${jid}: ${JSON.stringify(ack)}` });
+        return true;
+      }
+      if (['train', 'resume', 'merge', 'inspect', 'cache'].includes(sub)) {
+        const parsed = parseForgeTrainArgs(rest.slice(1), {
+          sub,
+          home: session.cfg.home,
+        });
+        const ctl = new ForgeTrainController({
+          ...parsed,
+          vault: session.vault,
+        });
+        if (parsed.dryRun) {
+          push({ role: 'system', text: formatForgeDryRunSummary(ctl).trimEnd() });
+          return true;
+        }
+        session.activeForgeJob = ctl;
+
+        if (deps.openForgePane && !parsed.inspectOnly && !parsed.cacheOnly) {
+          deps.openForgePane(ctl);
+          ctl.start().catch((err) => {
+            push({ role: 'error', text: `Forge train error: ${err.message}` });
+          });
+          return true;
+        }
+
+        const done = await ctl.start();
+        push({ role: 'system', text: `✓ Forge ${sub} complete: ${JSON.stringify(done, null, 2)}` });
+        return true;
+      }
+      if (sub === 'studio') {
+        if (session.activeForgeJob && deps.openForgePane) {
+          deps.openForgePane(session.activeForgeJob);
+          return true;
+        }
+        push({ role: 'info', text: 'No active Forge job in this session — launch one with `/forge train --smoke` or `/forge train --merge`!' });
+        return true;
+      }
+      push({
+        role: 'info',
+        text: 'Usage: /forge <profiles | dataset | cache -m <mdl> | inspect -m <mdl> | train [...] | resume | merge | studio | jobs | diag [id] | ctl <id> <pause|resume|stop|ckpt|lr> | eval [A0|A1]>',
+      });
+      return true;
+    }
+
+    case '/modal': {
+      const sub = (rest[0] || 'status').toLowerCase();
+      if (sub === 'hf-token' && rest[1]) {
+        if (!session.vault.unlocked) {
+          push({ role: 'error', text: 'Unlock vault first (`/vault unlock <pass>`) to store @vault:hf/token encrypted.' });
+          return true;
+        }
+        await session.vault.set('hf/token', rest[1]);
+        push({ role: 'system', text: '✓ Stored HuggingFace token in @vault:hf/token (injected in-RAM on cold cache, then wiped).' });
+        return true;
+      }
+      if (sub === 'logs') {
+        deps.toggleModalLogs?.();
+        return true;
+      }
+      if (sub === 'spawn' || sub === 'up') {
+        const { MODAL_GPU_CONFIGS, defaultGpuForModel, getModelSpec, resolveHfModelId } = await import(
+          '../../baffle/modal_ephemeral.js'
+        );
+        let gpu;
+        let model;
+        let lora;
+        if (rest[1] && MODAL_GPU_CONFIGS[rest[1].toLowerCase()]) {
+          gpu = rest[1].toLowerCase();
+          model = rest[2] || undefined;
+          lora = rest[3] || undefined;
+        } else if (rest[2] && MODAL_GPU_CONFIGS[rest[2].toLowerCase()]) {
+          model = rest[1] || undefined;
+          gpu = rest[2].toLowerCase();
+          lora = rest[3] || undefined;
+        } else {
+          model = rest[1] || undefined;
+          lora = rest[2] || undefined;
+        }
+        const targetModel = model ? resolveHfModelId(model) : session.modalManager.model;
+        const targetGpu = gpu || (model ? defaultGpuForModel(targetModel) : session.modalManager.gpuConfig.gpu);
+        const effLora =
+          lora ||
+          session.modalManager.activeLora ||
+          getModelSpec(targetModel).defaultAdapter ||
+          undefined;
+        push({
+          role: 'system',
+          text: `Spawning ephemeral E2EE Modal cluster [${targetGpu.toUpperCase()}] for ${targetModel}${effLora && effLora !== 'none' && effLora !== 'base' ? ` (checkpoint: ${effLora})` : ''}…`,
+        });
+        const logSink = deps.pushModalLog || ((l) => push({ role: 'dim', text: `  [modal] ${l}` }));
+        const st = await session.modalManager.spawn({
+          gpu,
+          model,
+          lora,
+          onLog: logSink,
+        });
+        const ckptBadge = st.lora ? ` · ${st.servingMerged ? 'merged' : 'lora'}=${st.lora}` : '';
+        const ctxBadge = st.maxModelLen ? ` · ctx=${Math.round(st.maxModelLen / 1024)}k` : '';
+        push({
+          role: 'system',
+          text:
+            `✓ Modal E2EE READY in ${(st.timings.spinupTotalMs / 1000).toFixed(2)}s ` +
+            `(alloc ${st.timings.containerAllocMs}ms · hfCache ${st.timings.hfCacheMs}ms [offline=${st.timings.cachedOffline}] · vllmInit ${st.timings.vllmInitMs}ms)\n` +
+            `  ${st.gpuLabel} (TP=${st.tensorParallel}) · ${st.model}${ckptBadge}${ctxBadge} · RAM X25519 fp=${st.workerPubKeyFp}`,
+        });
+        return true;
+      }
+      if (sub === 'bench') {
+        const gpu = rest[1] || '4xh100';
+        const model = rest[2] || undefined;
+        push({ role: 'system', text: `Benchmarking full Modal E2EE Spin-Up -> Streaming TTFT -> Teardown [${gpu.toUpperCase()}]…` });
+        const r = await session.modalManager.benchmarkLifecycle({
+          gpu,
+          model,
+          onLog: (l) => push({ role: 'dim', text: `  [modal] ${l}` }),
+        });
+        push({
+          role: 'system',
+          text: [
+            `Modal E2EE Lifecycle Benchmark — ${r.gpuLabel} · ${r.model}`,
+            `  Spin-Up Total   : ${r.spinupTotalMs} ms (${(r.spinupTotalMs / 1000).toFixed(2)}s) [HF_HUB_OFFLINE=${r.cachedOffline}]`,
+            `    ├─ Alloc/Boot : ${r.containerAllocMs} ms`,
+            `    ├─ HF Volume  : ${r.hfCacheMs} ms`,
+            `    └─ vLLM TP=4  : ${r.vllmInitMs} ms`,
+            `  E2EE Warm Ping  : TTFT ${r.firstTurnTtftMs} ms · ${r.tokPerSec} tok/s (${r.streamTotalMs} ms total)`,
+            `  Teardown Total  : ${r.teardownTotalMs} ms (E2EE /shutdown RPC ${r.shutdownRpcMs} ms + proc exit ${r.procExitMs} ms)`,
+          ].join('\n'),
+        });
+        return true;
+      }
+      if (sub === 'kill' || sub === 'down' || sub === 'teardown') {
+        const td = await session.modalManager.kill();
+        if (sub === 'teardown') {
+          const { resolveModalCli } = await import('../../baffle/modal_ephemeral.js');
+          const { teardownModalApps } = await import('../../baffle/modal_reaper.js');
+          const includeAll = rest.includes('--all') || rest.includes('-a');
+          const explicitIds = rest.slice(1).filter((x) => !x.startsWith('-'));
+          if (
+            session.activeForgeJob &&
+            session.activeForgeJob.state !== 'done' &&
+            session.activeForgeJob.state !== 'error'
+          ) {
+            await session.activeForgeJob.hardKill();
+          }
+          const cli = resolveModalCli();
+          const res = teardownModalApps({
+            cmd: cli.cmd,
+            prefixArgs: cli.prefixArgs,
+            appIds: explicitIds,
+            includeAll,
+          });
+          const extra = res.stopped?.length
+            ? ` · swept ${res.stopped.length} remote app(s): ${res.stopped.map((r) => r.app_id).join(', ')}`
+            : '';
+          push({
+            role: 'system',
+            text: `✓ Destroyed ephemeral Modal GPU cluster & wiped X25519 keys in ${td.teardownTotalMs}ms${extra}.`,
+          });
+          return true;
+        }
+        push({
+          role: 'system',
+          text: `✓ Destroyed ephemeral Modal GPU cluster & wiped X25519 keys in ${td.teardownTotalMs}ms (RPC ${td.shutdownRpcMs}ms + exit ${td.procExitMs}ms).`,
+        });
+        return true;
+      }
+      push({ role: 'system', text: JSON.stringify(session.modalManager.status(), null, 2) });
+      return true;
+    }
+
+    default:
+      return false;
+  }
+}

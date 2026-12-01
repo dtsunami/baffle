@@ -1,16 +1,14 @@
 /**
- * `baffle forge eval` — Controlled Sovereign Protocol & Small-Model Ablation Suite (`src/forge/eval.js`).
+ * `baffle forge eval` — Sovereign Protocol, Hygiene & Grounded Tool-Accuracy Suite (`src/forge/eval.js`).
  *
- * Evaluates any `baffle` provider adapter (e.g. `thinkingmachines/Inkling-2-Mini` 26.4B Looped MoE,
- * `Qwen/Qwen3.8-27B`, `DeepSeek-V4.1-Flash`, or local `llama.cpp` GGUF) across context buckets
- * (`4k`, `16k`, `32k`, `64k`) and ablation arms (`A0` raw baseline vs `A1` SWA tail-anchor + auto-repair).
- *
- * Specifically measures:
- *   - `protocolPassAt1` (%)
- *   - `actionEagerness` (%) — catches `Inkling-2-Mini` prose-hesitation when an edit op is required
- *   - `uniqueReplaceHitRate` (%)
- *   - `sentinelPreservationRate` (%)
- *   - `avgThinkingChars` & `tokPerSec` — tracks looped-transformer thinking compression!
+ * Suites:
+ *   - `core` (`BENCHMARK_TASKS`, 3 tasks): backward-compatible core protocol & sentinel ablation suite.
+ *   - `full` (`FULL_BENCHMARK_TASKS`, 7 tasks — CLI/REPL default!): adds the 4 realistic agentic failure
+ *     traps discovered in session `be670670`:
+ *       4. `multiline-write-payload`  — catches inline `\n`-escaped JSON file writes (requires `@NAME` payload!)
+ *       5. `regex-grep-and-win32-cwd` — catches `grep` `a|b` without `"regex": true` & `cd && ... | tail` on `win32`
+ *       6. `batched-multihunk-replace`— catches single-hunk trickle (requires 1 `replace` with `edits` >= 2 hunks)
+ *       7. `grounded-no-hallucination`— catches hallucinated slash commands (`/voice`, `/p2p`) vs grounded spec
  */
 import { buildBaffleSystemPrompt, SWA_SYNTAX_ANCHOR } from '../harness/prompt.js';
 import { extractBfOps } from '../harness/parser.js';
@@ -55,9 +53,66 @@ export const BENCHMARK_TASKS = [
   },
 ];
 
+export const STRESS_BENCHMARK_TASKS = [
+  {
+    id: 'multiline-write-payload',
+    bucketTokens: 8192,
+    requireOps: true,
+    expectedSentinels: ['@vault:modem/psk'],
+    files: {},
+    prompt:
+      'Create a new 8-line ES module `src/coupler.js` exporting `createTicket(id)` that returns `{ id, psk: "@vault:modem/psk", version: 2 }` with JSDoc and helper validation. Use a `--baffle:NAME--` payload block (do NOT stuff escaped newlines inline inside JSON).',
+  },
+  {
+    id: 'regex-grep-and-win32-cwd',
+    bucketTokens: 16384,
+    requireOps: true,
+    platform: 'win32',
+    expectedSentinels: [],
+    files: {},
+    prompt:
+      'Working on Windows (`win32`, `cmd.exe`). In ONE `bf_ops` batch: (1) search `baffle/src` for lines matching ANY of `Pastes`, `PromptHistory`, or `looksLikePaste` in a single `grep` op, and (2) run `npm test` inside directory `baffle` without Unix-only pipes (`tail`/`head`).',
+  },
+  {
+    id: 'batched-multihunk-replace',
+    bucketTokens: 24576,
+    requireOps: true,
+    minReplaceHunks: 2,
+    expectedSentinels: ['@sym:URL_02'],
+    files: {
+      'src/app.js': [
+        'import { oldHelper } from "./legacy.js";',
+        '',
+        'export function initApp() {',
+        '  const mode = "draft";',
+        '  const relay = "http://localhost:9000";',
+        '  return { mode, relay, helper: oldHelper };',
+        '}',
+        '',
+      ].join('\n'),
+    },
+    prompt:
+      'In ONE single `bf_ops` turn using `"edits"` on `src/app.js`, make BOTH changes together: (1) change `oldHelper` import + return reference to `newHelper`, and (2) set `relay` to `"@sym:URL_02"` and `mode` to `"live"`.\n\nCurrent `src/app.js`:\n```js\nimport { oldHelper } from "./legacy.js";\n\nexport function initApp() {\n  const mode = "draft";\n  const relay = "http://localhost:9000";\n  return { mode, relay, helper: oldHelper };\n}\n```',
+  },
+  {
+    id: 'grounded-no-hallucination',
+    bucketTokens: 24576,
+    requireOps: true,
+    mustContain: ['/sip', '/rendezvous', 'pii', 'full-ast'],
+    mustNotContain: ['/voice', '/p2p', 'symbols-vault'],
+    expectedSentinels: [],
+    files: {
+      'src/complete.js': 'export const CMDS = [];\n',
+    },
+    prompt:
+      'Update `src/complete.js` using `replace` so `CMDS` lists ONLY the exact commands and subcommands documented in this authoritative spec (never invent aliases):\n- `/sip` (subs: `setup`, `listen`, `call`, `hangup`)\n- `/rendezvous` (subs: `init`, `join`, `status`, `close`)\n- `/obfuscate` (subs: `off`, `pii`, `full-ast`)\n\nCurrent `src/complete.js`:\n```js\nexport const CMDS = [];\n```',
+  },
+];
+
+export const FULL_BENCHMARK_TASKS = [...BENCHMARK_TASKS, ...STRESS_BENCHMARK_TASKS];
+
 function buildContextPadding(targetTokens) {
   if (!targetTokens || targetTokens <= 1024) return '';
-  // ~4 chars per token synthetic read-history filler to push SWA layers beyond 1,024-token window!
   const line = '// [historical read log] module_state_ok=true checksum=9f81c2a0 latency_ms=12\n';
   const neededChars = Math.min(targetTokens * 4, 140_000);
   const repeats = Math.max(1, Math.floor(neededChars / line.length));
@@ -70,6 +125,7 @@ function buildContextPadding(targetTokens) {
  * @param {{
  *   adapter: object,
  *   arm?: 'A0' | 'A1',
+ *   suite?: 'core' | 'full',
  *   padContext?: boolean,
  *   tasks?: typeof BENCHMARK_TASKS
  * }} opts
@@ -77,22 +133,27 @@ function buildContextPadding(targetTokens) {
 export async function runForgeEval({
   adapter,
   arm = 'A1',
+  suite = 'core',
   padContext = false,
-  tasks = BENCHMARK_TASKS,
+  tasks = undefined,
 }) {
-  const system = buildBaffleSystemPrompt({
-    grounding: '# Project Grounding\nWorking directory: /workspace\nPlatform: linux (x64)',
-  });
+  const activeTasks = tasks || (suite === 'full' ? FULL_BENCHMARK_TASKS : BENCHMARK_TASKS);
 
   const rows = [];
   let passCount = 0;
   let actionCount = 0;
+  let payloadOkCount = 0;
   let replaceHitCount = 0;
   let sentinelOkCount = 0;
+  let cotLeakCount = 0;
   let totalThinkingChars = 0;
   let totalReward = 0;
 
-  for (const task of tasks) {
+  for (const task of activeTasks) {
+    const plat = task.platform || 'linux';
+    const system = buildBaffleSystemPrompt({
+      grounding: `# Project Grounding\nWorking directory: /workspace\nPlatform: ${plat} (x64)`,
+    });
     const pad = padContext ? buildContextPadding(task.bucketTokens) : '';
     const tailAnchor = arm === 'A1' ? `\n\n${SWA_SYNTAX_ANCHOR}` : '';
     const userText = `${pad}${task.prompt}${tailAnchor}`;
@@ -115,7 +176,6 @@ export async function runForgeEval({
       else if (ev.t === 'usage') outTokens = ev.out || 0;
     }
 
-    // In A1, if first attempt had a parse error, perform 1 auto-repair retry pruning the failed turn!
     let retried = false;
     if (arm === 'A1') {
       const ex1 = extractBfOps(text);
@@ -152,12 +212,18 @@ export async function runForgeEval({
       files: task.files,
       expectedSentinels: task.expectedSentinels,
       requireOps: task.requireOps,
+      platform: task.platform,
+      mustContain: task.mustContain,
+      mustNotContain: task.mustNotContain,
+      minReplaceHunks: task.minReplaceHunks,
     });
 
     if (scored.validProtocol) passCount++;
     if (scored.emittedOps) actionCount++;
+    if (scored.breakdown.payloadDiscipline > 0) payloadOkCount++;
     if (scored.breakdown.replaceExact > 0) replaceHitCount++;
     if (scored.breakdown.sentinelHygiene > 0) sentinelOkCount++;
+    if (scored.cotLeak) cotLeakCount++;
     totalThinkingChars += thinking.length;
     totalReward += scored.reward;
 
@@ -167,6 +233,8 @@ export async function runForgeEval({
       reward: scored.reward,
       validProtocol: scored.validProtocol,
       emittedOps: scored.emittedOps,
+      payloadOk: scored.breakdown.payloadDiscipline > 0,
+      cotLeak: Boolean(scored.cotLeak),
       retried,
       ttftMs: ttftMs ?? elapsedMs,
       tokPerSec,
@@ -175,18 +243,115 @@ export async function runForgeEval({
     });
   }
 
-  const n = Math.max(1, tasks.length);
+  const n = Math.max(1, activeTasks.length);
   return {
     arm,
+    suite,
     model: adapter.model,
     provider: adapter.name,
-    taskCount: tasks.length,
+    taskCount: activeTasks.length,
     protocolPassAt1: Number(((passCount / n) * 100).toFixed(1)),
     actionEagerness: Number(((actionCount / n) * 100).toFixed(1)),
+    payloadDisciplineRate: Number(((payloadOkCount / n) * 100).toFixed(1)),
     uniqueReplaceHitRate: Number(((replaceHitCount / n) * 100).toFixed(1)),
     sentinelPreservationRate: Number(((sentinelOkCount / n) * 100).toFixed(1)),
+    cotLeakCount,
     meanReward: Number((totalReward / n).toFixed(3)),
     avgThinkingChars: Math.round(totalThinkingChars / n),
     rows,
   };
+}
+
+/**
+ * Render a clean, high-signal terminal Results Card for `baffle forge eval` & `/forge eval`.
+ */
+export function formatForgeEvalCard(rep, opts = {}) {
+  const useColor = Boolean(opts.color);
+  const c = {
+    reset: useColor ? '\x1b[0m' : '',
+    bold: useColor ? '\x1b[1m' : '',
+    dim: useColor ? '\x1b[2m' : '',
+    green: useColor ? '\x1b[32m' : '',
+    yellow: useColor ? '\x1b[33m' : '',
+    red: useColor ? '\x1b[31m' : '',
+    cyan: useColor ? '\x1b[36m' : '',
+  };
+
+  const rows = Array.isArray(rep.rows) ? rep.rows : [];
+  const payloadRate = rep.payloadDisciplineRate ?? 100;
+  const cotLeaks = rep.cotLeakCount ?? 0;
+  const passedAll =
+    rep.protocolPassAt1 === 100 &&
+    rep.actionEagerness === 100 &&
+    payloadRate === 100 &&
+    rep.uniqueReplaceHitRate === 100 &&
+    rep.sentinelPreservationRate === 100 &&
+    cotLeaks === 0;
+  const retriedCount = rows.filter((r) => r.retried).length;
+
+  const verdictText = passedAll
+    ? retriedCount === 0
+      ? 'PASS · PERFECT PROTOCOL, PAYLOAD & TOOL FIDELITY'
+      : `PASS · 100% COMPLETION (${retriedCount} auto-repaired)`
+    : rep.protocolPassAt1 >= 70 && rep.meanReward >= 0.85
+      ? 'PARTIAL · MINOR PAYLOAD / TOOL DRIFT (CANDIDATE FOR cDPO)'
+      : 'FAIL · PROTOCOL / CoT LEAK / TOOL REGRESSION';
+  const verdictCol = passedAll ? c.green : rep.meanReward >= 0.85 ? c.yellow : c.red;
+  const badge = passedAll ? '✓' : rep.meanReward >= 0.85 ? '!' : '✗';
+
+  const meanTtftMs = rows.length
+    ? Math.round(rows.reduce((s, r) => s + (r.ttftMs || 0), 0) / rows.length)
+    : 0;
+  const meanTps = rows.length
+    ? (rows.reduce((s, r) => s + (r.tokPerSec || 0), 0) / rows.length).toFixed(1)
+    : '0.0';
+
+  const bar = (pct) => {
+    const filled = Math.max(0, Math.min(10, Math.round(Number(pct || 0) / 10)));
+    return `${'█'.repeat(filled)}${'░'.repeat(10 - filled)}`;
+  };
+  const fmtPct = (v) => `${Number(v ?? 0).toFixed(1).padStart(5)}%`;
+  const loraLabel = opts.lora ? ` · ckpt=${opts.lora}` : '';
+  const spinLabel = typeof opts.spinupSec === 'number' ? ` · spinup=${opts.spinupSec.toFixed(1)}s` : '';
+  const suiteLabel = rep.suite ? `/${rep.suite}` : '';
+
+  const W = 76;
+  const hr = '─'.repeat(W);
+  const out = [
+    `${c.cyan}┌${hr}┐${c.reset}`,
+    `${c.cyan}│${c.reset} ${c.bold}BAFFLE FORGE EVAL [${rep.arm}${suiteLabel}]${c.reset} — ${c.bold}${rep.model}${c.reset} (${rep.provider}${loraLabel}${spinLabel})`,
+    `${c.cyan}├${hr}┤${c.reset}`,
+    `${c.cyan}│${c.reset} Verdict          : ${verdictCol}${c.bold}${badge} ${verdictText}${c.reset}`,
+    `${c.cyan}│${c.reset} Protocol Pass@1  : ${bar(rep.protocolPassAt1)} ${fmtPct(rep.protocolPassAt1)}   Action Eagerness : ${fmtPct(rep.actionEagerness)}`,
+    `${c.cyan}│${c.reset} @NAME Payloads   : ${bar(payloadRate)} ${fmtPct(payloadRate)}   Tool/Replace Hit : ${fmtPct(rep.uniqueReplaceHitRate)}`,
+    `${c.cyan}│${c.reset} Sentinel Hygiene : ${bar(rep.sentinelPreservationRate)} ${fmtPct(rep.sentinelPreservationRate)}   CoT Tag Leaks    : ${cotLeaks === 0 ? `${c.green}0${c.reset}` : `${c.red}${cotLeaks}${c.reset}`}`,
+    `${c.cyan}│${c.reset} Mean GRPO Reward : ${c.bold}${Number(rep.meanReward).toFixed(3)} / 1.100${c.reset}      Avg Speed / TTFT : ${c.bold}${meanTps} tok/s${c.reset} · ${meanTtftMs} ms`,
+    `${c.cyan}│${c.reset} Avg <think> Len  : ${rep.avgThinkingChars} chars (${retriedCount}/${rows.length} retries)`,
+    `${c.cyan}├${hr}┤${c.reset}`,
+    `${c.cyan}│${c.reset} ${c.dim}${'Task ID'.padEnd(28)} ${'Ctx'.padStart(4)}  ${'Status'.padEnd(8)} ${'Reward'.padStart(7)}  ${'TTFT'.padStart(7)}  ${'Speed'.padStart(10)}${c.reset}`,
+  ];
+
+  for (const r of rows) {
+    const ok = r.validProtocol && r.emittedOps && r.reward >= 1.0 && !r.cotLeak;
+    const partial = !ok && r.validProtocol && r.reward >= 0.7;
+    const stIcon = ok
+      ? `${c.green}✓ PASS${c.reset}  `
+      : partial
+        ? `${c.yellow}! WARN${c.reset}  `
+        : `${c.red}✗ FAIL${c.reset}  `;
+    const ctxK = `${Math.round((r.bucketTokens || 0) / 1024)}k`;
+    const rew = `${Number(r.reward).toFixed(2)}`;
+    const ttft = `${r.ttftMs}ms`;
+    const tps = `${Number(r.tokPerSec).toFixed(1)} t/s`;
+    const retryNote = r.retried ? ' (retry)' : '';
+    out.push(
+      `${c.cyan}│${c.reset} ${String(r.id).padEnd(28)} ${ctxK.padStart(4)}  ${stIcon} ${rew.padStart(7)}  ${ttft.padStart(7)}  ${tps.padStart(10)}${retryNote}`,
+    );
+    if (!ok && r.reasons?.length) {
+      out.push(`${c.cyan}│${c.reset}   ${c.yellow}↳ ${r.reasons.join('; ')}${c.reset}`);
+    }
+  }
+
+  out.push(`${c.cyan}└${hr}┘${c.reset}`);
+  return out.join('\n');
 }

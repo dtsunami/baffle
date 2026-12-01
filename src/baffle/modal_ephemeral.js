@@ -111,65 +111,28 @@ export const MODAL_GPU_CONFIGS = {
   '8xb200': { gpu: '8xb200', modalSpec: 'B200:8', tp: 8, label: '8× NVIDIA Blackwell B200 (1.44 TB HBM3e)' },
 };
 
-export const DEFAULT_INKLING_ADAPTER = 'inkling2_26b_bf_ops_v2';
+import {
+  DEFAULT_INKLING_ADAPTER,
+  MODAL_MODEL_ALIASES,
+  defaultGpuForModel,
+  defaultMaxModelLenForConfig,
+  getModelSpec,
+  resolveHfModelId,
+} from './model_specs.js';
 
-export const MODAL_MODEL_ALIASES = {
-  'inkling-2-mini': 'thinkingmachines/Inkling-2-Mini',
-  'inkling2-mini': 'thinkingmachines/Inkling-2-Mini',
-  'inkling-2-varloop': 'thinkingmachines/TML-d24-varloop-research',
-  'inkling-2-small': 'thinkingmachines/Inkling-2-Small',
-  'qwen3.8-27b': 'Qwen/Qwen3.8-27B',
-  'qwen3-32b': 'Qwen/Qwen3-32B',
-  'gemma-4-31b': 'google/gemma-4-31b-it',
-  'deepseek-v4.1-flash-1017': 'deepseek-ai/DeepSeek-V4.1-Flash-1017',
-  'deepseek-v4.1-flash': 'deepseek-ai/DeepSeek-V4.1-Flash-1017',
-  'deepseek-r1': 'deepseek-ai/DeepSeek-R1',
-  'deepseek-v3': 'deepseek-ai/DeepSeek-V3',
+export {
+  DEFAULT_INKLING_ADAPTER,
+  MODAL_MODEL_ALIASES,
+  defaultGpuForModel,
+  defaultMaxModelLenForConfig,
+  getModelSpec,
+  resolveHfModelId,
 };
-
-/**
- * Automatically select the right default single-GPU (`1xb200` / `1xh100`) vs 4-GPU preset
- * when spawning small/medium open-weight models like `Inkling-2-Mini` (26.4B, ~20 GB NVFP4+MXFP8)!
- */
-export function defaultGpuForModel(modelId) {
-  const m = String(modelId || '').toLowerCase();
-  if (m.includes('inkling-2-mini') || m.includes('varloop') || m.includes('27b') || m.includes('32b') || m.includes('31b')) {
-    return '1xb200';
-  }
-  return '4xh100';
-}
-
-/**
- * Compute the optimal default `--max-model-len` for a given `(model, gpuPreset)` pair:
- *   - `Inkling-2-Mini` natively supports **1,048,576 tokens (1M)** with 48 KV caches where
- *     40 layers use tiny 1,024-token SWA and only **8 layers** use full attention (`~368 KB/tok` BF16 KV!).
- *     - On `1xB200` (`180 GiB` HBM3e, `~141 GiB` free KV pool after `18.2 GiB` NVFP4/MXFP8 weights):
- *       comfortably fits **393,216 – 1,048,576 tokens** (default `262144` = 256k native, up to `1048576` w/ `--ctx 1048576`!).
- *     - On `RTX-PRO-6000` (`96 GiB` GDDR7, `~64 GiB` free KV pool): fits **131,072 tokens** (128k).
- *     - On `1xH100` / `A100-80GB` (`80 GiB`, `~50 GiB` free KV pool): fits **131,072 tokens** (128k).
- *     - On `L40S` (`48 GiB`): `65536` tokens.
- */
-export function defaultMaxModelLenForConfig(modelId, gpuPreset) {
-  const m = String(modelId || '').toLowerCase();
-  const g = String(gpuPreset || '').toLowerCase();
-  if (m.includes('inkling') || m.includes('varloop')) {
-    if (g.includes('b200') || g.includes('h200')) return 262144;
-    if (g.includes('6000') || g.includes('h100') || g.includes('80gb')) return 131072;
-    return 65536;
-  }
-  if (m.includes('deepseek-v4') && g.includes('b200')) return 131072;
-  return 65536;
-}
 
 export function normalizeGpuPreset(raw = '4xh100') {
   const k = String(raw || '4xh100').trim().toLowerCase();
   if (MODAL_GPU_CONFIGS[k]) return MODAL_GPU_CONFIGS[k];
   return { gpu: raw, modalSpec: raw, tp: raw.includes(':') ? Number(raw.split(':')[1]) || 1 : 1, label: raw };
-}
-
-export function resolveHfModelId(raw = 'deepseek-v4.1-flash-1017') {
-  const s = String(raw || 'deepseek-v4.1-flash-1017').trim();
-  return MODAL_MODEL_ALIASES[s.toLowerCase()] || s;
 }
 
 /**
@@ -179,9 +142,24 @@ export function resolveHfModelId(raw = 'deepseek-v4.1-flash-1017') {
  * in `content`, this splits them cleanly across arbitrary token chunk boundaries!
  */
 export class ThinkTagStreamSplitter {
-  constructor() {
-    this.inThink = false;
+  /**
+   * @param {{ startsInThink?: boolean }} [opts]
+   */
+  constructor(opts = {}) {
+    this.inThink = Boolean(opts.startsInThink);
+    this.sawNativeReasoning = false;
     this.buf = '';
+  }
+
+  /**
+   * Call when upstream (`vLLM --reasoning-parser`) already emitted `{t: 'thinking'}` so
+   * `startsInThink` does not misclassify normal post-CoT `content` tokens as thinking!
+   */
+  noteNativeReasoning() {
+    if (!this.sawNativeReasoning) {
+      this.sawNativeReasoning = true;
+      if (this.inThink && !this.buf) this.inThink = false;
+    }
   }
 
   /**
@@ -195,14 +173,25 @@ export class ThinkTagStreamSplitter {
     for (;;) {
       if (!this.inThink) {
         const openIdx = this.buf.indexOf('<think>');
+        const orphanCloseIdx = this.buf.indexOf('</think>');
+        // If an orphaned `</think>` appears BEFORE any `<think>` (prompt-prefilled `<think>\n`!),
+        // treat the span before `</think>` as `thinking` and strip the `</think>` tag cleanly!
+        if (orphanCloseIdx !== -1 && (openIdx === -1 || orphanCloseIdx < openIdx)) {
+          if (orphanCloseIdx > 0) out.push({ t: 'thinking', delta: this.buf.slice(0, orphanCloseIdx) });
+          this.buf = this.buf.slice(orphanCloseIdx + 8).replace(/^\r?\n/, '');
+          continue;
+        }
         if (openIdx !== -1) {
           if (openIdx > 0) out.push({ t: 'text', delta: this.buf.slice(0, openIdx) });
           this.buf = this.buf.slice(openIdx + 7);
           this.inThink = true;
           continue;
         }
-        // Hold back partial `<think` prefix at the tail of `this.buf`
-        const hold = partialSuffixMatch(this.buf, '<think>');
+        // Hold back partial `<think` or `</think>` prefix at the tail of `this.buf`
+        const hold = Math.max(
+          partialSuffixMatch(this.buf, '<think>'),
+          partialSuffixMatch(this.buf, '</think>'),
+        );
         const safeLen = this.buf.length - hold;
         if (safeLen > 0) {
           out.push({ t: 'text', delta: this.buf.slice(0, safeLen) });
@@ -210,6 +199,10 @@ export class ThinkTagStreamSplitter {
         }
         break;
       } else {
+        // Strip redundant leading `<think>` if `startsInThink` was true AND model also emitted `<think>`
+        if (this.buf.startsWith('<think>')) {
+          this.buf = this.buf.slice(7).replace(/^\r?\n/, '');
+        }
         const closeIdx = this.buf.indexOf('</think>');
         if (closeIdx !== -1) {
           if (closeIdx > 0) out.push({ t: 'thinking', delta: this.buf.slice(0, closeIdx) });
@@ -386,13 +379,13 @@ export class ModalEphemeralManager {
     // Preserve any pre-configured `activeLora` (e.g. from `--lora` CLI flag) when `spawn()` is
     // called without an explicit `lora` override, and auto-prefer our fine-tuned Inkling-2
     // `bf_ops` checkpoint (`inkling2_26b_bf_ops_v1` if present on Volume) unless `'none'`/'base' is passed!
-    const isInklingTarget = String(this.model || '').toLowerCase() === 'thinkingmachines/inkling-2-mini';
+    const modelSpec = getModelSpec(this.model);
     if (lora === 'none' || lora === 'base' || lora === false) {
       this.activeLora = null;
     } else if (lora !== undefined && lora !== null) {
       this.activeLora = lora;
-    } else if (!this.activeLora && isInklingTarget) {
-      this.activeLora = process.env.BAFFLE_MODAL_LORA || DEFAULT_INKLING_ADAPTER;
+    } else if (!this.activeLora && modelSpec.defaultAdapter) {
+      this.activeLora = process.env.BAFFLE_MODAL_LORA || modelSpec.defaultAdapter;
     }
     const resolvedCtxLen =
       maxModelLen ||
@@ -827,12 +820,16 @@ export class ModalEphemeralManager {
         if (!self.isReady()) {
           throw new Error('Modal E2EE worker is not running — run `/modal spawn 4xh100` or `/modal spawn 4xb200` first');
         }
+        const modelSpec = getModelSpec(self.model);
+        const effReasoning = self.reasoningEffort || process.env.BAFFLE_REASONING_EFFORT || 'low';
+        const startsInThink = Boolean(
+          modelSpec.promptPrefillsThink && !(modelSpec.supportsEnableThinking && effReasoning === 'minimal'),
+        );
         const replyKey = crypto.randomBytes(32);
-        const splitter = new ThinkTagStreamSplitter();
+        const splitter = new ThinkTagStreamSplitter({ startsInThink });
 
         try {
-          const isInkling = String(self.model || '').toLowerCase().includes('inkling') || String(self.model || '').toLowerCase().includes('varloop');
-          const effReasoning = self.reasoningEffort || process.env.BAFFLE_REASONING_EFFORT || 'low';
+          const isInkling = Boolean(modelSpec.supportsReasoningEffort);
           const flatMessages = [
             { role: 'system', content: system },
             ...messages.map((m) => ({
@@ -845,8 +842,6 @@ export class ModalEphemeralManager {
           const totalPromptChars = flatMessages.reduce((acc, m) => acc + (m.content?.length || 0) + 16, 0);
           const estPromptTokens = Math.ceil(totalPromptChars / 3.2);
           const ctxCeiling = self.maxModelLen || 262144;
-          // Inkling-2-Mini supports up to 65,536 completion tokens (including internal reasoning tokens!):
-          // give it 32,768 output budget when ctx >= 131k (or 65,536 when ctx >= 524k), clamped cleanly below ctxCeiling!
           const desiredMax = isInkling ? (ctxCeiling >= 524288 ? 65536 : ctxCeiling >= 131072 ? 32768 : 16384) : 16384;
           const safeMaxTokens = Math.max(512, Math.min(desiredMax, ctxCeiling - estPromptTokens - 512));
 
@@ -854,9 +849,14 @@ export class ModalEphemeralManager {
             model: self.model,
             ...(self.activeLora ? { lora: self.activeLora } : {}),
             ...(self.guidedProtocol ? { guidedProtocol: true } : {}),
-            ...(isInkling
-              ? { reasoning_effort: effReasoning, max_tokens: safeMaxTokens, temperature: 0.1 }
-              : { max_tokens: safeMaxTokens, temperature: 0.2 }),
+            ...(isInkling || modelSpec.supportsEnableThinking ? { reasoning_effort: effReasoning } : {}),
+            ...(modelSpec.defaultTopP !== undefined ? { top_p: modelSpec.defaultTopP } : {}),
+            ...(modelSpec.defaultTopK !== undefined ? { top_k: modelSpec.defaultTopK } : {}),
+            ...(modelSpec.defaultPresencePenalty !== undefined
+              ? { presence_penalty: modelSpec.defaultPresencePenalty }
+              : {}),
+            max_tokens: safeMaxTokens,
+            temperature: modelSpec.defaultTemperature ?? 0.2,
             replyKey: replyKey.toString('base64'),
             messages: flatMessages,
           };
@@ -896,6 +896,7 @@ export class ModalEphemeralManager {
               ptBuf.fill(0);
 
               if (ev.t === 'thinking' && ev.delta) {
+                splitter.noteNativeReasoning();
                 self.#emitTelemetry({ event: 'token_tick', kind: 'thinking', itlMs: ev.itlMs || 0 });
                 yield { t: 'thinking', delta: ev.delta, itlMs: ev.itlMs || 0 };
               } else if (ev.t === 'text' && ev.delta) {

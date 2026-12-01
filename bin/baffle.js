@@ -23,7 +23,7 @@ USAGE
   baffle doctor [--json]           check environment, keys, vault, sandbox, audit chain & audio (also /doctor)
       --fix [-y]                   print a fix command for each failing check and run it only on explicit "y"
   baffle model teardown [--all|--dry-run|--json|<ap-...>]  destroy active Modal app instances (also baffle modal ...)
-  baffle forge <profiles|dataset|train|resume|merge|quantize|eval|jobs|diag>  Sovereign LoRA SFT/DPO & NVFP4 CLI
+  baffle forge <profiles|dataset|cache|inspect|train|resume|merge|quantize|eval|jobs|diag>  Sovereign LoRA SFT/cDPO CLI
 
 OPTIONS
   -p, --print              headless stdout mode (no TUI)
@@ -447,6 +447,58 @@ async function main() {
       }
       return 0;
     }
+    if (sub === 'logs') {
+      const { spawn } = await import('node:child_process');
+      const { resolveModalCli } = await import('../src/baffle/modal_ephemeral.js');
+      const { listModalAppsSync, isBaffleModalApp } = await import('../src/baffle/modal_reaper.js');
+      const { listForgeJobs } = await import('../src/forge/index.js');
+      const cli = resolveModalCli();
+      let targetAppId = rawArgv[2] && /^ap-[A-Za-z0-9]+$/.test(rawArgv[2]) ? rawArgv[2] : '';
+
+      if (!targetAppId && rawArgv[2] && !rawArgv[2].startsWith('-')) {
+        const jobs = listForgeJobs(resolveBaffleHome());
+        const match = jobs.find((j) => (j.jobId || '').includes(rawArgv[2]));
+        const idFile = match ? path.join(match.dir, 'modal_app_id.txt') : '';
+        if (idFile && fs.existsSync(idFile)) {
+          targetAppId = fs.readFileSync(idFile, 'utf8').trim();
+        }
+      }
+
+      if (!targetAppId) {
+        const listed = listModalAppsSync({ cmd: cli.cmd, prefixArgs: cli.prefixArgs });
+        if (listed.ok) {
+          const active = listed.apps.filter((r) => r && r.app_id && r.state !== 'stopped' && isBaffleModalApp(r));
+          if (active.length > 0) targetAppId = active[0].app_id;
+        }
+      }
+
+      if (!targetAppId) {
+        // Fallback: print latest local `console.log` + `telemetry.jsonl` if container already exited
+        const jobs = listForgeJobs(resolveBaffleHome());
+        const latest = jobs[0];
+        if (latest) {
+          process.stdout.write(`No active remote Modal container — showing latest local job (${latest.jobId}):\n`);
+          const cLog = path.join(latest.dir, 'console.log');
+          const tLog = path.join(latest.dir, 'telemetry.jsonl');
+          if (fs.existsSync(cLog)) process.stdout.write(fs.readFileSync(cLog, 'utf8'));
+          else if (fs.existsSync(tLog)) process.stdout.write(fs.readFileSync(tLog, 'utf8'));
+          return 0;
+        }
+        process.stderr.write('No active Baffle Modal container or local Forge job found.\n');
+        return 1;
+      }
+
+      process.stderr.write(`[forge logs] Streaming live Modal container logs for ${targetAppId} (Ctrl+C detaches without stopping job)…\n`);
+      return await new Promise((resolve, reject) => {
+        const child = spawn(cli.cmd, [...cli.prefixArgs, 'app', 'logs', targetAppId], {
+          stdio: 'inherit',
+          windowsHide: true,
+          env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+        });
+        child.on('error', reject);
+        child.on('close', (c) => resolve(c ?? 0));
+      });
+    }
     if (sub === 'diag') {
       const { listForgeJobs, summarizeForgeTelemetry } = await import('../src/forge/index.js');
       const jobs = listForgeJobs(resolveBaffleHome());
@@ -458,180 +510,33 @@ async function main() {
       process.stdout.write(JSON.stringify(summarizeForgeTelemetry(target.dir), null, 2) + '\n');
       return 0;
     }
-    if (sub === 'train' || sub === 'resume' || sub === 'merge') {
-      const { resolveModalRunner, resolveHfModelId } = await import('../src/baffle/modal_ephemeral.js');
-      const { ForgeTrainController } = await import('../src/forge/index.js');
+    if (['train', 'resume', 'merge', 'inspect', 'cache'].includes(sub)) {
+      const {
+        ForgeTrainController,
+        parseForgeTrainArgs,
+        formatForgeDryRunSummary,
+      } = await import('../src/forge/index.js');
       const home = resolveBaffleHome();
-      const dataDir = path.join(home, 'forge_data');
-      let sftFile = path.join(dataDir, 'sft_trajectories.jsonl');
-      let dpoFile = path.join(dataDir, 'dpo_pairs.jsonl');
-      let baseModel = 'thinkingmachines/Inkling-2-Mini';
-      let adapterName = 'inkling2_26b_bf_ops_v1';
-      let gpu = 'RTX-PRO-6000';
-      let loraRank = '16';
-      let maxSeqLen = '8192';
-      let epochs = '1';
-      let smokeSteps = 0;
-      let addSteps = 0;
-      let dpoOnly = false;
-      let mergeOnly = sub === 'merge';
-      let sftOnlyBackup = false;
-      let fromAdapter = '';
-      let mergedName = '';
-      let dpoBeta = 0.25;
-      let dpoLr = 5e-6;
-      let dpoMaxMargin = 4.0;
-      let noHesitantDpo = false;
-      let resumeAdapter = sub === 'resume' || mergeOnly;
-      let merge16bit = mergeOnly;
-      let exportGguf = '';
-      let noTui = false;
-      let dryRun = false;
+      const parsed = parseForgeTrainArgs(rawArgv.slice(2), { sub, home });
+      const ctl = new ForgeTrainController(parsed);
 
-      const restArgs = rawArgv.slice(2);
-      for (let i = 0; i < restArgs.length; i++) {
-        const a = restArgs[i];
-        if (a === '--model' || a === '-m') baseModel = resolveHfModelId(restArgs[++i] || baseModel);
-        else if (a === '--adapter') adapterName = restArgs[++i] || adapterName;
-        else if (a === '--from' || a === '--from-adapter') {
-          fromAdapter = restArgs[++i] || '';
-        } else if (a === '--beta' || a === '--dpo-beta') {
-          dpoBeta = Number(restArgs[++i] || dpoBeta);
-        } else if (a === '--dpo-lr') {
-          dpoLr = Number(restArgs[++i] || dpoLr);
-        } else if (a === '--max-margin' || a === '--dpo-max-margin') {
-          dpoMaxMargin = Number(restArgs[++i] ?? dpoMaxMargin);
-        } else if (a === '--no-hesitant-dpo' || a === '--syntax-dpo-only') {
-          noHesitantDpo = true;
-        } else if (a === '--sft-only' || a === '--unwrap-dpo' || a === '--sft-backup') {
-          sftOnlyBackup = true;
-          mergeOnly = true;
-          resumeAdapter = true;
-          merge16bit = true;
-        } else if (a === '--out-name' || a === '--merged-name') mergedName = restArgs[++i] || '';
-        else if (a === '--gpu') gpu = restArgs[++i] || gpu;
-        else if (a === '--rank') loraRank = restArgs[++i] || loraRank;
-        else if (a === '--max-seq-length' || a === '--ctx') maxSeqLen = restArgs[++i] || maxSeqLen;
-        else if (a === '--epochs') epochs = restArgs[++i] || epochs;
-        else if (a === '--add-steps') {
-          addSteps = Number(restArgs[++i] || 100);
-          resumeAdapter = true;
-        } else if (a === '--smoke-steps' || a === '--steps') smokeSteps = Number(restArgs[++i] || 5);
-        else if (a === '--smoke') smokeSteps = 5;
-        else if (a === '--dpo-only') dpoOnly = true;
-        else if (a === '--merge-only') {
-          mergeOnly = true;
-          resumeAdapter = true;
-          merge16bit = true;
-        } else if (a === '--resume') resumeAdapter = true;
-        else if (a === '--merge' || a === '--merge-16bit') merge16bit = true;
-        else if (a === '--export-gguf') exportGguf = restArgs[++i] || 'q4_k_m';
-        else if (a === '--sft-file') sftFile = restArgs[++i] || sftFile;
-        else if (a === '--dpo-file') dpoFile = restArgs[++i] || dpoFile;
-        else if (a === '--no-dpo') dpoFile = '';
-        else if (a === '--plain' || a === '--no-tui') noTui = true;
-        else if (a === '--dry-run') dryRun = true;
-      }
-      // On `baffle forge resume --steps N` OR `baffle forge train --resume --steps N` (when NOT branching
-      // a fresh v2 adapter via `--from-adapter`), treat `--steps` as `--add-steps N`!
-      if (resumeAdapter && !fromAdapter && smokeSteps > 0 && addSteps === 0) {
-        addSteps = smokeSteps;
-        smokeSteps = 0;
-      }
-      if (fromAdapter) {
-        resumeAdapter = true;
-      }
-
-      if (!mergeOnly && !dpoOnly && !fs.existsSync(sftFile)) {
-        process.stderr.write(`Missing ${sftFile} — run \`baffle forge dataset\` first.\n`);
-        return 1;
-      }
-      if (dpoOnly && (!dpoFile || !fs.existsSync(dpoFile))) {
-        process.stderr.write(`Missing ${dpoFile} — run \`baffle forge dataset\` first.\n`);
-        return 1;
-      }
-
-      const trainerScript = path.join(HERE, '..', 'baffle_modal', 'forge_trainer.py');
-      const runner = resolveModalRunner();
-      const modalArgs = runner.prefixArgs.map((x) => (x.endsWith('ephemeral_vllm.py') ? trainerScript : x));
-      const fullArgs = [
-        ...modalArgs,
-        '--base-model',
-        baseModel,
-        ...(sftFile && fs.existsSync(sftFile) ? ['--sft-file', sftFile] : []),
-        ...(dpoFile && fs.existsSync(dpoFile) ? ['--dpo-file', dpoFile] : []),
-        '--adapter-name',
-        adapterName,
-        '--gpu',
-        gpu,
-        '--lora-rank',
-        String(loraRank),
-        '--max-seq-length',
-        String(maxSeqLen),
-        '--num-epochs',
-        String(epochs),
-        ...(smokeSteps > 0 ? ['--smoke-steps', String(smokeSteps)] : []),
-        ...(addSteps > 0 ? ['--add-steps', String(addSteps)] : []),
-        ...(dpoOnly ? ['--dpo-only'] : []),
-        ...(mergeOnly ? ['--merge-only'] : []),
-        ...(sftOnlyBackup ? ['--sft-only-backup'] : []),
-        ...(fromAdapter ? ['--from-adapter', fromAdapter] : []),
-        ...(mergedName ? ['--merged-name', mergedName] : []),
-        '--dpo-beta',
-        String(dpoBeta),
-        '--dpo-lr',
-        String(dpoLr),
-        '--dpo-max-margin',
-        String(dpoMaxMargin),
-        ...(noHesitantDpo ? ['--no-hesitant-dpo'] : []),
-        ...(resumeAdapter ? ['--resume-adapter'] : []),
-        ...(merge16bit ? ['--merge-16bit'] : []),
-        ...(exportGguf ? ['--export-gguf', exportGguf] : []),
-      ];
-
-      if (dryRun) {
-        const targetMergedLabel = mergedName || (sftOnlyBackup ? `${adapterName}_sft_only` : adapterName);
-        process.stdout.write(
-          `Baffle Forge LoRA SFT + DPO Trainer\n` +
-            `  Base Model : ${baseModel}\n` +
-            `  Adapter    : /cache/loras/${adapterName}${fromAdapter ? ` (branched from /cache/loras/${fromAdapter}/sft_final_backup!)` : sftOnlyBackup ? '/sft_final_backup [UNWRAP DPO -> SFT-ONLY]' : ''} (rank=${loraRank}, maxSeq=${maxSeqLen})\n` +
-            `  GPU        : ${gpu}${mergeOnly ? ' [MERGE + NVFP4/MXFP8 QUANT ONLY]' : addSteps > 0 ? ` (+${addSteps} burst steps)` : smokeSteps > 0 ? ` (${smokeSteps} steps)` : ` (${epochs} epoch)`}${resumeAdapter ? ' [RESUME]' : ''}${dpoOnly ? ` [DPO-ONLY · beta=${dpoBeta} · lr=${dpoLr} · maxMargin=${dpoMaxMargin}${noHesitantDpo ? ' · syntax-only' : ''}]` : ''}\n` +
-            `  Exports    : merge16bit=${merge16bit} (-> /cache/merged/${targetMergedLabel}) · gguf=${exportGguf || 'none'}\n` +
-            `  SFT Data   : ${mergeOnly || dpoOnly ? '(skipped)' : `${sftFile} (${(fs.statSync(sftFile).size / (1024 * 1024)).toFixed(2)} MB)`}\n` +
-            `  DPO Data   : ${mergeOnly ? '(none needed — merge only)' : dpoFile && fs.existsSync(dpoFile) ? `${dpoFile} (${(fs.statSync(dpoFile).size / (1024 * 1024)).toFixed(2)} MB)` : 'none'}\n` +
-            `  Command    : ${runner.cmd} ${fullArgs.join(' ')}\n`,
-        );
+      if (parsed.dryRun) {
+        process.stdout.write(formatForgeDryRunSummary(ctl));
         return 0;
       }
 
-      const ctl = new ForgeTrainController({
-        home,
-        model: baseModel,
-        adapterName,
-        fromAdapter,
-        gpu,
-        loraRank: Number(loraRank),
-        maxSeqLength: Number(maxSeqLen),
-        numEpochs: Number(epochs),
-        smokeSteps,
-        addSteps,
-        dpoOnly,
-        mergeOnly,
-        sftOnlyBackup,
-        mergedName,
-        dpoBeta,
-        dpoLr,
-        dpoMaxMargin,
-        noHesitantDpo,
-        resumeAdapter,
-        merge16bit,
-        exportGguf,
-        sftFile,
-        dpoFile,
-        noDpo: !dpoFile,
-      });
+      if (!parsed.mergeOnly && !parsed.dpoOnly && !parsed.inspectOnly && !parsed.cacheOnly && !fs.existsSync(parsed.sftFile)) {
+        process.stderr.write(`Missing ${parsed.sftFile} — run \`baffle forge dataset\` first.\n`);
+        return 1;
+      }
+      if (parsed.dpoOnly && !parsed.inspectOnly && !parsed.cacheOnly && (!parsed.dpoFile || !fs.existsSync(parsed.dpoFile))) {
+        process.stderr.write(`Missing ${parsed.dpoFile} — run \`baffle forge dataset\` first.\n`);
+        return 1;
+      }
 
-      if (process.stdout.isTTY && process.stdin.isTTY && !noTui) {
+      const useInteractivePane =
+        process.stdout.isTTY && process.stdin.isTTY && !parsed.noTui && !parsed.inspectOnly && !parsed.cacheOnly;
+      if (useInteractivePane) {
         const [{ default: React }, { render }, { ForgeTrainPane }] = await Promise.all([
           import('react'),
           import('ink'),
@@ -664,12 +569,15 @@ async function main() {
         }
       }
 
-      // Non-TTY / `--plain` structured stream mode (with explicit SIGINT/SIGTERM remote GPU reaper!)
+      // Non-TTY / `--plain` / `cache` / `inspect` live-streaming mode (streams BOTH tqdm/container logs AND events!)
       const plainSig = () => {
         ctl.hardKill().finally(() => process.exit(130));
       };
       process.once('SIGINT', plainSig);
       process.once('SIGTERM', plainSig);
+      ctl.on('log', (line) => {
+        process.stderr.write(`  [modal] ${line}\n`);
+      });
       ctl.on('event', (ev) => {
         if (ev.event === 'stage') {
           process.stdout.write(`[forge:${ev.stage}] ${JSON.stringify(ev)}\n`);
@@ -750,11 +658,12 @@ async function main() {
       }
     }
     if (sub === 'eval') {
+      const { formatForgeEvalCard } = await import('../src/forge/index.js');
       const hasArmWord = rawArgv[2] && !rawArgv[2].startsWith('-');
       const arm = hasArmWord && rawArgv[2].toUpperCase() === 'A0' ? 'A0' : 'A1';
-      const parsedEvalArgs = parseBaffleArgs(rawArgv.slice(hasArmWord ? 3 : 2));
-      let loraArg = null;
       const rawTail = rawArgv.slice(hasArmWord ? 3 : 2);
+      const parsedEvalArgs = parseBaffleArgs(rawTail);
+      let loraArg = null;
       for (let i = 0; i < rawTail.length; i++) {
         if (rawTail[i] === '--lora') loraArg = rawTail[++i] || null;
       }
@@ -766,6 +675,7 @@ async function main() {
       process.once('SIGINT', evalSig);
       process.once('SIGTERM', evalSig);
       try {
+        let spinupSec = null;
         if (parsedEvalArgs.modalGpu) {
           const targetModel = parsedEvalArgs.overrides.BAFFLE_MODEL || 'inkling-2-mini';
           process.stderr.write(
@@ -777,12 +687,26 @@ async function main() {
             lora: loraArg,
             onLog: (l) => process.stderr.write(`  [modal] ${l}\n`),
           });
+          spinupSec = (st.timings.spinupTotalMs || 0) / 1000;
           process.stderr.write(
-            `[forge eval] ✓ E2EE worker ready in ${(st.timings.spinupTotalMs / 1000).toFixed(1)}s — running [${arm}] benchmark…\n`,
+            `[forge eval] ✓ E2EE worker ready in ${spinupSec.toFixed(1)}s — running [${arm}] benchmark…\n`,
           );
         }
-        const rep = await runForgeEval({ adapter: s.router, arm, padContext: rawTail.includes('--pad-context') });
-        process.stdout.write(JSON.stringify(rep, null, 2) + '\n');
+        const suite = rawTail.includes('--core') ? 'core' : 'full';
+        const rep = await runForgeEval({ adapter: s.router, arm, suite, padContext: rawTail.includes('--pad-context') });
+        if (parsedEvalArgs.json) {
+          process.stdout.write(JSON.stringify(rep, null, 2) + '\n');
+        } else {
+          process.stdout.write(
+            '\n' +
+              formatForgeEvalCard(rep, {
+                spinupSec,
+                lora: loraArg || s.modalManager?.activeLora || null,
+                color: Boolean(process.stdout.isTTY),
+              }) +
+              '\n',
+          );
+        }
       } finally {
         process.off('SIGINT', evalSig);
         process.off('SIGTERM', evalSig);
@@ -791,7 +715,7 @@ async function main() {
       return 0;
     }
     process.stderr.write(
-      'Usage: baffle forge <profiles | dataset [outDir] | train | resume | merge | quantize | eval [A0|A1] | jobs | diag>\n',
+      'Usage: baffle forge <profiles | dataset [outDir] | cache | inspect | train | resume | merge | quantize | eval [A0|A1] | jobs | diag>\n',
     );
     return 2;
   }

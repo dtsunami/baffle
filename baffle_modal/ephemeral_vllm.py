@@ -33,6 +33,12 @@ from pathlib import Path
 
 import modal
 
+from baffle_modal.model_specs import (
+    MODEL_ALIASES,
+    get_model_family_spec,
+    resolve_model_repo,
+)
+
 APP_NAME = "baffle-ephemeral-e2ee"
 CACHE_VOL_NAME = "baffle-hf-cache"
 
@@ -61,19 +67,7 @@ GPU_PRESETS = {
     "8xb200": ("B200:8", 8),
 }
 
-MODEL_ALIASES = {
-    "inkling-2-mini": "thinkingmachines/Inkling-2-Mini",
-    "inkling2-mini": "thinkingmachines/Inkling-2-Mini",
-    "inkling-2-varloop": "thinkingmachines/TML-d24-varloop-research",
-    "inkling-2-small": "thinkingmachines/Inkling-2-Small",
-    "qwen3.8-27b": "Qwen/Qwen3.8-27B",
-    "qwen3-32b": "Qwen/Qwen3-32B",
-    "gemma-4-31b": "google/gemma-4-31b-it",
-    "deepseek-v4.1-flash-1017": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-    "deepseek-v4.1-flash": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-    "deepseek-r1": "deepseek-ai/DeepSeek-R1",
-    "deepseek-v3": "deepseek-ai/DeepSeek-V3",
-}
+# `MODEL_ALIASES` & `resolve_model_repo` imported from `baffle_modal.model_specs`
 
 hf_vol = modal.Volume.from_name(CACHE_VOL_NAME, create_if_missing=True)
 
@@ -90,11 +84,11 @@ cache_image = (
             "HF_HOME": "/cache/hf",
         }
     )
+    .add_local_python_source("baffle_modal")
 )
 
 # Keep exact `.pip_install(...)` + `.env(...)` layers untouched so Modal 100% cache-hits the 3.5 GB
-# vLLM nightly image for `thinkingmachines/Inkling-2-Mini` (`vLLM >= 0.35.0`, `--reasoning-parser inkling`)!
-# Build on top of our already-cached `debian_slim` layer instead of unpacking a 25 GB Docker Hub OCI rootfs!
+# vLLM nightly image (`copy=False` on `.add_local_python_source` mounts `baffle_modal` at runtime with 0 rebuild!)
 vllm_nightly_image = (
     modal.Image.debian_slim(python_version="3.11")
     .pip_install(
@@ -129,6 +123,7 @@ vllm_nightly_image = (
             "HF_HOME": "/cache/hf",
         }
     )
+    .add_local_python_source("baffle_modal")
 )
 
 # vLLM layer (`im-QWOTK13NJeqABSMr82kICI`), then append a tiny 4-second layer aligning `nvcc`, `crt`,
@@ -175,6 +170,7 @@ image = (
         "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.3/flashinfer_jit_cache_sm100a-0.7.3+cu130-cp39-abi3-manylinux_2_28_x86_64.whl "
         "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.3/flashinfer_jit_cache_sm90a-0.7.3+cu130-cp39-abi3-manylinux_2_28_x86_64.whl"
     )
+    .add_local_python_source("baffle_modal")
 )
 
 app = modal.App(APP_NAME)
@@ -190,9 +186,7 @@ def resolve_gpu_preset(gpu_arg: str) -> tuple[str, int]:
     return gpu_arg, 1
 
 
-def resolve_model_repo(model_arg: str) -> str:
-    clean = model_arg.strip()
-    return MODEL_ALIASES.get(clean.lower(), clean)
+# `resolve_model_repo` provided by `baffle_modal.model_specs`
 
 
 @app.function(
@@ -332,10 +326,11 @@ def _run_ephemeral_worker_impl(
     total_cluster_vram_gib = per_gpu_gib * tp_size
 
     # Restore SM-arch + CUDA-version partitioned JIT cache (`/cache/jit_cu132_sm120.tar` etc.) into fast local NVMe!
+    family_spec = get_model_family_spec(model_repo)
     is_inkling_model = "inkling" in model_repo.lower() or "varloop" in model_repo.lower()
-    cuda_tag = "cu132" if is_inkling_model else "cu130"
+    cuda_tag = "cu132" if family_spec.use_nightly_vllm else "cu130"
     jit_tar = Path(f"/cache/jit_{cuda_tag}_{sm_tag}.tar")
-    legacy_jit_tar = Path("/cache/jit_caches_cu132.tar" if is_inkling_model else "/cache/jit_caches.tar")
+    legacy_jit_tar = Path("/cache/jit_caches_cu132.tar" if family_spec.use_nightly_vllm else "/cache/jit_caches.tar")
     jit_dirs = ["/root/.humming", "/root/.cache/vllm", "/root/.cache/flashinfer", "/root/.tilelang", "/root/.triton"]
     src_tar = jit_tar if jit_tar.is_file() else (legacy_jit_tar if legacy_jit_tar.is_file() else None)
     if src_tar:
@@ -354,48 +349,35 @@ def _run_ephemeral_worker_impl(
         vllm_env["CUDA_HOME"] = str(cuda_home)
         vllm_env["CUDA_PATH"] = str(cuda_home)
 
-    chosen_reasoning_parser = None
-    if "inkling" in model_repo.lower() or "varloop" in model_repo.lower():
-        chosen_reasoning_parser = "inkling"
-    elif any(k in model_repo.lower() for k in ("deepseek", "qwq", "r1", "kimi")):
+    # IMPORTANT: In vLLM V1 (`0.34.1+`), `ReasoningParserManager.reasoning_parsers` uses lazy plugin registration
+    # so `getattr(ReasoningParserManager, "reasoning_parsers", {})` is empty before engine boot! Always honor
+    # `family_spec.direct_reasoning_parser` (`"qwen3"`, `"inkling"`) directly so `--reasoning-parser qwen3` is NEVER skipped!
+    chosen_reasoning_parser = family_spec.direct_reasoning_parser
+    if not chosen_reasoning_parser and family_spec.reasoning_parser_candidates:
         try:
             from vllm.reasoning import ReasoningParserManager
 
             avail = set(getattr(ReasoningParserManager, "reasoning_parsers", {}).keys())
-            for cand in ("deepseek_v41", "deepseek_v4", "deepseek_v3", "deepseek_r1"):
+            for cand in family_spec.reasoning_parser_candidates:
                 if cand in avail:
                     chosen_reasoning_parser = cand
                     break
         except Exception:
             chosen_reasoning_parser = None
 
-    # `DeepSeek-V4.1-Flash-1017` has ~301.1 GiB of active GPU weights (75.27 GiB/GPU at TP=4):
-    #   - On 4xB200 (712 GiB HBM3e) / 4xH200 (564 GiB HBM3e) / 8xH100 (640 GiB HBM3):
-    #     fits 100% in VRAM with 250-410 GiB free (`cpu_offload_gb = 0`)!
-    #   - On 4xH100 (`4 * 79.2 = 316.8 GiB` HBM3):
-    #     Humming's MXFP4 `convert_to_humming_moe_kernel_format` reallocates any offloaded MoE
-    #     `experts` tensors back onto GPU VRAM (`torch.empty(..., device='cuda')`), whereas
-    #     MLA Attention / dense projections (`q_a_proj`, `q_b_proj`, `kv_a_proj_with_mqa`,
-    #     `kv_b_proj`, `o_proj`, `embed_tokens`, `lm_head`) are NEVER reallocated onto GPU!
-    #     Targeting `--cpu-offload-params` strictly at non-MoE projections keeps ~20 GiB/GPU
-    #     permanently in UVA pinned DDR5 while leaving HBM3 headroom for Humming MoE repack + KV cache!
-    # Field-measured `Inkling-2-Mini` KV cache physics on `1xB200` (`178.36 GiB` HBM3e, `vllm 0.34.1+`):
-    #   - Weights + CUDA graphs + peak activations consume ONLY `17.85 + 0.15 + 3.56 = 21.56 GiB`!
-    #   - Because 40 of its 48 KV layers are 1,024-token SWA (`conv_state` + SWA) and only 8 layers are full
-    #     attention, `141.22 GiB` (at `0.92` util) ALREADY holds **995,434 tokens** (`3.80x` concurrency at 262k)!
-    #   - At `gpu_memory_utilization = 0.96` (`~149 GiB` KV pool), a SINGLE `1xB200` natively holds the FULL
-    #     **1,048,576-token (1M)** BF16 KV cache (`~142 KB/token` effective) with ZERO FP8 KV quantization needed!
+    # Model-family aware KV & CPU offload sizing (`model_specs.py`):
     cpu_offload_gb = 0
     effective_max_len = max_model_len
     use_fp8_kv = False
-    if is_inkling_model:
-        if effective_max_len <= 0:
-            effective_max_len = 262144 if total_cluster_vram_gib >= 140 else (131072 if total_cluster_vram_gib >= 75 else 65536)
-    elif "deepseek-v4" in model_repo.lower() and total_cluster_vram_gib < 400:
+    if "deepseek-v4" in model_repo.lower() and total_cluster_vram_gib < 400:
         cpu_offload_gb = 24
         effective_max_len = min(max_model_len if max_model_len > 0 else 32768, 32768)
     elif effective_max_len <= 0:
-        effective_max_len = 65536
+        effective_max_len = (
+            family_spec.default_ctx_140g
+            if total_cluster_vram_gib >= 140
+            else (family_spec.default_ctx_75g if total_cluster_vram_gib >= 75 else family_spec.default_ctx_small)
+        )
 
     eff_gpu_util = "0.96" if (is_inkling_model and effective_max_len >= 524288) else "0.92"
     eff_max_seqs = "2" if (is_inkling_model and effective_max_len >= 524288) else ("4" if is_inkling_model else "16")
@@ -450,6 +432,8 @@ def _run_ephemeral_worker_impl(
             lora_dir = Path(f"/cache/loras/{lora_name}")
             if lora_dir.is_dir():
                 cmd += ["--enable-lora", "--lora-modules", f"{lora_name}={lora_dir}"]
+        if family_spec.disable_multimodal_images and not is_inkling_model:
+            cmd += ["--limit-mm-per-prompt", '{"image":0,"video":0}']
         if is_inkling_model:
             cmd += [
                 "--limit-mm-per-prompt",
@@ -769,20 +753,37 @@ def _run_ephemeral_worker_impl(
             "<|tool_call_start|>",
             "<|content_invoke_tool_json|>",
         ]
-        is_inkling_req = "inkling" in model_repo.lower() or "varloop" in model_repo.lower()
+        chat_tpl_kw: dict = {}
+        if family_spec.supports_reasoning_effort_kwarg:
+            chat_tpl_kw["reasoning_effort"] = inner.get("reasoning_effort", "low")
+        elif family_spec.supports_enable_thinking_kwarg and inner.get("reasoning_effort") == "minimal":
+            # `/model effort minimal` cleanly disables `<think>` on Qwen3 / AREX-2 for instant 0-CoT turns!
+            chat_tpl_kw["enable_thinking"] = False
+
         vllm_payload = {
             "model": model_repo if serving_merged else (inner.get("lora") or model_repo),
             "messages": inner["messages"],
-            "temperature": inner.get("temperature", 0.1 if is_inkling_req else 0.2),
-            "max_tokens": inner.get("max_tokens", 32768 if is_inkling_req else 16384),
-            "bad_words": inner.get("bad_words", default_bad_words),
+            "temperature": inner.get("temperature", family_spec.default_temperature),
+            "max_tokens": inner.get("max_tokens", family_spec.default_max_tokens),
+            "bad_words": inner.get("bad_words", [*default_bad_words, *family_spec.extra_bad_words]),
             "stream": True,
             "stream_options": {"include_usage": True},
             **(
-                {"chat_template_kwargs": {"reasoning_effort": inner.get("reasoning_effort", "low")}}
-                if is_inkling_req
+                {"top_p": inner.get("top_p", family_spec.default_top_p)}
+                if (inner.get("top_p") is not None or family_spec.default_top_p is not None)
                 else {}
             ),
+            **(
+                {"top_k": inner.get("top_k", family_spec.default_top_k)}
+                if (inner.get("top_k") is not None or family_spec.default_top_k is not None)
+                else {}
+            ),
+            **(
+                {"presence_penalty": inner.get("presence_penalty", family_spec.default_presence_penalty)}
+                if (inner.get("presence_penalty") is not None or family_spec.default_presence_penalty is not None)
+                else {}
+            ),
+            **({"chat_template_kwargs": chat_tpl_kw} if chat_tpl_kw else {}),
         }
         # Optional xgrammar guided protocol constraint (`baffle.md` §9.2 Rule 3)
         if inner.get("guidedProtocol"):
@@ -1233,10 +1234,11 @@ def main(
     # separately from one-time HF download / Docker image build!
     print(f"BAFFLE_MODAL_GPU_SPINUP_START {json.dumps(cache_info)}", flush=True)
 
-    # Scale host RAM reservation & pick `run_ephemeral_worker_nightly` for `Inkling-2-Mini` (`vLLM >= 0.35.0`)!
-    is_inkling = "inkling" in model_repo.lower() or "varloop" in model_repo.lower()
-    base_fn = run_ephemeral_worker_nightly if is_inkling else run_ephemeral_worker
-    host_mem_mib = 393216 if ("deepseek-v4" in model_repo.lower() or tp_size >= 4) else 65536
+    # Scale host RAM reservation & pick `run_ephemeral_worker_nightly` whenever `family_spec.use_nightly_vllm`
+    # is set (`Inkling-2-Mini` AND `Qwen3.8-27B` / `BAAI/AREX-2` Gated DeltaNet require `vLLM >= 0.35` + `transformers >= 5.24`)!
+    family_spec = get_model_family_spec(model_repo)
+    base_fn = run_ephemeral_worker_nightly if family_spec.use_nightly_vllm else run_ephemeral_worker
+    host_mem_mib = 393216 if ("deepseek-v4" in model_repo.lower() or tp_size >= 4) else 98304
     worker_fn = base_fn.with_options(gpu=modal_gpu, memory=host_mem_mib)
     worker_fn.remote(
         model_repo=model_repo,
