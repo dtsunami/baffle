@@ -162,6 +162,9 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
       const {
         SOVEREIGN_MODEL_PROFILES,
         buildForgeDataset,
+        parseForgeDistillArgs,
+        formatForgeDistillDryRun,
+        ForgeDistillController,
         runForgeEval,
         formatForgeEvalCard,
         ForgeTrainController,
@@ -200,10 +203,26 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
           role: 'system',
           text:
             `✓ Synthesized sentinel-safe multi-harness Forge dataset in ${outDir}\n` +
-            `  Scanned sessions : ${ds.scannedSessions} (skipped ${ds.skippedRawSecretTurns} raw-secret turns)\n` +
+            `  Scanned sessions : ${ds.scannedSessions} (${ds.dedupedPrefixTurns} prefix sub-turns + ${ds.dedupedDuplicateRows} duplicate rows deduped; skipped ${ds.skippedRawSecretTurns} raw-secret turns)\n` +
             `  Harness SFT breakdown : ${breakdown || 'seeds only'}\n` +
             `  SFT trajectories : ${ds.sftCount} (${(ds.sftBytes / (1024 * 1024)).toFixed(2)} MB) -> sft_trajectories.jsonl\n` +
-            `  5-way DPO pairs  : ${ds.dpoCount} (${(ds.dpoBytes / (1024 * 1024)).toFixed(2)} MB) -> dpo_pairs.jsonl`,
+            `  Contrastive DPO  : ${ds.dpoCount} (${(ds.dpoBytes / (1024 * 1024)).toFixed(2)} MB) -> dpo_pairs.jsonl`,
+        });
+        return true;
+      }
+      if (sub === 'distill') {
+        const cfg = parseForgeDistillArgs(rest.slice(1), { home: session.cfg.home });
+        if (cfg.dryRun) {
+          push({ role: 'system', text: formatForgeDistillDryRun(cfg).trimEnd() });
+          return true;
+        }
+        push({ role: 'system', text: formatForgeDistillDryRun(cfg).trimEnd() });
+        const ctl = new ForgeDistillController(cfg);
+        const res = await ctl.run();
+        push({
+          role: 'system',
+          text:
+            `✓ Sovereign Modal distillation complete: ${res.acceptedSft}/${res.totalPrompts} SFT rows -> ${res.outSft} · ${res.emittedDpo} natural cDPO pairs -> ${res.outDpo}`,
         });
         return true;
       }

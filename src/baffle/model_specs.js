@@ -12,17 +12,34 @@ export const MODAL_MODEL_ALIASES = {
   'inkling2-mini': 'thinkingmachines/Inkling-2-Mini',
   'inkling-2-varloop': 'thinkingmachines/TML-d24-varloop-research',
   'inkling-2-small': 'thinkingmachines/Inkling-2-Small',
+  'ripple-65b': 'ricursiveAI/Ripple-65B-Base-Preview',
+  'ripple65b': 'ricursiveAI/Ripple-65B-Base-Preview',
+  'ripple-65b-base': 'ricursiveAI/Ripple-65B-Base-Preview',
+  'ripple-65b-base-preview': 'ricursiveAI/Ripple-65B-Base-Preview',
   'arex-2': 'BAAI/AREX-2',
   'arex2': 'BAAI/AREX-2',
   'arex-2-27b': 'BAAI/AREX-2',
   'baai/arex-2': 'BAAI/AREX-2',
   'qwen3.8-27b': 'Qwen/Qwen3.8-27B',
+  'qwen3.8-flash-next': 'Qwen/Qwen3.8-Flash-Next',
+  'qwen3.8-flash': 'Qwen/Qwen3.8-Flash-Next',
+  'qwen3-30b-a3b': 'Qwen/Qwen3-30B-A3B',
   'qwen3-32b': 'Qwen/Qwen3-32B',
   'gemma-4-31b': 'google/gemma-4-31b-it',
   'deepseek-v4.1-flash-1017': 'deepseek-ai/DeepSeek-V4.1-Flash-1017',
   'deepseek-v4.1-flash': 'deepseek-ai/DeepSeek-V4.1-Flash-1017',
   'deepseek-r1': 'deepseek-ai/DeepSeek-R1',
   'deepseek-v3': 'deepseek-ai/DeepSeek-V3',
+  'kimi-k3.1-pro': 'moonshotai/Kimi-K3.1-Pro',
+  'kimi-k3.1': 'moonshotai/Kimi-K3.1-Pro',
+  'kimi-k3': 'moonshotai/Kimi-K3',
+  'ergo': 'Amazon-FMR/Ergo',
+  'amazon-ergo': 'Amazon-FMR/Ergo',
+  'ergo-mxfp4': 'Amazon-FMR/Ergo',
+  'ergo-mxfp8': 'Amazon-FMR/Ergo-mxfp8',
+  'ergo-bf16': 'Amazon-FMR/Ergo-bf16',
+  'qwen3.6-35b-a3b': 'Qwen/Qwen3.6-35B-A3B',
+  'qwen3.6-35b': 'Qwen/Qwen3.6-35B-A3B',
 };
 
 /**
@@ -106,6 +123,86 @@ export const SOVEREIGN_MODEL_PROFILES = {
     supportsReasoningEffort: false,
     strengths: 'Eager tool execution & strict multi-constraint instruction following (AutomationBench 48.2%)',
   },
+  'ripple-65b': {
+    id: 'ricursiveAI/Ripple-65B-Base-Preview',
+    family: 'ripple_dense',
+    license: 'Open Weights (Ricursive Intelligence)',
+    architecture: '80-Layer Thin-and-Deep Dense Transformer (d_model=5120, SWA + Global NoPE + Value Residuals + FFN Clipping)',
+    totalParams: '65B',
+    activeParams: '65B per token',
+    diskFootprint: '~130 GB BF16 safetensors (~65 GB FP8 · ~32.5 GB NVFP4)',
+    kvCache: 'Compact SWA + Global NoPE (up to 1M ctx)',
+    recommendedGpu: 'Train: 1xb200 (180GB native BF16 LoRA) or rtx-pro-6000 (--4bit) · Serve: 2xb200 (BF16) or 1xb200 (FP8/NVFP4)',
+    defaultTrainGpu: 'B200',
+    defaultServeGpu: '2xb200',
+    defaultTemperature: 0.2,
+    defaultTopP: 0.95,
+    supportsEnableThinking: true,
+    supportsReasoningEffort: false,
+    trustRemoteCode: true,
+    strengths: '12T-token English+code base with zero vendor <tool_call> post-train bleed; clean blank-slate Sovereign ChatML + bf_ops alignment',
+    watchouts:
+      'Pretrain-only checkpoint (@ 8K seq len): requires Sovereign ChatML template injection, embed_tokens/lm_head training, and --trust-remote-code.',
+  },
+  'kimi-k3.1-pro': {
+    id: 'moonshotai/Kimi-K3.1-Pro',
+    family: 'kimi_k3',
+    license: 'Open Weights (Moonshot AI)',
+    architecture: '~3T-class natively multimodal MoE, 1M-token context',
+    totalParams: '~2.8T-3T MoE',
+    recommendedGpu: '8xb200 (1.44 TB HBM3e) — will NOT fit smaller clusters at BF16',
+    defaultTrainGpu: 'B200',
+    defaultServeGpu: '8xb200',
+    defaultTemperature: 0.2,
+    supportsReasoningEffort: false,
+    trustRemoteCode: true,
+    strengths: 'Frontier open-weight agentic tool use, long-horizon coding and research',
+    watchouts:
+      'Weights alone exceed 1 TB at BF16; 8xB200 is the minimum viable serve target and even that assumes a quantized checkpoint. Expect very long cold pulls.',
+  },
+  'ergo': {
+    id: 'Amazon-FMR/Ergo',
+    family: 'ergo_moe',
+    license: 'Amazon Ergo Open-Weights License (free, commercial use, AUP applies)',
+    architecture: 'Mixture-of-experts transformer · 256 routed experts/layer (8 active) + 1 shared',
+    totalParams: '1.1T',
+    activeParams: '55B per token',
+    // The DEFAULT repo is MXFP4 (626 GB). Variant repos differ enormously in footprint:
+    //   Amazon-FMR/Ergo        MXFP4  626 GB  -> fits 4xB200 (720 GiB) with ~94 GiB headroom
+    //   Amazon-FMR/Ergo-mxfp8  MXFP8  1.17 TB -> needs 8xB200 (1.44 TB)
+    //   Amazon-FMR/Ergo-bf16   BF16   2.22 TB -> exceeds 8xB200; not servable on this fleet
+    diskFootprint: '626 GB MXFP4 (mxfp8 variant 1.17 TB · bf16 variant 2.22 TB)',
+    contextWindow: '1M tokens (128K max output)',
+    recommendedGpu: '4xb200 for MXFP4 · 8xb200 for MXFP8 · bf16 exceeds an 8xB200 node',
+    defaultTrainGpu: 'B200',
+    defaultServeGpu: '4xb200',
+    defaultTemperature: 0.2,
+    defaultTopP: 0.95,
+    supportsEnableThinking: false,
+    supportsReasoningEffort: false,
+    knowledgeCutoff: 'June 2026',
+    strengths:
+      'DeepSWE 74.2% · Terminal-Bench 4.0 46.2% · FrontierSWE v2 31.5% · prompt-injection resistant, asks before destructive commands',
+    watchouts:
+      'Text-only (no images). Reasoning is ALWAYS on and cannot be disabled, so simple prompts burn output tokens. ' +
+      'Repo ships its own chat template — do NOT inject Sovereign ChatML. 41 downloads at registry time: serving config UNVERIFIED.',
+  },
+  'qwen3.6-35b-a3b': {
+    id: 'Qwen/Qwen3.6-35B-A3B',
+    family: 'qwen3_moe',
+    license: 'Apache-2.0',
+    architecture: '35B total / 3B active MoE',
+    totalParams: '35B',
+    activeParams: '3B per token',
+    recommendedGpu: '1xb200 or 1xh100 (fits comfortably at BF16)',
+    defaultTrainGpu: 'RTX-PRO-6000',
+    defaultServeGpu: '1xb200',
+    defaultTemperature: 0.6,
+    defaultTopP: 0.95,
+    supportsEnableThinking: true,
+    supportsReasoningEffort: false,
+    strengths: 'Strong local agentic browsing loops; MoE offload friendly on 16GB setups via llama.cpp',
+  },
   'deepseek-v4.1-flash': {
     id: 'deepseek-ai/DeepSeek-V4.1-Flash-1017',
     family: 'deepseek_frontier',
@@ -132,11 +229,15 @@ export function getModelSpec(modelId) {
   }
   if (low.includes('varloop')) return SOVEREIGN_MODEL_PROFILES['inkling-2-varloop'];
   if (low.includes('inkling')) return SOVEREIGN_MODEL_PROFILES['inkling-2-mini'];
+  if (low.includes('ripple') || low.includes('ricursive')) return SOVEREIGN_MODEL_PROFILES['ripple-65b'];
   if (low.includes('arex')) return SOVEREIGN_MODEL_PROFILES['arex-2'];
   if (low.includes('qwen3.8') || low.includes('qwen3.5') || low.includes('qwen3-next')) {
     return SOVEREIGN_MODEL_PROFILES['qwen3.8-27b'];
   }
   if (low.includes('deepseek-v4')) return SOVEREIGN_MODEL_PROFILES['deepseek-v4.1-flash'];
+  if (low.includes('kimi-k3')) return SOVEREIGN_MODEL_PROFILES['kimi-k3.1-pro'];
+  if (low.includes('ergo')) return SOVEREIGN_MODEL_PROFILES['ergo'];
+  if (low.includes('qwen3.6')) return SOVEREIGN_MODEL_PROFILES['qwen3.6-35b-a3b'];
   return {
     id: resolved,
     family: low.includes('qwen') ? 'qwen_dense' : 'generic',
@@ -158,6 +259,7 @@ export function getModelSpec(modelId) {
 export function defaultForgeAdapterName(modelId) {
   const resolved = resolveHfModelId(modelId).toLowerCase();
   if (resolved.includes('inkling')) return 'inkling2_26b_bf_ops_v1';
+  if (resolved.includes('ripple')) return 'ripple65b_bf_ops_v1';
   if (resolved.includes('arex-2') || resolved.includes('arex2')) return 'arex2_27b_bf_ops_v1';
   if (resolved.includes('qwen3.8-27b')) return 'qwen38_27b_bf_ops_v1';
   const slug = resolved
@@ -173,13 +275,26 @@ export function defaultForgeAdapterName(modelId) {
  * Select the right default single-GPU vs 4-GPU Modal preset for serving `modelId`.
  */
 export function defaultGpuForModel(modelId) {
+  const m = String(resolveHfModelId(modelId) || '').toLowerCase();
+  // Variant-specific overrides MUST be tested before the profile default, because every Ergo
+  // repo maps to the single `ergo` profile whose `defaultServeGpu` is sized for MXFP4. Returning
+  // that for the 1.17 TB mxfp8 / 2.22 TB bf16 repos would guarantee an immediate OOM.
+  if (m.includes('ergo-bf16') || m.includes('ergo-mxfp8')) return '8xb200';
   const spec = getModelSpec(modelId);
   if (spec.defaultServeGpu) return spec.defaultServeGpu;
-  const m = String(modelId || '').toLowerCase();
+  // Ergo MXFP4 (626 GB) fits a 4xB200 node (720 GiB); the mxfp8 (1.17 TB) and bf16 (2.22 TB)
+  // variants need 8xB200 or are unservable. Kimi-K3 ~3T needs the full 8-GPU cluster.
+  // NOTE: `m` is the lowercased RESOLVED repo id (`amazon-fmr/ergo-mxfp8`), so match on the
+  // suffix only after lowercasing — an earlier version tested the alias and silently routed
+  // every Ergo variant to 4xB200, which would OOM instantly on the 1.17 TB / 2.22 TB repos.
+  if (m.includes('ergo-bf16') || m.includes('ergo-mxfp8')) return '8xb200';
+  if (m.includes('ergo')) return '4xb200';
+  if (m.includes('kimi-k3')) return '8xb200';
   if (
     m.includes('inkling-2-mini') ||
     m.includes('varloop') ||
     m.includes('arex') ||
+    m.includes('qwen3.6-35b') ||
     m.includes('27b') ||
     m.includes('32b') ||
     m.includes('31b')
@@ -199,6 +314,11 @@ export function defaultMaxModelLenForConfig(modelId, gpuPreset) {
     if (g.includes('b200') || g.includes('h200')) return 262144;
     if (g.includes('6000') || g.includes('h100') || g.includes('80gb')) return 131072;
     return 65536;
+  }
+  if (resolved.includes('ripple') || resolved.includes('ricursive')) {
+    if (g.includes('2xb200') || g.includes('4xb200') || g.includes('2xh200') || g.includes('4xh200')) return 131072;
+    if (g.includes('b200')) return 65536;
+    return 32768;
   }
   // `BAAI/AREX-2` & `Qwen/Qwen3.8-27B` (~54.4 GiB BF16 weights + compact 3:1 Gated DeltaNet KV):
   //   - 1xB200 (180 GiB) / 1xH200 (141 GiB): 131,072 native BF16 context with huge headroom

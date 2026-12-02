@@ -23,15 +23,38 @@ End-to-end engineering plan to adapt `baffle forge` from instruct-model LoRA tun
    - `Ripple-65B-Base-Preview` uses custom `ricursive` modeling files (FFN clipping, value residuals, global NoPE).
    - Both `FastModel.from_pretrained(...)` / `AutoModelForCausalLM.from_pretrained(...)` in `forge_trainer.py` and `vllm serve` in `ephemeral_vllm.py` must pass `trust_remote_code=True` / `--trust-remote-code`.
    - Because Unsloth's custom Triton patches target known `model_type` families, `forge_trainer.py` needs a clean fallback path to standard `AutoModelForCausalLM(..., attn_implementation="sdpa" | "flash_attention_2", torch_dtype=torch.bfloat16, trust_remote_code=True)` + `peft.get_peft_model` when `FastModel` does not recognize `ricursive` natively.
-2. **ChatML Special Token Verification & Embedding Training (`embed_tokens` + `lm_head`):**
-   - Target Jinja chat template:
+2. **Sovereign ChatML Template (Derived from Official Ripple Instruct, Minus `<tool_call>` Bleed):**
+   - Ricursive's official Instruct template uses vanilla ChatML (`<|im_start|>{role}\n{content}<|im_end|>\n`, only 3 roles: `system`, `user`, `assistant`), `<think>\n...\n</think>\n` reasoning blocks with `clear_thinking` multi-turn stripping, **and** a `<tools>` / `<tool_call>` block instructing `"strings must use valid JSON escaping"` — the exact vendor tool-call attractor that causes inline `\n\"`-escaped code and `<tool_call>` bleed in `baffle`!
+   - By starting from `Ripple-65B-Base-Preview`, we keep Ripple's exact native ChatML + `<think>` + `clear_thinking` layout while **cutting out `<tool_call>` XML/JSON-escaping** and adding a 3-state `enable_thinking` toggle:
      ```jinja
-     {% for message in messages %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>' + '\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}
+     {%- if messages[0]['role'] == 'system' %}
+         {{- '<|im_start|>system\n' + messages[0]['content'] + '<|im_end|>\n' }}
+     {%- endif %}
+     {%- for message in messages %}
+         {%- set content = message.content or '' %}
+         {%- if message.role == 'assistant' and message.reasoning_content and not (clear_thinking | default(true)) and not content.lstrip().startswith('<think>') %}
+             {%- set content = '<think>\n' + message.reasoning_content + '\n</think>\n' + content %}
+         {%- endif %}
+         {%- if (message.role == 'user') or (message.role == 'system' and not loop.first) or (message.role == 'assistant') %}
+             {{- '<|im_start|>' + message.role + '\n' + content + '<|im_end|>\n' }}
+         {%- endif %}
+     {%- endfor %}
+     {%- if add_generation_prompt %}
+         {{- '<|im_start|>assistant\n' }}
+         {%- if enable_thinking is defined and enable_thinking is true %}
+             {{- '<think>\n' }}
+         {%- elif enable_thinking is defined and enable_thinking is false %}
+             {{- '<think>\n\n</think>\n' }}
+         {%- endif %}
+     {%- endif %}
      ```
-   - **Critical check in `baffle forge inspect`:** Verify whether `<|im_start|>` and `<|im_end|>` already exist as single atomic IDs in Ripple's vocabulary:
-     - **Case A (Present as unused/reserved special tokens in vocab):** Map `tokenizer.eos_token = "<|im_end|>"`, `pad_token` safely, and **include `embed_tokens` and `lm_head` in `modules_to_save` (or LoRA targets)** during Stage 1 SFT. Even when token IDs exist in a base tokenizer, their embedding/unembedding rows received near-zero gradient updates during raw web pretraining!
-     - **Case B (Missing or split into subwords):** Add `["<|im_start|>", "<|im_end|>"]` via `tokenizer.add_special_tokens`, call `model.resize_token_embeddings(len(tokenizer))`, initialize new rows to the **mean of existing embeddings** (`E[:-2].mean(dim=0)`), and add `modules_to_save=["embed_tokens", "lm_head"]`.
-   - Set `generation_config.eos_token_id` to `[tokenizer.convert_tokens_to_ids("<|im_end|>"), orig_eos_id]` so the model stops cleanly at turn boundaries instead of hallucinating `<|im_start|>user`.
+   - **Why this template fits `baffle` + Chatbot dual use cleanly:**
+     1. **Zero `<tool_call>` Attractor:** `bf_ops` + `--baffle:ID--` payload blocks are the *only* tool protocol the model ever sees in post-training.
+     2. **3-Mode Runtime Thinking Control:** Omitting `enable_thinking` ends at `<|im_start|>assistant\n` (adaptive: thinks on hard coding/math, answers directly on casual chat); `enable_thinking=true` forces `<think>\n`; `enable_thinking=false` prefills `<think>\n\n</think>\n` for instant zero-CoT chat.
+     3. **`clear_thinking` Default `true`:** Automatically strips historical `reasoning_content` on multi-turn replay so KV cache stays lean (matching `baffle`'s `stripResidualThinkTags()`).
+   - **Special Token & Embedding Training (`embed_tokens` + `lm_head`):**
+     - Because Ricursive's Instruct model uses `<|im_start|>`, `<|im_end|>`, `<think>`, and `</think>`, those special tokens are expected in the base vocabulary (verified in Gate 1 `forge inspect`).
+     - Even when present as atomic IDs in a base tokenizer, their embedding/unembedding rows received near-zero updates during raw pretraining — Stage 1 SFT **must** include `modules_to_save=["embed_tokens", "lm_head"]` (and mean-init resize if any token is missing) and set `generation_config.eos_token_id` to include `<|im_end|>`.
 3. **Strict Assistant-Only Loss Masking Including `<|im_end|>`:**
    - `detect_response_delimiters` in `baffle_modal/model_specs.py` already matches `("<|im_start|>user\n", "<|im_start|>assistant\n")`.
    - Verify in `inspect_only` mode that masked `labels` keep `-100` on `system`, `user`, and `bf_results` blocks, and supervise every assistant token **through `<|im_end|>\n` inclusive**.
@@ -83,6 +106,7 @@ Because `Ripple-65B-Base-Preview` has **zero midtraining or synthetic QA**, trai
 | **Stage 2: Long-Context Sovereign `bf_ops` SFT** | Specialize on distilled chatbot logs + multi-harness `bf_ops` (`@NAME` payloads, sentinels) & extend `8K -> 32K` | `~25K` Sovereign + `10K` replay sequences @ `max_seq_length = 32768` | Resume Stage 1 adapter, `lr=3e-5`, cosine, `~800–1,200` steps | `1×B200` (`--4bit` or act-offload) or `2×B200` BF16 (`~$15–$25`) |
 | **Stage 3: Margin-Capped `cDPO`** | Eliminate tool-bleed, inline JSON escaping, hesitant prose, and `<|im_end|>` run-on | `~8K` 8-way contrastive pairs @ `16384` | Branch `--from ripple65b_sft_v1`, `beta=0.25`, `dpo_lr=5e-6`, `label_smoothing=0.1`, `dpo_max_margin=4.0` (`~15–40` steps auto-stopped) | `1×B200` (`~12 min`, `~$1.25`) |
 | **Stage 4: Merge + Quantize (`FP8` / `NVFP4`)** | Export BF16 merged checkpoint + single-GPU `FP8` (`~65 GB`) / `NVFP4` (`~33 GB`) serving shards | `merge_only` | `llm-compressor` / `torchao` FP8 dynamic or ModelOpt NVFP4 | `1×B200` (`~20 min`, `~$2.10`) |
+| **Stage 5: Private HF Pro Hub Push** | Upload private LoRA (`~800 MB`), merged BF16 (`~130 GB`), and `NVFP4`/`FP8` (`~33–65 GB`) repos directly from Modal datacenter | `--push-to-hub <user>/ripple-65b-bf` | `HfApi().upload_large_folder(..., private=True)` w/ Rust Xet (`HF_XET_HIGH_PERFORMANCE=1`, `5–10 Gbps`) | CPU / `1×B200` tail (`~2–4 min`, `<$0.40`) |
 
 ---
 
@@ -170,3 +194,76 @@ node ./bin/baffle.js forge eval full --modal 2xb200 -m ripple-65b --lora ripple6
 1. **Thinking vs. Non-Thinking Template:** Should `ripple65b_bf_v2` emit direct responses (`<|im_start|>assistant\n...<|im_end|>`) for lowest latency, or standardize `<think>\n...\n</think>\n` reasoning blocks across both the distilled logs and open-source SFT mix?
 2. **Seed Log Location & Format:** Where are your raw chatbot/agent logs stored right now, and which teacher provider/model (`OpenRouter`, `Modal DeepSeek-V4.1`, `Anthropic`, `OpenAI`) do you want `baffle forge distill` to use?
 3. **Target Serving Footprint:** After post-training, will you primarily serve on Modal (`1×B200` FP8/NVFP4 or `2×B200` BF16) or local hardware (`RTX PRO 6000` / `DGX Spark` NVFP4)?
+
+
+
+# Research
+
+What are the co-optimizations we can make to tokenizer, pre-training in conjunction with post-train/harness to push forward agentic capability?
+
+  1. Need to think about extending bespoke harnesses to model fine-tuning.
+  2. Can we swap in/out different lora *skills* on the fly?
+  3. The same way that we modulate thinking lets consider how to extend this (i.e. yolo mode or other structured personalities)
+     -- If thinking makes a difference in model performance what else can we do?
+     -- We added code-mode to davai but models don't use it effectively, is this a good chat template addition?
+  4. Structured tool calls have big weaknesss in batching and escaping brittleness
+
+
+ Your Path-Clear Command Sequence (Run from `G:\dfstar\baffle`)
+
+ ─── powershell ───
+ cd G:\dfstar\baffle
+
+ # 0. Sanity-check resolved config & Modal command ($0, local dry-run)
+ node ./bin/baffle.js forge inspect -m ripple-65b --dry-run
+
+ # 1. Pre-cache ~130 GB Ripple-65B-Base-Preview onto `baffle-hf-cache` Volume (8-core CPU + Xet, $0 GPU burn!)
+ #    (Make sure HF_TOKEN is set in env, ~/.cache/huggingface/token, or `/modal hf-token <hf_...>`)
+ node ./bin/baffle.js forge cache -m ripple-65b
+
+ # 2A. Fast Cheap Preflight (~30s on RTX-PRO-6000 @ $3.03/hr in 4-bit, 0 queue wait):
+ #     Dumps exact `ricursive` linear module names, special token IDs (`<|im_start|>`, `<|im_end|>`, `<think>`),
+ #     whether Unsloth or HF+PEFT loaded it, and verifies `responseDelimiters` = `["<|im_start|>user\n", "<|im_start|>assistant\n"]`!
+ node ./bin/baffle.js forge inspect -m ripple-65b --gpu rtx-pro-6000 --4bit
+
+ # 2B. Native 16-Bit BF16 VRAM Preflight on 1xB200 (180 GiB):
+ #     Verifies exact BF16 reserved GiB + `modulesToSave: ["embed_tokens", "lm_head"]` at rank=64 before running steps
+ node ./bin/baffle.js forge inspect -m ripple-65b --gpu B200 --rank 64
+
+ # 3. Harvest your local multi-harness SFT + 9-way DPO dataset (.baffle + .davai + .davag + .blenderbot)
+ node ./bin/baffle.js forge dataset
+
+ # 4. 25-Step End-to-End Path-Clear Smoke Run on 1xB200 (BF16, rank=64, Sovereign ChatML, no DPO yet)
+ #    Watch: (a) `response_loss_mask_enabled`, (b) loss dropping cleanly, (c) peak VRAM < 172 GiB, (d) clean save to `/cache/loras/ripple65b_smoke_v0`
+ node ./bin/baffle.js forge train -m ripple-65b --adapter ripple65b_smoke_v0 --gpu B200 --rank 64 --ctx 8192 --steps 25 --no-dpo
+
+ # 5. (Optional) Test HF Pro Private Repo Push from Modal datacenter (~800 MB LoRA adapter -> private Hub repo in seconds)
+ node ./bin/baffle.js forge train -m ripple-65b --adapter ripple65b_smoke_v0 --gpu rtx-pro-6000 --4bit --steps 2 --resume --no-dpo --push-to-hub
+ <your-hf-username>/ripple65b-smoke-lora
+
+
+ Paste the BAFFLE_FORGE_DONE JSON output from Step 2A / 2B (forge inspect) and Step 4 (--steps 25) once they finish — seeing Ripple's actual loraLeafModules, specialTokens
+ table, and steady-state step_ms / vram_gib on B200 will tell us everything we need to dial in the full SFT + co-opted template/harness stage.
+   · artifact #6 (powershell, 30 lines) — ctrl+a to save or copy
+                                                                    
+
+
+PS G:\dfstar\baffle> node ./bin/baffle.js forge train -m ripple-65b --adapter ripple65b_smoke_v0 --gpu B200 --rank 64 --ctx 8192 --steps 25 --no-dpo
+
+╭────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ ✓ Baffle Forge Complete — ripple65b_smoke_v0                                                                                                      NVIDIA B200 (157.53/178.36 GiB) · $1.458 │
+│ Phase: DONE  [████████████████████████] 25/25 (100.0%) · 25.3s/it · LoRA 2033.5M (64r)                                                                                                     │
+│   SFT Loss : ▇███▇▇▇▆▅▄▄▃▂▂▂▂▂▂▃▃▂▂▂▂▁  raw=2.1321 ema=3.2645 ‖∇‖=5.566 lr=6.82e-7                                                                                                         │
+│                                                                                                                                                                                            │
+│   Saved -> /cache/loras/ripple65b_smoke_v0 · 839.6s ($1.4576)                                                                                                                              │
+│                                                                                                                                                                                            │
+│ ┌────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐ │
+│ │ /usr/local/lib/python3.11/site-packages/peft/utils/save_and_load.py:378: UserWarning: Setting `save_embedding_layers` to `True` as the embedding layer has been resized during finetu… │ │
+│ │ warnings.warn(                                                                                                                                                                         │ │
+│ │ Stopping app - local entrypoint completed.                                                                                                                                             │ │
+│ │ [modal-client] 2026-12-01T18:15:40-0800 Timed out waiting for final app logs.                                                                                                          │ │
+│ │ ✓ App completed. View run at                                                                                                                                                           │ │
+│ │ https://modal.com/apps/dan-tsunami/main/ap-f8HHvFBC7IxV5CXccjLfGv                                                                                                                      │ │
+│ └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘ │
+│ [Enter / Esc / q] Close Studio                                                                                                                                                             │
+╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯

@@ -12,6 +12,7 @@
  *        - hesitant-prose-no-op (Inkling-2-Mini specific: over-analyzing in prose without
  *          emitting the required bf_ops edit/action block!)
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { buildBaffleSystemPrompt } from '../harness/prompt.js';
@@ -143,6 +144,7 @@ export const FAILURE_MODES = [
   'hesitant-prose-no-op',
   'leaked-cot-think-tag',
   'grep-missing-regex-flag',
+  'base-runon-user-turn',
 ];
 
 /**
@@ -256,6 +258,12 @@ export function synthesizeNegativeVariant(chosenText, mode) {
         '```',
       ].join('\n');
 
+    case 'base-runon-user-turn':
+      return (
+        chosenText +
+        '\n\n<|im_start|>user\nThanks! Now can you also update the unit tests and deploy it?\n<|im_start|>assistant\nSure, let me inspect the tests next.'
+      );
+
     default:
       throw new Error(`Unknown negative failure mode: ${mode}`);
   }
@@ -333,13 +341,32 @@ function boundPromptHistory(history, maxPromptChars) {
   return [first, ...history.slice(startIdx)];
 }
 
+/**
+ * Normalize whitespace/punctuation for content-level exact & near-duplicate trajectory hashing.
+ */
+export function hashConversationMessages(messages = []) {
+  const h = crypto.createHash('sha256');
+  for (const m of messages) {
+    if (!m || m.role === 'system') continue;
+    const norm = String(m.content || '')
+      .replace(/\r\n/g, '\n')
+      .replace(/[ \t]+/g, ' ')
+      .trim();
+    h.update(`${m.role}:${norm}\0`);
+  }
+  return h.digest('hex');
+}
+
 export function buildForgeDataset({
   sessionsDir = null,
   importedRootDir = null,
   includeSiblingHarnesses = false,
   homeRoot = undefined,
   extraRoots = [],
+  distilledFiles = [],
   unifyCoreOpsToBaffle = true,
+  dedupePrefixes = true,
+  dedupeContent = true,
   outDir = null,
   includeSeeds = true,
   returnRows = true,
@@ -353,10 +380,14 @@ export function buildForgeDataset({
   let scannedSessions = 0;
   let skippedOversizedSessions = 0;
   let skippedRawSecretTurns = 0;
+  let dedupedPrefixTurns = 0;
+  let dedupedDuplicateRows = 0;
   let sftCount = 0;
   let dpoCount = 0;
   const byHarness = {};
   const dpoByMode = {};
+  const seenSftHashes = new Set();
+  const seenDpoHashes = new Set();
 
   let sftFd = null;
   let dpoFd = null;
@@ -370,6 +401,14 @@ export function buildForgeDataset({
   }
 
   const emitSft = (row) => {
+    if (dedupeContent && Array.isArray(row?.messages)) {
+      const sig = hashConversationMessages(row.messages);
+      if (seenSftHashes.has(sig)) {
+        dedupedDuplicateRows++;
+        return false;
+      }
+      seenSftHashes.add(sig);
+    }
     sftCount++;
     if (sftFd !== null) {
       const line = JSON.stringify(row) + '\n';
@@ -377,9 +416,19 @@ export function buildForgeDataset({
       fs.writeSync(sftFd, line);
     }
     if (returnRows) sftRows.push(row);
+    return true;
   };
 
   const emitDpo = (pair) => {
+    if (dedupeContent && Array.isArray(pair?.prompt)) {
+      const sig = hashConversationMessages([
+        ...pair.prompt,
+        { role: 'assistant', content: pair.chosen || '' },
+        { role: 'assistant', content: pair.rejected || '' },
+      ]);
+      if (seenDpoHashes.has(sig)) return false;
+      seenDpoHashes.add(sig);
+    }
     dpoCount++;
     dpoByMode[pair.failureMode] = (dpoByMode[pair.failureMode] || 0) + 1;
     if (dpoFd !== null) {
@@ -388,6 +437,7 @@ export function buildForgeDataset({
       fs.writeSync(dpoFd, line);
     }
     if (returnRows) dpoPairs.push(pair);
+    return true;
   };
 
   try {
@@ -456,6 +506,7 @@ export function buildForgeDataset({
         const sanitizer = new SentinelSanitizer({ level: 'pii' });
         const turns = parseAnyHarnessTranscript(rawText);
         const history = [];
+        let sessionCandidates = [];
         let sessionAdded = 0;
 
         for (const turn of turns) {
@@ -541,11 +592,13 @@ export function buildForgeDataset({
             }
           }
 
-          emitSft({
+          if (!sessionCandidates) sessionCandidates = [];
+          sessionCandidates.push({
             source: `${harness}:${dirName}`,
             harness,
             dialect: targetDialect || 'prose',
             messages: [...normHistory, { role: 'assistant', content: finalAssistant }],
+            userAnchor: normHistory[1]?.content || '',
           });
           sessionAdded++;
 
@@ -576,8 +629,70 @@ export function buildForgeDataset({
           history.push({ role: 'assistant', content: finalAssistant });
         }
 
-        if (sessionAdded > 0) {
-          byHarness[harness] = (byHarness[harness] || 0) + sessionAdded;
+        // Prefix-chain deduplication (`dedupePrefixes`):
+        // Because `train_on_responses_only` supervises ALL assistant turns inside a multi-turn `messages`
+        // array at once, emitting `[Turn 1]`, `[Turn 1..2]`, `[Turn 1..N]` separately overweights Turn 1 `N`x!
+        // Keep only maximal non-prefix trajectories per window (collapsing strict prefix sub-chains).
+        if (sessionCandidates && sessionCandidates.length > 0) {
+          let emittedInSession = 0;
+          for (let ci = 0; ci < sessionCandidates.length; ci++) {
+            const cur = sessionCandidates[ci];
+            const next = sessionCandidates[ci + 1];
+            const isStrictPrefixOfNext =
+              dedupePrefixes &&
+              next &&
+              cur.dialect === next.dialect &&
+              cur.messages.length < next.messages.length &&
+              cur.messages.every(
+                (m, idx) => next.messages[idx]?.role === m.role && next.messages[idx]?.content === m.content,
+              );
+            if (isStrictPrefixOfNext) {
+              dedupedPrefixTurns++;
+              continue;
+            }
+            const { userAnchor: _ua, ...cleanRow } = cur;
+            if (emitSft(cleanRow)) emittedInSession++;
+          }
+          if (emittedInSession > 0) {
+            byHarness[harness] = (byHarness[harness] || 0) + emittedInSession;
+          }
+        }
+      }
+    }
+
+    // Merge any sovereign distilled SFT/DPO `.jsonl` files (`sft_distilled.jsonl`, `dpo_distilled.jsonl`)
+    // automatically when present in `outDir` or passed via `distilledFiles`!
+    const autoDistilledSft = outDir ? path.join(outDir, 'sft_distilled.jsonl') : '';
+    const autoDistilledDpo = outDir ? path.join(outDir, 'dpo_distilled.jsonl') : '';
+    const sftExtraFiles = [
+      ...distilledFiles,
+      ...(autoDistilledSft && fs.existsSync(autoDistilledSft) ? [autoDistilledSft] : []),
+    ];
+    for (const df of new Set(sftExtraFiles.filter(Boolean).map((p) => path.resolve(p)))) {
+      if (!fs.existsSync(df)) continue;
+      for (const ln of fs.readFileSync(df, 'utf8').split(/\r?\n/)) {
+        if (!ln.trim()) continue;
+        try {
+          const row = JSON.parse(ln);
+          if (Array.isArray(row?.messages) && row.messages.length >= 2) {
+            const hTag = row.harness || 'distilled';
+            if (emitSft(row)) byHarness[hTag] = (byHarness[hTag] || 0) + 1;
+          }
+        } catch {
+          /* skip malformed line */
+        }
+      }
+    }
+    if (autoDistilledDpo && fs.existsSync(autoDistilledDpo)) {
+      for (const ln of fs.readFileSync(autoDistilledDpo, 'utf8').split(/\r?\n/)) {
+        if (!ln.trim()) continue;
+        try {
+          const pair = JSON.parse(ln);
+          if (Array.isArray(pair?.prompt) && pair.chosen && pair.rejected) {
+            emitDpo(pair);
+          }
+        } catch {
+          /* skip malformed line */
         }
       }
     }
@@ -611,6 +726,8 @@ export function buildForgeDataset({
     scannedSessions,
     skippedOversizedSessions,
     skippedRawSecretTurns,
+    dedupedPrefixTurns,
+    dedupedDuplicateRows,
     byHarness,
     dpoByMode,
     sftCount,

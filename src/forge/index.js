@@ -6,7 +6,18 @@ export {
   buildForgeDataset,
   buildSeedPositiveExamples,
   synthesizeNegativeVariant,
+  hashConversationMessages,
 } from './dataset.js';
+export {
+  DISTILL_DATASET_PRESETS,
+  SOVEREIGN_TEACHER_POOLS,
+  perturbSeedPrompt,
+  scoreDistillCandidate,
+  rankDistillCandidates,
+  parseForgeDistillArgs,
+  formatForgeDistillDryRun,
+  ForgeDistillController,
+} from './distill.js';
 export {
   HARNESS_SPECS,
   discoverHarnessSessionRoots,
@@ -17,6 +28,23 @@ export {
   unpackMultiHarnessSyncArchive,
 } from './multi_harvest.js';
 export { runForgeEval, formatForgeEvalCard, BENCHMARK_TASKS, FULL_BENCHMARK_TASKS } from './eval.js';
+export {
+  BENCH_PROMPTS,
+  measureDecode,
+  benchmarkModel,
+  resolveBenchTargets,
+  ModelBenchSweep,
+  formatBenchReport,
+  parseBenchArgs,
+} from './modelbench.js';
+export {
+  probeHfRepo,
+  collectPathclearTargets,
+  runForgePathclear,
+  formatPathclearReport,
+  parsePathclearArgs,
+  forgePathclearCli,
+} from './pathclear.js';
 export {
   ForgeTrainController,
   parseForgeTrainArgs,

@@ -29,7 +29,9 @@ from typing import Any
 
 import modal
 
+from baffle_modal.forge_probe import run_probe
 from baffle_modal.model_specs import (
+    SOVEREIGN_CHATML_TEMPLATE,
     detect_response_delimiters,
     get_model_family_spec,
     resolve_model_repo,
@@ -45,10 +47,14 @@ GPU_ALIASES = {
     "1xrtx-pro-6000": "RTX-PRO-6000",
     "b200": "B200",
     "1xb200": "B200",
+    "2xb200": "B200:2",
+    "4xb200": "B200:4",
     "h100": "H100",
     "1xh100": "H100",
+    "2xh100": "H100:2",
     "h200": "H200",
     "1xh200": "H200",
+    "2xh200": "H200:2",
     "l40s": "L40S",
     "1xl40s": "L40S",
     "a100": "A100",
@@ -58,8 +64,12 @@ GPU_ALIASES = {
 GPU_HOURLY_USD: dict[str, float] = {
     "RTX-PRO-6000": 3.03,
     "B200": 6.25,
+    "B200:2": 12.50,
+    "B200:4": 25.00,
     "H200": 4.54,
+    "H200:2": 9.08,
     "H100": 3.95,
+    "H100:2": 7.90,
     "A100-80GB": 2.50,
     "A100": 2.10,
     "L40S": 1.95,
@@ -168,7 +178,7 @@ def _safe_tar_pack(tar_dest: Path, dirs: list[str]) -> None:
     cpu=8.0,
     memory=32768,
     volumes={"/cache": hf_vol},
-    timeout=3600,
+    timeout=7200,
 )
 def ensure_base_model_cached(base_model: str, hf_token: str = "", need_16bit_merge: bool = False) -> dict:
     """Pre-download base model weights on a $0-GPU CPU container before allocating GPU!"""
@@ -176,6 +186,12 @@ def ensure_base_model_cached(base_model: str, hf_token: str = "", need_16bit_mer
 
     t0 = time.monotonic()
     hf_vol.reload()
+
+    # Keep workers <= CPU count (4) so multi-stream Rust Xet / Volume FUSE writes on 130 GB
+    # checkpoints (e.g. Ripple-65B) never starve the Modal container heartbeat thread!
+    if hf_token:
+        os.environ["HF_TOKEN"] = hf_token
+    auth_mode = "authenticated (HF_TOKEN)" if hf_token else "unauthenticated (no HF_TOKEN found)"
 
     base_model = resolve_model_repo(base_model)
     spec = get_model_family_spec(base_model)
@@ -189,18 +205,20 @@ def ensure_base_model_cached(base_model: str, hf_token: str = "", need_16bit_mer
 
     cached_paths = {}
     for repo in dict.fromkeys(repos_to_cache):
+        print(f"[baffle-forge] Caching '{repo}' on CPU node ({auth_mode})...", flush=True)
         try:
             cached_paths[repo] = snapshot_download(
                 repo_id=repo,
                 cache_dir="/cache/hf/hub",
                 token=hf_token or None,
-                max_workers=16,
+                max_workers=4,
             )
         except Exception as exc:
             if repo == "unsloth/Inkling-2-Mini":
                 print(f"[baffle-forge] Optional bf16 merge repo {repo} cache warning: {exc}", flush=True)
             else:
                 raise
+    os.environ.pop("HF_TOKEN", None)
     hf_vol.commit()
     return {
         "baseModel": base_model,
@@ -214,6 +232,123 @@ def _unpack_jsonl_arg(val: str | bytes) -> list[dict]:
         return []
     raw_str = gzip.decompress(val).decode("utf-8") if isinstance(val, (bytes, bytearray)) else val
     return [json.loads(line) for line in raw_str.splitlines() if line.strip()]
+
+
+def _enable_activation_checkpointing_any_arch(
+    model: Any,
+    use_reentrant: bool = False,
+) -> dict[str, Any]:
+    """Enable activation checkpointing even when custom `trust_remote_code` models (e.g. `RicursiveForCausalLM`,
+    written for `transformers <= 4.46`) lack `GradientCheckpointingLayer` / `gradient_checkpointing` booleans
+    required by `transformers >= 5.x` (`modeling_utils._set_gradient_checkpointing`), AND backfill `GenerationMixin`!
+    """
+    import functools
+    import torch
+    import torch.utils.checkpoint as _torch_ckpt
+    from transformers.generation import GenerationMixin
+
+    report: dict[str, Any] = {"patchedGenerationMixin": False, "mode": "native", "wrappedLayers": 0}
+
+    # 1. Backfill `GenerationMixin` on `model.__class__` when `transformers >= 5.x` dropped it from `PreTrainedModel`
+    for cls_owner in (model, getattr(model, "base_model", None)):
+        if cls_owner is None:
+            continue
+        mcls = cls_owner.__class__
+        if hasattr(cls_owner, "prepare_inputs_for_generation") and not issubclass(mcls, GenerationMixin):
+            try:
+                mcls.__bases__ = (*mcls.__bases__, GenerationMixin)
+                report["patchedGenerationMixin"] = True
+            except TypeError:
+                pass
+
+    # 2. Ensure `use_cache = False` during training so KV states aren't retained across checkpointed blocks
+    for cfg_holder in (model, getattr(model, "model", None), getattr(model, "base_model", None)):
+        cfg = getattr(cfg_holder, "config", None)
+        if cfg is not None and hasattr(cfg, "use_cache"):
+            cfg.use_cache = False
+
+    if hasattr(model, "enable_input_require_grads"):
+        try:
+            model.enable_input_require_grads()
+        except Exception:
+            in_emb = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
+            if in_emb is not None:
+                in_emb.register_forward_hook(lambda _m, _i, out: out.requires_grad_(True))
+
+    # 3. Try native HF `gradient_checkpointing_enable` first
+    try:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": use_reentrant})
+        return report
+    except ValueError:
+        pass
+
+    # 4. Architecture-agnostic PyTorch module-hook wrapper across each decoder block (`model.layers` / `layers`)!
+    #    Checkpoints `layer(*args, **kwargs)` cleanly regardless of custom value-residual or SWA/NoPE kwargs!
+    layer_list = None
+    for cand in (
+        getattr(getattr(model, "model", None), "layers", None),
+        getattr(model, "layers", None),
+        getattr(getattr(getattr(model, "base_model", None), "model", None), "layers", None),
+        getattr(getattr(getattr(model, "base_model", None), "model", None), "model", None)
+        and getattr(model.base_model.model.model, "layers", None),
+    ):
+        if isinstance(cand, torch.nn.ModuleList) and len(cand) > 0:
+            layer_list = cand
+            break
+    if layer_list is None:
+        best_ml: torch.nn.ModuleList | None = None
+        for _, sub in model.named_modules():
+            if isinstance(sub, torch.nn.ModuleList) and len(sub) >= 8:
+                if best_ml is None or len(sub) > len(best_ml):
+                    best_ml = sub
+        layer_list = best_ml
+
+    wrapped = 0
+    if layer_list is not None:
+        for blk in layer_list:
+            blk.gradient_checkpointing = True
+            if getattr(blk, "_baffle_ckpt_wrapped", False):
+                wrapped += 1
+                continue
+            orig_fwd = blk.forward
+
+            def _make_ckpt_fwd(_fn):
+                @functools.wraps(_fn)
+                def _ckpt_fwd(*args, **kwargs):
+                    if torch.is_grad_enabled() and getattr(blk, "training", True):
+                        return _torch_ckpt.checkpoint(
+                            lambda *a: _fn(*a, **kwargs),
+                            *args,
+                            use_reentrant=use_reentrant,
+                        )
+                    return _fn(*args, **kwargs)
+
+                return _ckpt_fwd
+
+            blk.forward = _make_ckpt_fwd(orig_fwd)
+            blk._baffle_ckpt_wrapped = True
+            wrapped += 1
+
+    for owner in (model, getattr(model, "model", None)):
+        if owner is not None:
+            owner.gradient_checkpointing = True
+            owner.supports_gradient_checkpointing = True
+            owner._gradient_checkpointing_func = functools.partial(_torch_ckpt.checkpoint, use_reentrant=use_reentrant)
+
+    # Neutralize `model.gradient_checkpointing_enable` / `activation_checkpointing_enable` so downstream `SFTTrainer`
+    # or `DPOTrainer` calls don't re-trigger `modeling_utils._set_gradient_checkpointing` ValueError!
+    def _noop_gc_enable(*_a, **_kw):
+        return None
+
+    for owner in (model, getattr(model, "base_model", None), getattr(getattr(model, "base_model", None), "model", None)):
+        if owner is not None:
+            owner.gradient_checkpointing_enable = _noop_gc_enable
+            if hasattr(owner, "activation_checkpointing_enable"):
+                owner.activation_checkpointing_enable = _noop_gc_enable
+
+    report["mode"] = "layer_checkpoint_wrapper"
+    report["wrappedLayers"] = wrapped
+    return report
 
 
 TASK_TIMEOUT_SEC = 86400  # Modal maximum 24h ceiling; graceful self-stop saves 15 min before any cap!
@@ -254,8 +389,13 @@ def run_lora_training(
     resume_adapter: bool = False,
     merge_16bit: bool = False,
     export_gguf: str = "",
+    push_to_hub: str = "",
+    hf_token: str = "",
     gpu_spec: str = "RTX-PRO-6000",
     cached_repos: dict | None = None,
+    probe_every: int = 0,
+    probe_prompts: int = 4,
+    probe_max_tokens: int = 256,
 ) -> dict:
     # CRITICAL for Looped-MoE (`Inkling-2-Mini`) on large-VRAM GPUs (`B200` 180 GiB):
     # Unsloth's `auto_fit.py` assumes stored layers == executed layers (24), undercounting Inkling's
@@ -398,13 +538,37 @@ def run_lora_training(
         # CRITICAL: Unsloth's `save_pretrained_merged` / `save_pretrained_gguf` rejects anonymous local
         # paths (`/tmp/local_model_nvme`) when merging a pre-quantized 4-bit checkpoint because it needs
         # the canonical Hub repo ID to locate the cached 16-bit base safetensors in `/cache/hf/hub`!
+        # Also skip the 450s 130 GB FUSE->NVMe copy on 0-step `inspect_only` preflights — reading directly
+        # from `local_snapshot` loads in ~25s instead of burning 7.5 minutes of GPU wall-clock!
         if needs_merged_export and use_4bit:
             load_repo = target_repo
+        elif inspect_only:
+            load_repo = local_snapshot
         else:
             nvme_copy = Path("/tmp/local_model_nvme")
             t_cp0 = time.monotonic()
             nvme_copy.mkdir(parents=True, exist_ok=True)
-            subprocess.run(["cp", "-Lr", f"{local_snapshot}/.", str(nvme_copy)], check=False)
+            subprocess.run(
+                [
+                    "python3",
+                    "-c",
+                    (
+                        "import concurrent.futures, os, shutil, sys; "
+                        "src, dst = sys.argv[1], sys.argv[2]; "
+                        "os.makedirs(dst, exist_ok=True); "
+                        "entries = [e for e in os.scandir(src)]; "
+                        "dirs = [e for e in entries if e.is_dir(follow_symlinks=True)]; "
+                        "files = [e for e in entries if not e.is_dir(follow_symlinks=True)]; "
+                        "[shutil.copytree(d.path, os.path.join(dst, d.name), symlinks=False, dirs_exist_ok=True) for d in dirs]; "
+                        "ex = concurrent.futures.ThreadPoolExecutor(max_workers=8); "
+                        "list(ex.map(lambda f: shutil.copyfile(os.path.realpath(f.path), os.path.join(dst, f.name)), files)); "
+                        "ex.shutdown()"
+                    ),
+                    local_snapshot,
+                    str(nvme_copy),
+                ],
+                check=False,
+            )
             nvme_s = round(time.monotonic() - t_cp0, 2)
             _record_ev({"event": "stage", "stage": "nvme_staged", "job_id": job_id, "nvme_sec": nvme_s})
             load_repo = str(nvme_copy)
@@ -518,21 +682,163 @@ def run_lora_training(
                 "load_in_4bit": use_4bit,
             }
         )
-        model, tokenizer = FastModel.from_pretrained(
-            model_name=str(peft_source_dir),
-            max_seq_length=max_seq_length,
-            load_in_4bit=use_4bit,
-            full_finetuning=False,
-        )
-        if not merge_only:
-            FastModel.for_training(model)
+        used_hf_peft_fallback = False
+        gc_report: dict[str, Any] = {}
+        try:
+            if family_spec.family == "ripple_dense":
+                raise RuntimeError("RicursiveForCausalLM uses custom remote modeling; routing directly to HF+PEFT loader")
+            model, tokenizer = FastModel.from_pretrained(
+                model_name=str(peft_source_dir),
+                max_seq_length=max_seq_length,
+                load_in_4bit=use_4bit,
+                full_finetuning=False,
+                trust_remote_code=family_spec.trust_remote_code,
+            )
+            if not merge_only:
+                FastModel.for_training(model)
+        except Exception as fast_peft_err:
+            if not family_spec.trust_remote_code:
+                raise
+            import gc
+            from peft import PeftModel
+            from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+
+            used_hf_peft_fallback = True
+            gc.collect()
+            torch.cuda.empty_cache()
+            _record_ev(
+                {
+                    "event": "stage",
+                    "stage": "hf_peft_fallback_load",
+                    "job_id": job_id,
+                    "reason": str(fast_peft_err)[:180],
+                }
+            )
+            tokenizer = AutoTokenizer.from_pretrained(str(peft_source_dir), trust_remote_code=True)
+            bnb_cfg = (
+                BitsAndBytesConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_use_double_quant=True,
+                    bnb_4bit_compute_dtype=torch.bfloat16,
+                )
+                if use_4bit
+                else None
+            )
+            base_m = AutoModelForCausalLM.from_pretrained(
+                load_repo,
+                dtype=torch.bfloat16,
+                quantization_config=bnb_cfg,
+                device_map="auto",
+                trust_remote_code=True,
+            )
+            if len(tokenizer) != base_m.get_input_embeddings().weight.shape[0]:
+                base_m.resize_token_embeddings(len(tokenizer))
+            if not merge_only:
+                gc_report = _enable_activation_checkpointing_any_arch(base_m, use_reentrant=False)
+            model = PeftModel.from_pretrained(base_m, str(peft_source_dir), is_trainable=not merge_only)
+            if not merge_only:
+                _enable_activation_checkpointing_any_arch(model, use_reentrant=False)
     else:
-        model, tokenizer = FastModel.from_pretrained(
-            model_name=load_repo,
-            max_seq_length=max_seq_length,
-            load_in_4bit=use_4bit,
-            full_finetuning=False,
-        )
+        used_hf_peft_fallback = False
+        gc_report = {}
+        try:
+            if family_spec.family == "ripple_dense":
+                raise RuntimeError("RicursiveForCausalLM uses custom remote modeling; routing directly to HF+PEFT loader")
+            model, tokenizer = FastModel.from_pretrained(
+                model_name=load_repo,
+                max_seq_length=max_seq_length,
+                load_in_4bit=use_4bit,
+                full_finetuning=False,
+                trust_remote_code=family_spec.trust_remote_code,
+            )
+        except Exception as fast_load_err:
+            if not family_spec.trust_remote_code:
+                raise
+            import gc
+            from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+
+            used_hf_peft_fallback = True
+            gc.collect()
+            torch.cuda.empty_cache()
+            _record_ev(
+                {
+                    "event": "stage",
+                    "stage": "hf_peft_fallback_load",
+                    "job_id": job_id,
+                    "reason": str(fast_load_err)[:180],
+                }
+            )
+            tokenizer = AutoTokenizer.from_pretrained(load_repo, trust_remote_code=True)
+            bnb_cfg = (
+                BitsAndBytesConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_use_double_quant=True,
+                    bnb_4bit_compute_dtype=torch.bfloat16,
+                )
+                if use_4bit
+                else None
+            )
+            model = AutoModelForCausalLM.from_pretrained(
+                load_repo,
+                dtype=torch.bfloat16,
+                quantization_config=bnb_cfg,
+                device_map="auto",
+                trust_remote_code=True,
+            )
+            if use_4bit:
+                from peft import prepare_model_for_kbit_training
+
+                model = prepare_model_for_kbit_training(
+                    model,
+                    use_gradient_checkpointing=False,
+                )
+            gc_report = _enable_activation_checkpointing_any_arch(model, use_reentrant=False)
+
+        # Base-checkpoint Sovereign ChatML & atomic special-token preparation (`Ripple-65B-Base-Preview`!):
+        #   1. Injects `SOVEREIGN_CHATML_TEMPLATE` (zero `<tool_call>` JSON-escaping attractor + `enable_thinking` toggle).
+        #   2. Verifies `<|im_start|>`, `<|im_end|>`, `<think>`, `</think>` are single atomic token IDs; if any are
+        #      missing or split into subwords, adds them and mean-initializes new embedding/lm_head rows!
+        #   3. Binds `eos_token = "<|im_end|>"` so generation halts cleanly at turn boundaries.
+        special_token_report: dict[str, Any] = {}
+        if family_spec.inject_sovereign_chatml:
+            if not getattr(tokenizer, "chat_template", None):
+                tokenizer.chat_template = SOVEREIGN_CHATML_TEMPLATE
+                special_token_report["injectedTemplate"] = True
+            else:
+                special_token_report["injectedTemplate"] = False
+            needed_specials: list[str] = []
+            unk_id = getattr(tokenizer, "unk_token_id", None)
+            for tok_str in ("<|im_start|>", "<|im_end|>", "<think>", "</think>"):
+                tid = tokenizer.convert_tokens_to_ids(tok_str)
+                enc_ids = tokenizer.encode(tok_str, add_special_tokens=False)
+                is_atomic = (tid is not None) and (tid != unk_id) and (len(enc_ids) == 1) and (enc_ids[0] == tid)
+                special_token_report[tok_str] = {"id": tid, "encoded": enc_ids, "atomicBefore": is_atomic}
+                if not is_atomic:
+                    needed_specials.append(tok_str)
+            if needed_specials:
+                old_vocab_len = len(tokenizer)
+                added_n = tokenizer.add_special_tokens({"additional_special_tokens": needed_specials})
+                if added_n > 0:
+                    model.resize_token_embeddings(len(tokenizer))
+                    with torch.no_grad():
+                        in_emb = model.get_input_embeddings().weight
+                        in_emb[old_vocab_len:] = in_emb[:old_vocab_len].mean(dim=0, keepdim=True)
+                        out_emb_mod = model.get_output_embeddings()
+                        if out_emb_mod is not None and hasattr(out_emb_mod, "weight") and out_emb_mod.weight.shape[0] == len(tokenizer):
+                            out_emb_mod.weight[old_vocab_len:] = out_emb_mod.weight[:old_vocab_len].mean(dim=0, keepdim=True)
+                    special_token_report["addedAndMeanInitialized"] = needed_specials
+            im_end_id = tokenizer.convert_tokens_to_ids("<|im_end|>")
+            if im_end_id is not None and im_end_id != unk_id:
+                orig_eos = getattr(tokenizer, "eos_token_id", None)
+                tokenizer.eos_token = "<|im_end|>"
+                if getattr(tokenizer, "pad_token", None) is None:
+                    tokenizer.pad_token = tokenizer.eos_token
+                if hasattr(model, "generation_config") and model.generation_config is not None:
+                    eos_list = [im_end_id] + ([orig_eos] if isinstance(orig_eos, int) and orig_eos != im_end_id else [])
+                    model.generation_config.eos_token_id = eos_list if len(eos_list) > 1 else im_end_id
+
         if latest_sft_ckpt is not None:
             # Rewrite stale `/tmp/local_model_nvme` in `base_model_name_or_path` inside the checkpoint's
             # `adapter_config.json` so PEFT/Unsloth never loses track of the canonical Hub repo ID!
@@ -554,9 +860,44 @@ def run_lora_training(
                     "prev_step": prev_sft_step,
                 }
             )
-        # Attach LoRA across ALL language attention + hybrid linear-attention (`in_proj_qkvz`/`in_proj_ba`/`out_proj`
-        # on `Qwen3.8-27B` / `BAAI/AREX-2`!) + MLP/MoE projections via `family_spec`!
-        if family_spec.use_unsloth_auto_lora_modules:
+
+        # Discover all linear leaf projection names inside transformer blocks (`torch.nn.Linear` + bitsandbytes
+        # `Linear4bit` / `Linear8bitLt`, excluding `lm_head` and tiny scalar/gate `nn.Sequential` `"0"`/`"1"` or `"weight"`
+        # sub-linears where `min(in_features, out_features) < lora_rank * 2`!) so custom architectures like `ricursive`
+        # (`g_proj` gated attention + `q/k/v/o/gate/up/down_proj`) are targeted cleanly in BOTH BF16 and `--4bit`!
+        def _is_lora_eligible_linear(mod: Any, leaf: str) -> bool:
+            if leaf == "lm_head" or leaf == "weight" or leaf.isdigit():
+                return False
+            is_lin = isinstance(mod, torch.nn.Linear) or mod.__class__.__name__ in ("Linear4bit", "Linear8bitLt")
+            if not is_lin:
+                return False
+            in_f = getattr(mod, "in_features", None)
+            out_f = getattr(mod, "out_features", None)
+            if isinstance(in_f, int) and isinstance(out_f, int) and min(in_f, out_f) < max(64, lora_rank * 2):
+                return False
+            return True
+
+        all_linear_leaves = sorted(
+            {
+                name.rsplit(".", 1)[-1]
+                for name, mod in model.named_modules()
+                if "." in name and _is_lora_eligible_linear(mod, name.rsplit(".", 1)[-1])
+            }
+        )
+        present_leaves = {name.rsplit(".", 1)[-1] for name, _ in model.named_modules() if name}
+        extra_save_mods = (
+            [m for m in ("embed_tokens", "lm_head") if m in present_leaves]
+            if (family_spec.save_embed_and_lm_head and not use_4bit)
+            else []
+        )
+        matched_targets = (
+            all_linear_leaves
+            if (family_spec.trust_remote_code and all_linear_leaves)
+            else [m for m in (family_spec.lora_target_modules or tuple(QWEN_LORA_TARGETS)) if m in present_leaves]
+        )
+
+        # Attach LoRA across ALL language attention + hybrid linear-attention + MLP/MoE projections via `family_spec`!
+        if not used_hf_peft_fallback and family_spec.use_unsloth_auto_lora_modules and not extra_save_mods:
             try:
                 model = FastModel.get_peft_model(
                     model,
@@ -572,8 +913,6 @@ def run_lora_training(
                     random_state=3407,
                 )
             except Exception:
-                present_leaves = {name.rsplit(".", 1)[-1] for name, _ in model.named_modules() if "." in name}
-                matched_targets = [m for m in (family_spec.lora_target_modules or tuple(QWEN_LORA_TARGETS)) if m in present_leaves]
                 model = FastModel.get_peft_model(
                     model,
                     r=lora_rank,
@@ -584,9 +923,7 @@ def run_lora_training(
                     use_gradient_checkpointing="unsloth",
                     random_state=3407,
                 )
-        else:
-            present_leaves = {name.rsplit(".", 1)[-1] for name, _ in model.named_modules() if "." in name}
-            matched_targets = [m for m in (family_spec.lora_target_modules or tuple(QWEN_LORA_TARGETS)) if m in present_leaves]
+        elif not used_hf_peft_fallback and not extra_save_mods:
             model = FastModel.get_peft_model(
                 model,
                 r=lora_rank,
@@ -597,6 +934,19 @@ def run_lora_training(
                 use_gradient_checkpointing="unsloth",
                 random_state=3407,
             )
+        else:
+            from peft import LoraConfig, get_peft_model
+
+            peft_cfg = LoraConfig(
+                r=lora_rank,
+                lora_alpha=lora_rank * 2,
+                lora_dropout=0.0,
+                bias="none",
+                task_type="CAUSAL_LM",
+                target_modules=matched_targets or QWEN_LORA_TARGETS,
+                modules_to_save=extra_save_mods or None,
+            )
+            model = get_peft_model(model, peft_cfg)
 
     load_sec = round(time.monotonic() - t_load0, 2)
     base_reserved_gib = round(torch.cuda.max_memory_reserved(0) / (1024**3), 2)
@@ -609,6 +959,7 @@ def run_lora_training(
             "job_id": job_id,
             "family": family_spec.family,
             "load_in_4bit": use_4bit,
+            "hf_peft_fallback": used_hf_peft_fallback,
             "load_sec": load_sec,
             "vram_reserved_gib": base_reserved_gib,
             "trainable_params": trainable_params,
@@ -617,9 +968,9 @@ def run_lora_training(
         }
     )
 
-    # Zero-thrash preflight inspection (`baffle forge inspect -m BAAI/AREX-2`):
-    # Verifies cached snapshot, model architecture, exact LoRA module hits (incl. Gated DeltaNet `in_proj_*`),
-    # VRAM footprint, and rendered chat-template response-masking delimiters in <20s without running steps!
+    # Zero-thrash preflight inspection (`baffle forge inspect -m ripple-65b`):
+    # Verifies cached snapshot, custom architecture modules, special token IDs (`<|im_start|>`, `<|im_end|>`, `<think>`),
+    # VRAM footprint, and rendered Sovereign ChatML response-masking delimiters in <25s without running steps!
     if inspect_only:
         probe_msgs = [
             {"role": "system", "content": "System anchor."},
@@ -638,6 +989,19 @@ def run_lora_training(
                 if p.requires_grad and "lora_" in n
             }
         )
+        saved_full_mods = sorted(
+            {
+                n.split(".modules_to_save")[0].rsplit(".", 1)[-1]
+                for n, p in model.named_parameters()
+                if p.requires_grad and "modules_to_save" in n
+            }
+        )
+        tok_probe = {}
+        for tok_s in ("<|im_start|>", "<|im_end|>", "<think>", "</think>"):
+            tok_probe[tok_s] = {
+                "id": tokenizer.convert_tokens_to_ids(tok_s),
+                "encodeNoSpecial": tokenizer.encode(tok_s, add_special_tokens=False),
+            }
         cfg_obj = getattr(model, "config", None)
         inspect_meta = {
             "mode": "inspect_only",
@@ -647,18 +1011,26 @@ def run_lora_training(
             "modelType": getattr(cfg_obj, "model_type", None),
             "architectures": getattr(cfg_obj, "architectures", None),
             "numHiddenLayers": getattr(cfg_obj, "num_hidden_layers", None),
+            "hiddenSize": getattr(cfg_obj, "hidden_size", None),
+            "vocabSize": len(tokenizer),
+            "eosToken": getattr(tokenizer, "eos_token", None),
+            "eosTokenId": getattr(tokenizer, "eos_token_id", None),
+            "specialTokens": tok_probe,
             "layerTypesSummary": (
                 {lt: list(getattr(cfg_obj, "layer_types", [])).count(lt) for lt in set(getattr(cfg_obj, "layer_types", []))}
                 if getattr(cfg_obj, "layer_types", None)
                 else None
             ),
             "loadIn4bit": use_4bit,
+            "usedHfPeftFallback": used_hf_peft_fallback,
+            "activationCheckpointing": gc_report,
             "gpu": gpu_name,
             "gpuTotalGiB": gpu_total_gib,
             "reservedGiB": base_reserved_gib,
             "trainableParams": trainable_params,
             "totalParams": total_params,
             "loraLeafModules": lora_leaf_hits,
+            "modulesToSave": saved_full_mods,
             "responseDelimiters": list(detected_delim) if detected_delim else None,
             "renderedPreview": rendered_probe[:420],
             "elapsedSec": round(time.monotonic() - t0, 2),
@@ -768,6 +1140,40 @@ def run_lora_training(
             #    so `--resume` ALWAYS picks up from at most 50 steps ago even on hard kill!
             if cur_step > 0 and (cur_step % auto_save_every == 0):
                 _save_rolling_latest(self.phase, cur_step, reason="auto_50")
+
+            # 1b. Zero-gradient in-loop protocol probe (`--probe-every N`, 0 = off).
+            #     Purely observational: generates on held-out prompts and emits a `probe` event.
+            #     It NEVER touches loss/optimizer/control — see `baffle_modal/forge_probe.py` docstring.
+            #     Scores are a STRUCTURAL SUBSET of `src/forge/verifier.js`, so they read optimistically
+            #     high vs. `baffle forge eval`; use them for TREND, not absolute protocol accuracy.
+            if probe_every > 0 and cur_step > 0 and (cur_step % probe_every == 0):
+                _was_training = model.training
+                try:
+                    model.eval()
+                    probe_ev = run_probe(
+                        model=model,
+                        tokenizer=tokenizer,
+                        render_chat=_render_chat,
+                        phase=self.phase,
+                        step=cur_step,
+                        job_id=job_id,
+                        max_new_tokens=probe_max_tokens,
+                        n_prompts=probe_prompts,
+                    )
+                    _record_ev(probe_ev)
+                except Exception as probe_err:
+                    _record_ev(
+                        {
+                            "event": "probe",
+                            "job_id": job_id,
+                            "phase": self.phase,
+                            "step": cur_step,
+                            "error": str(probe_err)[:200],
+                        }
+                    )
+                finally:
+                    if _was_training:
+                        model.train()
 
             # 2. Pre-timeout safety guard: if within 15 minutes of Modal's 24h ceiling, stop & export cleanly!
             if (time.monotonic() - t0) >= (TASK_TIMEOUT_SEC - 900):
@@ -926,7 +1332,7 @@ def run_lora_training(
 
         trainer = SFTTrainer(
             model=model,
-            tokenizer=tokenizer,
+            processing_class=tokenizer,
             train_dataset=sft_ds,
             args=SFTConfig(**sft_cfg_kwargs),
             callbacks=[BaffleLiveTelemetryCallback("sft")],
@@ -935,11 +1341,21 @@ def run_lora_training(
         sample_rendered = formatted_texts[0]["text"] if formatted_texts else ""
         resp_delims = detect_response_delimiters(sample_rendered, family_spec) if sample_rendered else None
         if resp_delims:
-            trainer = train_on_responses_only(
-                trainer,
-                instruction_part=resp_delims[0],
-                response_part=resp_delims[1],
-            )
+            try:
+                trainer = train_on_responses_only(
+                    trainer,
+                    instruction_part=resp_delims[0],
+                    response_part=resp_delims[1],
+                )
+            except Exception as mask_err:
+                _record_ev(
+                    {
+                        "event": "stage",
+                        "stage": "response_loss_mask_fallback",
+                        "job_id": job_id,
+                        "reason": str(mask_err)[:160],
+                    }
+                )
             _record_ev(
                 {
                     "event": "stage",
@@ -978,9 +1394,13 @@ def run_lora_training(
         sft_final_loss = float(getattr(sft_res, "training_loss", 0.0))
 
         # Save both full Trainer state (`checkpoint-<sft_steps>`) AND standalone PEFT adapter + commit Volume!
+        # Guard `save_embedding_layers`: only save embeddings if vocab was ACTUALLY resized (`addedAndMeanInitialized`),
+        # otherwise `modules_to_save=["embed_tokens", "lm_head"]` already saves them once without PEFT double-saving 2.0 GB!
+        did_resize_vocab = bool(special_token_report.get("addedAndMeanInitialized")) if "special_token_report" in locals() else False
         trainer.save_state()
         end_ckpt = out_dir / "sft_ckpt" / f"checkpoint-{sft_steps}"
-        trainer.save_model(str(end_ckpt))
+        model.save_pretrained(str(end_ckpt), save_embedding_layers=did_resize_vocab)
+        tokenizer.save_pretrained(str(end_ckpt))
         _save_rolling_latest("sft_complete", sft_steps, reason="end_of_sft")
 
     dpo_rows = _unpack_jsonl_arg(dpo_jsonl) if not merge_only else []
@@ -1107,27 +1527,60 @@ def run_lora_training(
             if str(getattr(model.base_model.model.config, "_name_or_path", "")).startswith(("/tmp/", "/cache/")):
                 model.base_model.model.config._name_or_path = target_repo
         try:
-            model.save_pretrained_merged(str(merged_dir), tokenizer, save_method="merged_16bit")
-        except RuntimeError as merge_err:
-            if gpu_total_gib < 90 or not (unsloth_bf16_snap and Path(unsloth_bf16_snap).exists()):
-                raise
+            if hasattr(model, "save_pretrained_merged") and not used_hf_peft_fallback:
+                model.save_pretrained_merged(str(merged_dir), tokenizer, save_method="merged_16bit")
+            else:
+                raise AttributeError("using standard PEFT merge_and_unload path")
+        except (RuntimeError, AttributeError) as merge_err:
             import gc
+            import shutil as _sh_m
             from peft import PeftModel
-            from transformers import AutoModelForImageTextToText
 
             _record_ev({"event": "stage", "stage": "merging_bf16_fallback", "job_id": job_id, "reason": str(merge_err)[:160]})
-            del model
-            gc.collect()
-            torch.cuda.empty_cache()
-            bf16_base = AutoModelForImageTextToText.from_pretrained(
-                unsloth_bf16_snap,
-                torch_dtype=torch.bfloat16,
-                device_map="cuda:0",
-                trust_remote_code=True,
-            )
-            model = PeftModel.from_pretrained(bf16_base, str(peft_source_dir)).merge_and_unload()
-            model.save_pretrained(str(merged_dir), safe_serialization=True)
-            tokenizer.save_pretrained(str(merged_dir))
+            if not use_4bit and hasattr(model, "merge_and_unload"):
+                model = model.merge_and_unload()
+                model.save_pretrained(str(merged_dir), safe_serialization=True)
+                tokenizer.save_pretrained(str(merged_dir))
+            elif is_inkling and gpu_total_gib >= 90 and (unsloth_bf16_snap and Path(unsloth_bf16_snap).exists()):
+                from transformers import AutoModelForImageTextToText
+
+                del model
+                gc.collect()
+                torch.cuda.empty_cache()
+                bf16_base = AutoModelForImageTextToText.from_pretrained(
+                    unsloth_bf16_snap,
+                    torch_dtype=torch.bfloat16,
+                    device_map="cuda:0",
+                    trust_remote_code=True,
+                )
+                model = PeftModel.from_pretrained(bf16_base, str(peft_source_dir)).merge_and_unload()
+                model.save_pretrained(str(merged_dir), safe_serialization=True)
+                tokenizer.save_pretrained(str(merged_dir))
+            elif local_snapshot and Path(local_snapshot).exists():
+                from transformers import AutoModelForCausalLM
+
+                del model
+                gc.collect()
+                torch.cuda.empty_cache()
+                bf16_base = AutoModelForCausalLM.from_pretrained(
+                    local_snapshot,
+                    torch_dtype=torch.bfloat16,
+                    device_map="auto" if gpu_total_gib >= 140 else "cpu",
+                    trust_remote_code=family_spec.trust_remote_code,
+                )
+                if len(tokenizer) != bf16_base.get_input_embeddings().weight.shape[0]:
+                    bf16_base.resize_token_embeddings(len(tokenizer))
+                model = PeftModel.from_pretrained(bf16_base, str(peft_source_dir)).merge_and_unload()
+                model.save_pretrained(str(merged_dir), safe_serialization=True)
+                tokenizer.save_pretrained(str(merged_dir))
+            else:
+                raise
+            # Copy custom `modeling_*.py` / `configuration_*.py` files into `merged_dir` when `trust_remote_code=True`
+            # so vLLM and private HF Hub repos are 100% self-contained!
+            if family_spec.trust_remote_code and local_snapshot and Path(local_snapshot).is_dir():
+                for py_f in Path(local_snapshot).glob("*.py"):
+                    if not (merged_dir / py_f.name).exists():
+                        _sh_m.copy2(py_f, merged_dir / py_f.name)
         merged_path = str(merged_dir)
 
         # Post-merge native `NVFP4 + MXFP8` expert quantization for `Inkling-2` (`vllm/models/inkling2` rejects BF16 experts!)
@@ -1310,6 +1763,45 @@ def run_lora_training(
         model.save_pretrained_gguf(str(gguf_dir), tokenizer, quantization_method=export_gguf)
         gguf_path = str(gguf_dir)
 
+    hub_pushed_repo = None
+    if push_to_hub and push_to_hub.strip():
+        from huggingface_hub import HfApi
+
+        eff_tok = hf_token or os.environ.get("BAFFLE_HF_TOKEN", "") or os.environ.get("HF_TOKEN", "")
+        if not eff_tok:
+            raise ValueError("push_to_hub requires HF_TOKEN / BAFFLE_HF_TOKEN or @vault:hf/token")
+        os.environ.pop("HF_HUB_OFFLINE", None)
+        os.environ.pop("TRANSFORMERS_OFFLINE", None)
+        repo_target = push_to_hub.strip()
+        upload_folder_src = Path(merged_path) if (merged_path and Path(merged_path).is_dir()) else out_dir
+        _record_ev(
+            {
+                "event": "stage",
+                "stage": "pushing_to_hub",
+                "job_id": job_id,
+                "repo_id": repo_target,
+                "source_dir": str(upload_folder_src),
+                "private": True,
+            }
+        )
+        api = HfApi(token=eff_tok)
+        api.create_repo(repo_id=repo_target, repo_type="model", private=True, exist_ok=True)
+        if hasattr(api, "upload_large_folder") and upload_folder_src == Path(merged_path or ""):
+            api.upload_large_folder(
+                repo_id=repo_target,
+                repo_type="model",
+                folder_path=str(upload_folder_src),
+                private=True,
+            )
+        else:
+            api.upload_folder(
+                repo_id=repo_target,
+                repo_type="model",
+                folder_path=str(upload_folder_src),
+                commit_message=f"baffle forge {adapter_name} ({'merged' if merged_path else 'lora'})",
+            )
+        hub_pushed_repo = repo_target
+
     peak_vram_gib = round(torch.cuda.max_memory_reserved(0) / (1024**3), 2)
     wall_total = round(time.monotonic() - t0, 1)
     total_cost_usd = round((wall_total / 3600.0) * hourly_usd, 4)
@@ -1337,6 +1829,7 @@ def run_lora_training(
         "mergedPath": merged_path,
         "quantMeta": quant_meta,
         "ggufPath": gguf_path,
+        "hubRepo": hub_pushed_repo,
         "elapsedSec": wall_total,
         "costUsd": total_cost_usd,
     }
@@ -1376,7 +1869,11 @@ def main(
     resume_adapter: bool = False,
     merge_16bit: bool = False,
     export_gguf: str = "",
+    push_to_hub: str = "",
     push_ctl_json: str = "",
+    probe_every: int = 0,
+    probe_prompts: int = 4,
+    probe_max_tokens: int = 256,
 ) -> None:
     # Fast RPC helper mode for pushing live mid-run control updates (`pause`, `stop_early`, `lr_scale`, `save_checkpoint`)!
     if push_ctl_json and job_id:
@@ -1499,7 +1996,12 @@ def main(
         resume_adapter=resume_adapter or (add_steps > 0) or sft_only_backup or bool(from_adapter),
         merge_16bit=merge_16bit,
         export_gguf=export_gguf,
+        push_to_hub=push_to_hub,
+        hf_token=hf_token,
         gpu_spec=modal_gpu,
         cached_repos=cache_res.get("cachedRepos") or {},
+        probe_every=probe_every,
+        probe_prompts=probe_prompts,
+        probe_max_tokens=probe_max_tokens,
     )
     print("BAFFLE_FORGE_DONE", json.dumps(res), flush=True)

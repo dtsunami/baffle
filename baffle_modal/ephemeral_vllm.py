@@ -211,16 +211,20 @@ def ensure_model_cached(model_repo: str, hf_token: str = "") -> dict:
             print(f"[baffle-modal] Volume cache HIT for '{model_repo}' ({ms}ms, 0 download needed)", flush=True)
             return {"wasCached": True, "localDir": local_dir, "prepMs": ms}
 
+    if hf_token:
+        os.environ["HF_TOKEN"] = hf_token
+    auth_mode = "authenticated" if hf_token else "unauthenticated"
     print(
-        f"[baffle-modal] Pre-caching '{model_repo}' on 8-core CPU node (Xet high-perf, $0 GPU burn)...",
+        f"[baffle-modal] Pre-caching '{model_repo}' on 8-core CPU node ({auth_mode}, Xet high-perf, $0 GPU burn)...",
         flush=True,
     )
     local_dir = snapshot_download(
         repo_id=model_repo,
         token=hf_token or None,
         cache_dir="/cache/hf/hub",
-        max_workers=16,
+        max_workers=4,
     )
+    os.environ.pop("HF_TOKEN", None)
     hf_token = ""
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.write_text(local_dir, encoding="utf-8")
@@ -328,11 +332,15 @@ def _run_ephemeral_worker_impl(
     # Restore SM-arch + CUDA-version partitioned JIT cache (`/cache/jit_cu132_sm120.tar` etc.) into fast local NVMe!
     family_spec = get_model_family_spec(model_repo)
     is_inkling_model = "inkling" in model_repo.lower() or "varloop" in model_repo.lower()
+    use_ergo_image = getattr(family_spec, "use_ergo_image", False)
     cuda_tag = "cu132" if family_spec.use_nightly_vllm else "cu130"
     jit_tar = Path(f"/cache/jit_{cuda_tag}_{sm_tag}.tar")
     legacy_jit_tar = Path("/cache/jit_caches_cu132.tar" if family_spec.use_nightly_vllm else "/cache/jit_caches.tar")
     jit_dirs = ["/root/.humming", "/root/.cache/vllm", "/root/.cache/flashinfer", "/root/.tilelang", "/root/.triton"]
-    src_tar = jit_tar if jit_tar.is_file() else (legacy_jit_tar if legacy_jit_tar.is_file() else None)
+    # The official Ergo image pins its own CUDA/FlashInfer build. Our cached JIT bundles were produced
+    # against cu130/cu132 wheels, so restoring them here would risk loading kernels compiled against a
+    # mismatched runtime. Cold-compile instead — slower first boot, but correct.
+    src_tar = None if use_ergo_image else (jit_tar if jit_tar.is_file() else (legacy_jit_tar if legacy_jit_tar.is_file() else None))
     if src_tar:
         print(f"[baffle-modal] Extracting warm JIT kernel bundle ({src_tar}) -> local NVMe...", flush=True)
         subprocess.run(["tar", "-xf", str(src_tar), "-C", "/"], stderr=subprocess.DEVNULL, check=False)
@@ -397,8 +405,11 @@ def _run_ephemeral_worker_impl(
             str(tp_size),
             "--max-model-len",
             str(ctx_len),
-            "--gpu-memory-utilization",
-            eff_gpu_util,
+            *(
+                []
+                if getattr(family_spec, "omit_gpu_memory_utilization", False)
+                else ["--gpu-memory-utilization", eff_gpu_util]
+            ),
             "--max-num-seqs",
             eff_max_seqs,
             "--safetensors-load-strategy",
@@ -428,10 +439,26 @@ def _run_ephemeral_worker_impl(
                 "--disable-custom-all-reduce",
                 "--enforce-eager",
             ]
+        # Ergo computes a per-expert output RMSNorm before the top-k sum, which requires all expert
+        # outputs on one rank. Pure TP shards them, so vLLM raises `NotImplementedError` at TP>1
+        # unless expert parallelism is enabled. Only meaningful when tp_size > 1.
+        if getattr(family_spec, "requires_expert_parallel", False) and tp_size > 1:
+            cmd += ["--enable-expert-parallel"]
+        if family_spec.trust_remote_code:
+            cmd += ["--trust-remote-code"]
         if not serving_merged and lora_name:
             lora_dir = Path(f"/cache/loras/{lora_name}")
             if lora_dir.is_dir():
                 cmd += ["--enable-lora", "--lora-modules", f"{lora_name}={lora_dir}"]
+                if (lora_dir / "chat_template.jinja").is_file():
+                    cmd += ["--chat-template", str(lora_dir / "chat_template.jinja")]
+        elif family_spec.inject_sovereign_chatml and not serving_merged:
+            tpl_file = Path("/tmp/sovereign_chatml.jinja")
+            if not tpl_file.is_file():
+                from baffle_modal.model_specs import SOVEREIGN_CHATML_TEMPLATE
+
+                tpl_file.write_text(SOVEREIGN_CHATML_TEMPLATE, encoding="utf-8")
+            cmd += ["--chat-template", str(tpl_file)]
         if family_spec.disable_multimodal_images and not is_inkling_model:
             cmd += ["--limit-mm-per-prompt", '{"image":0,"video":0}']
         if is_inkling_model:
@@ -941,6 +968,59 @@ def run_ephemeral_worker(
     _run_ephemeral_worker_impl(model_repo, tp_size, max_model_len, idle_kill_sec, hf_token, lora_name, loop_passes)
 
 
+# `Amazon-FMR/Ergo` ships `model_type: ergo` / `ErgoForCausalLM` with NO `auto_map` and NO `.py`
+# modeling files, so `--trust-remote-code` cannot rescue it — there is no remote code to load.
+# vLLM PR #71117 ("[Model] Add Ergo support") is still OPEN as of 2026-12-02, so neither the
+# nightly wheel nor transformers 5.25.0 recognizes the architecture.
+# vLLM PR #71118 ships an official purpose-built image instead; use it verbatim.
+ergo_image = (
+    modal.Image.from_registry(
+        "vllm/vllm-openai:amazon-fmr-ergo",
+        add_python=None,  # image already provides its own Python + vLLM entrypoint
+    )
+    .entrypoint([])  # drop the upstream `vllm serve` ENTRYPOINT so Modal can run our worker
+    # This image exposes its interpreter as `python3` only — there is no `python` on PATH. Modal's
+    # `.pip_install(...)` shells out to `python -m pip` and dies with
+    # `/bin/sh: 1: python: not found` (exit 127). Symlink FIRST so both our pip step and Modal's own
+    # container bootstrap (which also expects `python`) resolve correctly.
+    .run_commands(
+        "ln -sf \"$(command -v python3)\" /usr/local/bin/python",
+        "python3 -m pip install --no-cache-dir "
+        "'pynacl>=1.5.0' 'fastapi>=0.115.0' 'uvicorn>=0.34.0' 'httpx>=0.28.0' "
+        "'huggingface_hub[hf_transfer]>=0.34.0'",
+    )
+    .env(
+        {
+            "DO_NOT_TRACK": "1",
+            "VLLM_NO_USAGE_STATS": "1",
+            "HF_HUB_DISABLE_TELEMETRY": "1",
+            "HF_XET_HIGH_PERFORMANCE": "1",
+            "HF_HOME": "/cache/hf",
+        }
+    )
+    .add_local_python_source("baffle_modal")
+)
+
+
+@app.function(
+    image=ergo_image,
+    gpu="B200:4",  # Overridden dynamically via `.with_options(gpu=...)` in `main()`!
+    max_containers=1,
+    volumes={"/cache": hf_vol},
+    timeout=86400,
+)
+def run_ephemeral_worker_ergo(
+    model_repo: str,
+    tp_size: int = 4,
+    max_model_len: int = 65536,
+    idle_kill_sec: int = 300,
+    hf_token: str = "",
+    lora_name: str = "",
+    loop_passes: int = 0,
+) -> None:
+    _run_ephemeral_worker_impl(model_repo, tp_size, max_model_len, idle_kill_sec, hf_token, lora_name, loop_passes)
+
+
 @app.function(
     image=vllm_nightly_image,
     gpu="RTX-PRO-6000",  # Overridden dynamically via `.with_options(gpu=...)` in `main()`!
@@ -1237,7 +1317,12 @@ def main(
     # Scale host RAM reservation & pick `run_ephemeral_worker_nightly` whenever `family_spec.use_nightly_vllm`
     # is set (`Inkling-2-Mini` AND `Qwen3.8-27B` / `BAAI/AREX-2` Gated DeltaNet require `vLLM >= 0.35` + `transformers >= 5.24`)!
     family_spec = get_model_family_spec(model_repo)
-    base_fn = run_ephemeral_worker_nightly if family_spec.use_nightly_vllm else run_ephemeral_worker
+    if getattr(family_spec, "use_ergo_image", False):
+        base_fn = run_ephemeral_worker_ergo
+    elif family_spec.use_nightly_vllm:
+        base_fn = run_ephemeral_worker_nightly
+    else:
+        base_fn = run_ephemeral_worker
     host_mem_mib = 393216 if ("deepseek-v4" in model_repo.lower() or tp_size >= 4) else 98304
     worker_fn = base_fn.with_options(gpu=modal_gpu, memory=host_mem_mib)
     worker_fn.remote(

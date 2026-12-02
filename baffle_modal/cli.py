@@ -11,7 +11,7 @@ from pathlib import Path
 SCRIPT_PATH = Path(__file__).resolve().parent / "ephemeral_vllm.py"
 
 
-BAFFLE_PREFIXES = ("baffle-", "ephemeral_vllm.py", "forge_trainer.py", "inkling_quant.py")
+BAFFLE_PREFIXES = ("baffle-", "ephemeral_vllm.py", "forge_trainer.py", "forge_distill.py", "inkling_quant.py")
 
 
 def _is_baffle_app(row: dict) -> bool:

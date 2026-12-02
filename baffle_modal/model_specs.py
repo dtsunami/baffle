@@ -11,6 +11,28 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 
+SOVEREIGN_CHATML_TEMPLATE = """{%- if messages[0]['role'] == 'system' %}
+    {{- '<|im_start|>system\\n' + messages[0]['content'] + '<|im_end|>\\n' }}
+{%- endif %}
+{%- for message in messages %}
+    {%- set content = message.content or '' %}
+    {%- if message.role == 'assistant' and message.reasoning_content and not (clear_thinking | default(true)) and not content.lstrip().startswith('<think>') %}
+        {%- set content = '<think>\\n' + message.reasoning_content + '\\n</think>\\n' + content %}
+    {%- endif %}
+    {%- if (message.role == 'user') or (message.role == 'system' and not loop.first) or (message.role == 'assistant') %}
+        {{- '<|im_start|>' + message.role + '\\n' + content + '<|im_end|>\\n' }}
+    {%- endif %}
+{%- endfor %}
+{%- if add_generation_prompt %}
+    {{- '<|im_start|>assistant\\n' }}
+    {%- if enable_thinking is defined and enable_thinking is true %}
+        {{- '<think>\\n' }}
+    {%- elif enable_thinking is defined and enable_thinking is false %}
+        {{- '<think>\\n\\n</think>\\n' }}
+    {%- endif %}
+{%- endif %}"""
+
+
 @dataclass(frozen=True)
 class ModelFamilySpec:
     family: str
@@ -27,9 +49,25 @@ class ModelFamilySpec:
     post_merge_quant: str = "none"  # 'inkling2_nvfp4_mxfp8' | 'none'
     unsloth_4bit_hub_override: str | None = None
     unsloth_16bit_merge_repo: str | None = None
+    trust_remote_code: bool = False
+    inject_sovereign_chatml: bool = False
+    save_embed_and_lm_head: bool = False
 
     # Serving defaults (`ephemeral_vllm.py`)
     use_nightly_vllm: bool = False
+    # Route to the official `vllm/vllm-openai:amazon-fmr-ergo` image (vLLM PR #71118). Required for
+    # `Amazon-FMR/Ergo`: upstream Ergo support (PR #71117) is NOT merged, so no wheel recognizes it.
+    use_ergo_image: bool = False
+    # Ergo applies a per-expert output RMSNorm BEFORE the top-k sum, which needs every expert output
+    # resident on a single rank. Plain tensor parallelism shards expert outputs across ranks, so
+    # vLLM hard-fails with `NotImplementedError` unless `--enable-expert-parallel` is passed at TP>1.
+    requires_expert_parallel: bool = False
+    # Newer vLLM builds (the Ergo image included) size an EXTENSIBLE KV cache from memory measured
+    # AFTER warmup and CUDA-graph capture, so they need no headroom below 1.0. Passing
+    # `--gpu-memory-utilization 0.92` there is actively harmful — vLLM warned it was holding
+    # 9.82 GiB out of the KV cache, leaving only 10.8 GiB (123k tokens, 1.88x concurrency) when
+    # ~19.67 GiB was available. Omit the flag entirely for these families.
+    omit_gpu_memory_utilization: bool = False
     direct_reasoning_parser: str | None = None
     reasoning_parser_candidates: tuple[str, ...] = ()
     default_temperature: float = 0.2
@@ -51,11 +89,18 @@ MODEL_ALIASES: dict[str, str] = {
     "inkling2-mini": "thinkingmachines/Inkling-2-Mini",
     "inkling-2-varloop": "thinkingmachines/TML-d24-varloop-research",
     "inkling-2-small": "thinkingmachines/Inkling-2-Small",
+    "ripple-65b": "ricursiveAI/Ripple-65B-Base-Preview",
+    "ripple65b": "ricursiveAI/Ripple-65B-Base-Preview",
+    "ripple-65b-base": "ricursiveAI/Ripple-65B-Base-Preview",
+    "ripple-65b-base-preview": "ricursiveAI/Ripple-65B-Base-Preview",
     "arex-2": "BAAI/AREX-2",
     "arex2": "BAAI/AREX-2",
     "arex-2-27b": "BAAI/AREX-2",
     "baai/arex-2": "BAAI/AREX-2",
     "qwen3.8-27b": "Qwen/Qwen3.8-27B",
+    "qwen3.8-flash-next": "Qwen/Qwen3.8-Flash-Next",
+    "qwen3.8-flash": "Qwen/Qwen3.8-Flash-Next",
+    "qwen3-30b-a3b": "Qwen/Qwen3-30B-A3B",
     "qwen3-32b": "Qwen/Qwen3-32B",
     "gemma-4-31b": "google/gemma-4-31b-it",
     "deepseek-v4.1-flash-1017": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
@@ -195,6 +240,69 @@ FAMILY_SPECS: dict[str, ModelFamilySpec] = {
         default_ctx_75g=65536,
         default_ctx_small=32768,
     ),
+    # `ricursiveAI/Ripple-65B-Base-Preview`:
+    # 65B dense thin-and-deep Transformer (80 layers, d_model=5120, SWA + Global NoPE + value residuals + FFN clipping).
+    #   - ~130 GiB BF16 weights -> fits natively in 16-bit BF16 on `1xB200` (180 GiB, `min_vram_gib_for_16bit_lora=165.0`),
+    #     while auto-selecting 4-bit QLoRA (~36 GiB) on `RTX-PRO-6000` (96 GiB) / `H200` (141 GiB) / `H100` (80 GiB).
+    #   - Requires `trust_remote_code=True`, Sovereign ChatML template injection (zero `<tool_call>` attractor!),
+    #     and `save_embed_and_lm_head=True` so `<|im_start|>` / `<|im_end|>` embeddings receive sharp gradients on Base.
+    "ripple_dense": ModelFamilySpec(
+        family="ripple_dense",
+        default_load_in_4bit=False,
+        min_vram_gib_for_16bit_lora=165.0,
+        use_unsloth_auto_lora_modules=True,
+        lora_target_modules=(
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "g_proj",
+            "o_proj",
+            "gate_proj",
+            "up_proj",
+            "down_proj",
+        ),
+        instruction_part="<|im_start|>user\n",
+        response_part="<|im_start|>assistant\n",
+        fallback_instruction_parts=("<|im_start|>user",),
+        fallback_response_parts=("<|im_start|>assistant",),
+        trust_remote_code=True,
+        inject_sovereign_chatml=True,
+        save_embed_and_lm_head=True,
+        use_nightly_vllm=True,
+        direct_reasoning_parser="deepseek_r1",
+        reasoning_parser_candidates=("deepseek_r1", "qwen3"),
+        default_temperature=0.2,
+        default_top_p=0.95,
+        supports_enable_thinking_kwarg=True,
+        default_max_tokens=16384,
+        default_ctx_140g=65536,
+        default_ctx_75g=32768,
+        default_ctx_small=16384,
+    ),
+    # `Amazon-FMR/Ergo` — 1.1T MoE (256 routed experts/layer, 8 active + 1 shared), 55B active/token.
+    # The default HF repo ships MXFP4 (626 GB); `-mxfp8` is 1.17 TB and `-bf16` is 2.22 TB.
+    # The card states vLLM and SGLang support it from day one, and the repo ships its own chat
+    # template — so do NOT inject Sovereign ChatML here (that is for pretrain-only checkpoints
+    # like Ripple-65B which have no template at all).
+    # Reasoning is ALWAYS on and cannot be disabled ("Fixed reasoning effort" per the model card),
+    # so no `enable_thinking` kwarg and no reasoning-effort control.
+    "ergo_moe": ModelFamilySpec(
+        family="ergo_moe",
+        default_load_in_4bit=True,
+        min_vram_gib_for_16bit_lora=1200.0,
+        use_unsloth_auto_lora_modules=True,
+        use_nightly_vllm=False,
+        use_ergo_image=True,
+        requires_expert_parallel=True,
+        omit_gpu_memory_utilization=True,
+        default_temperature=0.2,
+        default_top_p=0.95,
+        supports_enable_thinking_kwarg=False,
+        default_max_tokens=32768,
+        default_ctx_140g=65536,
+        default_ctx_75g=32768,
+        default_ctx_small=32768,
+    ),
     "deepseek_frontier": ModelFamilySpec(
         family="deepseek_frontier",
         default_load_in_4bit=True,
@@ -225,12 +333,16 @@ def get_model_family_spec(model_repo: str) -> ModelFamilySpec:
         return FAMILY_SPECS["inkling2_varloop"]
     if "inkling" in low:
         return FAMILY_SPECS["inkling2"]
+    if "ripple" in low or "ricursive" in low:
+        return FAMILY_SPECS["ripple_dense"]
     if "arex" in low or "qwen3.8" in low or "qwen3.5" in low or "qwen3-next" in low:
         return FAMILY_SPECS["qwen3_hybrid_27b"]
     if "qwen" in low or "qwq" in low:
         return FAMILY_SPECS["qwen_dense"]
     if "gemma" in low:
         return FAMILY_SPECS["gemma"]
+    if "ergo" in low:
+        return FAMILY_SPECS["ergo_moe"]
     if "deepseek" in low or "kimi" in low:
         return FAMILY_SPECS["deepseek_frontier"]
     # Safe ChatML-first default for open HuggingFace checkpoints

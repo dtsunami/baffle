@@ -136,6 +136,76 @@ export function normalizeGpuPreset(raw = '4xh100') {
 }
 
 /**
+ * Shared HuggingFace token resolver across `ModalEphemeralManager` (inference) and
+ * `ForgeTrainController` (`baffle forge cache|inspect|train|merge` headless CLI & REPL).
+ *
+ * Checks (in priority order):
+ *   1. Unlocked `@vault:hf/token`
+ *   2. `process.env.{BAFFLE_HF_TOKEN, HF_TOKEN, HUGGING_FACE_HUB_TOKEN}`
+ *   3. `~/.baffle/.env` (or `BAFFLE_HOME/.env`), `~/.davai/.env`, `./.env`
+ *      — also tolerates common `HT_TOKEN=` typo if it holds an `hf_...` token!
+ *   4. `~/.cache/huggingface/token` (or `HF_HOME/token`)
+ *
+ * @param {{ vault?: any, home?: string, env?: NodeJS.ProcessEnv, cwd?: string }} [opts]
+ * @returns {string}
+ */
+export function discoverLocalHfToken(opts = {}) {
+  const { vault = null, env = process.env, cwd = REPO_ROOT } = opts;
+  if (vault?.unlocked && vault.has?.('hf/token')) {
+    const v = String(vault.get('hf/token') || '').trim();
+    if (v) return v;
+  }
+  for (const k of ['BAFFLE_HF_TOKEN', 'HF_TOKEN', 'HUGGING_FACE_HUB_TOKEN']) {
+    if (env[k]?.trim()) return env[k].trim();
+  }
+  if (env.HT_TOKEN?.trim().startsWith('hf_')) return env.HT_TOKEN.trim();
+
+  const osHome = env.USERPROFILE || env.HOME || '';
+  const baffleHome = opts.home || (env.BAFFLE_HOME?.trim() ? path.resolve(env.BAFFLE_HOME.trim()) : osHome ? path.join(osHome, '.baffle') : '');
+  const envPaths = [
+    baffleHome ? path.join(baffleHome, '.env') : '',
+    osHome ? path.join(osHome, '.baffle', '.env') : '',
+    osHome ? path.join(osHome, '.davai', '.env') : '',
+    cwd ? path.join(cwd, '.env') : '',
+    path.join(REPO_ROOT, '.env'),
+  ].filter(Boolean);
+
+  const seen = new Set();
+  for (const envPath of envPaths) {
+    const norm = path.resolve(envPath);
+    if (seen.has(norm) || !fs.existsSync(norm)) continue;
+    seen.add(norm);
+    try {
+      const raw = fs.readFileSync(norm, 'utf8');
+      const m = /^\s*(?:export\s+)?(?:BAFFLE_HF_TOKEN|HF_TOKEN|HUGGING_FACE_HUB_TOKEN)\s*=\s*['"]?([^'"\r\n#]+)['"]?/m.exec(raw);
+      if (m?.[1]?.trim()) return m[1].trim();
+      // Catch `HT_TOKEN=hf_...` typo cleanly if the value is clearly a HuggingFace token
+      const typo = /^\s*(?:export\s+)?HT_TOKEN\s*=\s*['"]?(hf_[^'"\r\n#\s]+)['"]?/m.exec(raw);
+      if (typo?.[1]?.trim()) return typo[1].trim();
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const hfCacheCandidates = [
+    env.HF_TOKEN_PATH || '',
+    env.HF_HOME ? path.join(env.HF_HOME, 'token') : '',
+    osHome ? path.join(osHome, '.cache', 'huggingface', 'token') : '',
+  ].filter(Boolean);
+  for (const tokFile of hfCacheCandidates) {
+    if (fs.existsSync(tokFile)) {
+      try {
+        const tok = fs.readFileSync(tokFile, 'utf8').trim();
+        if (tok) return tok;
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  return '';
+}
+
+/**
  * Streaming `<think>...</think>` splitter for open-weight reasoning models.
  * If vLLM already split `reasoning_content`, `feedText` simply passes normal text through;
  * if a new checkpoint like `deepseek-v4.1-flash-1017` emits literal `<think>...</think>` tags
@@ -325,33 +395,7 @@ export class ModalEphemeralManager {
    * phase-by-phase spin-up latency (`spinupTotalMs`, `containerAllocMs`, `hfCacheMs`, `vllmInitMs`).
    */
   #discoverLocalHfToken() {
-    if (this.vault?.unlocked && this.vault.has('hf/token')) return this.vault.get('hf/token');
-    if (process.env.BAFFLE_HF_TOKEN) return process.env.BAFFLE_HF_TOKEN;
-    if (process.env.HF_TOKEN) return process.env.HF_TOKEN;
-    const osHome = process.env.USERPROFILE || process.env.HOME || '';
-    const hfCacheTok = path.join(osHome, '.cache', 'huggingface', 'token');
-    if (osHome && fs.existsSync(hfCacheTok)) {
-      try {
-        return fs.readFileSync(hfCacheTok, 'utf8').trim();
-      } catch {
-        /* ignore */
-      }
-    }
-    for (const envPath of [
-      path.join(osHome, '.baffle', '.env'),
-      path.join(osHome, '.davai', '.env'),
-      path.join(REPO_ROOT, '.env'),
-    ]) {
-      if (fs.existsSync(envPath)) {
-        try {
-          const m = /^\s*HF_TOKEN\s*=\s*['"]?([^'"\r\n]+)['"]?/m.exec(fs.readFileSync(envPath, 'utf8'));
-          if (m?.[1]) return m[1].trim();
-        } catch {
-          /* ignore */
-        }
-      }
-    }
-    return '';
+    return discoverLocalHfToken({ vault: this.vault });
   }
 
   /**
@@ -477,11 +521,34 @@ export class ModalEphemeralManager {
         }
       };
 
+      // Modal prints a FATAL runner error and then produces no further output. Without this the
+      // progress watchdog sits for its full `stallTimeoutMs` (15 min) after the run is already
+      // dead — observed on the Ergo 626 GB pull, where the client died during cache-function
+      // shutdown and the harness waited another 15 minutes before reporting a "stall".
+      const FATAL_RUNNER_RE =
+        /Runner failed with exception|Runner has been shutting down for too long|Function call failed|modal\.exception\.(?:RemoteError|ExecutionError|FunctionTimeoutError)|CUDA out of memory|torch\.OutOfMemoryError/i;
+
+      let fatalSeen = null;
+      const noteFatal = (line) => {
+        if (fatalSeen || !FATAL_RUNNER_RE.test(line)) return;
+        fatalSeen = line.trim().slice(0, 300);
+        // Give the child a brief grace window to exit on its own so `close` reports the real code;
+        // if it is still alive after that, fail fast rather than waiting out the stall watchdog.
+        setTimeout(() => {
+          if (this.state !== 'spawning') return;
+          clearAllTimers();
+          this.kill().catch(() => {});
+          this.state = 'error';
+          this.lastError = `Modal runner failed during spawn: ${fatalSeen}`;
+          reject(new Error(this.lastError));
+        }, 15_000).unref?.();
+      };
+
       const handleLine = (line) => {
         bumpProgressWatchdog();
         captureAppId(line);
+        noteFatal(line);
         onLog?.(line);
-
         const g = /^BAFFLE_MODAL_GPU_SPINUP_START\s+(\{.+\})$/.exec(line.trim());
         if (g) {
           try {
@@ -549,6 +616,7 @@ export class ModalEphemeralManager {
         bumpProgressWatchdog();
         for (const l of chunk.split(/\r?\n/).filter(Boolean)) {
           captureAppId(l);
+          noteFatal(l);
           onLog?.(l);
         }
       });
@@ -816,7 +884,7 @@ export class ModalEphemeralManager {
     return {
       name: `modal-e2ee(${self.gpuConfig.gpu})`,
       model: self.model,
-      async *send({ system, messages, signal }) {
+      async *send({ system, messages, signal, maxTokens }) {
         if (!self.isReady()) {
           throw new Error('Modal E2EE worker is not running — run `/modal spawn 4xh100` or `/modal spawn 4xb200` first');
         }
@@ -842,8 +910,12 @@ export class ModalEphemeralManager {
           const totalPromptChars = flatMessages.reduce((acc, m) => acc + (m.content?.length || 0) + 16, 0);
           const estPromptTokens = Math.ceil(totalPromptChars / 3.2);
           const ctxCeiling = self.maxModelLen || 262144;
-          const desiredMax = isInkling ? (ctxCeiling >= 524288 ? 65536 : ctxCeiling >= 131072 ? 32768 : 16384) : 16384;
-          const safeMaxTokens = Math.max(512, Math.min(desiredMax, ctxCeiling - estPromptTokens - 512));
+          const familyMax = isInkling ? (ctxCeiling >= 524288 ? 65536 : ctxCeiling >= 131072 ? 32768 : 16384) : 16384;
+          // Honor a caller-supplied `maxTokens` (benchmarks, evals) instead of always using the
+          // family ceiling. Without this the bench printed "512 max tokens" while the adapter
+          // silently requested 16384, and Ergo — which always reasons — ran to 5720 tokens.
+          const desiredMax = Number(maxTokens) > 0 ? Math.min(Number(maxTokens), familyMax) : familyMax;
+          const safeMaxTokens = Math.max(1, Math.min(desiredMax, ctxCeiling - estPromptTokens - 512));
 
           const inner = {
             model: self.model,

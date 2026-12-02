@@ -23,7 +23,7 @@ USAGE
   baffle doctor [--json]           check environment, keys, vault, sandbox, audit chain & audio (also /doctor)
       --fix [-y]                   print a fix command for each failing check and run it only on explicit "y"
   baffle model teardown [--all|--dry-run|--json|<ap-...>]  destroy active Modal app instances (also baffle modal ...)
-  baffle forge <profiles|dataset|cache|inspect|train|resume|merge|quantize|eval|jobs|diag>  Sovereign LoRA SFT/cDPO CLI
+  baffle forge <profiles|pathclear|dataset|distill|cache|inspect|train|resume|merge|quantize|eval|jobs|diag>  Sovereign LoRA SFT/cDPO CLI
 
 OPTIONS
   -p, --print              headless stdout mode (no TUI)
@@ -408,6 +408,50 @@ async function main() {
       }
       return 0;
     }
+    if (sub === 'bench' || sub === 'benchmark') {
+      const { resolveBenchTargets, ModelBenchSweep, formatBenchReport, parseBenchArgs, BENCH_PROMPTS } =
+        await import('../src/forge/index.js');
+      const { reapAllTrackedModalResourcesSync } = await import('../src/baffle/modal_reaper.js');
+      const opts = parseBenchArgs(rawArgv.slice(2));
+      let targets;
+      try {
+        targets = resolveBenchTargets(opts);
+      } catch (err) {
+        process.stderr.write(`${err.message}\n`);
+        return 2;
+      }
+      process.stdout.write(
+        `Baffle Forge Model Benchmark — ${targets.length} model(s), sequential ephemeral Modal spawns\n` +
+          targets.map((t) => `  ${t.model} @ ${t.gpu}`).join('\n') +
+          `\n  Prompts: ${opts.shortOnly ? 'short-ack only' : 'short-ack + long-decode (512 max tokens)'}\n`,
+      );
+      const sweep = new ModelBenchSweep({
+        targets,
+        cooldownMs: opts.cooldownMs,
+        prompts: opts.shortOnly ? [BENCH_PROMPTS.short] : null,
+      });
+      const benchSig = () => {
+        sweep.aborted = true;
+        reapAllTrackedModalResourcesSync();
+        process.exit(130);
+      };
+      process.once('SIGINT', benchSig);
+      process.once('SIGTERM', benchSig);
+      sweep.on('log', (l) => process.stderr.write(`${l}\n`));
+      try {
+        const rows = await sweep.run();
+        if (opts.json) process.stdout.write(JSON.stringify(rows, null, 2) + '\n');
+        else process.stdout.write(formatBenchReport(rows));
+        return rows.every((r) => r.instantiated) ? 0 : 1;
+      } finally {
+        process.off('SIGINT', benchSig);
+        process.off('SIGTERM', benchSig);
+      }
+    }
+    if (sub === 'pathclear' || sub === 'path-clear') {
+      const { forgePathclearCli } = await import('../src/forge/index.js');
+      return await forgePathclearCli(rawArgv.slice(2), { home: resolveBaffleHome() });
+    }
     if (sub === 'dataset') {
       const home = resolveBaffleHome();
       const positional = rawArgv.slice(2).filter((a) => !a.startsWith('-'));
@@ -427,11 +471,62 @@ async function main() {
       const mbDpo = (ds.dpoBytes / (1024 * 1024)).toFixed(2);
       process.stdout.write(
         `✓ Baffle Forge dataset written to ${outDir}\n` +
-          `  Sessions scanned : ${ds.scannedSessions} (deduped across local + imported; ${ds.skippedRawSecretTurns} raw-secret turns skipped)\n` +
+          `  Sessions scanned : ${ds.scannedSessions} (${ds.dedupedPrefixTurns} prefix sub-turns + ${ds.dedupedDuplicateRows} duplicate rows deduped; ${ds.skippedRawSecretTurns} raw-secret turns skipped)\n` +
           `  SFT trajectories : ${ds.sftCount} (${mbSft} MB) -> sft_trajectories.jsonl [${byH || 'seeds'}]\n` +
-          `  5-way DPO pairs  : ${ds.dpoCount} (${mbDpo} MB) -> dpo_pairs.jsonl\n`,
+          `  Contrastive DPO  : ${ds.dpoCount} (${mbDpo} MB) -> dpo_pairs.jsonl\n`,
       );
       return 0;
+    }
+    if (sub === 'distill') {
+      const {
+        parseForgeDistillArgs,
+        formatForgeDistillDryRun,
+        ForgeDistillController,
+      } = await import('../src/forge/index.js');
+      const { reapAllTrackedModalResourcesSync } = await import('../src/baffle/modal_reaper.js');
+      const home = resolveBaffleHome();
+      const cfg = parseForgeDistillArgs(rawArgv.slice(2), { home });
+      if (cfg.dryRun) {
+        process.stdout.write(formatForgeDistillDryRun(cfg));
+        return 0;
+      }
+      process.stdout.write(formatForgeDistillDryRun(cfg));
+      const ctl = new ForgeDistillController(cfg);
+      const distSig = () => {
+        reapAllTrackedModalResourcesSync();
+        process.exit(130);
+      };
+      process.once('SIGINT', distSig);
+      process.once('SIGTERM', distSig);
+      ctl.on('log', (line) => process.stderr.write(`  [modal] ${line}\n`));
+      try {
+        const res = await ctl.run();
+        const byT = Object.entries(res.byTeacher || {})
+          .map(([t, n]) => `${t}=${n}`)
+          .join(', ');
+        process.stdout.write(
+          `✓ Sovereign Modal distillation complete!\n` +
+            `  Prompts processed : ${res.totalPrompts} (${res.skippedExisting} already-distilled seeds skipped)\n` +
+            `  Accepted SFT      : ${res.acceptedSft} -> ${res.outSft} [${byT || 'none'}]\n` +
+            `  Natural cDPO pairs: ${res.emittedDpo} -> ${res.outDpo}\n`,
+        );
+        if (cfg.rebuildDataset && res.acceptedSft > 0) {
+          const ds = buildForgeDataset({
+            sessionsDir: path.join(home, 'sessions'),
+            importedRootDir: path.join(home, 'imported_sessions'),
+            includeSiblingHarnesses: true,
+            outDir: cfg.outDir,
+            returnRows: false,
+          });
+          process.stdout.write(
+            `✓ Merged into ${cfg.outDir}: ${ds.sftCount} total SFT trajectories · ${ds.dpoCount} total DPO pairs\n`,
+          );
+        }
+        return 0;
+      } finally {
+        process.off('SIGINT', distSig);
+        process.off('SIGTERM', distSig);
+      }
     }
     if (sub === 'jobs' || sub === 'list') {
       const { listForgeJobs } = await import('../src/forge/index.js');
@@ -715,7 +810,7 @@ async function main() {
       return 0;
     }
     process.stderr.write(
-      'Usage: baffle forge <profiles | dataset [outDir] | cache | inspect | train | resume | merge | quantize | eval [A0|A1] | jobs | diag>\n',
+      'Usage: baffle forge <profiles | pathclear | bench | dataset [outDir] | distill | cache | inspect | train | resume | merge | quantize | eval [A0|A1] | jobs | diag>\n',
     );
     return 2;
   }

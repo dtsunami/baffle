@@ -14,7 +14,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolveModalRunner, resolveHfModelId } from '../baffle/modal_ephemeral.js';
+import { resolveModalRunner, resolveHfModelId, discoverLocalHfToken } from '../baffle/modal_ephemeral.js';
 import { defaultForgeAdapterName, getModelSpec } from '../baffle/model_specs.js';
 import {
   setModalPythonCmd,
@@ -62,6 +62,7 @@ export function summarizeForgeTelemetry(jobDir) {
   const meta = fs.existsSync(metaFile) ? JSON.parse(fs.readFileSync(metaFile, 'utf8')) : {};
   const sftTicks = [];
   const dpoTicks = [];
+  const probeTicks = [];
   if (fs.existsSync(telemFile)) {
     for (const ln of fs.readFileSync(telemFile, 'utf8').split(/\r?\n/)) {
       if (!ln.trim()) continue;
@@ -70,6 +71,8 @@ export function summarizeForgeTelemetry(jobDir) {
         if (ev.event === 'telemetry') {
           if (ev.phase === 'dpo') dpoTicks.push(ev);
           else sftTicks.push(ev);
+        } else if (ev.event === 'probe') {
+          probeTicks.push(ev);
         }
       } catch {
         /* ignore */
@@ -94,11 +97,29 @@ export function summarizeForgeTelemetry(jobDir) {
       lastRewardAcc: arr[arr.length - 1].reward_acc ?? null,
     };
   };
+  // Zero-gradient in-loop protocol probes (`--probe-every N`). Structural subset of the real
+  // verifier, so these read optimistically high vs. `baffle forge eval` — trend, not ground truth.
+  const probeSeries = probeTicks.length
+    ? {
+        count: probeTicks.length,
+        lastStep: probeTicks[probeTicks.length - 1].step ?? null,
+        firstProtocolOk: probeTicks[0].protocol_ok_rate ?? null,
+        lastProtocolOk: probeTicks[probeTicks.length - 1].protocol_ok_rate ?? null,
+        bestProtocolOk: Math.max(...probeTicks.map((p) => p.protocol_ok_rate ?? 0)),
+        lastPayloadOk: probeTicks[probeTicks.length - 1].payload_ok_rate ?? null,
+        lastSentinelOk: probeTicks[probeTicks.length - 1].sentinel_ok_rate ?? null,
+        totalBleed: probeTicks.reduce((a, p) => a + (p.bleed_count || 0), 0),
+        errors: probeTicks.filter((p) => p.error).length,
+      }
+    : null;
+
   return {
     jobDir,
     meta,
     sft: statSeries(sftTicks),
     dpo: statSeries(dpoTicks),
+    probe: probeSeries,
+    probeTicks,
   };
 }
 
@@ -169,6 +190,9 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
   let numEpochs = 1;
   let learningRate = 1e-4;
   let loadIn4bitMode = 'auto';
+  let probeEvery = 0;
+  let probePrompts = 4;
+  let probeMaxTokens = 256;
   let smokeSteps = 0;
   let addSteps = 0;
   let dpoOnly = false;
@@ -185,6 +209,7 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
   let resumeAdapter = sub === 'resume' || mergeOnly;
   let merge16bit = mergeOnly;
   let exportGguf = '';
+  let pushToHub = '';
   let noDpo = false;
   let noTui = false;
   let dryRun = false;
@@ -220,7 +245,12 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
     else if (a === '--add-steps') {
       addSteps = Number(argv[++i] || 100);
       resumeAdapter = true;
-    } else if (a === '--smoke-steps' || a === '--steps') smokeSteps = Number(argv[++i] || 5);
+    } else if (a === '--probe-every') probeEvery = Math.max(0, Number(argv[++i] || 0));
+    else if (a === '--probe') probeEvery = 50;
+    else if (a === '--no-probe') probeEvery = 0;
+    else if (a === '--probe-prompts') probePrompts = Math.max(1, Number(argv[++i] || 4));
+    else if (a === '--probe-max-tokens') probeMaxTokens = Math.max(64, Number(argv[++i] || 256));
+    else if (a === '--smoke-steps' || a === '--steps') smokeSteps = Number(argv[++i] || 5);
     else if (a === '--smoke') smokeSteps = 5;
     else if (a === '--dpo-only') dpoOnly = true;
     else if (a === '--merge-only') {
@@ -230,6 +260,7 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
     } else if (a === '--resume') resumeAdapter = true;
     else if (a === '--merge' || a === '--merge-16bit') merge16bit = true;
     else if (a === '--export-gguf') exportGguf = argv[++i] || 'q4_k_m';
+    else if (a === '--push-to-hub' || a === '--hub-repo') pushToHub = argv[++i] || '';
     else if (a === '--sft-file') sftFile = argv[++i] || sftFile;
     else if (a === '--dpo-file') dpoFile = argv[++i] || dpoFile;
     else if (a === '--no-dpo') {
@@ -271,6 +302,9 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
     loadIn4bitMode,
     inspectOnly,
     cacheOnly,
+    probeEvery,
+    probePrompts,
+    probeMaxTokens,
     smokeSteps,
     addSteps,
     dpoOnly,
@@ -283,6 +317,7 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
     resumeAdapter,
     merge16bit,
     exportGguf,
+    pushToHub,
     sftFile,
     dpoFile: noDpo ? '' : dpoFile,
     noDpo: noDpo || !dpoFile,
@@ -323,9 +358,14 @@ export function formatForgeDryRunSummary(ctl) {
     `  Base Model : ${ctl.baseModel} (family=${getModelSpec(ctl.baseModel).family || 'auto'}, 4bit=${ctl.loadIn4bitMode})\n` +
     `  Adapter    : /cache/loras/${ctl.adapterName}${ctl.fromAdapter ? ` (branched from /cache/loras/${ctl.fromAdapter}/sft_final_backup!)` : ctl.sftOnlyBackup ? '/sft_final_backup [UNWRAP DPO -> SFT-ONLY]' : ''} (rank=${ctl.loraRank}, maxSeq=${ctl.maxSeqLength}, lr=${ctl.learningRate})\n` +
     `  GPU        : ${ctl.gpu}${modeTag}${ctl.resumeAdapter ? ' [RESUME]' : ''}${ctl.dpoOnly ? ` [DPO-ONLY · beta=${ctl.dpoBeta} · lr=${ctl.dpoLr} · maxMargin=${ctl.dpoMaxMargin}${ctl.noHesitantDpo ? ' · syntax-only' : ''}]` : ''}\n` +
-    `  Exports    : merge16bit=${ctl.merge16bit} (-> /cache/merged/${targetMergedLabel}) · gguf=${ctl.exportGguf || 'none'}\n` +
+    `  Exports    : merge16bit=${ctl.merge16bit} (-> /cache/merged/${targetMergedLabel}) · gguf=${ctl.exportGguf || 'none'}${ctl.pushToHub ? ` · hub=${ctl.pushToHub} (private)` : ''}\n` +
     `  SFT Data   : ${sftDesc}\n` +
     `  DPO Data   : ${dpoDesc}\n` +
+    `  In-Loop Probe : ${
+      ctl.probeEvery > 0
+        ? `every ${ctl.probeEvery} steps · ${ctl.probePrompts} held-out prompts · ${ctl.probeMaxTokens} max tokens [zero-gradient, structural subset of \`forge eval\`]`
+        : 'disabled (--probe-every N to enable)'
+    }\n` +
     `  Command    : ${cmd} ${args.join(' ')}\n`
   );
 }
@@ -347,6 +387,9 @@ export class ForgeTrainController extends EventEmitter {
     this.inspectOnly = Boolean(opts.inspectOnly);
     this.cacheOnly = Boolean(opts.cacheOnly);
     this.smokeSteps = Number(opts.smokeSteps || 0);
+    this.probeEvery = Number(opts.probeEvery || 0);
+    this.probePrompts = Number(opts.probePrompts || 4);
+    this.probeMaxTokens = Number(opts.probeMaxTokens || 256);
     this.addSteps = Number(opts.addSteps || 0);
     this.dpoOnly = Boolean(opts.dpoOnly);
     this.mergeOnly = Boolean(opts.mergeOnly);
@@ -362,8 +405,10 @@ export class ForgeTrainController extends EventEmitter {
     );
     this.merge16bit = Boolean(opts.merge16bit || this.mergeOnly);
     this.exportGguf = opts.exportGguf || '';
+    this.pushToHub = opts.pushToHub || '';
     this.sftFile = opts.sftFile || path.join(dataDir, 'sft_trajectories.jsonl');
     this.dpoFile = opts.noDpo ? '' : opts.dpoFile !== undefined ? opts.dpoFile : path.join(dataDir, 'dpo_pairs.jsonl');
+    this.home = home;
     this.vault = opts.vault || null;
 
     this.jobDir = path.join(home, 'forge_jobs', this.jobId);
@@ -377,6 +422,7 @@ export class ForgeTrainController extends EventEmitter {
     this.modelInfo = null;
     this.sftTicks = [];
     this.dpoTicks = [];
+    this.probeTicks = [];
     this.logs = [];
     this.doneMeta = null;
     this.error = null;
@@ -405,6 +451,8 @@ export class ForgeTrainController extends EventEmitter {
       modelInfo: this.modelInfo,
       sftTicks: this.sftTicks,
       dpoTicks: this.dpoTicks,
+      probeTicks: this.probeTicks,
+      latestProbe: this.probeTicks[this.probeTicks.length - 1] || null,
       latestTick: latest,
       logs: this.logs,
       doneMeta: this.doneMeta,
@@ -475,6 +523,17 @@ export class ForgeTrainController extends EventEmitter {
       this.stage = ev.phase === 'dpo' ? 'dpo_train' : 'sft_train';
       if (ev.phase === 'dpo') this.dpoTicks = [...this.dpoTicks, ev];
       else this.sftTicks = [...this.sftTicks, ev];
+    } else if (ev.event === 'probe') {
+      this.probeTicks = [...this.probeTicks, ev];
+      if (ev.error) {
+        this.#pushLog(`⚠ Probe failed at ${ev.phase} step ${ev.step}: ${ev.error}`);
+      } else {
+        const pct = (x) => (typeof x === 'number' ? `${Math.round(x * 100)}%` : '—');
+        this.#pushLog(
+          `◆ Probe @${ev.phase} step ${ev.step}: protocol=${pct(ev.protocol_ok_rate)} ` +
+            `payload=${pct(ev.payload_ok_rate)} sentinel=${pct(ev.sentinel_ok_rate)} (n=${ev.n}, ${ev.probe_ms}ms)`,
+        );
+      }
     } else if (ev.event === 'checkpoint_saved') {
       this.#pushLog(`✓ Saved mid-run checkpoint (${ev.phase} step ${ev.step}) -> ${ev.path}`);
     } else if (ev.event === 'control_ack') {
@@ -522,6 +581,16 @@ export class ForgeTrainController extends EventEmitter {
         : []),
       ...(this.inspectOnly ? ['--inspect-only'] : []),
       ...(this.cacheOnly ? ['--cache-only'] : []),
+      ...(this.probeEvery > 0
+        ? [
+            '--probe-every',
+            String(this.probeEvery),
+            '--probe-prompts',
+            String(this.probePrompts),
+            '--probe-max-tokens',
+            String(this.probeMaxTokens),
+          ]
+        : []),
       ...(this.smokeSteps > 0 ? ['--smoke-steps', String(this.smokeSteps)] : []),
       ...(this.addSteps > 0 ? ['--add-steps', String(this.addSteps)] : []),
       ...(this.dpoOnly ? ['--dpo-only'] : []),
@@ -539,24 +608,13 @@ export class ForgeTrainController extends EventEmitter {
       ...(this.resumeAdapter ? ['--resume-adapter'] : []),
       ...(this.merge16bit ? ['--merge-16bit'] : []),
       ...(this.exportGguf ? ['--export-gguf', this.exportGguf] : []),
+      ...(this.pushToHub ? ['--push-to-hub', this.pushToHub] : []),
     ];
     return { cmd: runner.cmd, args, runner };
   }
 
   #discoverHfToken() {
-    if (this.vault?.unlocked && this.vault.has('hf/token')) return this.vault.get('hf/token');
-    if (process.env.BAFFLE_HF_TOKEN) return process.env.BAFFLE_HF_TOKEN;
-    if (process.env.HF_TOKEN) return process.env.HF_TOKEN;
-    const osHome = process.env.USERPROFILE || process.env.HOME || '';
-    const hfCacheTok = path.join(osHome, '.cache', 'huggingface', 'token');
-    if (osHome && fs.existsSync(hfCacheTok)) {
-      try {
-        return fs.readFileSync(hfCacheTok, 'utf8').trim();
-      } catch {
-        /* ignore */
-      }
-    }
-    return '';
+    return discoverLocalHfToken({ vault: this.vault, home: this.home });
   }
 
   start() {

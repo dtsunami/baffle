@@ -106,6 +106,9 @@ export function ForgeTrainPane({ controller, onClose, onHotSpawn }) {
 
   const sftLossSpark = renderSparkline(snap.sftTicks.map((t) => t.loss_ema ?? t.loss), 34);
   const dpoMarginSpark = renderSparkline(snap.dpoTicks.map((t) => t.reward_margin ?? -t.loss), 34);
+  const probeTicks = (snap.probeTicks || []).filter((p) => !p.error);
+  const probeSpark = renderSparkline(probeTicks.map((p) => p.protocol_ok_rate ?? 0), 34);
+  const lastProbe = probeTicks[probeTicks.length - 1] || null;
 
   const borderColor =
     snap.state === 'done'
@@ -188,6 +191,20 @@ export function ForgeTrainPane({ controller, onClose, onHotSpawn }) {
           `  DPO Pref : ${dpoMarginSpark}  loss=${snap.dpoTicks[snap.dpoTicks.length - 1].loss.toFixed(4)} ` +
             `margin=${snap.dpoTicks[snap.dpoTicks.length - 1].reward_margin ?? '—'} ` +
             `acc=${((snap.dpoTicks[snap.dpoTicks.length - 1].reward_acc ?? 0) * 100).toFixed(0)}%`,
+        )
+      : null,
+
+    // Zero-Gradient In-Loop Protocol Probe (`--probe-every N`).
+    // Structural subset of `forge eval` — reads optimistically high, so track the TREND not the value.
+    lastProbe
+      ? h(
+          Text,
+          { color: 'magenta' },
+          `  Probe ok : ${probeSpark}  proto=${((lastProbe.protocol_ok_rate ?? 0) * 100).toFixed(0)}% ` +
+            `payload=${((lastProbe.payload_ok_rate ?? 0) * 100).toFixed(0)}% ` +
+            `sent=${((lastProbe.sentinel_ok_rate ?? 0) * 100).toFixed(0)}%` +
+            (lastProbe.bleed_count ? ` bleed=${lastProbe.bleed_count}` : '') +
+            ` @${lastProbe.step} (n=${lastProbe.n})`,
         )
       : null,
 

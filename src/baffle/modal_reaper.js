@@ -17,6 +17,7 @@ const WIN = process.platform === 'win32';
 export const BAFFLE_EPHEMERAL_DESCRIPTIONS = new Set([
   'baffle-ephemeral-e2ee',
   'baffle-forge-ephemeral',
+  'baffle-forge-distill',
   'baffle-inkling-quant',
 ]);
 
@@ -27,7 +28,12 @@ export function isBaffleModalApp(row) {
   if (BAFFLE_EPHEMERAL_DESCRIPTIONS.has(desc)) return true;
   if (desc.startsWith('baffle-')) return true;
   const low = desc.toLowerCase();
-  return low.includes('ephemeral_vllm.py') || low.includes('forge_trainer.py') || low.includes('inkling_quant.py');
+  return (
+    low.includes('ephemeral_vllm.py') ||
+    low.includes('forge_trainer.py') ||
+    low.includes('forge_distill.py') ||
+    low.includes('inkling_quant.py')
+  );
 }
 
 const trackedPids = new Set();
@@ -210,12 +216,14 @@ export function teardownModalApps({
 
   const env = { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' };
   const stopOne = (id) => {
-    // Modal CLI >= 0.73 supports `modal app stop <app_id>` directly; try plain `app stop <id>`
-    // first, and fall back to `-y` only if an older/newer Modal CLI requires confirmation flags,
-    // or vice versa if `-y` is rejected as an unknown option.
+    // `-y` FIRST. `modal app stop <id>` without it opens an interactive
+    // `Are you sure...? [y/N]:` prompt; with no TTY attached the CLI prints `Aborted!` and exits 1.
+    // The old order tried the bare form first and only retried when stderr matched /confirm|--yes|-y/,
+    // but the abort message contains none of those words, so every teardown failed — including the
+    // emergency `baffle model teardown --all` path used to stop runaway GPU spend.
     const tryArgs = [
-      [...prefixArgs, 'app', 'stop', id],
       [...prefixArgs, 'app', 'stop', '-y', id],
+      [...prefixArgs, 'app', 'stop', id],
     ];
     let lastErr = '';
     let lastCode = 1;
@@ -236,9 +244,9 @@ export function teardownModalApps({
       }
       lastCode = r.status ?? 1;
       lastErr = (r.stderr || r.stdout || '').trim();
-      // Only retry with `-y` if the CLI complained about confirmation; if `-y` wasn't needed
-      // and it failed for another reason (e.g. No such Option / not found), only retry when appropriate.
-      if (!/confirm|--yes|-y/i.test(lastErr)) break;
+      // Fall through to the bare `app stop <id>` form only when `-y` itself was rejected as an
+      // unknown option (hypothetical older/newer CLI). Any other failure is real — stop retrying.
+      if (!/no such option|unrecognized arguments|unexpected extra argument|usage:/i.test(lastErr)) break;
     }
     return { ok: false, exitCode: lastCode, error: lastErr || `exit code ${lastCode}` };
   };

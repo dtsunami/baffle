@@ -21,7 +21,7 @@ function capture() {
   return stream;
 }
 
-function makeFakeModalCli(tmp, { apps = [], failStopIds = [] } = {}) {
+function makeFakeModalCli(tmp, { apps = [], failStopIds = [], requireYes = false } = {}) {
   const stoppedLog = path.join(tmp, 'stopped.log');
   const script = path.join(tmp, 'fake_modal.mjs');
   fs.writeFileSync(
@@ -35,6 +35,10 @@ if (args.includes('list') && args.includes('--json')) {
 if (args.includes('stop')) {
   const id = args[args.length - 1];
   const failSet = new Set(${JSON.stringify(failStopIds)});
+  if (${JSON.stringify(requireYes)} && !args.includes('-y')) {
+    process.stdout.write("Are you sure you want to stop App '" + id + "'? [y/N]: \\nAborted!\\n");
+    process.exit(1);
+  }
   if (failSet.has(id)) {
     process.stderr.write('remote stop error for ' + id + '\\n');
     process.exit(2);
@@ -85,6 +89,32 @@ describe('baffle model teardown', () => {
       expect(out.text()).toContain('Destroyed Modal app ap-e2eeRunning0001');
       expect(out.text()).toContain('3 app instance(s) destroyed');
       expect(out.text()).toContain('1 non-Baffle app(s) left untouched');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  // REGRESSION: the real `modal app stop <id>` prompts `[y/N]` and, with no TTY, prints `Aborted!`
+  // and exits 1. `stopOne` used to try the bare form first and only retry with `-y` when stderr
+  // matched /confirm|--yes|-y/ — which `Aborted!` does not — so EVERY teardown failed, including
+  // the emergency `--all` path. The fake CLI previously accepted `stop` without `-y`, hiding this.
+  it('passes -y so a confirmation-prompting Modal CLI cannot abort the teardown', async () => {
+    const tmp = makeTmpDir();
+    try {
+      const { modalCli, readStopped } = makeFakeModalCli(tmp, {
+        requireYes: true,
+        apps: [
+          { app_id: 'ap-e2eeRunning0001', description: 'baffle-ephemeral-e2ee', state: 'ephemeral' },
+          { app_id: 'ap-forgeRunning002', description: 'baffle-forge-ephemeral', state: 'ephemeral' },
+        ],
+      });
+      const out = capture();
+      const err = capture();
+      const code = await runModelCli(['teardown'], { stdout: out, stderr: err, modalCli });
+      expect(code).toBe(0);
+      expect(err.text()).toBe('');
+      expect(readStopped()).toEqual(['ap-e2eeRunning0001', 'ap-forgeRunning002']);
+      expect(out.text()).toContain('2 app instance(s) destroyed');
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

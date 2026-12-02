@@ -27,7 +27,7 @@ import {
   scoreCompletion,
   buildForgeDataset,
 } from '../src/forge/index.js';
-import { ThinkTagStreamSplitter } from '../src/baffle/modal_ephemeral.js';
+import { ThinkTagStreamSplitter, discoverLocalHfToken } from '../src/baffle/modal_ephemeral.js';
 import { stripResidualThinkTags } from '../src/harness/loop.js';
 import { handleSlashCommand } from '../src/ui/commands.js';
 import { createBaffleSession } from '../src/session/bootstrap.js';
@@ -62,6 +62,15 @@ describe('Refactor #1: Declarative Model Registry & BAAI/AREX-2 Path-Clearing', 
     expect(defaultMaxModelLenForConfig('arex-2', '1xh200')).toBe(131072);
     expect(defaultMaxModelLenForConfig('arex-2', 'rtx-pro-6000')).toBe(65536);
     expect(defaultMaxModelLenForConfig('arex-2', '1xh100')).toBe(32768);
+
+    // Ripple-65B-Base-Preview sovereign registry & sizing checks
+    expect(resolveHfModelId('ripple-65b')).toBe('ricursiveAI/Ripple-65B-Base-Preview');
+    expect(resolveHfModelId('ripple65b')).toBe('ricursiveAI/Ripple-65B-Base-Preview');
+    expect(defaultForgeAdapterName('ripple-65b')).toBe('ripple65b_bf_ops_v1');
+    expect(defaultGpuForModel('ripple-65b')).toBe('2xb200');
+    expect(defaultMaxModelLenForConfig('ripple-65b', '2xb200')).toBe(131072);
+    expect(defaultMaxModelLenForConfig('ripple-65b', '1xb200')).toBe(65536);
+    expect(getModelSpec('ripple-65b').defaultTrainGpu).toBe('B200');
   });
 
   it('validates Python model_specs.py + forge_trainer.py + ephemeral_vllm.py syntax & ChatML response-mask detection', () => {
@@ -80,8 +89,15 @@ describe('Refactor #1: Declarative Model Registry & BAAI/AREX-2 Path-Clearing', 
           'sys.path.insert(0, ".")',
           'for f in ("baffle_modal/model_specs.py", "baffle_modal/forge_trainer.py", "baffle_modal/ephemeral_vllm.py"):',
           '    ast.parse(pathlib.Path(f).read_text(encoding="utf-8"), filename=f)',
-          'from baffle_modal.model_specs import resolve_model_repo, get_model_family_spec, detect_response_delimiters',
+          'from baffle_modal.model_specs import resolve_model_repo, get_model_family_spec, detect_response_delimiters, SOVEREIGN_CHATML_TEMPLATE',
           'assert resolve_model_repo("arex-2") == "BAAI/AREX-2"',
+          'assert resolve_model_repo("ripple-65b") == "ricursiveAI/Ripple-65B-Base-Preview"',
+          'rip_sp = get_model_family_spec("ripple-65b")',
+          'assert rip_sp.family == "ripple_dense"',
+          'assert rip_sp.trust_remote_code is True',
+          'assert rip_sp.inject_sovereign_chatml is True',
+          'assert rip_sp.save_embed_and_lm_head is True',
+          'assert "<tool_call>" not in SOVEREIGN_CHATML_TEMPLATE',
           'sp = get_model_family_spec("arex-2")',
           'assert sp.family == "qwen3_hybrid_27b"',
           'assert sp.default_load_in_4bit is False',
@@ -90,6 +106,7 @@ describe('Refactor #1: Declarative Model Registry & BAAI/AREX-2 Path-Clearing', 
           'assert "qwen3" in sp.reasoning_parser_candidates',
           'chatml = "<|im_start|>system\\nsys<|im_end|>\\n<|im_start|>user\\nhi<|im_end|>\\n<|im_start|>assistant\\n<think>\\n</think>\\nok<|im_end|>"',
           'assert detect_response_delimiters(chatml, sp) == ("<|im_start|>user\\n", "<|im_start|>assistant\\n")',
+          'assert detect_response_delimiters(chatml, rip_sp) == ("<|im_start|>user\\n", "<|im_start|>assistant\\n")',
           'ink_sp = get_model_family_spec("inkling-2-mini")',
           'assert ink_sp.post_merge_quant == "inkling2_nvfp4_mxfp8"',
           '# Guard Modal >=1.0 container mount invariant: every file importing baffle_modal.* MUST mount baffle_modal on all Images!',
@@ -368,6 +385,21 @@ describe('Post-be670670 Hardening: Prompt-Prefilled </think>, Verifier Traps & D
 
       // Original inline-escaped turn paired as a real-session DPO negative!
       expect(ds.dpoPairs.some((p) => p.failureMode === 'real-session-inline-json')).toBe(true);
+    } finally {
+      iso.dispose();
+    }
+  });
+
+  it('discovers HF_TOKEN from ~/.baffle/.env (and tolerates HT_TOKEN=hf_... typo) in headless forge commands', () => {
+    const iso = isolatedHome();
+    try {
+      fs.mkdirSync(iso.home, { recursive: true });
+      fs.writeFileSync(path.join(iso.home, '.env'), 'HF_TOKEN="hf_test_valid_token_12345"\n', 'utf8');
+      expect(discoverLocalHfToken({ home: iso.home, env: {}, cwd: iso.work })).toBe('hf_test_valid_token_12345');
+
+      // Also catches common HT_TOKEN=hf_... typo in ~/.baffle/.env
+      fs.writeFileSync(path.join(iso.home, '.env'), 'HT_TOKEN=hf_typo_token_67890\n', 'utf8');
+      expect(discoverLocalHfToken({ home: iso.home, env: {}, cwd: iso.work })).toBe('hf_typo_token_67890');
     } finally {
       iso.dispose();
     }
