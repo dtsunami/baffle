@@ -38,6 +38,20 @@ from baffle_modal.model_specs import (
     get_model_family_spec,
     resolve_model_repo,
 )
+from baffle_modal.vllm_runtime import (
+    boot_vllm_and_wait_healthy,
+    build_vllm_chat_payload,
+    build_vllm_serve_cmd,
+    clamp_max_tokens_from_400,
+    compute_effective_ctx_and_offload,
+    is_inkling_repo,
+    prepare_vllm_env,
+    probe_gpu_cluster,
+    resolve_cached_model_dir,
+    resolve_reasoning_parser,
+    select_worker_variant,
+    summarize_vllm_fatal_tail,
+)
 
 APP_NAME = "baffle-ephemeral-e2ee"
 CACHE_VOL_NAME = "baffle-hf-cache"
@@ -245,94 +259,44 @@ def _run_ephemeral_worker_impl(
 ) -> None:
     import httpx
     import uvicorn
-    from fastapi import FastAPI, Request
+    from fastapi import FastAPI
     from fastapi.responses import StreamingResponse
-    from huggingface_hub import snapshot_download
     from nacl.bindings import crypto_aead_xchacha20poly1305_ietf_encrypt
     from nacl.public import PrivateKey, SealedBox
     from nacl.utils import random as nacl_random
 
-    # 1. Reload persistent Modal Volume & lock GPU container 100% OFFLINE (`HF_HUB_OFFLINE=1`)!
-    t_cache0 = time.monotonic()
-    hf_vol.reload()
-    slug_hash = hashlib.sha256(model_repo.encode("utf-8")).hexdigest()[:16]
-    marker = Path(f"/cache/hf/.baffle_cached_{slug_hash}")
-
-    if marker.exists():
-        cached_offline = True
-        os.environ["HF_HUB_OFFLINE"] = "1"
-        os.environ["TRANSFORMERS_OFFLINE"] = "1"
-        local_model_dir = marker.read_text(encoding="utf-8").strip()
-        print(f"[baffle-modal] GPU mounted Volume '{CACHE_VOL_NAME}' -> HF_HUB_OFFLINE=1", flush=True)
-    else:
-        cached_offline = False
-        local_model_dir = snapshot_download(
-            repo_id=model_repo,
-            token=hf_token or None,
-            cache_dir="/cache/hf/hub",
-            max_workers=16,
-        )
-        hf_token = ""
-        os.environ.pop("HF_TOKEN", None)
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(local_model_dir, encoding="utf-8")
-        hf_vol.commit()
-        os.environ["HF_HUB_OFFLINE"] = "1"
-        os.environ["TRANSFORMERS_OFFLINE"] = "1"
-    hf_cache_ms = round((time.monotonic() - t_cache0) * 1000)
-
-    # 2. Configure the genuine, unflattened CUDA 13.0 toolkit root (`/usr/local/cuda-13.0`) from
-    #    `site-packages/nvidia/*` when running on `debian_slim` pip wheels (skipped if official
-    #    `vllm/vllm-openai:nightly` image already provides `/usr/local/cuda/bin/nvcc`!).
-    t_vllm0 = time.monotonic()
-    if Path("/usr/local/cuda/bin/nvcc").is_file():
-        cuda_home, lib_dirs, bin_dirs = Path("/usr/local/cuda"), [], []
-    else:
-        cuda_home, lib_dirs, bin_dirs = _setup_cuda13_toolkit()
-
-    # Resolve fine-tuned merged checkpoint (`/cache/merged/<lora_name>`) BEFORE local NVMe staging
-    # so single-GPU Blackwell containers stage the active 18.6 GiB NVFP4+MXFP8 merged model directly to `/tmp/model_nvme`!
-    merged_dir = Path(f"/cache/merged/{lora_name}") if lora_name else None
-    lora_peft_dir = Path(f"/cache/loras/{lora_name}") if lora_name else None
-    serving_merged = bool(merged_dir and merged_dir.is_dir())
-    serving_lora = bool(not serving_merged and lora_peft_dir and lora_peft_dir.is_dir())
-    if serving_merged:
-        local_model_dir = str(merged_dir)
-        print(f"[baffle-modal] Resolved merged fine-tuned checkpoint: {merged_dir}", flush=True)
-    elif lora_name and not serving_lora:
-        print(f"[baffle-modal] Note: checkpoint '{lora_name}' not found on Volume; serving base '{model_repo}'.", flush=True)
-        lora_name = ""
-
-    # Stage single-GPU (~20 GB) checkpoints to container-local NVMe (`/tmp/model_nvme`) for 10x faster mmap + DSpark load!
-    if tp_size == 1 and (cached_offline or serving_merged) and Path(local_model_dir).is_dir():
-        nvme_model_dir = Path("/tmp/model_nvme")
-        if not nvme_model_dir.exists():
-            t_nv0 = time.monotonic()
-            nvme_model_dir.mkdir(parents=True, exist_ok=True)
-            subprocess.run(["cp", "-Lr", f"{local_model_dir}/.", str(nvme_model_dir)], check=False)
-            print(f"[baffle-modal] Staged model to local NVMe in {time.monotonic() - t_nv0:.1f}s", flush=True)
-        local_model_dir = str(nvme_model_dir)
-
-    # Inspect GPU VRAM + SM arch BEFORE spawning vLLM (in a subprocess so parent process keeps 0 CUDA context!)
-    vram_probe = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import torch; p=torch.cuda.get_device_properties(0); print(f'{p.total_memory // (1024**3)},sm{p.major}{p.minor}')",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+    # 1. Reload persistent Modal Volume, lock GPU container 100% OFFLINE (`HF_HUB_OFFLINE=1`),
+    #    resolve optional merged checkpoint, and stage single-GPU models to container-local NVMe!
+    cache_res = resolve_cached_model_dir(
+        model_repo,
+        hf_vol,
+        hf_token=hf_token,
+        download_if_missing=True,
+        stage_nvme_single_gpu=True,
+        tp_size=tp_size,
+        lora_name=lora_name,
+        log_prefix="[baffle-modal]",
     )
-    probe_parts = (vram_probe.stdout.strip() or "80,sm90").split(",") if vram_probe.returncode == 0 else ["80", "sm90"]
-    per_gpu_gib = int(probe_parts[0] or "80")
-    sm_tag = probe_parts[1] if len(probe_parts) > 1 else "sm90"
-    total_cluster_vram_gib = per_gpu_gib * tp_size
+    hf_token = ""
+    local_model_dir = cache_res["local_model_dir"]
+    cached_offline = cache_res["cached_offline"]
+    hf_cache_ms = cache_res["hf_cache_ms"]
+    serving_merged = cache_res["serving_merged"]
+    serving_lora = cache_res["serving_lora"]
+    lora_name = cache_res["lora_name"]
+    merged_dir = cache_res["merged_dir"]
+
+    # 2. Prepare clean CUDA/vLLM environment (runs `_setup_cuda13_toolkit` ONLY on `stable` wheel image!)
+    t_vllm0 = time.monotonic()
+    family_spec = get_model_family_spec(model_repo)
+    variant = select_worker_variant(family_spec)
+    is_inkling_model = is_inkling_repo(model_repo)
+    vllm_env = prepare_vllm_env(family_spec, _setup_cuda13_toolkit)
+
+    # Inspect GPU VRAM + SM arch BEFORE spawning vLLM (subprocess keeps 0 CUDA context in parent!)
+    _, sm_tag, total_cluster_vram_gib = probe_gpu_cluster(tp_size)
 
     # Restore SM-arch + CUDA-version partitioned JIT cache (`/cache/jit_cu132_sm120.tar` etc.) into fast local NVMe!
-    family_spec = get_model_family_spec(model_repo)
-    is_inkling_model = "inkling" in model_repo.lower() or "varloop" in model_repo.lower()
-    use_ergo_image = getattr(family_spec, "use_ergo_image", False)
     cuda_tag = "cu132" if family_spec.use_nightly_vllm else "cu130"
     jit_tar = Path(f"/cache/jit_{cuda_tag}_{sm_tag}.tar")
     legacy_jit_tar = Path("/cache/jit_caches_cu132.tar" if family_spec.use_nightly_vllm else "/cache/jit_caches.tar")
@@ -340,160 +304,35 @@ def _run_ephemeral_worker_impl(
     # The official Ergo image pins its own CUDA/FlashInfer build. Our cached JIT bundles were produced
     # against cu130/cu132 wheels, so restoring them here would risk loading kernels compiled against a
     # mismatched runtime. Cold-compile instead — slower first boot, but correct.
-    src_tar = None if use_ergo_image else (jit_tar if jit_tar.is_file() else (legacy_jit_tar if legacy_jit_tar.is_file() else None))
+    src_tar = None if variant == "ergo" else (jit_tar if jit_tar.is_file() else (legacy_jit_tar if legacy_jit_tar.is_file() else None))
     if src_tar:
         print(f"[baffle-modal] Extracting warm JIT kernel bundle ({src_tar}) -> local NVMe...", flush=True)
         subprocess.run(["tar", "-xf", str(src_tar), "-C", "/"], stderr=subprocess.DEVNULL, check=False)
 
-    vllm_env = dict(os.environ)
-    # Remove `expandable_segments:True` — its 20 MiB virtual page granularity causes allocator map OOM near 95% VRAM!
-    vllm_env.pop("PYTORCH_CUDA_ALLOC_CONF", None)
-    if lib_dirs:
-        prev_ld = vllm_env.get("LD_LIBRARY_PATH", "")
-        vllm_env["LD_LIBRARY_PATH"] = ":".join([str(cuda_home / "lib64"), *lib_dirs, *([prev_ld] if prev_ld else [])])
-    if bin_dirs:
-        prev_path = vllm_env.get("PATH", "/usr/local/bin:/usr/bin:/bin")
-        vllm_env["PATH"] = ":".join([str(cuda_home / "bin"), *bin_dirs, prev_path])
-        vllm_env["CUDA_HOME"] = str(cuda_home)
-        vllm_env["CUDA_PATH"] = str(cuda_home)
-
-    # IMPORTANT: In vLLM V1 (`0.34.1+`), `ReasoningParserManager.reasoning_parsers` uses lazy plugin registration
-    # so `getattr(ReasoningParserManager, "reasoning_parsers", {})` is empty before engine boot! Always honor
-    # `family_spec.direct_reasoning_parser` (`"qwen3"`, `"inkling"`) directly so `--reasoning-parser qwen3` is NEVER skipped!
-    chosen_reasoning_parser = family_spec.direct_reasoning_parser
-    if not chosen_reasoning_parser and family_spec.reasoning_parser_candidates:
-        try:
-            from vllm.reasoning import ReasoningParserManager
-
-            avail = set(getattr(ReasoningParserManager, "reasoning_parsers", {}).keys())
-            for cand in family_spec.reasoning_parser_candidates:
-                if cand in avail:
-                    chosen_reasoning_parser = cand
-                    break
-        except Exception:
-            chosen_reasoning_parser = None
-
-    # Model-family aware KV & CPU offload sizing (`model_specs.py`):
-    cpu_offload_gb = 0
-    effective_max_len = max_model_len
-    use_fp8_kv = False
-    if "deepseek-v4" in model_repo.lower() and total_cluster_vram_gib < 400:
-        cpu_offload_gb = 24
-        effective_max_len = min(max_model_len if max_model_len > 0 else 32768, 32768)
-    elif effective_max_len <= 0:
-        effective_max_len = (
-            family_spec.default_ctx_140g
-            if total_cluster_vram_gib >= 140
-            else (family_spec.default_ctx_75g if total_cluster_vram_gib >= 75 else family_spec.default_ctx_small)
-        )
-
-    eff_gpu_util = "0.96" if (is_inkling_model and effective_max_len >= 524288) else "0.92"
-    eff_max_seqs = "2" if (is_inkling_model and effective_max_len >= 524288) else ("4" if is_inkling_model else "16")
+    chosen_reasoning_parser = resolve_reasoning_parser(family_spec)
+    effective_max_len, cpu_offload_gb = compute_effective_ctx_and_offload(
+        model_repo,
+        family_spec,
+        total_cluster_vram_gib,
+        requested_ctx=max_model_len,
+    )
 
     def _build_vllm_cmd(ctx_len: int, enable_dspark: bool, fp8_kv: bool = False) -> list[str]:
-        cmd = [
-            "vllm",
-            "serve",
-            local_model_dir,
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "8001",
-            "--served-model-name",
-            model_repo,
-            "--tensor-parallel-size",
-            str(tp_size),
-            "--max-model-len",
-            str(ctx_len),
-            *(
-                []
-                if getattr(family_spec, "omit_gpu_memory_utilization", False)
-                else ["--gpu-memory-utilization", eff_gpu_util]
-            ),
-            "--max-num-seqs",
-            eff_max_seqs,
-            "--safetensors-load-strategy",
-            "prefetch",
-            "--safetensors-prefetch-num-threads",
-            "16",
-            "--disable-flashinfer-autotune",
-            "--enable-prefix-caching",
-            "--disable-log-requests",
-            "--disable-uvicorn-access-log",
-            *(["--kv-cache-dtype", "fp8"] if fp8_kv else []),
-        ]
-        if cpu_offload_gb > 0:
-            cmd += [
-                "--cpu-offload-gb",
-                str(cpu_offload_gb),
-                "--offload-backend",
-                "uva",
-                "--cpu-offload-params",
-                "q_a_proj",
-                "q_b_proj",
-                "kv_a_proj_with_mqa",
-                "kv_b_proj",
-                "o_proj",
-                "embed_tokens",
-                "lm_head",
-                "--disable-custom-all-reduce",
-                "--enforce-eager",
-            ]
-        # Ergo computes a per-expert output RMSNorm before the top-k sum, which requires all expert
-        # outputs on one rank. Pure TP shards them, so vLLM raises `NotImplementedError` at TP>1
-        # unless expert parallelism is enabled. Only meaningful when tp_size > 1.
-        if getattr(family_spec, "requires_expert_parallel", False) and tp_size > 1:
-            cmd += ["--enable-expert-parallel"]
-        if family_spec.trust_remote_code:
-            cmd += ["--trust-remote-code"]
-        if not serving_merged and lora_name:
-            lora_dir = Path(f"/cache/loras/{lora_name}")
-            if lora_dir.is_dir():
-                cmd += ["--enable-lora", "--lora-modules", f"{lora_name}={lora_dir}"]
-                if (lora_dir / "chat_template.jinja").is_file():
-                    cmd += ["--chat-template", str(lora_dir / "chat_template.jinja")]
-        elif family_spec.inject_sovereign_chatml and not serving_merged:
-            tpl_file = Path("/tmp/sovereign_chatml.jinja")
-            if not tpl_file.is_file():
-                from baffle_modal.model_specs import SOVEREIGN_CHATML_TEMPLATE
-
-                tpl_file.write_text(SOVEREIGN_CHATML_TEMPLATE, encoding="utf-8")
-            cmd += ["--chat-template", str(tpl_file)]
-        if family_spec.disable_multimodal_images and not is_inkling_model:
-            cmd += ["--limit-mm-per-prompt", '{"image":0,"video":0}']
-        if is_inkling_model:
-            cmd += [
-                "--limit-mm-per-prompt",
-                '{"image":0}',
-                "--generation-config",
-                "vllm",
-                "--compilation-config",
-                json.dumps(
-                    {
-                        "decode_cudagraph_capture_request_sizes": [1, 2],
-                        "prefill_cudagraph_capture_token_sizes": [1, 2, 4, 8],
-                    }
-                ),
-                *(
-                    [
-                        "--speculative-config",
-                        json.dumps(
-                            {
-                                "method": "dspark",
-                                "num_speculative_tokens": 7,
-                                "draft_sample_method": "probabilistic",
-                            }
-                        ),
-                    ]
-                    if enable_dspark
-                    else []
-                ),
-            ]
-            if loop_passes and 1 <= loop_passes <= 5:
-                cmd += ["--hf-overrides", json.dumps({"num_loop_passes": loop_passes})]
-        if chosen_reasoning_parser:
-            cmd += ["--reasoning-parser", chosen_reasoning_parser]
-        return cmd
+        return build_vllm_serve_cmd(
+            local_model_dir=local_model_dir,
+            model_repo=model_repo,
+            family_spec=family_spec,
+            tp_size=tp_size,
+            ctx_len=ctx_len,
+            mode="interactive",
+            cpu_offload_gb=cpu_offload_gb,
+            chosen_reasoning_parser=chosen_reasoning_parser,
+            serving_merged=serving_merged,
+            lora_name=lora_name,
+            enable_dspark=enable_dspark,
+            loop_passes=loop_passes,
+            fp8_kv=fp8_kv,
+        )
 
     if serving_merged:
         print(f"[baffle-modal] Serving merged fine-tuned checkpoint from {local_model_dir} (source: {merged_dir})", flush=True)
@@ -505,7 +344,7 @@ def _run_ephemeral_worker_impl(
     _tar_lock = threading.Lock()
 
     def _sync_jit_to_volume() -> None:
-        if not _tar_lock.acquire(blocking=False):
+        if variant == "ergo" or not _tar_lock.acquire(blocking=False):
             return
         try:
             existing = [d for d in jit_dirs if Path(d).is_dir()]
@@ -526,53 +365,17 @@ def _run_ephemeral_worker_impl(
             _tar_lock.release()
 
     def _boot_vllm_and_wait(cmd: list[str]) -> tuple[subprocess.Popen | None, str]:
-        """Spawn vLLM, tee its stdout/stderr BOTH to console AND a ring buffer so the real Python
-        `ValueError` / KV memory hint is preserved above Modal's Rich traceback if vLLM exits!
-        """
-        from collections import deque
-
-        ring: deque[str] = deque(maxlen=60)
-        proc = subprocess.Popen(
+        return boot_vllm_and_wait_healthy(
             cmd,
-            env=vllm_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
+            vllm_env,
+            port=8001,
+            timeout_s=3600.0,
+            on_tick=lambda: threading.Thread(target=_sync_jit_to_volume, daemon=True).start(),
+            tick_interval_s=60.0,
         )
 
-        def _pump() -> None:
-            assert proc.stdout is not None
-            for ln in proc.stdout:
-                sys.stdout.write(ln)
-                sys.stdout.flush()
-                s = ln.strip()
-                if s:
-                    ring.append(s)
-
-        threading.Thread(target=_pump, daemon=True).start()
-
-        deadline = time.monotonic() + 3600
-        last_jit_checkpoint = time.monotonic()
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                time.sleep(0.25)  # let _pump drain final error line!
-                return None, "\n".join(ring)
-            try:
-                r = httpx.get("http://127.0.0.1:8001/health", timeout=2.0)
-                if r.status_code == 200:
-                    return proc, ""
-            except Exception:
-                pass
-            if time.monotonic() - last_jit_checkpoint >= 60.0:
-                last_jit_checkpoint = time.monotonic()
-                threading.Thread(target=_sync_jit_to_volume, daemon=True).start()
-            time.sleep(1.5)
-        proc.kill()
-        return None, "Timed out waiting for vLLM /health"
-
     print(
-        f"[baffle-modal] Launching vLLM (TP={tp_size}, sm={sm_tag}, cluster_vram={total_cluster_vram_gib}GiB, "
+        f"[baffle-modal] Launching vLLM (variant={variant}, TP={tp_size}, sm={sm_tag}, cluster_vram={total_cluster_vram_gib}GiB, "
         f"ctx={effective_max_len}, dspark={use_dspark}, lora={lora_name or 'none'}, loops={loop_passes or 'default'}, "
         f"reasoning={chosen_reasoning_parser or 'think-tag-stream'})...",
         flush=True,
@@ -580,10 +383,6 @@ def _run_ephemeral_worker_impl(
     vllm_proc, err_tail = _boot_vllm_and_wait(_build_vllm_cmd(effective_max_len, use_dspark, fp8_kv=False))
 
     # Automatic self-healing KV ceiling fallback!
-    # If the user asked for `--ctx 1m` (`1048576`) on a single 180 GiB B200 and vLLM reported its exact maximum
-    # supported BF16 KV length (e.g. `estimated maximum model length is 393216` or `KV cache memory` shortfall),
-    # clamp `effective_max_len` to the exact hardware ceiling on that GPU and immediately reboot vLLM in the SAME
-    # already-warmed container (<15s) instead of crashing the Modal run!
     if vllm_proc is None and effective_max_len > 262144:
         import re as _re
 
@@ -600,9 +399,7 @@ def _run_ephemeral_worker_impl(
 
     if vllm_proc is None:
         _sync_jit_to_volume()
-        last_err_lines = " | ".join(
-            ln for ln in err_tail.splitlines()[-12:] if any(k in ln for k in ("Error", "Exception", "ValueError", "RuntimeError", "OOM", "memory", "kv_cache"))
-        ) or (err_tail.splitlines()[-1] if err_tail else "unknown error")
+        last_err_lines = summarize_vllm_fatal_tail(err_tail)
         print(f"BAFFLE_VLLM_FATAL {last_err_lines}", flush=True)
         raise RuntimeError(f"vLLM exited prematurely: {last_err_lines}")
     vllm_init_ms = round((time.monotonic() - t_vllm0) * 1000)
@@ -767,56 +564,22 @@ def _run_ephemeral_worker_impl(
         inner = unseal_json(body)
         reply_key = base64.b64decode(inner["replyKey"])
 
-        # Mask post-trained vendor tool-call special tokens at the logit layer so models stay
-        # strictly inside `bf_ops` / `da_ops` fenced blocks even at 64k+ context!
-        default_bad_words = [
-            "<｜tool▁calls▁begin｜>",
-            "<｜tool▁call▁begin｜>",
-            "<｜DSML｜",
-            "<tool_call>",
-            "</tool_call>",
-            "<function_calls>",
-            "<tool_code>",
-            "<|tool_call_start|>",
-            "<|content_invoke_tool_json|>",
-        ]
-        chat_tpl_kw: dict = {}
-        if family_spec.supports_reasoning_effort_kwarg:
-            chat_tpl_kw["reasoning_effort"] = inner.get("reasoning_effort", "low")
-        elif family_spec.supports_enable_thinking_kwarg and inner.get("reasoning_effort") == "minimal":
-            # `/model effort minimal` cleanly disables `<think>` on Qwen3 / AREX-2 for instant 0-CoT turns!
-            chat_tpl_kw["enable_thinking"] = False
-
-        vllm_payload = {
-            "model": model_repo if serving_merged else (inner.get("lora") or model_repo),
-            "messages": inner["messages"],
-            "temperature": inner.get("temperature", family_spec.default_temperature),
-            "max_tokens": inner.get("max_tokens", family_spec.default_max_tokens),
-            "bad_words": inner.get("bad_words", [*default_bad_words, *family_spec.extra_bad_words]),
-            "stream": True,
-            "stream_options": {"include_usage": True},
-            **(
-                {"top_p": inner.get("top_p", family_spec.default_top_p)}
-                if (inner.get("top_p") is not None or family_spec.default_top_p is not None)
-                else {}
-            ),
-            **(
-                {"top_k": inner.get("top_k", family_spec.default_top_k)}
-                if (inner.get("top_k") is not None or family_spec.default_top_k is not None)
-                else {}
-            ),
-            **(
-                {"presence_penalty": inner.get("presence_penalty", family_spec.default_presence_penalty)}
-                if (inner.get("presence_penalty") is not None or family_spec.default_presence_penalty is not None)
-                else {}
-            ),
-            **({"chat_template_kwargs": chat_tpl_kw} if chat_tpl_kw else {}),
-        }
-        # Optional xgrammar guided protocol constraint (`baffle.md` §9.2 Rule 3)
-        if inner.get("guidedProtocol"):
-            vllm_payload["guided_regex"] = (
-                r"(?s)[^\x00]*?(?:```bf_ops\n\{\"ops\":\s*\[.+?\]\}(?:\n--baffle:[A-Za-z0-9_-]+--\n.+?\n--baffle:end--)*\n```[^\x00]*)?"
-            )
+        vllm_payload = build_vllm_chat_payload(
+            model=model_repo if serving_merged else (inner.get("lora") or model_repo),
+            messages=inner["messages"],
+            family_spec=family_spec,
+            max_tokens=inner.get("max_tokens"),
+            temperature=inner.get("temperature"),
+            top_p=inner.get("top_p"),
+            top_k=inner.get("top_k"),
+            presence_penalty=inner.get("presence_penalty"),
+            bad_words=inner.get("bad_words"),
+            reasoning_effort=inner.get("reasoning_effort", "low"),
+            stream=True,
+            guided_protocol=bool(inner.get("guidedProtocol")),
+            mode="interactive",
+            ctx_len=effective_max_len,
+        )
 
         async def event_generator():
             seq = 0
@@ -824,18 +587,6 @@ def _run_ephemeral_worker_impl(
             prev_tok_t = req_t0
             first_tok_emitted = False
             async with httpx.AsyncClient(timeout=None) as client:
-                def _clamp_max_tokens_from_400(err_text: str) -> int | None:
-                    # vLLM HTTP 400 format:
-                    #   "'max_tokens' or 'max_completion_tokens' is too large: 8192. This model's maximum context length is 65536 tokens and your request has 59120 input tokens (8192 > 65536 - 59120)."
-                    import re as _re
-
-                    m_ctx = _re.search(r"maximum context length is (\d+)\s+tokens.*?(\d+)\s+input tokens", err_text)
-                    if m_ctx:
-                        avail = int(m_ctx.group(1)) - int(m_ctx.group(2)) - 64
-                        if avail >= 256:
-                            return avail
-                    return None
-
                 active_payload = dict(vllm_payload)
                 for _attempt in range(2):
                     async with client.stream(
@@ -845,7 +596,7 @@ def _run_ephemeral_worker_impl(
                     ) as resp:
                         if resp.status_code >= 400:
                             err_body = (await resp.aread()).decode("utf-8", errors="replace")
-                            clamped = _clamp_max_tokens_from_400(err_body) if (_attempt == 0 and resp.status_code == 400) else None
+                            clamped = clamp_max_tokens_from_400(err_body) if (_attempt == 0 and resp.status_code == 400) else None
                             if clamped is not None and clamped < int(active_payload.get("max_tokens", 8192)):
                                 active_payload["max_tokens"] = clamped
                                 continue
@@ -1314,12 +1065,12 @@ def main(
     # separately from one-time HF download / Docker image build!
     print(f"BAFFLE_MODAL_GPU_SPINUP_START {json.dumps(cache_info)}", flush=True)
 
-    # Scale host RAM reservation & pick `run_ephemeral_worker_nightly` whenever `family_spec.use_nightly_vllm`
-    # is set (`Inkling-2-Mini` AND `Qwen3.8-27B` / `BAAI/AREX-2` Gated DeltaNet require `vLLM >= 0.35` + `transformers >= 5.24`)!
+    # Dispatch container image variant via `vllm_runtime.select_worker_variant` (shared w/ `forge_distill.py`)!
     family_spec = get_model_family_spec(model_repo)
-    if getattr(family_spec, "use_ergo_image", False):
+    variant = select_worker_variant(family_spec)
+    if variant == "ergo":
         base_fn = run_ephemeral_worker_ergo
-    elif family_spec.use_nightly_vllm:
+    elif variant == "nightly":
         base_fn = run_ephemeral_worker_nightly
     else:
         base_fn = run_ephemeral_worker

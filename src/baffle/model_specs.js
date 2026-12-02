@@ -178,6 +178,8 @@ export const SOVEREIGN_MODEL_PROFILES = {
     defaultServeGpu: '4xb200',
     defaultTemperature: 0.2,
     defaultTopP: 0.95,
+    defaultMaxTokens: 32768,
+    alwaysReasoning: true,
     supportsEnableThinking: false,
     supportsReasoningEffort: false,
     knowledgeCutoff: 'June 2026',

@@ -15,8 +15,8 @@ const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const SSN_RE = /\b\d{3}-\d{2}-\d{4}\b/g;
 // 13-19 digit payment cards with spaces or dashes (checked with Luhn)
 const CARD_RE = /\b(?:\d[ -]*?){13,19}\b/g;
-// Phone numbers: +18005551234, (415) 555-2671, 415-555-2671 (careful not to eat dates/versions)
-const PHONE_RE = /(?:\+\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b/g;
+// Phone numbers: +18005551234, (415) 555-2671, 415-555-2671 (careful not to eat dates/versions or unmatched outer parens like `(555-123-4567)`)
+const PHONE_RE = /(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)[\s.-]?|\b\d{3}[\s.-])\d{3}[\s.-]\d{4}\b/g;
 // Explicit account/member/policy/claim numbers like ACCT-9948-2210 or 9948-2210 when preceded by cue or 4-4 pattern
 import { isScrapeableExternalUrl } from './leak_guard.js';
 

@@ -68,6 +68,10 @@ class ModelFamilySpec:
     # 9.82 GiB out of the KV cache, leaving only 10.8 GiB (123k tokens, 1.88x concurrency) when
     # ~19.67 GiB was available. Omit the flag entirely for these families.
     omit_gpu_memory_utilization: bool = False
+    # True when reasoning CoT is unconditionally emitted on every turn and cannot be disabled
+    # (e.g. `Amazon-FMR/Ergo`), requiring a higher `max_tokens` floor in batch distillation so
+    # `<think>` traces never exhaust a 4096-token budget before `</think>`.
+    always_reasoning: bool = False
     direct_reasoning_parser: str | None = None
     reasoning_parser_candidates: tuple[str, ...] = ()
     default_temperature: float = 0.2
@@ -107,6 +111,16 @@ MODEL_ALIASES: dict[str, str] = {
     "deepseek-v4.1-flash": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
     "deepseek-r1": "deepseek-ai/DeepSeek-R1",
     "deepseek-v3": "deepseek-ai/DeepSeek-V3",
+    "kimi-k3.1-pro": "moonshotai/Kimi-K3.1-Pro",
+    "kimi-k3.1": "moonshotai/Kimi-K3.1-Pro",
+    "kimi-k3": "moonshotai/Kimi-K3",
+    "ergo": "Amazon-FMR/Ergo",
+    "amazon-ergo": "Amazon-FMR/Ergo",
+    "ergo-mxfp4": "Amazon-FMR/Ergo",
+    "ergo-mxfp8": "Amazon-FMR/Ergo-mxfp8",
+    "ergo-bf16": "Amazon-FMR/Ergo-bf16",
+    "qwen3.6-35b-a3b": "Qwen/Qwen3.6-35B-A3B",
+    "qwen3.6-35b": "Qwen/Qwen3.6-35B-A3B",
 }
 
 
@@ -295,6 +309,12 @@ FAMILY_SPECS: dict[str, ModelFamilySpec] = {
         use_ergo_image=True,
         requires_expert_parallel=True,
         omit_gpu_memory_utilization=True,
+        always_reasoning=True,
+        # CRITICAL: Ergo delimits CoT with `<ctrl1>...<ctrl2>` (`tokenizer_config.json`), NOT `<think>...</think>`!
+        # Without `--reasoning-parser ergo` (+ `VLLM_USE_RUST_FRONTEND=1`), vLLM strips `<ctrl1>`/`<ctrl2>` as
+        # special tokens and concatenates raw chain-of-thought directly onto `message.content`!
+        direct_reasoning_parser="ergo",
+        reasoning_parser_candidates=("ergo",),
         default_temperature=0.2,
         default_top_p=0.95,
         supports_enable_thinking_kwarg=False,

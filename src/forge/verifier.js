@@ -50,12 +50,38 @@ export function hasInlineMultilineJsonStrings(rawBlockBody) {
   return false;
 }
 
+export function stripPayloadAndCodeSpans(text) {
+  const s = String(text || '');
+  // If this is an ops-result message (`bf_results`/`da_results`...), file contents inside it can
+  // themselves contain nested ``` fences (e.g. reading `dataset.js`!). Strip from the outer results
+  // fence to the matching final closing fence first!
+  const resOpen = s.search(/^`{3,}[ \t]*(?:bf|da|dr|bl)_results\b/m);
+  let base = s;
+  if (resOpen !== -1) {
+    const lastClose = s.lastIndexOf('```');
+    if (lastClose > resOpen) {
+      base = s.slice(0, resOpen) + s.slice(lastClose + 3);
+    }
+  }
+  // Likewise strip outer `bf_ops` / `da_ops` / `dr_ops` / `bl_ops` blocks (whose `--baffle:NAME--`
+  // payloads or single-line JSON `"cmd": "node -e ..."` strings may contain literal `<tool_call>` tests!)
+  const { blocks, prose } = scanBlocks(base);
+  if (blocks.length > 0) {
+    base = prose;
+  }
+  return base
+    .replace(/--(?:baffle|davai|davag|blenderbot):[A-Za-z0-9_-]+--[\s\S]*?--(?:baffle|davai|davag|blenderbot):end--/g, '')
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/~~~[\s\S]*?~~~/g, '')
+    .replace(/`[^`\n]+`/g, '');
+}
+
 /**
- * Check whether `<think>` or orphaned `</think>` leaked outside payload blocks in visible text.
+ * Check whether `<think>` or orphaned `</think>` leaked outside payload/code blocks in visible text.
  */
 function hasLeakedThinkOutsidePayloads(text) {
   const strippedPayloads = String(text || '').replace(
-    /--(?:baffle|davai):[A-Za-z0-9_-]+--[\s\S]*?--(?:baffle|davai):end--/g,
+    /--(?:baffle|davai|davag|blenderbot):[A-Za-z0-9_-]+--[\s\S]*?--(?:baffle|davai|davag|blenderbot):end--/g,
     '',
   );
   return LEAKED_THINK_TAG_RE.test(strippedPayloads);
@@ -95,8 +121,9 @@ export function scoreCompletion(completionText, ctx = {}) {
     reasons.push('leaked raw <think>/</think> tag into visible assistant output');
   }
 
-  // 1. Check hard vendor tool-call bleed or raw secret leakage (-1.00)
-  if (VENDOR_TOOL_BLEED_RE.test(text)) {
+  // 1. Check hard vendor tool-call bleed outside literal payload/code quotes, or raw secret leakage (-1.00)
+  const textOutsideCode = stripPayloadAndCodeSpans(text);
+  if (VENDOR_TOOL_BLEED_RE.test(textOutsideCode)) {
     breakdown.penalty = -1.0;
     reasons.push('emitted native vendor tool-call special token');
     return finalizeScore(breakdown, reasons, { validProtocol: false, emittedOps: false, cotLeak });

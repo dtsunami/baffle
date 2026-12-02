@@ -385,6 +385,7 @@ export function buildForgeDataset({
   let sftCount = 0;
   let dpoCount = 0;
   const byHarness = {};
+  const byTag = {};
   const dpoByMode = {};
   const seenSftHashes = new Set();
   const seenDpoHashes = new Set();
@@ -400,6 +401,33 @@ export function buildForgeDataset({
     dpoFd = fs.openSync(path.join(outDir, 'dpo_pairs.jsonl'), 'w');
   }
 
+  const computeRowTags = (rec, msgs) => {
+    const tags = [];
+    const add = (t) => {
+      const c = String(t || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_:/.-]+/g, '-')
+        .replace(/^-+|-+$/g, '');
+      if (c && !tags.includes(c)) tags.push(c);
+    };
+    for (const t of rec?.tags || []) add(t);
+    if (rec?.harness) add(`harness:${rec.harness}`);
+    if (rec?.repo && String(rec.repo).includes('/')) add(`src:${String(rec.repo).split('/').pop()}`);
+    if (rec?.dialect) add(`dialect:${rec.dialect}`);
+    const nonSys = (msgs || []).filter((m) => m && m.role !== 'system');
+    const uCount = nonSys.filter((m) => m.role === 'user').length;
+    if (nonSys.length > 0 && !tags.includes('multi-turn') && !tags.includes('single-turn')) {
+      add(uCount > 1 ? 'multi-turn' : 'single-turn');
+    }
+    const blob = nonSys.map((m) => String(m.content || '')).join('\n');
+    if (/@(?:sym|vault):/.test(blob)) add('sentinel');
+    if (rec?.harness && ['baffle', 'davai', 'davag', 'blenderbot', 'seed'].includes(rec.harness)) {
+      add('sovereign');
+    }
+    return tags;
+  };
+
   const emitSft = (row) => {
     if (dedupeContent && Array.isArray(row?.messages)) {
       const sig = hashConversationMessages(row.messages);
@@ -409,13 +437,15 @@ export function buildForgeDataset({
       }
       seenSftHashes.add(sig);
     }
+    const taggedRow = { ...row, tags: computeRowTags(row, row?.messages) };
+    for (const t of taggedRow.tags) byTag[t] = (byTag[t] || 0) + 1;
     sftCount++;
     if (sftFd !== null) {
-      const line = JSON.stringify(row) + '\n';
+      const line = JSON.stringify(taggedRow) + '\n';
       sftBytes += Buffer.byteLength(line, 'utf8');
       fs.writeSync(sftFd, line);
     }
-    if (returnRows) sftRows.push(row);
+    if (returnRows) sftRows.push(taggedRow);
     return true;
   };
 
@@ -429,14 +459,18 @@ export function buildForgeDataset({
       if (seenDpoHashes.has(sig)) return false;
       seenDpoHashes.add(sig);
     }
+    const taggedPair = {
+      ...pair,
+      tags: computeRowTags(pair, [...(pair?.prompt || []), { role: 'assistant', content: pair?.chosen || '' }]),
+    };
     dpoCount++;
-    dpoByMode[pair.failureMode] = (dpoByMode[pair.failureMode] || 0) + 1;
+    dpoByMode[taggedPair.failureMode] = (dpoByMode[taggedPair.failureMode] || 0) + 1;
     if (dpoFd !== null) {
-      const line = JSON.stringify(pair) + '\n';
+      const line = JSON.stringify(taggedPair) + '\n';
       dpoBytes += Buffer.byteLength(line, 'utf8');
       fs.writeSync(dpoFd, line);
     }
-    if (returnRows) dpoPairs.push(pair);
+    if (returnRows) dpoPairs.push(taggedPair);
     return true;
   };
 
@@ -520,8 +554,18 @@ export function buildForgeDataset({
             continue;
           }
 
+          const pushHistory = (role, content) => {
+            if (!content || !content.trim()) return;
+            const prev = history[history.length - 1];
+            if (prev && prev.role === role) {
+              prev.content = `${prev.content}\n\n${content}`;
+            } else {
+              history.push({ role, content });
+            }
+          };
+
           if (turn.role === 'user') {
-            history.push({ role: 'user', content: scrubbedContent });
+            pushHistory('user', scrubbedContent);
             continue;
           }
 
@@ -534,19 +578,27 @@ export function buildForgeDataset({
           }
 
           if (maxSingleTurnChars > 0 && cleanAssistant.length > maxSingleTurnChars) {
-            history.push({ role: 'assistant', content: cleanAssistant.slice(0, maxSingleTurnChars) });
+            // Never slice mid-`bf_ops` block (`unterminated` code fence in conversation history!);
+            // compact to prose summary if an assistant turn exceeded `maxSingleTurnChars`.
+            const proseHead = cleanAssistant.split(/```(?:bf_ops|da_ops|dr_ops|bl_ops)\b/i)[0].trim();
+            pushHistory(
+              'assistant',
+              proseHead
+                ? `${proseHead.slice(0, 2000)}\n\n[…large ops payload omitted for context budget…]`
+                : '[…large ops payload omitted for context budget…]',
+            );
             continue;
           }
 
           // Assistant turn: inspect across all 4 harness dialects (`bf_ops`, `da_ops`, `dr_ops`, `bl_ops`)
           const multiCheck = inspectMultiHarnessTurn(cleanAssistant);
           if (!multiCheck.valid || history.length < 1 || history[history.length - 1].role !== 'user') {
-            history.push({ role: 'assistant', content: cleanAssistant });
+            pushHistory('assistant', cleanAssistant);
             continue;
           }
 
           if (maxTurnsPerSession > 0 && sessionAdded >= maxTurnsPerSession) {
-            history.push({ role: 'assistant', content: cleanAssistant });
+            pushHistory('assistant', cleanAssistant);
             continue;
           }
 
@@ -587,7 +639,7 @@ export function buildForgeDataset({
               }
             }
             if (!strict.validProtocol || strict.cotLeak || strict.reward < 1.0) {
-              history.push({ role: 'assistant', content: finalAssistant });
+              pushHistory('assistant', finalAssistant);
               continue;
             }
           }
@@ -626,7 +678,7 @@ export function buildForgeDataset({
             }
           }
 
-          history.push({ role: 'assistant', content: finalAssistant });
+          pushHistory('assistant', finalAssistant);
         }
 
         // Prefix-chain deduplication (`dedupePrefixes`):
@@ -668,10 +720,40 @@ export function buildForgeDataset({
       ...distilledFiles,
       ...(autoDistilledSft && fs.existsSync(autoDistilledSft) ? [autoDistilledSft] : []),
     ];
+    const streamJsonl = (fp, cb) => {
+      const CHUNK = 4 * 1024 * 1024;
+      const fd = fs.openSync(fp, 'r');
+      const buf = Buffer.allocUnsafe(CHUNK);
+      let carry = Buffer.alloc(0);
+      try {
+        while (true) {
+          const n = fs.readSync(fd, buf, 0, CHUNK, null);
+          if (n <= 0) break;
+          const sl = n === CHUNK ? buf : buf.subarray(0, n);
+          const comb = carry.length > 0 ? Buffer.concat([carry, sl]) : sl;
+          let st = 0;
+          while (true) {
+            const nl = comb.indexOf(0x0a, st);
+            if (nl === -1) break;
+            const en = nl > st && comb[nl - 1] === 0x0d ? nl - 1 : nl;
+            if (en > st) cb(comb.toString('utf8', st, en));
+            st = nl + 1;
+          }
+          carry = st < comb.length ? Buffer.from(comb.subarray(st)) : Buffer.alloc(0);
+        }
+        if (carry.length > 0) {
+          const tail = carry.toString('utf8').replace(/\r$/, '');
+          if (tail.trim()) cb(tail);
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+    };
+
     for (const df of new Set(sftExtraFiles.filter(Boolean).map((p) => path.resolve(p)))) {
       if (!fs.existsSync(df)) continue;
-      for (const ln of fs.readFileSync(df, 'utf8').split(/\r?\n/)) {
-        if (!ln.trim()) continue;
+      streamJsonl(df, (ln) => {
+        if (!ln.trim()) return;
         try {
           const row = JSON.parse(ln);
           if (Array.isArray(row?.messages) && row.messages.length >= 2) {
@@ -681,11 +763,11 @@ export function buildForgeDataset({
         } catch {
           /* skip malformed line */
         }
-      }
+      });
     }
     if (autoDistilledDpo && fs.existsSync(autoDistilledDpo)) {
-      for (const ln of fs.readFileSync(autoDistilledDpo, 'utf8').split(/\r?\n/)) {
-        if (!ln.trim()) continue;
+      streamJsonl(autoDistilledDpo, (ln) => {
+        if (!ln.trim()) return;
         try {
           const pair = JSON.parse(ln);
           if (Array.isArray(pair?.prompt) && pair.chosen && pair.rejected) {
@@ -694,7 +776,7 @@ export function buildForgeDataset({
         } catch {
           /* skip malformed line */
         }
-      }
+      });
     }
 
     if (includeSeeds) {
@@ -729,6 +811,7 @@ export function buildForgeDataset({
     dedupedPrefixTurns,
     dedupedDuplicateRows,
     byHarness,
+    byTag,
     dpoByMode,
     sftCount,
     dpoCount,

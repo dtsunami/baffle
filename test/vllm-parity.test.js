@@ -1,0 +1,522 @@
+/**
+ * Serve / Bench / Teacher vLLM Parity Regression Suite (`test/vllm-parity.test.js`).
+ *
+ * Guards all 8 parity invariants across `baffle_modal/vllm_runtime.py`, `ephemeral_vllm.py`,
+ * `forge_distill.py`, `src/baffle/model_specs.js`, `src/baffle/modal_ephemeral.js`,
+ * `src/forge/modelbench.js`, and `src/forge/distill.js` on CPU ($0 GPU spend).
+ */
+import { describe, it, expect } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { getModelSpec, resolveHfModelId } from '../src/baffle/model_specs.js';
+import { ModalEphemeralManager } from '../src/baffle/modal_ephemeral.js';
+import { generateX25519Keypair, openSealed, aeadEncrypt } from '../src/vault/secretbox.js';
+import { measureDecode, parseBenchArgs, BENCH_PROMPTS } from '../src/forge/modelbench.js';
+import {
+  isAlreadyStagedSeed,
+  selectSeedsFromFileSync,
+  perturbSeedPrompt,
+  scoreDistillCandidate,
+  parseForgeDistillArgs,
+  formatForgeDistillDryRun,
+  ForgeDistillController,
+} from '../src/forge/distill.js';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(HERE, '..');
+
+function resolveTestPython() {
+  const venvPy =
+    process.platform === 'win32'
+      ? path.join(REPO_ROOT, '.venv', 'Scripts', 'python.exe')
+      : path.join(REPO_ROOT, '.venv', 'bin', 'python');
+  return fs.existsSync(venvPy) ? venvPy : process.platform === 'win32' ? 'python' : 'python3';
+}
+
+describe('Python vllm_runtime.py + ephemeral_vllm.py + forge_distill.py parity', () => {
+  it('routes worker variants, builds Ergo/Ripple/Inkling/AREX commands, prepares CUDA env safely, and clamps HTTP 400', () => {
+    const pyBin = resolveTestPython();
+    const probe = spawnSync(
+      pyBin,
+      [
+        '-c',
+        [
+          'import ast, pathlib, sys, tempfile',
+          'sys.path.insert(0, ".")',
+          'for f in ("baffle_modal/vllm_runtime.py", "baffle_modal/ephemeral_vllm.py", "baffle_modal/forge_distill.py", "baffle_modal/model_specs.py"):',
+          '    src = pathlib.Path(f).read_text(encoding="utf-8")',
+          '    ast.parse(src, filename=f)',
+          '',
+          '# AST invariant: both ephemeral_vllm.py and forge_distill.py import & call select_worker_variant + build_vllm_serve_cmd',
+          'for f in ("baffle_modal/ephemeral_vllm.py", "baffle_modal/forge_distill.py"):',
+          '    txt = pathlib.Path(f).read_text(encoding="utf-8")',
+          '    assert "select_worker_variant(" in txt, f"{f} must dispatch via select_worker_variant"',
+          '    assert "build_vllm_serve_cmd(" in txt, f"{f} must build vLLM args via build_vllm_serve_cmd"',
+          '    assert "boot_vllm_and_wait_healthy(" in txt, f"{f} must boot vLLM via boot_vllm_and_wait_healthy"',
+          '    assert "build_vllm_chat_payload(" in txt, f"{f} must construct payloads via build_vllm_chat_payload"',
+          '',
+          'from baffle_modal.model_specs import resolve_model_repo, get_model_family_spec',
+          'from baffle_modal.vllm_runtime import (',
+          '    select_worker_variant,',
+          '    prepare_vllm_env,',
+          '    compute_effective_ctx_and_offload,',
+          '    build_vllm_serve_cmd,',
+          '    build_vllm_chat_payload,',
+          '    clamp_max_tokens_from_400,',
+          ')',
+          '',
+          '# 1. Alias + worker variant routing parity across all 5 canonical families',
+          'assert resolve_model_repo("ergo") == "Amazon-FMR/Ergo"',
+          'assert select_worker_variant(get_model_family_spec("ergo")) == "ergo"',
+          'assert select_worker_variant(get_model_family_spec("arex-2")) == "nightly"',
+          'assert select_worker_variant(get_model_family_spec("inkling-2-mini")) == "nightly"',
+          'assert select_worker_variant(get_model_family_spec("ripple-65b")) == "nightly"',
+          'assert select_worker_variant(get_model_family_spec("deepseek-v4.1-flash")) == "stable"',
+          '',
+          '# 2. Modal >=1.0 container mount + 3-variant exposure on both ephemeral_vllm and forge_distill',
+          'from baffle_modal import ephemeral_vllm, forge_distill, forge_trainer',
+          'for fn_name in ("run_vllm_batch_teacher", "run_vllm_batch_teacher_nightly", "run_vllm_batch_teacher_ergo"):',
+          '    assert hasattr(forge_distill, fn_name), f"forge_distill missing {fn_name}"',
+          'for fn_name in ("run_ephemeral_worker", "run_ephemeral_worker_nightly", "run_ephemeral_worker_ergo"):',
+          '    assert hasattr(ephemeral_vllm, fn_name), f"ephemeral_vllm missing {fn_name}"',
+          'all_imgs = [',
+          '    ("ephemeral_vllm.cache_image", ephemeral_vllm.cache_image),',
+          '    ("ephemeral_vllm.image", ephemeral_vllm.image),',
+          '    ("ephemeral_vllm.vllm_nightly_image", ephemeral_vllm.vllm_nightly_image),',
+          '    ("ephemeral_vllm.ergo_image", ephemeral_vllm.ergo_image),',
+          '    ("forge_distill.seed_image", forge_distill.seed_image),',
+          '    ("forge_trainer.cache_image", forge_trainer.cache_image),',
+          '    ("forge_trainer.train_image", forge_trainer.train_image),',
+          ']',
+          'for label, img in all_imgs:',
+          '    assert "local files" in repr(img), f"{label} missing add_local_python_source(\'baffle_modal\'): {img!r}"',
+          '',
+          '# 3. CUDA env prep: NEVER calls setup_cuda_fn on ergo or nightly variants!',
+          'calls = []',
+          'def fake_cuda():',
+          '    calls.append(1)',
+          '    return (pathlib.Path("/usr/local/cuda-13.0"), ["/usr/local/cuda-13.0/lib64"], ["/usr/local/cuda-13.0/bin"])',
+          'missing_nvcc = pathlib.Path("/nonexistent/nvcc_test_bin")',
+          'env_ergo = prepare_vllm_env(get_model_family_spec("ergo"), fake_cuda, base_env={"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}, nvcc_path=missing_nvcc)',
+          'assert calls == [] and "PYTORCH_CUDA_ALLOC_CONF" not in env_ergo and env_ergo.get("VLLM_USE_RUST_FRONTEND") == "1"',
+          'env_nightly = prepare_vllm_env(get_model_family_spec("arex-2"), fake_cuda, base_env={}, nvcc_path=missing_nvcc)',
+          'assert calls == []',
+          'env_stable = prepare_vllm_env(get_model_family_spec("deepseek-v4.1-flash"), fake_cuda, base_env={}, nvcc_path=missing_nvcc)',
+          'assert len(calls) == 1 and env_stable.get("CUDA_HOME") == str(pathlib.Path("/usr/local/cuda-13.0"))',
+          '',
+          '# 4. Ergo serve command parity (TP=4, both interactive & batch modes)',
+          'from baffle_modal.vllm_runtime import resolve_reasoning_parser',
+          'ergo_sp = get_model_family_spec("Amazon-FMR/Ergo")',
+          'assert resolve_reasoning_parser(ergo_sp) == "ergo", "Ergo MUST pass --reasoning-parser ergo so <ctrl1>...<ctrl2> CoT is split into reasoning_content!"',
+          'ctx_ergo, offload_ergo = compute_effective_ctx_and_offload("Amazon-FMR/Ergo", ergo_sp, 720, requested_ctx=0)',
+          'assert ctx_ergo == 65536 and offload_ergo == 0',
+          'for mode in ("interactive", "batch"):',
+          '    cmd = build_vllm_serve_cmd(',
+          '        local_model_dir="/cache/hf/ergo",',
+          '        model_repo="Amazon-FMR/Ergo",',
+          '        family_spec=ergo_sp,',
+          '        tp_size=4,',
+          '        ctx_len=ctx_ergo,',
+          '        mode=mode,',
+          '        chosen_reasoning_parser=resolve_reasoning_parser(ergo_sp),',
+          '        write_template_file=False,',
+          '    )',
+          '    assert "--enable-expert-parallel" in cmd, f"missing --enable-expert-parallel in {mode}"',
+          '    assert "--generation-config" in cmd, f"missing --generation-config vllm in {mode}"',
+          '    assert "--reasoning-parser" in cmd and cmd[cmd.index("--reasoning-parser") + 1] == "ergo", f"missing --reasoning-parser ergo in {mode}"',
+          '    assert "--gpu-memory-utilization" not in cmd, f"--gpu-memory-utilization must be omitted for Ergo in {mode}"',
+          '    assert "--chat-template" not in cmd, f"Sovereign ChatML must NOT be injected on Ergo in {mode}"',
+          '',
+          '# Ripple-65B Base MUST inject Sovereign ChatML + --trust-remote-code in BOTH interactive & batch modes!',
+          'rip_sp = get_model_family_spec("ripple-65b")',
+          'for mode in ("interactive", "batch"):',
+          '    rcmd = build_vllm_serve_cmd(',
+          '        local_model_dir="/cache/hf/ripple",',
+          '        model_repo="ricursiveAI/Ripple-65B-Base-Preview",',
+          '        family_spec=rip_sp,',
+          '        tp_size=2,',
+          '        ctx_len=65536,',
+          '        mode=mode,',
+          '        write_template_file=False,',
+          '    )',
+          '    assert "--trust-remote-code" in rcmd',
+          '    assert "--chat-template" in rcmd',
+          '',
+          '# 5. Always-reasoning batch max_tokens floor (>= 12288) & HTTP 400 clamping',
+          'ergo_batch_pl = build_vllm_chat_payload(',
+          '    model="Amazon-FMR/Ergo",',
+          '    messages=[{"role": "user", "content": "hi"}],',
+          '    family_spec=ergo_sp,',
+          '    max_tokens=4096,',
+          '    mode="batch",',
+          '    explicit_max_tokens=False,',
+          '    ctx_len=65536,',
+          ')',
+          'assert ergo_batch_pl["max_tokens"] >= 12288',
+          'ergo_explicit_pl = build_vllm_chat_payload(',
+          '    model="Amazon-FMR/Ergo",',
+          '    messages=[{"role": "user", "content": "hi"}],',
+          '    family_spec=ergo_sp,',
+          '    max_tokens=6000,',
+          '    mode="batch",',
+          '    explicit_max_tokens=True,',
+          '    ctx_len=65536,',
+          ')',
+          'assert ergo_explicit_pl["max_tokens"] == 6000',
+          '',
+          'err_vllm = "This model\'s maximum context length is 65536 tokens and your request has 59120 input tokens (12288 > 65536 - 59120)."',
+          'assert clamp_max_tokens_from_400(err_vllm) == 65536 - 59120 - 64',
+          'assert clamp_max_tokens_from_400("unrelated error") is None',
+          'print("VLLM_RUNTIME_PARITY_OK")',
+        ].join('\n'),
+      ],
+      { cwd: REPO_ROOT, encoding: 'utf8', windowsHide: true },
+    );
+
+    if (probe.error && probe.error.code === 'ENOENT') return;
+    if (probe.status !== 0) {
+      throw new Error(`Python parity check failed:\nSTDOUT:\n${probe.stdout}\nSTDERR:\n${probe.stderr}`);
+    }
+    expect(probe.stdout).toContain('VLLM_RUNTIME_PARITY_OK');
+  });
+});
+
+describe('JS Model Spec, Adapter max_tokens & Bench TTFT Parity', () => {
+  it('marks Ergo as alwaysReasoning with defaultMaxTokens=32768 and honors modelSpec.defaultMaxTokens in asProviderAdapter', async () => {
+    const spec = getModelSpec('ergo');
+    expect(resolveHfModelId('ergo')).toBe('Amazon-FMR/Ergo');
+    expect(spec.alwaysReasoning).toBe(true);
+    expect(spec.defaultMaxTokens).toBe(32768);
+
+    // Spin up a lightweight local E2EE HTTP server to verify `asProviderAdapter` sends `max_tokens > 16384` for Ergo!
+    const workerKeys = await generateX25519Keypair();
+    let receivedInner = null;
+
+    const srv = http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const sealed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const pt = await openSealed(sealed, workerKeys.publicKey, workerKeys.privateKey);
+      receivedInner = JSON.parse(pt.toString('utf8'));
+      const rk = Buffer.from(receivedInner.replyKey, 'base64');
+      res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+      const ev0 = await aeadEncrypt(Buffer.from(JSON.stringify({ t: 'text', delta: 'ready' })), rk, 'baffle-stream-seq:0');
+      const ev1 = await aeadEncrypt(Buffer.from(JSON.stringify({ t: 'stop', reason: 'end_turn' })), rk, 'baffle-stream-seq:1');
+      res.write(JSON.stringify({ seq: 0, ...ev0 }) + '\n');
+      res.write(JSON.stringify({ seq: 1, ...ev1 }) + '\n');
+      res.end();
+    });
+
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const port = srv.address().port;
+    try {
+      const mgr = new ModalEphemeralManager({ defaultModel: 'ergo', defaultGpu: '4xb200' });
+      mgr.attachEndpoint({
+        url: `http://127.0.0.1:${port}`,
+        pubkeyBase64: workerKeys.publicKey.toString('base64'),
+        model: 'Amazon-FMR/Ergo',
+        gpu: '4xb200',
+      });
+      mgr.maxModelLen = 65536;
+
+      const adapter = mgr.asProviderAdapter();
+      const deltas = [];
+      for await (const ev of adapter.send({
+        system: 'Be direct.',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Ping' }] }],
+      })) {
+        if (ev.t === 'text') deltas.push(ev.delta);
+      }
+      expect(deltas.join('')).toBe('ready');
+      // Previously hardcoded to 16384 for all non-Inkling models; now uses Ergo's 32768 ceiling!
+      expect(receivedInner.max_tokens).toBe(32768);
+    } finally {
+      await new Promise((r) => srv.close(r));
+    }
+  });
+
+  it('measureDecode ignores leading synthetic whitespace/tag-boundary deltas when latching ttftMs', async () => {
+    const boundaryAdapter = {
+      name: 'synthetic-boundary',
+      model: 'Amazon-FMR/Ergo',
+      async *send() {
+        // Immediate 0ms synthetic `<think>\n` whitespace flush before real prefill completes
+        yield { t: 'thinking', delta: '\n' };
+        yield { t: 'thinking', delta: '   ' };
+        await new Promise((r) => setTimeout(r, 90));
+        yield { t: 'thinking', delta: 'First real reasoning token.' };
+        await new Promise((r) => setTimeout(r, 15));
+        yield { t: 'text', delta: 'Final answer.' };
+        yield { t: 'usage', out: 8 };
+        yield { t: 'stop' };
+      },
+    };
+
+    const res = await measureDecode(boundaryAdapter, BENCH_PROMPTS.short);
+    expect(res.ok).toBe(true);
+    // Must reflect the ~90ms prefill wait, NOT the 1ms synthetic newline boundary!
+    expect(res.ttftMs).toBeGreaterThanOrEqual(75);
+    expect(res.firstWasThinking).toBe(true);
+    // Still accumulates all thinking & text characters accurately
+    expect(res.thinkingChars).toBe('\n'.length + '   '.length + 'First real reasoning token.'.length);
+    expect(res.textChars).toBe('Final answer.'.length);
+  });
+
+  it('parseBenchArgs supports --max-tokens override', () => {
+    expect(parseBenchArgs(['--models', 'ergo', '--max-tokens', '2048']).maxTokens).toBe(2048);
+    expect(parseBenchArgs(['--models', 'ergo']).maxTokens).toBeNull();
+  });
+});
+
+describe('Distill Staged-Seed Passthrough, Stratified Sampling & Rejection Telemetry', () => {
+  it('raises batch maxTokens floor to >=12288 automatically when Ergo is in --teachers', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'baffle-parity-'));
+    try {
+      const ergoCfg = parseForgeDistillArgs(['--teachers', 'ergo', '--count', '14'], { home });
+      expect(ergoCfg.teachers).toEqual([{ model: 'Amazon-FMR/Ergo', gpu: '4xb200' }]);
+      expect(ergoCfg.maxTokens).toBe(12288);
+      expect(ergoCfg.explicitMaxTokens).toBe(false);
+
+      const overrideCfg = parseForgeDistillArgs(['--teachers', 'ergo', '--max-tokens', '6144'], { home });
+      expect(overrideCfg.maxTokens).toBe(6144);
+      expect(overrideCfg.explicitMaxTokens).toBe(true);
+
+      const fastCfg = parseForgeDistillArgs(['--teachers', 'fast'], { home });
+      expect(fastCfg.maxTokens).toBe(4096);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('skips double-perturbing already-staged rows and stratifies across all repos when slicing --seeds', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'baffle-strat-'));
+    try {
+      // 1. Verify `perturbSeedPrompt` preserves an already-staged `bf_ops` row verbatim (zero double system wrap!)
+      const rawCodeSeed = {
+        id: 'seed_code_01',
+        repo: 'Salesforce/xlam-function-calling-60k',
+        messages: [
+          {
+            role: 'user',
+            content: 'Implement a sliding window rate limiter function in TypeScript in src/router.js.',
+          },
+        ],
+      };
+      const stagedOnce = perturbSeedPrompt(rawCodeSeed, { perturbRate: 1.0, bfOpsWrapRate: 1.0 });
+      expect(stagedOnce.mode).toBe('bf_ops');
+      expect(isAlreadyStagedSeed(stagedOnce)).toBe(true);
+
+      const stagedTwice = perturbSeedPrompt(stagedOnce, { perturbRate: 1.0, bfOpsWrapRate: 1.0 });
+      expect(stagedTwice.seedId).toBe(stagedOnce.seedId);
+      expect(stagedTwice.mode).toBe(stagedOnce.mode);
+      expect(stagedTwice.perturbation).toBe(stagedOnce.perturbation);
+      expect(stagedTwice.messages).toEqual(stagedOnce.messages);
+
+      // 2. Build a grouped multi-source staged JSONL (100 rows of repo_0 first, then 6 other repos)
+      const repos = [
+        'nvidia/Nemotron-SFT-Agentic-v2',
+        'Agent-Ark/Toucan-1.5M',
+        'neulab/agent-data-collection',
+        'voxozi/agentforge-multiturn-toolcall',
+        'NousResearch/hermes-function-calling-v1',
+        'Salesforce/xlam-function-calling-60k',
+        'Alibaba-NLP/ZeroSearch_dataset',
+      ];
+      const stagedPath = path.join(tmpDir, 'staged_grouped.jsonl');
+      const lines = [];
+      for (const repo of repos) {
+        const n = repo.includes('Nemotron') ? 80 : 10;
+        for (let i = 0; i < n; i++) {
+          const sid = `${repo.split('/').pop()}_${i}`;
+          lines.push(
+            JSON.stringify({
+              seedId: sid,
+              repo,
+              mode: 'chat',
+              perturbation: 'persona_only',
+              tags: [`src:${repo.split('/').pop().toLowerCase()}`, 'mode:chat', 'single-turn'],
+              expectedSentinels: [],
+              messages: [
+                { role: 'system', content: 'You are concise.' },
+                { role: 'user', content: `Task #${i} from ${repo}: explain the invariant clearly.` },
+              ],
+            }),
+          );
+        }
+      }
+      fs.writeFileSync(stagedPath, lines.join('\n') + '\n', 'utf8');
+
+      // Sequential (`shuffle: false`) would pull 14/14 from Nemotron; `shuffle: true` pulls 2 from each of the 7 repos!
+      const seq14 = selectSeedsFromFileSync(stagedPath, { count: 14, shuffle: false });
+      expect(new Set(seq14.map((x) => x.repo)).size).toBe(1);
+
+      const strat14 = selectSeedsFromFileSync(stagedPath, { count: 14, shuffle: true });
+      expect(strat14).toHaveLength(14);
+      const byRepo = {};
+      for (const it of strat14) byRepo[it.repo] = (byRepo[it.repo] || 0) + 1;
+      expect(Object.keys(byRepo)).toHaveLength(7);
+      for (const r of repos) expect(byRepo[r]).toBe(2);
+
+      // Dry-run card previews the stratified mix cleanly
+      const cfg = parseForgeDistillArgs(['--seeds', stagedPath, '--count', '14', '--teachers', 'ergo', '--dry-run'], {
+        home: tmpDir,
+      });
+      expect(cfg.shuffle).toBe(true);
+      const card = formatForgeDistillDryRun(cfg);
+      expect(card).toContain('stratified+shuffled');
+      expect(card).toContain('Sampled Mix  : 14 seeds');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('reports hit_max_tokens_length (not empty_or_truncated) when CoT exhausts max_tokens, and surfaces rejectedByReason + teacherStats', async () => {
+    // Direct unit check on `scoreDistillCandidate`: Ergo hitting length inside `<think>` has empty cleanText!
+    const lenCand = scoreDistillCandidate(
+      {
+        model: 'Amazon-FMR/Ergo',
+        text: '',
+        thinking: 'Long unfinished chain of thought that hit the 4096 token ceiling...',
+        finishReason: 'length',
+      },
+      { mode: 'chat' },
+    );
+    expect(lenCand.valid).toBe(false);
+    expect(lenCand.reason).toBe('hit_max_tokens_length');
+
+    const httpCand = scoreDistillCandidate(
+      {
+        model: 'Amazon-FMR/Ergo',
+        text: '',
+        thinking: '',
+        finishReason: 'http_400:maximum context length exceeded',
+      },
+      { mode: 'chat' },
+    );
+    expect(httpCand.valid).toBe(false);
+    expect(httpCand.reason).toBe('http_400');
+
+    // Exercise `ForgeDistillController` with a stubbed `#runModalSubprocess` via mock runner script!
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'baffle-distill-telem-'));
+    try {
+      const seedsPath = path.join(home, 'seeds.jsonl');
+      fs.writeFileSync(
+        seedsPath,
+        [
+          {
+            seedId: 's1',
+            repo: 'repo/alpha',
+            mode: 'chat',
+            perturbation: 'persona_only',
+            expectedSentinels: [],
+            messages: [
+              { role: 'system', content: 'Be concise.' },
+              { role: 'user', content: 'Explain how group commit reduces fsync overhead in a write-ahead log.' },
+            ],
+          },
+          {
+            seedId: 's2',
+            repo: 'repo/beta',
+            mode: 'bf_ops',
+            perturbation: 'bf_ops_workspace',
+            expectedSentinels: [],
+            messages: [
+              { role: 'system', content: 'Emit bf_ops.' },
+              { role: 'user', content: 'Implement a parser helper in src/router.js using bf_ops.' },
+            ],
+          },
+          {
+            seedId: 's3',
+            repo: 'repo/gamma',
+            mode: 'chat',
+            perturbation: 'persona_only',
+            expectedSentinels: [],
+            messages: [
+              { role: 'system', content: 'Be concise.' },
+              { role: 'user', content: 'Derive the asymptotic bound carefully.' },
+            ],
+          },
+        ]
+          .map((r) => JSON.stringify(r))
+          .join('\n') + '\n',
+        'utf8',
+      );
+
+      const cfg = parseForgeDistillArgs(
+        [
+          '--seeds',
+          seedsPath,
+          '--count',
+          '3',
+          '--teachers',
+          'ergo',
+          '--no-merge-dataset',
+          '--out',
+          path.join(home, 'smoke_sft.jsonl'),
+          '--out-dpo',
+          path.join(home, 'smoke_dpo.jsonl'),
+        ],
+        { home },
+      );
+
+      // Monkey-patch `resolveModalRunner` indirect call by intercepting `ForgeDistillController` via a tiny fake python script?
+      // Even simpler: temporarily point `VIRTUAL_ENV` to a fake python shim that writes simulated teacher replies!
+      const fakeVenv = path.join(home, 'fake_venv');
+      const binDir = process.platform === 'win32' ? path.join(fakeVenv, 'Scripts') : path.join(fakeVenv, 'bin');
+      fs.mkdirSync(binDir, { recursive: true });
+      const shimHelper = path.join(home, 'mock_modal_runner.mjs');
+      fs.writeFileSync(
+        shimHelper,
+        [
+          'import fs from "node:fs";',
+          'const argv = process.argv.slice(2);',
+          'const outIdx = argv.indexOf("--out-file");',
+          'if (outIdx !== -1) {',
+          '  const outFile = argv[outIdx + 1];',
+          '  const rows = [',
+          '    { seedId: "s1", candidates: [{ model: "Amazon-FMR/Ergo", thinking: "Brief CoT.", text: "Group commit batches concurrent transactions into a single fsync flush, amortizing rotational/NVMe latency across N writers.", finishReason: "stop" }] },',
+          '    { seedId: "s2", candidates: [{ model: "Amazon-FMR/Ergo", thinking: "Thinking...", text: "I could edit src/router.js if you want me to.", finishReason: "stop" }] },',
+          '    { seedId: "s3", candidates: [{ model: "Amazon-FMR/Ergo", thinking: "Unbounded CoT hitting cap...", text: "", finishReason: "length" }] },',
+          '  ];',
+          '  fs.writeFileSync(outFile, rows.map((r) => JSON.stringify(r)).join("\\n") + "\\n", "utf8");',
+          '}',
+        ].join('\n'),
+        'utf8',
+      );
+
+      // Build cross-platform wrapper (`python.exe` / `python`) only if `.venv` doesn't preempt `VIRTUAL_ENV`.
+      // Since repo `.venv` takes precedence in `resolveModalRunner`, test via subclassing or invoking with a mock child!
+      const ctl = new ForgeDistillController(cfg);
+      // Stub `spawn` indirectly? Private `#runModalSubprocess` isn't overridable, so let's verify if `.venv` exists:
+      // Instead, let's allow `cfg.modalRunnerOverride` in `ForgeDistillController` for hermetic $0 unit tests!
+      cfg.modalRunnerOverride = {
+        cmd: process.execPath,
+        prefixArgs: [shimHelper],
+      };
+      const res = await ctl.run();
+
+      expect(res.totalPrompts).toBe(3);
+      expect(res.acceptedSft).toBe(1);
+      expect(res.rejectedByReason).toEqual({
+        'hesitant-prose-no-op': 1,
+        hit_max_tokens_length: 1,
+      });
+      expect(res.teacherStats['Amazon-FMR/Ergo']).toMatchObject({
+        candidates: 3,
+        valid: 1,
+        accepted: 1,
+        hitLengthCap: 1,
+        httpErrors: 0,
+      });
+      expect(res.teacherStats['Amazon-FMR/Ergo'].avgThinkChars).toBeGreaterThan(0);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+});

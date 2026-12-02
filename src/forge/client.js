@@ -210,6 +210,8 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
   let merge16bit = mergeOnly;
   let exportGguf = '';
   let pushToHub = '';
+  let includeTags = '';
+  let excludeTags = '';
   let noDpo = false;
   let noTui = false;
   let dryRun = false;
@@ -263,7 +265,13 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
     else if (a === '--push-to-hub' || a === '--hub-repo') pushToHub = argv[++i] || '';
     else if (a === '--sft-file') sftFile = argv[++i] || sftFile;
     else if (a === '--dpo-file') dpoFile = argv[++i] || dpoFile;
-    else if (a === '--no-dpo') {
+    else if (a === '--include-tags' || a === '--only-tags') {
+      const v = argv[++i] || '';
+      includeTags = includeTags ? `${includeTags},${v}` : v;
+    } else if (a === '--exclude-tags' || a === '--skip-tags') {
+      const v = argv[++i] || '';
+      excludeTags = excludeTags ? `${excludeTags},${v}` : v;
+    } else if (a === '--no-dpo') {
       noDpo = true;
       dpoFile = '';
     } else if (a === '--plain' || a === '--no-tui') noTui = true;
@@ -318,6 +326,8 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
     merge16bit,
     exportGguf,
     pushToHub,
+    includeTags,
+    excludeTags,
     sftFile,
     dpoFile: noDpo ? '' : dpoFile,
     noDpo: noDpo || !dpoFile,
@@ -361,6 +371,9 @@ export function formatForgeDryRunSummary(ctl) {
     `  Exports    : merge16bit=${ctl.merge16bit} (-> /cache/merged/${targetMergedLabel}) · gguf=${ctl.exportGguf || 'none'}${ctl.pushToHub ? ` · hub=${ctl.pushToHub} (private)` : ''}\n` +
     `  SFT Data   : ${sftDesc}\n` +
     `  DPO Data   : ${dpoDesc}\n` +
+    (ctl.includeTags || ctl.excludeTags
+      ? `  Tag Filter : include=[${ctl.includeTags || '*'}] · exclude=[${ctl.excludeTags || 'none'}]\n`
+      : '') +
     `  In-Loop Probe : ${
       ctl.probeEvery > 0
         ? `every ${ctl.probeEvery} steps · ${ctl.probePrompts} held-out prompts · ${ctl.probeMaxTokens} max tokens [zero-gradient, structural subset of \`forge eval\`]`
@@ -406,6 +419,8 @@ export class ForgeTrainController extends EventEmitter {
     this.merge16bit = Boolean(opts.merge16bit || this.mergeOnly);
     this.exportGguf = opts.exportGguf || '';
     this.pushToHub = opts.pushToHub || '';
+    this.includeTags = opts.includeTags || '';
+    this.excludeTags = opts.excludeTags || '';
     this.sftFile = opts.sftFile || path.join(dataDir, 'sft_trajectories.jsonl');
     this.dpoFile = opts.noDpo ? '' : opts.dpoFile !== undefined ? opts.dpoFile : path.join(dataDir, 'dpo_pairs.jsonl');
     this.home = home;
@@ -609,6 +624,8 @@ export class ForgeTrainController extends EventEmitter {
       ...(this.merge16bit ? ['--merge-16bit'] : []),
       ...(this.exportGguf ? ['--export-gguf', this.exportGguf] : []),
       ...(this.pushToHub ? ['--push-to-hub', this.pushToHub] : []),
+      ...(this.includeTags ? ['--include-tags', this.includeTags] : []),
+      ...(this.excludeTags ? ['--exclude-tags', this.excludeTags] : []),
     ];
     return { cmd: runner.cmd, args, runner };
   }

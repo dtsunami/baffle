@@ -104,13 +104,20 @@ export function stripResidualThinkTags(rawText) {
   let s = String(rawText || '');
   const extracted = [];
 
-  // 1. Strip complete `<think>...</think>` spans
-  s = s.replace(/<think>([\s\S]*?)<\/think>\s*/gi, (_, body) => {
+  // 1. Strip complete `<think>...</think>` AND Ergo `<ctrl1>...<ctrl2>` spans
+  s = s.replace(/(?:<think>([\s\S]*?)<\/think>|<ctrl1>([\s\S]*?)<ctrl2>)\s*/gi, (_, b1, b2) => {
+    const body = b1 ?? b2;
     if (body && body.trim()) extracted.push(body.trim());
     return '';
   });
 
-  // 2. Strip prompt-prefilled CoT where `<think>` was in the prompt and the output has `...</think>`
+  // 2. Strip prompt-prefilled CoT where `<think>` / `<ctrl1>` was in the prompt and the output has `...</think>` / `...<ctrl2>`
+  const lastCtrl2 = s.lastIndexOf('<ctrl2>');
+  if (lastCtrl2 !== -1) {
+    const preCtrl = s.slice(0, lastCtrl2).trim();
+    if (preCtrl) extracted.push(preCtrl);
+    s = s.slice(lastCtrl2 + 7).replace(/^\r?\n/, '');
+  }
   //    (use `lastIndexOf` so double `...\n</think>\n...\n</think>\n` strips all CoT cleanly up to the real reply!)
   const lastClose = s.lastIndexOf('</think>');
   if (lastClose !== -1) {

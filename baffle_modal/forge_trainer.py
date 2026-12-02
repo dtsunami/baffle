@@ -234,6 +234,44 @@ def _unpack_jsonl_arg(val: str | bytes) -> list[dict]:
     return [json.loads(line) for line in raw_str.splitlines() if line.strip()]
 
 
+def _parse_tag_csv(raw: str) -> list[str]:
+    return [t.strip().lower() for t in (raw or "").split(",") if t.strip()]
+
+
+def _row_matches_tag_filter(row: dict[str, Any], include_tags: list[str], exclude_tags: list[str]) -> bool:
+    if not include_tags and not exclude_tags:
+        return True
+    row_tags = {str(t).strip().lower() for t in (row.get("tags") or []) if t}
+    repo = str(row.get("repo") or row.get("source") or "").lower()
+    if repo and "/" in repo:
+        row_tags.add(f"src:{repo.rsplit('/', 1)[-1]}")
+    if row.get("harness"):
+        row_tags.add(f"harness:{str(row['harness']).lower()}")
+    if row.get("dialect"):
+        row_tags.add(f"dialect:{str(row['dialect']).lower()}")
+
+    def _hit(tok: str) -> bool:
+        if tok in row_tags:
+            return True
+        # Allow prefix/substring shorthand like `toucan` matching `src:toucan-1.5m` or `domain:crm`
+        return any(rt == tok or rt.endswith(f":{tok}") or tok in rt for rt in row_tags)
+
+    if exclude_tags and any(_hit(ex) for ex in exclude_tags):
+        return False
+    if include_tags and not any(_hit(inc) for inc in include_tags):
+        return False
+    return True
+
+
+def _filter_rows_by_tags(rows: list[dict[str, Any]], include_csv: str, exclude_csv: str) -> tuple[list[dict[str, Any]], int]:
+    inc = _parse_tag_csv(include_csv)
+    exc = _parse_tag_csv(exclude_csv)
+    if not inc and not exc:
+        return rows, 0
+    kept = [r for r in rows if _row_matches_tag_filter(r, inc, exc)]
+    return kept, len(rows) - len(kept)
+
+
 def _enable_activation_checkpointing_any_arch(
     model: Any,
     use_reentrant: bool = False,
@@ -396,6 +434,8 @@ def run_lora_training(
     probe_every: int = 0,
     probe_prompts: int = 4,
     probe_max_tokens: int = 256,
+    include_tags: str = "",
+    exclude_tags: str = "",
 ) -> dict:
     # CRITICAL for Looped-MoE (`Inkling-2-Mini`) on large-VRAM GPUs (`B200` 180 GiB):
     # Unsloth's `auto_fit.py` assumes stored layers == executed layers (24), undercounting Inkling's
@@ -506,8 +546,21 @@ def run_lora_training(
         resume_adapter = True
         merge_16bit = True
     sft_rows = _unpack_jsonl_arg(sft_jsonl) if not (merge_only or dpo_only or inspect_only) else []
+    if sft_rows and (include_tags or exclude_tags):
+        sft_rows, dropped_sft_tags = _filter_rows_by_tags(sft_rows, include_tags, exclude_tags)
+        _record_ev(
+            {
+                "event": "stage",
+                "stage": "filtered_sft_tags",
+                "job_id": job_id,
+                "kept": len(sft_rows),
+                "dropped": dropped_sft_tags,
+                "include_tags": include_tags,
+                "exclude_tags": exclude_tags,
+            }
+        )
     if not sft_rows and not (merge_only or dpo_only or inspect_only):
-        raise ValueError("No SFT rows provided to run_lora_training")
+        raise ValueError("No SFT rows survived tag filtering (or empty SFT input) in run_lora_training")
 
     # Resolve 4-bit QLoRA vs native 16-bit BF16 LoRA (`load_in_4bit`):
     #   - `Inkling-2-Mini` uses `unsloth/Inkling-2-Mini-unsloth-bnb-4bit` (`load_in_4bit=True`).
@@ -1404,6 +1457,19 @@ def run_lora_training(
         _save_rolling_latest("sft_complete", sft_steps, reason="end_of_sft")
 
     dpo_rows = _unpack_jsonl_arg(dpo_jsonl) if not merge_only else []
+    if dpo_rows and (include_tags or exclude_tags):
+        dpo_rows, dropped_dpo_tags = _filter_rows_by_tags(dpo_rows, include_tags, exclude_tags)
+        _record_ev(
+            {
+                "event": "stage",
+                "stage": "filtered_dpo_tags",
+                "job_id": job_id,
+                "kept": len(dpo_rows),
+                "dropped": dropped_dpo_tags,
+                "include_tags": include_tags,
+                "exclude_tags": exclude_tags,
+            }
+        )
     dpo_loss = None
     dpo_sec = 0.0
     if dpo_rows and not merge_only and not ctl_state["stopped_all"]:
@@ -1874,6 +1940,8 @@ def main(
     probe_every: int = 0,
     probe_prompts: int = 4,
     probe_max_tokens: int = 256,
+    include_tags: str = "",
+    exclude_tags: str = "",
 ) -> None:
     # Fast RPC helper mode for pushing live mid-run control updates (`pause`, `stop_early`, `lr_scale`, `save_checkpoint`)!
     if push_ctl_json and job_id:
@@ -1921,16 +1989,27 @@ def main(
         print("BAFFLE_FORGE_DONE", json.dumps(done_cache), flush=True)
         return
 
+    inc_tags = _parse_tag_csv(include_tags)
+    exc_tags = _parse_tag_csv(exclude_tags)
+
     def _read_maybe_slice(file_path: str, limit_lines: int) -> bytes:
-        if limit_lines <= 0:
+        if limit_lines <= 0 and not inc_tags and not exc_tags:
             return Path(file_path).read_bytes()
         kept: list[bytes] = []
         with open(file_path, "rb") as f:
             for ln in f:
-                if ln.strip():
-                    kept.append(ln)
-                    if len(kept) >= limit_lines:
-                        break
+                if not ln.strip():
+                    continue
+                if inc_tags or exc_tags:
+                    try:
+                        obj = json.loads(ln)
+                        if not _row_matches_tag_filter(obj, inc_tags, exc_tags):
+                            continue
+                    except ValueError:
+                        continue
+                kept.append(ln if ln.endswith(b"\n") else ln + b"\n")
+                if 0 < limit_lines <= len(kept):
+                    break
         return b"".join(kept)
 
     # Slice dataset cleanly when running fresh bounded bursts (`--steps 50` on a new `--from-adapter` v2 run:
@@ -1956,6 +2035,8 @@ def main(
                 "dpo_mb": round(len(dpo_gz) / 1048576, 2),
                 "gpu": modal_gpu,
                 "smoke_steps": smoke_steps,
+                "include_tags": include_tags,
+                "exclude_tags": exclude_tags,
             }
         )
 
@@ -2003,5 +2084,7 @@ def main(
         probe_every=probe_every,
         probe_prompts=probe_prompts,
         probe_max_tokens=probe_max_tokens,
+        include_tags=include_tags,
+        exclude_tags=exclude_tags,
     )
     print("BAFFLE_FORGE_DONE", json.dumps(res), flush=True)

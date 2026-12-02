@@ -22,6 +22,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -34,12 +35,26 @@ from baffle_modal.ephemeral_vllm import (
     CACHE_VOL_NAME,
     _setup_cuda13_toolkit,
     cache_image,
+    ergo_image,
     hf_vol,
     image as vllm_stable_image,
     resolve_gpu_preset,
     vllm_nightly_image,
 )
 from baffle_modal.model_specs import get_model_family_spec, resolve_model_repo
+from baffle_modal.vllm_runtime import (
+    boot_vllm_and_wait_healthy,
+    build_vllm_chat_payload,
+    build_vllm_serve_cmd,
+    clamp_max_tokens_from_400,
+    compute_effective_ctx_and_offload,
+    prepare_vllm_env,
+    probe_gpu_cluster,
+    resolve_cached_model_dir,
+    resolve_reasoning_parser,
+    select_worker_variant,
+    summarize_vllm_fatal_tail,
+)
 
 APP_NAME = "baffle-forge-distill"
 
@@ -111,13 +126,126 @@ def ensure_teacher_cached(model_repo: str, hf_token: str = "") -> dict:
     return {"wasCached": False, "localDir": local_dir, "prepMs": ms}
 
 
-def _normalize_hf_example(row: dict[str, Any], repo: str, kind: str) -> dict[str, Any] | None:
-    """Convert diverse HF schemas (messages, conversations/ShareGPT, xLAM query+tools, prompt/instruction)
-    into a clean `{id, repo, kind, messages: [{role, content}, ...]}` seed ending on a `user` turn.
+_HARNESS_TAG_RE = re.compile(
+    r"<(?:think|search|information|answer|tool_call|tool_response|tools|function_calls)\b",
+    re.IGNORECASE,
+)
+
+# Trailing foreign function-call boilerplate inside user turns (e.g. Hermes `func_calling_singleturn`
+# rows whose `<tools>` system header was stripped, leaving "Based on this, please call the
+# `functions.schedule_watering` tool with arguments..." dangling with no schema).
+_DANGLING_FUNC_DIRECTIVE_RE = re.compile(
+    r"(?:\n\s*\n|^)(?:`?(?:Based on (?:this|the above[^.\n]*),?\s*)?(?:please\s+|could you\s+(?:please\s+)?)?"
+    r"(?:call|execute|use|invoke|initiate)\s+the\s+(?:appropriate|relevant|necessary|provided|[a-z0-9_.-]+\s+)?"
+    r"functions?\b[\s\S]*$|"
+    r"(?:Here are|For these tasks,\s*here are)\s+the\s+(?:specific\s+)?(?:details to use for the\s+)?"
+    r"function\s+call\s+arguments[\s\S]*$|"
+    r"To summarize,\s*I request the execution of the following functions[\s\S]*$)",
+    re.IGNORECASE,
+)
+
+
+def _strip_dangling_func_directives(text: str) -> str:
+    cleaned = _DANGLING_FUNC_DIRECTIVE_RE.sub("", text).strip()
+    return cleaned if len(cleaned) >= 16 else text.strip()
+
+
+def _infer_seed_tags(
+    row: dict[str, Any],
+    repo: str,
+    kind: str,
+    cleaned: list[dict[str, str]],
+    *,
+    had_mcp: bool = False,
+    had_tool_schema: bool = False,
+    had_policy_sys: bool = False,
+    truncated_at_tool: bool = False,
+) -> list[str]:
+    """Attach canonical provenance & modality tags so training runs can include/exclude slices cleanly."""
+    tags: list[str] = []
+
+    def _add(t: str) -> None:
+        t_norm = re.sub(r"[^a-z0-9_:/.-]+", "-", t.strip().lower()).strip("-")
+        if t_norm and t_norm not in tags:
+            tags.append(t_norm)
+
+    repo_slug = repo.split("/")[-1].lower()
+    _add(f"src:{repo_slug}")
+    if kind:
+        _add(f"kind:{kind}")
+
+    convo_blob = "\n".join(m["content"] for m in cleaned)
+    user_turns = sum(1 for m in cleaned if m["role"] == "user")
+    _add("multi-turn" if user_turns > 1 else "single-turn")
+
+    meta_raw = row.get("metadata")
+    if had_mcp or "toucan" in repo_slug or (isinstance(meta_raw, str) and "mcp_servers" in meta_raw) or (
+        isinstance(meta_raw, dict) and "mcp_servers" in meta_raw
+    ):
+        _add("mcp")
+
+    if had_tool_schema or row.get("tools") or row.get("available_tools") or row.get("target_tools"):
+        _add("tool-schema")
+    if truncated_at_tool:
+        _add("pre-tool-prefix")
+    if had_policy_sys or "nemotron-sft-agentic" in repo_slug:
+        _add("policy-roleplay")
+    if isinstance(row.get("domain"), str) and row["domain"].strip():
+        _add(f"domain:{row['domain'].strip()}")
+
+    if "THOUGHT:" in convo_blob and "ACTION:" in convo_blob:
+        _add("alfworld")
+        _add("react-textgame")
+    if "zerosearch" in repo_slug:
+        _add("search-qa")
+    if re.search(
+        r"\b(?:python|javascript|typescript|rust|golang|c\+\+|c#|java|sql|bash|dockerfile|regex|refactor|compile|function\s+\w+|def\s+\w+|class\s+\w+|\.[jt]sx?\b|\.py\b|\.rs\b|\.go\b|\.cs\b)",
+        convo_blob,
+        re.IGNORECASE,
+    ):
+        _add("code")
+
+    return tags
+
+
+def _normalize_hf_example(
+    row: dict[str, Any], repo: str, kind: str, stats: dict[str, int] | None = None
+) -> dict[str, Any] | None:
+    """Normalize one upstream row into a tagged seed, or return None.
+
+    Converts diverse HF schemas (messages, conversations/ShareGPT, xLAM query+tools,
+    prompt/instruction) into a clean `{id, repo, kind, tags, messages: [...]}` seed ending on a `user` turn.
+
+    `stats` optionally accumulates a rejection histogram. Returning a bare None makes a corpus that
+    yields 0 seeds indistinguishable from one that was never reached — which is exactly the failure
+    that cost us three sources on the 2026-12-02 staging run.
     """
+
+    def _reject(reason: str) -> None:
+        if stats is not None:
+            stats[reason] = stats.get(reason, 0) + 1
+        return None
+
     msgs: list[dict[str, str]] = []
+    had_mcp = False
+    had_tool_schema = False
+    had_policy_sys = False
+    truncated_at_tool = False
 
     raw_list = row.get("messages") or row.get("conversations") or row.get("conversation")
+    # `Agent-Ark/Toucan-1.5M` stores `messages` as a JSON-encoded STRING, not a list. Without this
+    # the whole dataset silently yields zero seeds (verified: 0/3 real rows before, 3/3 after).
+    if isinstance(raw_list, str):
+        stripped = raw_list.strip()
+        if stripped.startswith("["):
+            try:
+                decoded = json.loads(stripped)
+                if isinstance(decoded, list):
+                    raw_list = decoded
+            except (ValueError, TypeError):
+                raw_list = None
+        else:
+            raw_list = None
     if isinstance(raw_list, list) and raw_list:
         role_map = {
             "system": "system",
@@ -127,52 +255,117 @@ def _normalize_hf_example(row: dict[str, Any], repo: str, kind: str) -> dict[str
             "gpt": "assistant",
             "model": "assistant",
         }
+        tool_roles = {"tool", "function", "observation", "ipy", "environment"}
         for turn in raw_list:
             if not isinstance(turn, dict):
                 continue
             r_raw = str(turn.get("role") or turn.get("from") or "").lower().strip()
+            # Stop BEFORE any structured tool execution/result turn so we never keep subsequent
+            # assistant turns that cite tool outputs which were stripped from context!
+            if r_raw in tool_roles:
+                truncated_at_tool = True
+                break
             r = role_map.get(r_raw)
             content = str(turn.get("content") or turn.get("value") or "").strip()
+            if r == "assistant":
+                has_struct_tc = bool(turn.get("tool_calls") or turn.get("function_call"))
+                if has_struct_tc or "<tool_call>" in content or '"tool_calls"' in content or "<function_calls>" in content:
+                    truncated_at_tool = True
+                    had_tool_schema = True
+                    break
             if not r or not content:
                 continue
-            # Stop before tool-call XML/JSON assistant turns on multi-turn agentic traces so our
-            # sovereign teachers generate clean responses without inheriting foreign `<tool_call>` schemas!
-            if r == "assistant" and ("<tool_call>" in content or '"tool_calls"' in content):
-                break
             if r == "system":
-                # Drop vendor `<tools>` system headers from raw function-calling datasets
-                if "<tools>" in content or "tool_call" in content.lower():
+                low_c = content.lower()
+                if "mcp" in low_c:
+                    had_mcp = True
+                if "<policy>" in low_c:
+                    had_policy_sys = True
+                if "<tools>" in content or "tool_call" in low_c or "tool_declare" in low_c:
+                    had_tool_schema = True
                     continue
+            if r == "user":
+                content = _strip_dangling_func_directives(content)
             msgs.append({"role": r, "content": content})
     elif isinstance(row.get("query"), str) and row["query"].strip():
         # Salesforce `xlam-function-calling-60k` style (`query` + `tools`)
-        q = row["query"].strip()
+        had_tool_schema = bool(row.get("tools"))
+        q = _strip_dangling_func_directives(row["query"].strip())
         msgs = [{"role": "user", "content": q}]
     elif isinstance(row.get("instruction"), str) and row["instruction"].strip():
         inst = row["instruction"].strip()
         inp = str(row.get("input") or "").strip()
         msgs = [{"role": "user", "content": f"{inst}\n\n{inp}" if inp else inst}]
+    elif isinstance(row.get("prompt"), list) and row["prompt"]:
+        # `Alibaba-NLP/ZeroSearch_dataset` ships `prompt` as a chat-style list of
+        # `{role, content}` dicts rather than a bare string. Reuse the same role mapping.
+        role_map2 = {"system": "system", "user": "user", "human": "user"}
+        # `prompt` here is RL-harness scaffolding, not user intent: a ~560-char preamble that
+        # mandates a FOREIGN protocol (`<think>`/`<search>`/`<answer>`/`<information>`) with the
+        # real question appended at the tail. Keeping it would both teach a competing protocol and
+        # make ~86% of the seed identical boilerplate across the whole corpus.
+        #
+        # `question` carries the intent on its own, so use it directly and discard the scaffolding.
+        q = str(row.get("question") or "").strip()
+        if q:
+            msgs.append({"role": "user", "content": q})
+        else:
+            # No clean `question` field — fall back to the prompt turns, stripping the known
+            # harness preamble up to the `Question:` marker rather than passing tags through.
+            for turn in row["prompt"]:
+                if not isinstance(turn, dict):
+                    continue
+                r = role_map2.get(str(turn.get("role") or "").lower().strip())
+                content = str(turn.get("content") or "").strip()
+                if not (r and content):
+                    continue
+                marker = content.rfind("Question:")
+                if marker != -1:
+                    content = content[marker + len("Question:") :].strip()
+                if _HARNESS_TAG_RE.search(content):
+                    continue
+                msgs.append({"role": r, "content": content})
     elif isinstance(row.get("prompt"), str) and row["prompt"].strip():
-        msgs = [{"role": "user", "content": row["prompt"].strip()}]
+        p_txt = row["prompt"].strip()
+        if _HARNESS_TAG_RE.search(p_txt):
+            marker = p_txt.rfind("Question:")
+            if marker != -1:
+                p_txt = p_txt[marker + len("Question:") :].strip()
+        if not _HARNESS_TAG_RE.search(p_txt):
+            msgs = [{"role": "user", "content": p_txt}]
 
     # Trim trailing assistant turns so we always end on a `user` prompt
     non_sys = [m for m in msgs if m["role"] != "system"]
     while non_sys and non_sys[-1]["role"] != "user":
         non_sys.pop()
     if not non_sys:
-        return None
+        # Either no recognised turns at all, or nothing survived the trim-to-user rule.
+        return _reject("no_turns_parsed" if not msgs else "no_user_turn_after_trim")
 
     # Enforce strict user/assistant alternation & reasonable prompt length (16..16000 chars)
     cleaned: list[dict[str, str]] = []
     for m in non_sys:
+        if _HARNESS_TAG_RE.search(m["content"]):
+            return _reject("foreign_harness_tag_in_turn")
         if len(m["content"]) > 16000:
-            return None
+            return _reject("turn_over_16000_chars")
         if cleaned and cleaned[-1]["role"] == m["role"]:
             cleaned[-1]["content"] += "\n\n" + m["content"]
         else:
             cleaned.append(m)
     if len(cleaned[-1]["content"]) < 16:
-        return None
+        return _reject("final_user_turn_under_16_chars")
+
+    tags = _infer_seed_tags(
+        row,
+        repo,
+        kind,
+        cleaned,
+        had_mcp=had_mcp,
+        had_tool_schema=had_tool_schema,
+        had_policy_sys=had_policy_sys,
+        truncated_at_tool=truncated_at_tool,
+    )
 
     sig = hashlib.sha256(
         "\0".join(f"{m['role']}:{m['content']}" for m in cleaned).encode("utf-8")
@@ -181,6 +374,7 @@ def _normalize_hf_example(row: dict[str, Any], repo: str, kind: str) -> dict[str
         "id": f"{repo.split('/')[-1].lower()[:14]}_{sig}",
         "repo": repo,
         "kind": kind,
+        "tags": tags,
         "messages": cleaned,
     }
 
@@ -192,8 +386,18 @@ def _normalize_hf_example(row: dict[str, Any], repo: str, kind: str) -> dict[str
     volumes={"/cache": hf_vol},
     timeout=1800,
 )
-def fetch_hf_seed_prompts(sources: list[dict[str, Any]], total_count: int, hf_token: str = "") -> bytes:
-    """Stream & reservoir-sample normalized prompt seeds across public HF datasets at $0 GPU cost!"""
+def fetch_hf_seed_prompts(
+    sources: list[dict[str, Any]],
+    total_count: int,
+    hf_token: str = "",
+    per_source_timeout_s: float = 900.0,
+) -> bytes:
+    """Stream & reservoir-sample normalized prompt seeds across public HF datasets at $0 GPU cost!
+
+    `per_source_timeout_s` bounds the time spent on any ONE repo. Without it a single corpus that
+    streams slowly, or whose rows are nearly all rejected by the normalizer, can consume the whole
+    container timeout and starve every source after it in the list.
+    """
     from datasets import load_dataset
 
     if hf_token:
@@ -209,23 +413,71 @@ def fetch_hf_seed_prompts(sources: list[dict[str, Any]], total_count: int, hf_to
         kind = src.get("kind") or "general"
         quota = max(1, round(total_count * float(src.get("weight") or (1.0 / max(1, len(sources))))))
         added = 0
+        scanned = 0
+        src_stats: dict[str, int] = {}
+        sample_keys: list[str] = []
+        t_src = time.monotonic()
         print(f"[baffle-distill] Streaming up to {quota} seeds from '{repo}' ({split})...", flush=True)
         try:
+            # Shard-list resolution happens HERE, before the first row. On a multi-config,
+            # million-row repo this alone can take minutes with no output, which is
+            # indistinguishable from a hang unless we mark the boundary.
             ds = (
                 load_dataset(repo, cfg, split=split, streaming=True, token=hf_token or None)
                 if cfg
                 else load_dataset(repo, split=split, streaming=True, token=hf_token or None)
             )
+            print(
+                f"[baffle-distill]   stream open for '{repo}' after {time.monotonic() - t_src:.1f}s, scanning rows...",
+                flush=True,
+            )
             for raw_row in ds:
-                norm = _normalize_hf_example(raw_row, repo=repo, kind=kind)
-                if not norm or norm["id"] in seen_ids:
+                scanned += 1
+                # Heartbeat. `scanned` climbing while `added` stalls means the normalizer is
+                # rejecting this corpus, which is a very different problem from a slow network.
+                if scanned % 250 == 0:
+                    print(
+                        f"[baffle-distill]   '{repo}': scanned={scanned} accepted={added}/{quota} "
+                        f"({time.monotonic() - t_src:.0f}s)",
+                        flush=True,
+                    )
+                if time.monotonic() - t_src > per_source_timeout_s:
+                    print(
+                        f"[baffle-distill] Warning: '{repo}' hit the {per_source_timeout_s:.0f}s budget "
+                        f"after scanning {scanned} rows for {added} seeds — moving on.",
+                        flush=True,
+                    )
+                    break
+                if not sample_keys and isinstance(raw_row, dict):
+                    sample_keys = sorted(raw_row.keys())
+                norm = _normalize_hf_example(raw_row, repo=repo, kind=kind, stats=src_stats)
+                if not norm:
+                    continue
+                if norm["id"] in seen_ids:
+                    src_stats["duplicate_id"] = src_stats.get("duplicate_id", 0) + 1
                     continue
                 seen_ids.add(norm["id"])
                 collected.append(norm)
                 added += 1
                 if added >= quota:
                     break
-            print(f"[baffle-distill] ✓ Pulled {added} clean seeds from '{repo}'", flush=True)
+            rejected = scanned - added
+            print(
+                f"[baffle-distill] ✓ Pulled {added} clean seeds from '{repo}' "
+                f"(scanned {scanned}, rejected {rejected}, {time.monotonic() - t_src:.0f}s)",
+                flush=True,
+            )
+            if rejected:
+                hist = ", ".join(f"{k}={v}" for k, v in sorted(src_stats.items(), key=lambda kv: -kv[1]))
+                print(f"[baffle-distill]   '{repo}' rejections: {hist or 'none recorded'}", flush=True)
+            if added == 0:
+                # Zero yield with no exception means the repo WAS reachable and we read rows from
+                # it. Print the real column names so the schema mismatch is visible immediately.
+                print(
+                    f"[baffle-distill]   '{repo}' produced NOTHING. Row keys seen: "
+                    f"{sample_keys or '(no rows at all — empty split?)'}",
+                    flush=True,
+                )
         except Exception as exc:
             print(f"[baffle-distill] Warning: skipped '{repo}' ({exc})", flush=True)
 
@@ -241,145 +493,87 @@ def _run_batch_vllm_impl(
     samples_per_teacher: int = 1,
     concurrency: int = 32,
     max_tokens: int = 4096,
+    explicit_max_tokens: bool = False,
 ) -> bytes:
     import httpx
 
     t0 = time.monotonic()
-    hf_vol.reload()
     family_spec = get_model_family_spec(model_repo)
-    is_inkling = "inkling" in model_repo.lower() or "varloop" in model_repo.lower()
+    variant = select_worker_variant(family_spec)
 
-    # Locate cached snapshot on `baffle-hf-cache`
-    slug_hash = hashlib.sha256(model_repo.encode("utf-8")).hexdigest()[:16]
-    marker = Path(f"/cache/hf/.baffle_cached_{slug_hash}")
-    local_model_dir = model_repo
-    if marker.exists():
-        cand = marker.read_text(encoding="utf-8").strip()
-        if Path(cand).exists():
-            local_model_dir = cand
-            os.environ["HF_HUB_OFFLINE"] = "1"
-            os.environ["TRANSFORMERS_OFFLINE"] = "1"
-
-    vllm_env = dict(os.environ)
-    vllm_env.pop("PYTORCH_CUDA_ALLOC_CONF", None)
-    if not family_spec.use_nightly_vllm:
-        cuda_home, lib_dirs, bin_dirs = _setup_cuda13_toolkit()
-        if lib_dirs:
-            prev_ld = vllm_env.get("LD_LIBRARY_PATH", "")
-            vllm_env["LD_LIBRARY_PATH"] = ":".join([str(cuda_home / "lib64"), *lib_dirs, *([prev_ld] if prev_ld else [])])
-        if bin_dirs:
-            prev_path = vllm_env.get("PATH", "/usr/local/bin:/usr/bin:/bin")
-            vllm_env["PATH"] = ":".join([str(cuda_home / "bin"), *bin_dirs, prev_path])
-            vllm_env["CUDA_HOME"] = str(cuda_home)
-            vllm_env["CUDA_PATH"] = str(cuda_home)
-
-    # Probe cluster VRAM
-    probe = subprocess.run(
-        [sys.executable, "-c", "import torch; print(torch.cuda.get_device_properties(0).total_memory // (1024**3))"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    per_gpu_gib = int((probe.stdout.strip() or "80").splitlines()[-1]) if probe.returncode == 0 else 80
-    total_vram = per_gpu_gib * tp_size
-
-    cpu_offload_gb = 24 if ("deepseek-v4" in model_repo.lower() and total_vram < 400) else 0
-    ctx_len = 32768
-    max_seqs = str(min(max(8, concurrency), 16 if is_inkling else 64))
-
-    cmd = [
-        "vllm",
-        "serve",
-        local_model_dir,
-        "--host",
-        "127.0.0.1",
-        "--port",
-        "8001",
-        "--served-model-name",
+    # 1. Resolve cached weights on `baffle-hf-cache` & lock offline env vars
+    cache_res = resolve_cached_model_dir(
         model_repo,
-        "--tensor-parallel-size",
-        str(tp_size),
-        "--max-model-len",
-        str(ctx_len),
-        "--gpu-memory-utilization",
-        "0.93",
-        "--max-num-seqs",
-        max_seqs,
-        "--safetensors-load-strategy",
-        "prefetch",
-        "--safetensors-prefetch-num-threads",
-        "16",
-        "--disable-flashinfer-autotune",
-        "--enable-prefix-caching",
-        "--disable-log-requests",
-        "--disable-uvicorn-access-log",
-    ]
-    if cpu_offload_gb > 0:
-        cmd += [
-            "--cpu-offload-gb",
-            str(cpu_offload_gb),
-            "--offload-backend",
-            "uva",
-            "--cpu-offload-params",
-            "q_a_proj",
-            "q_b_proj",
-            "kv_a_proj_with_mqa",
-            "kv_b_proj",
-            "o_proj",
-            "embed_tokens",
-            "lm_head",
-            "--disable-custom-all-reduce",
-            "--enforce-eager",
-        ]
-    if family_spec.trust_remote_code:
-        cmd += ["--trust-remote-code"]
-    if family_spec.disable_multimodal_images:
-        cmd += ["--limit-mm-per-prompt", '{"image":0}' if is_inkling else '{"image":0,"video":0}']
-    if family_spec.direct_reasoning_parser:
-        cmd += ["--reasoning-parser", family_spec.direct_reasoning_parser]
+        hf_vol,
+        download_if_missing=False,
+        stage_nvme_single_gpu=(tp_size == 1),
+        tp_size=tp_size,
+        log_prefix="[baffle-distill]",
+    )
+    local_model_dir = cache_res["local_model_dir"]
 
-    print(f"[baffle-distill] Booting batch teacher '{model_repo}' (tp={tp_size}, max_seqs={max_seqs})...", flush=True)
-    proc = subprocess.Popen(cmd, env=vllm_env)
+    # 2. Prepare clean CUDA/vLLM environment (skips `_setup_cuda13_toolkit` on `ergo` & `nightly` images!)
+    vllm_env = prepare_vllm_env(family_spec, _setup_cuda13_toolkit)
+
+    # 3. Probe cluster VRAM & compute family-aware context ceiling + CPU offload
+    _, sm_tag, total_vram = probe_gpu_cluster(tp_size)
+    ctx_len, cpu_offload_gb = compute_effective_ctx_and_offload(
+        model_repo,
+        family_spec,
+        total_vram,
+        requested_ctx=0,
+    )
+    # Cap batch teacher context at 65536 so models like Inkling-2 (262k default_ctx_140g) keep generous
+    # KV concurrency at 16-64 parallel sequences while still giving Ergo/DeepSeek full 65536 headroom!
+    ctx_len = min(ctx_len, 65536)
+    chosen_reasoning_parser = resolve_reasoning_parser(family_spec)
+
+    cmd = build_vllm_serve_cmd(
+        local_model_dir=local_model_dir,
+        model_repo=model_repo,
+        family_spec=family_spec,
+        tp_size=tp_size,
+        ctx_len=ctx_len,
+        mode="batch",
+        cpu_offload_gb=cpu_offload_gb,
+        chosen_reasoning_parser=chosen_reasoning_parser,
+        concurrency=concurrency,
+    )
+
+    print(
+        f"[baffle-distill] Booting batch teacher '{model_repo}' "
+        f"(variant={variant}, tp={tp_size}, sm={sm_tag}, vram={total_vram}GiB, ctx={ctx_len}, "
+        f"reasoning={chosen_reasoning_parser or 'think-tag'})...",
+        flush=True,
+    )
+    proc, err_tail = boot_vllm_and_wait_healthy(cmd, vllm_env, port=8001, timeout_s=1800.0)
+    if proc is None:
+        fatal = summarize_vllm_fatal_tail(err_tail)
+        print(f"BAFFLE_VLLM_FATAL {fatal}", flush=True)
+        raise RuntimeError(f"vLLM batch teacher '{model_repo}' exited early: {fatal}")
 
     try:
-        # Wait for local vLLM health
-        deadline = time.monotonic() + 1500
-        ready = False
-        with httpx.Client(timeout=3.0) as hc:
-            while time.monotonic() < deadline:
-                if proc.poll() is not None:
-                    raise RuntimeError(f"vLLM exited early with code {proc.returncode}")
-                try:
-                    r = hc.get("http://127.0.0.1:8001/health")
-                    if r.status_code == 200:
-                        ready = True
-                        break
-                except Exception:
-                    pass
-                time.sleep(1.5)
-        if not ready:
-            raise RuntimeError("Timed out waiting for batch vLLM /health")
-
         boot_s = round(time.monotonic() - t0, 1)
         prompts = [
             json.loads(ln)
             for ln in gzip.decompress(prompts_gz).decode("utf-8").splitlines()
             if ln.strip()
         ]
+        sample_payload = build_vllm_chat_payload(
+            model=model_repo,
+            messages=[],
+            family_spec=family_spec,
+            max_tokens=max_tokens,
+            mode="batch",
+            explicit_max_tokens=explicit_max_tokens,
+            ctx_len=ctx_len,
+        )
+        eff_max_tok = sample_payload["max_tokens"]
         print(
-            f"[baffle-distill] ✓ '{model_repo}' ready in {boot_s}s — running {len(prompts)} prompts × {samples_per_teacher} sample(s) @ concurrency={concurrency}...",
+            f"[baffle-distill] ✓ '{model_repo}' ready in {boot_s}s — running {len(prompts)} prompts × "
+            f"{samples_per_teacher} sample(s) @ concurrency={concurrency}, max_tokens={eff_max_tok} (ctx={ctx_len})...",
             flush=True,
         )
-
-        default_bad_words = [
-            "<｜tool▁calls▁begin｜>",
-            "<｜tool▁call▁begin｜>",
-            "<｜DSML｜",
-            "<tool_call>",
-            "</tool_call>",
-            "<function_calls>",
-            "<|tool_call_start|>",
-        ]
 
         async def _drive_all() -> list[dict[str, Any]]:
             sem = asyncio.Semaphore(concurrency)
@@ -387,45 +581,40 @@ def _run_batch_vllm_impl(
             done_n = 0
             t_gen0 = time.monotonic()
             total_out_toks = 0
+            logged_http_errs = 0
 
             limits = httpx.Limits(max_connections=concurrency + 16, max_keepalive_connections=concurrency + 8)
-            async with httpx.AsyncClient(timeout=httpx.Timeout(360.0), limits=limits) as client:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(600.0), limits=limits) as client:
 
                 async def _one_prompt(idx: int, item: dict[str, Any]) -> None:
-                    nonlocal done_n, total_out_toks
+                    nonlocal done_n, total_out_toks, logged_http_errs
                     cands: list[dict[str, Any]] = []
                     for s_i in range(samples_per_teacher):
                         base_temp = family_spec.default_temperature or 0.3
                         temp = base_temp if s_i == 0 else min(0.85, base_temp + 0.25 * s_i)
-                        chat_tpl_kw: dict[str, Any] = {}
-                        if family_spec.supports_reasoning_effort_kwarg:
-                            chat_tpl_kw["reasoning_effort"] = "low"
-                        payload: dict[str, Any] = {
-                            "model": model_repo,
-                            "messages": item["messages"],
-                            "temperature": temp,
-                            "max_tokens": max_tokens,
-                            "bad_words": [*default_bad_words, *family_spec.extra_bad_words],
-                            **(
-                                {"top_p": family_spec.default_top_p}
-                                if family_spec.default_top_p is not None
-                                else {"top_p": 0.95}
-                            ),
-                            **(
-                                {"top_k": family_spec.default_top_k}
-                                if family_spec.default_top_k is not None
-                                else {}
-                            ),
-                            **(
-                                {"presence_penalty": family_spec.default_presence_penalty}
-                                if family_spec.default_presence_penalty is not None
-                                else {}
-                            ),
-                            **({"chat_template_kwargs": chat_tpl_kw} if chat_tpl_kw else {}),
-                        }
+                        payload = build_vllm_chat_payload(
+                            model=model_repo,
+                            messages=item["messages"],
+                            family_spec=family_spec,
+                            max_tokens=max_tokens,
+                            temperature=temp,
+                            mode="batch",
+                            explicit_max_tokens=explicit_max_tokens,
+                            ctx_len=ctx_len,
+                        )
+                        model_label = f"{model_repo}{f'#s{s_i + 1}' if samples_per_teacher > 1 else ''}"
                         async with sem:
                             try:
-                                r = await client.post("http://127.0.0.1:8001/v1/chat/completions", json=payload)
+                                active_payload = dict(payload)
+                                r = await client.post("http://127.0.0.1:8001/v1/chat/completions", json=active_payload)
+                                if r.status_code == 400:
+                                    clamped = clamp_max_tokens_from_400(r.text)
+                                    if clamped is not None and clamped < int(active_payload.get("max_tokens", 8192)):
+                                        active_payload["max_tokens"] = clamped
+                                        r = await client.post(
+                                            "http://127.0.0.1:8001/v1/chat/completions",
+                                            json=active_payload,
+                                        )
                                 if r.status_code == 200:
                                     data = r.json()
                                     ch = (data.get("choices") or [{}])[0]
@@ -434,15 +623,45 @@ def _run_batch_vllm_impl(
                                     total_out_toks += int(usage.get("completion_tokens") or 0)
                                     cands.append(
                                         {
-                                            "model": f"{model_repo}{f'#s{s_i + 1}' if samples_per_teacher > 1 else ''}",
+                                            "model": model_label,
                                             "text": msg.get("content") or "",
                                             "thinking": msg.get("reasoning_content") or msg.get("reasoning") or "",
                                             "finishReason": ch.get("finish_reason") or "stop",
                                         }
                                     )
+                                else:
+                                    err_snip = re.sub(r"\s+", " ", (r.text or "").strip())[:160]
+                                    if logged_http_errs < 5:
+                                        logged_http_errs += 1
+                                        print(
+                                            f"[baffle-distill] ! HTTP {r.status_code} on seed '{item.get('seedId')}' "
+                                            f"from '{model_repo}': {err_snip}",
+                                            flush=True,
+                                        )
+                                    cands.append(
+                                        {
+                                            "model": model_label,
+                                            "text": "",
+                                            "thinking": "",
+                                            "finishReason": f"http_{r.status_code}:{err_snip}",
+                                        }
+                                    )
                             except Exception as req_err:
+                                err_snip = re.sub(r"\s+", " ", str(req_err).strip())[:160]
+                                if logged_http_errs < 5:
+                                    logged_http_errs += 1
+                                    print(
+                                        f"[baffle-distill] ! Request error on seed '{item.get('seedId')}' "
+                                        f"from '{model_repo}': {err_snip}",
+                                        flush=True,
+                                    )
                                 cands.append(
-                                    {"model": model_repo, "text": "", "thinking": "", "finishReason": f"err:{req_err}"}
+                                    {
+                                        "model": model_label,
+                                        "text": "",
+                                        "thinking": "",
+                                        "finishReason": f"err:{err_snip}",
+                                    }
                                 )
                     results[idx] = {"seedId": item["seedId"], "candidates": cands}
                     done_n += 1
@@ -483,8 +702,11 @@ def run_vllm_batch_teacher(
     samples_per_teacher: int = 1,
     concurrency: int = 32,
     max_tokens: int = 4096,
+    explicit_max_tokens: bool = False,
 ) -> bytes:
-    return _run_batch_vllm_impl(model_repo, tp_size, prompts_gz, samples_per_teacher, concurrency, max_tokens)
+    return _run_batch_vllm_impl(
+        model_repo, tp_size, prompts_gz, samples_per_teacher, concurrency, max_tokens, explicit_max_tokens
+    )
 
 
 @app.function(
@@ -502,8 +724,33 @@ def run_vllm_batch_teacher_nightly(
     samples_per_teacher: int = 1,
     concurrency: int = 32,
     max_tokens: int = 4096,
+    explicit_max_tokens: bool = False,
 ) -> bytes:
-    return _run_batch_vllm_impl(model_repo, tp_size, prompts_gz, samples_per_teacher, concurrency, max_tokens)
+    return _run_batch_vllm_impl(
+        model_repo, tp_size, prompts_gz, samples_per_teacher, concurrency, max_tokens, explicit_max_tokens
+    )
+
+
+@app.function(
+    image=ergo_image,
+    gpu="B200:4",
+    memory=393216,
+    ephemeral_disk=524288,
+    volumes={"/cache": hf_vol},
+    timeout=43200,
+)
+def run_vllm_batch_teacher_ergo(
+    model_repo: str,
+    tp_size: int,
+    prompts_gz: bytes,
+    samples_per_teacher: int = 1,
+    concurrency: int = 32,
+    max_tokens: int = 12288,
+    explicit_max_tokens: bool = False,
+) -> bytes:
+    return _run_batch_vllm_impl(
+        model_repo, tp_size, prompts_gz, samples_per_teacher, concurrency, max_tokens, explicit_max_tokens
+    )
 
 
 @app.local_entrypoint()
@@ -517,6 +764,8 @@ def main(
     samples_per_teacher: int = 1,
     concurrency: int = 32,
     max_tokens: int = 4096,
+    explicit_max_tokens: bool = False,
+    per_source_timeout_s: float = 900.0,
 ) -> None:
     if getattr(app, "app_id", None):
         print(f"BAFFLE_MODAL_APP_ID {app.app_id}", flush=True)
@@ -525,7 +774,12 @@ def main(
 
     if fetch_seeds_only:
         sources = json.loads(sources_json)
-        gz = fetch_hf_seed_prompts.remote(sources=sources, total_count=count, hf_token=hf_token)
+        gz = fetch_hf_seed_prompts.remote(
+            sources=sources,
+            total_count=count,
+            hf_token=hf_token,
+            per_source_timeout_s=per_source_timeout_s,
+        )
         Path(out_file).write_bytes(gzip.decompress(gz))
         return
 
@@ -548,7 +802,13 @@ def main(
         m_repo = resolve_model_repo(t["model"])
         modal_gpu, tp_size = resolve_gpu_preset(t.get("gpu") or "1xb200")
         f_spec = get_model_family_spec(m_repo)
-        base_fn = run_vllm_batch_teacher_nightly if f_spec.use_nightly_vllm else run_vllm_batch_teacher
+        variant = select_worker_variant(f_spec)
+        if variant == "ergo":
+            base_fn = run_vllm_batch_teacher_ergo
+        elif variant == "nightly":
+            base_fn = run_vllm_batch_teacher_nightly
+        else:
+            base_fn = run_vllm_batch_teacher
         host_mem = 393216 if ("deepseek-v4" in m_repo.lower() or tp_size >= 4) else 98304
         fn = base_fn.with_options(gpu=modal_gpu, memory=host_mem)
         res_gz = fn.remote(
@@ -558,6 +818,7 @@ def main(
             samples_per_teacher=samples_per_teacher,
             concurrency=concurrency,
             max_tokens=max_tokens,
+            explicit_max_tokens=explicit_max_tokens,
         )
         for ln in gzip.decompress(res_gz).decode("utf-8").splitlines():
             if not ln.strip():

@@ -219,10 +219,15 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
         push({ role: 'system', text: formatForgeDistillDryRun(cfg).trimEnd() });
         const ctl = new ForgeDistillController(cfg);
         const res = await ctl.run();
+        const rejNote = Object.entries(res.rejectedByReason || {})
+          .sort((a, b) => b[1] - a[1])
+          .map(([k, n]) => `${k}=${n}`)
+          .join(', ');
         push({
           role: 'system',
           text:
-            `✓ Sovereign Modal distillation complete: ${res.acceptedSft}/${res.totalPrompts} SFT rows -> ${res.outSft} · ${res.emittedDpo} natural cDPO pairs -> ${res.outDpo}`,
+            `✓ Sovereign Modal distillation complete: ${res.acceptedSft}/${res.totalPrompts} SFT rows -> ${res.outSft} · ${res.emittedDpo} natural cDPO pairs -> ${res.outDpo}` +
+            (rejNote ? `\n  Rejected candidates: ${rejNote}` : ''),
         });
         return true;
       }

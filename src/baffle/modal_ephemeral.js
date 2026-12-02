@@ -839,17 +839,21 @@ export class ModalEphemeralManager {
     let thinkingChars = 0;
     let textChars = 0;
 
+    let firstRawDeltaMs = null;
     for await (const ev of adapter.send({
       system: 'Reply concisely in one short sentence.',
       messages: [{ role: 'user', content: [{ type: 'text', text: 'Confirm TP cluster ready.' }] }],
     })) {
-      if ((ev.t === 'thinking' || ev.t === 'text') && ttftMs === null) {
-        ttftMs = Math.max(1, Math.round(performance.now() - tPing0));
+      if (ev.t === 'thinking' || ev.t === 'text') {
+        const nowDelta = Math.max(1, Math.round(performance.now() - tPing0));
+        if (firstRawDeltaMs === null) firstRawDeltaMs = nowDelta;
+        if (ttftMs === null && /\S/.test(ev.delta || '')) ttftMs = nowDelta;
       }
       if (ev.t === 'thinking') thinkingChars += ev.delta.length;
       if (ev.t === 'text') textChars += ev.delta.length;
       if (ev.t === 'usage') outTokens = ev.out || 0;
     }
+    if (ttftMs === null && firstRawDeltaMs !== null) ttftMs = firstRawDeltaMs;
     const streamTotalMs = Math.max(1, Math.round(performance.now() - tPing0));
     const genSec = Math.max(0.001, (streamTotalMs - (ttftMs || 0)) / 1000);
     const estToks = outTokens || Math.max(1, Math.round((thinkingChars + textChars) / 3.8));
@@ -910,7 +914,16 @@ export class ModalEphemeralManager {
           const totalPromptChars = flatMessages.reduce((acc, m) => acc + (m.content?.length || 0) + 16, 0);
           const estPromptTokens = Math.ceil(totalPromptChars / 3.2);
           const ctxCeiling = self.maxModelLen || 262144;
-          const familyMax = isInkling ? (ctxCeiling >= 524288 ? 65536 : ctxCeiling >= 131072 ? 32768 : 16384) : 16384;
+          const familyMax =
+            Number(modelSpec.defaultMaxTokens) > 0
+              ? Number(modelSpec.defaultMaxTokens)
+              : isInkling
+                ? ctxCeiling >= 524288
+                  ? 65536
+                  : ctxCeiling >= 131072
+                    ? 32768
+                    : 16384
+                : 16384;
           // Honor a caller-supplied `maxTokens` (benchmarks, evals) instead of always using the
           // family ceiling. Without this the bench printed "512 max tokens" while the adapter
           // silently requested 16384, and Ergo — which always reasons — ran to 5720 tokens.

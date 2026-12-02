@@ -23,7 +23,7 @@ USAGE
   baffle doctor [--json]           check environment, keys, vault, sandbox, audit chain & audio (also /doctor)
       --fix [-y]                   print a fix command for each failing check and run it only on explicit "y"
   baffle model teardown [--all|--dry-run|--json|<ap-...>]  destroy active Modal app instances (also baffle modal ...)
-  baffle forge <profiles|pathclear|dataset|distill|cache|inspect|train|resume|merge|quantize|eval|jobs|diag>  Sovereign LoRA SFT/cDPO CLI
+  baffle forge <profiles|pathclear|dataset|validate|distill|cache|inspect|train|resume|merge|quantize|eval|jobs|diag>  Sovereign LoRA SFT/cDPO CLI
 
 OPTIONS
   -p, --print              headless stdout mode (no TUI)
@@ -420,15 +420,21 @@ async function main() {
         process.stderr.write(`${err.message}\n`);
         return 2;
       }
+      const longMaxTok = opts.maxTokens || BENCH_PROMPTS.long.maxTokens;
+      const benchPrompts = opts.shortOnly
+        ? [{ ...BENCH_PROMPTS.short, ...(opts.maxTokens ? { maxTokens: opts.maxTokens } : {}) }]
+        : opts.maxTokens
+          ? [BENCH_PROMPTS.short, { ...BENCH_PROMPTS.long, maxTokens: opts.maxTokens }]
+          : null;
       process.stdout.write(
         `Baffle Forge Model Benchmark — ${targets.length} model(s), sequential ephemeral Modal spawns\n` +
           targets.map((t) => `  ${t.model} @ ${t.gpu}`).join('\n') +
-          `\n  Prompts: ${opts.shortOnly ? 'short-ack only' : 'short-ack + long-decode (512 max tokens)'}\n`,
+          `\n  Prompts: ${opts.shortOnly ? `short-ack only (${opts.maxTokens || BENCH_PROMPTS.short.maxTokens} max tokens)` : `short-ack + long-decode (${longMaxTok} max tokens)`}\n`,
       );
       const sweep = new ModelBenchSweep({
         targets,
         cooldownMs: opts.cooldownMs,
-        prompts: opts.shortOnly ? [BENCH_PROMPTS.short] : null,
+        prompts: benchPrompts,
       });
       const benchSig = () => {
         sweep.aborted = true;
@@ -477,15 +483,66 @@ async function main() {
       );
       return 0;
     }
+    if (sub === 'validate') {
+      const { validateForgeJsonlFile } = await import('../src/forge/index.js');
+      const home = resolveBaffleHome();
+      const dataDir = path.join(home, 'forge_data');
+      const jsonOut = rawArgv.includes('--json');
+      const targets = rawArgv.slice(2).filter((a) => !a.startsWith('-'));
+      const files =
+        targets.length > 0
+          ? targets
+          : ['staged_seeds.jsonl', 'sft_trajectories.jsonl', 'dpo_pairs.jsonl']
+              .map((fn) => path.join(dataDir, fn))
+              .filter((fp) => fs.existsSync(fp));
+      if (!files.length) {
+        process.stderr.write(`No dataset files found in ${dataDir} — pass explicit file path(s) to validate.\n`);
+        return 1;
+      }
+      const reports = files.map((fp) => validateForgeJsonlFile(fp));
+      if (jsonOut) {
+        process.stdout.write(JSON.stringify(reports, null, 2) + '\n');
+      } else {
+        for (const r of reports) {
+          const topTags = Object.entries(r.byTag)
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 12)
+            .map(([t, n]) => `${t}=${n}`)
+            .join(', ');
+          process.stdout.write(
+            `${r.ok ? '✓' : '✗'} ${r.filePath}: ${r.validRows}/${r.totalRows} valid` +
+              ` (${r.invalidRows} invalid, ${r.untaggedRows} untagged)\n` +
+              (topTags ? `    tags: ${topTags}\n` : '') +
+              (r.issues.length ? r.issues.map((x) => `    ! ${x}\n`).join('') : ''),
+          );
+        }
+      }
+      return reports.every((r) => r.ok) ? 0 : 1;
+    }
     if (sub === 'distill') {
       const {
         parseForgeDistillArgs,
         formatForgeDistillDryRun,
         ForgeDistillController,
+        validateForgeJsonlFile,
       } = await import('../src/forge/index.js');
       const { reapAllTrackedModalResourcesSync } = await import('../src/baffle/modal_reaper.js');
       const home = resolveBaffleHome();
       const cfg = parseForgeDistillArgs(rawArgv.slice(2), { home });
+      if (cfg.validateFile) {
+        const rep = validateForgeJsonlFile(cfg.validateFile);
+        const topTags = Object.entries(rep.byTag)
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 14)
+          .map(([t, n]) => `${t}=${n}`)
+          .join(', ');
+        process.stdout.write(
+          `${rep.ok ? '✓' : '✗'} Validated ${rep.filePath}: ${rep.validRows}/${rep.totalRows} valid (${rep.invalidRows} invalid, ${rep.untaggedRows} untagged)\n` +
+            (topTags ? `  Tags : ${topTags}\n` : '') +
+            (rep.issues.length ? rep.issues.map((x) => `  ! ${x}\n`).join('') : ''),
+        );
+        return rep.ok ? 0 : 1;
+      }
       if (cfg.dryRun) {
         process.stdout.write(formatForgeDistillDryRun(cfg));
         return 0;
@@ -501,14 +558,106 @@ async function main() {
       ctl.on('log', (line) => process.stderr.write(`  [modal] ${line}\n`));
       try {
         const res = await ctl.run();
+        if (res.staged) {
+          const mixLines = Object.entries(res.bySource)
+            .sort((a, b) => b[1] - a[1])
+            .map(([repo, n]) => {
+              const mt = res.multiTurnBySource[repo] || 0;
+              const flag = mt === 0 ? '  ← all single-turn' : '';
+              return (
+                `    ${String(n).padStart(5)}  ${((n / Math.max(1, res.totalPrompts)) * 100).toFixed(1).padStart(5)}%  ` +
+                `${repo.padEnd(42)} ${String(mt).padStart(4)} multi-turn${flag}`
+              );
+            })
+            .join('\n');
+
+          const tagSummary = Object.entries(res.byTag || {})
+            .filter(([t]) => !t.startsWith('src:') && !t.startsWith('mode:') && !t.startsWith('kind:'))
+            .sort((a, b) => b[1] - a[1])
+            .map(([t, n]) => `${t}=${n}`)
+            .join(', ');
+
+          // Properties of the upstream corpus itself — these are what an include/exclude decision
+          // should rest on, as opposed to the realized mixture which reflects our own weights.
+          const profLines = Object.entries(res.corpusProfile || {})
+            .sort((a, b) => b[1].normalized - a[1].normalized)
+            .map(([repo, p]) => {
+              const dropNote =
+                p.droppedDuplicate || p.droppedAlreadyDistilled || p.droppedOverCount
+                  ? ` dropped(dup=${p.droppedDuplicate} seen=${p.droppedAlreadyDistilled} cap=${p.droppedOverCount})`
+                  : '';
+              return (
+                `    ${repo}\n` +
+                `      normalized=${p.normalized} staged=${p.staged}${dropNote}\n` +
+                `      user turns/row: med=${p.medUserTurns} max=${p.maxUserTurns} ` +
+                `(${p.multiUserTurnRows}/${p.normalized} rows have >1)\n` +
+                `      chars/row: med=${p.medChars} max=${p.maxChars} · ` +
+                `ends-on-user=${p.endsOnUser}/${p.normalized} · tool-text-surviving=${p.withToolEvidence}`
+              );
+            })
+            .join('\n');
+          const valLine = res.validation
+            ? `  Validation        : ${res.validation.ok ? 'PASS' : 'FAIL'} (${res.validation.validRows}/${res.validation.totalRows} valid)\n`
+            : '';
+          process.stdout.write(
+            `✓ Staged ${res.totalPrompts}/${res.requested} seeds (no GPU spend) -> ${res.outStaged}\n` +
+              `  Raw rows pulled   : ${res.rawSeeds} (${res.skippedExisting} already-distilled seeds skipped)\n` +
+              `  Realized mixture  :\n${mixLines || '    (empty)'}\n` +
+              `  Multi-turn seeds  : ${res.multiTurnSeeds}/${res.totalPrompts} ` +
+              `(${((res.multiTurnSeeds / Math.max(1, res.totalPrompts)) * 100).toFixed(1)}%)\n` +
+              `  Perturbation mode : bf_ops=${res.byMode.bf_ops || 0} · chat=${res.byMode.chat || 0}\n` +
+              (tagSummary ? `  Slice tags        : ${tagSummary}\n` : '') +
+              `  Sentinel-bearing  : ${res.sentinelSeeds} seeds in conversation turns ` +
+              `(${res.injectedSentinelSeeds} injected by bf_ops/sentinel wrap, ${res.organicSentinelSeeds} organic from scrubbed data)\n` +
+              valLine +
+              `  Corpus profile (upstream properties, independent of preset weights):\n${profLines || '    (empty)'}\n` +
+              (res.dumpNormalized ? `  Pre-perturbation seeds -> ${res.dumpNormalized}\n` : ''),
+          );
+          if (res.validation && !res.validation.ok) {
+            process.stderr.write(
+              `! Staged batch failed validation (${res.validation.invalidRows} invalid rows):\n` +
+                res.validation.issues.slice(0, 10).map((x) => `    ${x}\n`).join(''),
+            );
+            return 1;
+          }
+          if (res.emptySources.length) {
+            process.stderr.write(
+              `! ${res.emptySources.length} configured source(s) yielded ZERO seeds — their quota was absorbed by the rest:\n` +
+                res.emptySources.map((r) => `    ${r}\n`).join('') +
+                `  Check the [modal] log above for \`Warning: skipped '<repo>'\`.\n`,
+            );
+            return 1;
+          }
+          return 0;
+        }
         const byT = Object.entries(res.byTeacher || {})
           .map(([t, n]) => `${t}=${n}`)
           .join(', ');
+        const srcMix = Object.entries(res.sampledBySource || {})
+          .sort((a, b) => b[1] - a[1])
+          .map(([r, n]) => `${r.split('/').pop()}=${n}`)
+          .join(', ');
+        const rejSummary = Object.entries(res.rejectedByReason || {})
+          .sort((a, b) => b[1] - a[1])
+          .map(([k, n]) => `${k}=${n}`)
+          .join(', ');
+        const tStatLines = Object.entries(res.teacherStats || {})
+          .map(
+            ([m, st]) =>
+              `    ${m}: valid=${st.valid}/${st.candidates} · won=${st.accepted} · avgThink=${st.avgThinkChars}ch · avgText=${st.avgTextChars}ch` +
+              (st.hitLengthCap ? ` · hitCap=${st.hitLengthCap}` : '') +
+              (st.httpErrors ? ` · httpErr=${st.httpErrors}` : ''),
+          )
+          .join('\n');
         process.stdout.write(
           `✓ Sovereign Modal distillation complete!\n` +
-            `  Prompts processed : ${res.totalPrompts} (${res.skippedExisting} already-distilled seeds skipped)\n` +
+            `  Prompts processed : ${res.totalPrompts} (${res.skippedExisting} already-distilled seeds skipped)` +
+            (srcMix ? ` [${srcMix}]` : '') +
+            `\n` +
             `  Accepted SFT      : ${res.acceptedSft} -> ${res.outSft} [${byT || 'none'}]\n` +
-            `  Natural cDPO pairs: ${res.emittedDpo} -> ${res.outDpo}\n`,
+            `  Natural cDPO pairs: ${res.emittedDpo} -> ${res.outDpo}\n` +
+            (tStatLines ? `  Teacher telemetry :\n${tStatLines}\n` : '') +
+            (rejSummary ? `  Rejected reasons  : ${rejSummary}\n` : ''),
         );
         if (cfg.rebuildDataset && res.acceptedSft > 0) {
           const ds = buildForgeDataset({
@@ -810,7 +959,7 @@ async function main() {
       return 0;
     }
     process.stderr.write(
-      'Usage: baffle forge <profiles | pathclear | bench | dataset [outDir] | distill | cache | inspect | train | resume | merge | quantize | eval [A0|A1] | jobs | diag>\n',
+      'Usage: baffle forge <profiles | pathclear | bench | dataset [outDir] | validate [files...] | distill | cache | inspect | train | resume | merge | quantize | eval [A0|A1] | jobs | diag>\n',
     );
     return 2;
   }

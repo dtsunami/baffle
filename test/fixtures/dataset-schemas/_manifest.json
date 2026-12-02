@@ -1,0 +1,118 @@
+[
+  {
+    "repo": "nvidia/Nemotron-SFT-Agentic-v2",
+    "ok": true,
+    "config": "default",
+    "split": "interactive_agent",
+    "keys": [
+      "model",
+      "messages",
+      "tools",
+      "parallel_tool_calls",
+      "domain",
+      "temperature",
+      "chat_template_kwargs",
+      "filter_reason",
+      "processing_info",
+      "metadata",
+      "match_contexts",
+      "matched_categories"
+    ]
+  },
+  {
+    "repo": "Agent-Ark/Toucan-1.5M",
+    "ok": true,
+    "config": "Kimi-K2",
+    "split": "train",
+    "keys": [
+      "uuid",
+      "subset_name",
+      "messages",
+      "question",
+      "available_tools",
+      "target_tools",
+      "question_quality_assessment",
+      "response_quality_assessment",
+      "metadata"
+    ]
+  },
+  {
+    "repo": "neulab/agent-data-collection",
+    "ok": true,
+    "config": "agenttuning_alfworld",
+    "split": "raw",
+    "keys": [
+      "id",
+      "conversations"
+    ]
+  },
+  {
+    "repo": "NousResearch/hermes-function-calling-v1",
+    "ok": true,
+    "config": "func_calling_singleturn",
+    "split": "train",
+    "keys": [
+      "id",
+      "conversations",
+      "tools",
+      "category",
+      "subcategory",
+      "task"
+    ]
+  },
+  {
+    "repo": "zenlm/zen-agentic-dataset",
+    "ok": false,
+    "reason": "splits: 501 "
+  },
+  {
+    "repo": "SALT-NLP/SWE-chat",
+    "ok": false,
+    "reason": "splits: 404 "
+  },
+  {
+    "repo": "Alibaba-NLP/ZeroSearch_dataset",
+    "ok": true,
+    "config": "default",
+    "split": "train",
+    "keys": [
+      "id",
+      "question",
+      "golden_answers",
+      "data_source",
+      "prompt",
+      "ability",
+      "reward_model",
+      "extra_info",
+      "metadata"
+    ]
+  },
+  {
+    "repo": "Salesforce/xlam-function-calling-60k",
+    "ok": true,
+    "config": "dataset",
+    "split": "train",
+    "keys": [
+      "id",
+      "query",
+      "answers",
+      "tools"
+    ]
+  },
+  {
+    "repo": "voxozi/agentforge-multiturn-toolcall",
+    "ok": true,
+    "config": null,
+    "split": "train",
+    "note": "fetched via direct CDN read of train.jsonl (datasets-server returns 501)"
+  },
+  {
+    "repo": "pyromind/agentic-tool-call-dataset-12k",
+    "ok": true,
+    "config": "long",
+    "split": "train",
+    "keys": [
+      "messages"
+    ]
+  }
+]

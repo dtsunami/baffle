@@ -11,12 +11,18 @@ export {
 export {
   DISTILL_DATASET_PRESETS,
   SOVEREIGN_TEACHER_POOLS,
+  extractSentinelTokens,
+  inferRecordTags,
+  isAlreadyStagedSeed,
+  selectSeedsFromFileSync,
   perturbSeedPrompt,
   scoreDistillCandidate,
   rankDistillCandidates,
   parseForgeDistillArgs,
   formatForgeDistillDryRun,
   ForgeDistillController,
+  validateDatasetRecord,
+  validateForgeJsonlFile,
 } from './distill.js';
 export {
   HARNESS_SPECS,

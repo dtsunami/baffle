@@ -115,9 +115,53 @@ export function inferHarnessFromPath(p) {
  *       `{"t": 173..., "type": "assistant", "data": {"text": "..."}}`
  *       `{"t": 173..., "type": "ops-result" | "op_result" | "results", "data": {"text": "..."}}`
  */
+function formatStructuredOpsResultEvent(payload, ev) {
+  const results = Array.isArray(payload.results) ? payload.results : [];
+  const errors = Array.isArray(payload.errors) ? payload.errors : [];
+  const status = String(payload.status || ev.status || 'ok');
+  if (!results.length && !errors.length) return null;
+
+  // Infer fence dialect from nested Python (`t` + `data`) vs Baffle JS (`ts`)
+  const fence = ev.data && typeof ev.data === 'object' ? 'bl_results' : 'bf_results';
+  if (status === 'plan-failed') {
+    const lines = ['BATCH REJECTED — nothing was applied. Fix and resubmit the whole batch.'];
+    for (const e of errors) lines.push(`  [${e.index ?? '?'}] ${e.op || 'op'}: ${e.message || e.error || 'failed'}`);
+    return `\`\`\`${fence}\n${lines.join('\n')}\n\`\`\``;
+  }
+
+  const lines = [];
+  for (const r of results) {
+    const idx = r.index ?? 0;
+    const opName = r.op || 'op';
+    if (r.ok === false) {
+      lines.push(`[${idx}] ${opName} FAILED: ${r.error || r.message || 'failed'}`);
+    } else if (opName === 'read' && r.result && typeof r.result.content === 'string') {
+      const l0 = r.result.lines?.[0] ?? 1;
+      const l1 = r.result.lines?.[1] ?? '';
+      const tot = r.result.totalLines ?? '';
+      lines.push(`[${idx}] read: ${r.result.path} lines ${l0}-${l1} of ${tot}\n${r.result.content}`);
+    } else {
+      lines.push(`[${idx}] ${opName}: ${JSON.stringify(r.result ?? { ok: true })}`);
+    }
+  }
+  for (const e of errors) {
+    lines.push(`[${e.index ?? '?'}] ${e.op || 'op'} ERROR: ${e.message || e.error || 'error'}`);
+  }
+  return lines.length ? `\`\`\`${fence}\n${lines.join('\n')}\n\`\`\`` : null;
+}
+
 export function parseAnyHarnessTranscript(rawJsonl) {
   const turns = [];
   const lines = String(rawJsonl || '').split(/\r?\n/);
+  const isResultType = (t) =>
+    t === 'ops-result' ||
+    t === 'op-result' ||
+    t === 'op_result' ||
+    t === 'results' ||
+    t === 'bf_results' ||
+    t === 'da_results' ||
+    t === 'dr_results' ||
+    t === 'bl_results';
 
   for (const line of lines) {
     if (!line.trim()) continue;
@@ -131,7 +175,7 @@ export function parseAnyHarnessTranscript(rawJsonl) {
 
     const type = String(ev.type || '').toLowerCase();
     const payload = ev.data && typeof ev.data === 'object' ? ev.data : ev;
-    const text =
+    let text =
       typeof payload.text === 'string'
         ? payload.text
         : typeof payload.content === 'string'
@@ -140,10 +184,13 @@ export function parseAnyHarnessTranscript(rawJsonl) {
             ? ev.text
             : null;
 
+    if ((!text || !text.trim()) && isResultType(type)) {
+      text = formatStructuredOpsResultEvent(payload, ev);
+    }
+
     if (!text || !text.trim()) continue;
 
     if (type === 'user' || type === 'steer') {
-      // Collapse consecutive duplicate user retries (e.g. davai media re-attach lines) if prefix-identical
       const prev = turns[turns.length - 1];
       if (prev && prev.role === 'user' && !prev.isOpResult && text.startsWith(prev.content)) {
         prev.content = text;
@@ -152,15 +199,7 @@ export function parseAnyHarnessTranscript(rawJsonl) {
       }
     } else if (type === 'assistant') {
       turns.push({ role: 'assistant', content: text, isOpResult: false });
-    } else if (
-      type === 'ops-result' ||
-      type === 'op-result' ||
-      type === 'op_result' ||
-      type === 'results' ||
-      type === 'bf_results' ||
-      type === 'da_results' ||
-      type === 'bl_results'
-    ) {
+    } else if (isResultType(type)) {
       turns.push({ role: 'user', content: text, isOpResult: true });
     }
   }

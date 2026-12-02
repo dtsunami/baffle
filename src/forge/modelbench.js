@@ -57,6 +57,8 @@ export const BENCH_PROMPTS = {
 export async function measureDecode(adapter, prompt, { signal } = {}) {
   const t0 = performance.now();
   let ttftMs = null;
+  let firstRawDeltaMs = null;
+  let firstRawWasThinking = false;
   let usageOut = 0;
   let thinkingChars = 0;
   let textChars = 0;
@@ -69,14 +71,28 @@ export async function measureDecode(adapter, prompt, { signal } = {}) {
     maxTokens: prompt.maxTokens,
     signal,
   })) {
-    if ((ev.t === 'thinking' || ev.t === 'text') && ttftMs === null) {
-      ttftMs = Math.max(1, Math.round(performance.now() - t0));
-      firstWasThinking = ev.t === 'thinking';
+    if (ev.t === 'thinking' || ev.t === 'text') {
+      const nowDelta = Math.max(1, Math.round(performance.now() - t0));
       sawAnyDelta = true;
+      if (firstRawDeltaMs === null) {
+        firstRawDeltaMs = nowDelta;
+        firstRawWasThinking = ev.t === 'thinking';
+      }
+      // Latch `ttftMs` on the first delta containing real non-whitespace content so synthetic
+      // `<think>\n` tag-boundary flushes from `ThinkTagStreamSplitter` never under-report TTFT!
+      if (ttftMs === null && /\S/.test(ev.delta || '')) {
+        ttftMs = nowDelta;
+        firstWasThinking = ev.t === 'thinking';
+      }
     }
     if (ev.t === 'thinking') thinkingChars += ev.delta.length;
     else if (ev.t === 'text') textChars += ev.delta.length;
     else if (ev.t === 'usage') usageOut = ev.out || 0;
+  }
+
+  if (ttftMs === null && firstRawDeltaMs !== null) {
+    ttftMs = firstRawDeltaMs;
+    firstWasThinking = firstRawWasThinking;
   }
 
   const totalMs = Math.max(1, Math.round(performance.now() - t0));
@@ -308,6 +324,7 @@ export function parseBenchArgs(argv = []) {
   let json = false;
   let cooldownMs = 6000;
   let shortOnly = false;
+  let maxTokens = null;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--models' || a === '-m') models = argv[++i] || '';
@@ -315,7 +332,11 @@ export function parseBenchArgs(argv = []) {
     else if (a === '--json') json = true;
     else if (a === '--cooldown') cooldownMs = Math.max(0, Number(argv[++i] || 6000));
     else if (a === '--short') shortOnly = true;
+    else if (a === '--max-tokens') {
+      const parsed = Number(argv[++i]);
+      if (Number.isFinite(parsed) && parsed > 0) maxTokens = Math.max(16, Math.round(parsed));
+    }
   }
   if (!models && !pool) pool = 'fast';
-  return { models, pool, json, cooldownMs, shortOnly };
+  return { models, pool, json, cooldownMs, shortOnly, maxTokens };
 }
