@@ -21,6 +21,7 @@ from __future__ import annotations
 import gzip
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -272,6 +273,71 @@ def _filter_rows_by_tags(rows: list[dict[str, Any]], include_csv: str, exclude_c
     return kept, len(rows) - len(kept)
 
 
+_INLINE_COT_SPAN_RE = re.compile(r"(?:<think>([\s\S]*?)</think>|<ctrl1>([\s\S]*?)<ctrl2>)\s*", re.IGNORECASE)
+
+
+def _split_inline_cot(text: str) -> tuple[str, str]:
+    extracted: list[str] = []
+
+    def _sub(m: re.Match[str]) -> str:
+        body = (m.group(1) or m.group(2) or "").strip()
+        if body:
+            extracted.append(body)
+        return ""
+
+    cleaned = _INLINE_COT_SPAN_RE.sub(_sub, str(text or "")).strip()
+    return cleaned, "\n".join(extracted).strip()
+
+
+def _apply_cot_mode_to_messages(messages: list[dict[str, Any]], cot_mode: str = "strip") -> list[dict[str, str]]:
+    """Project stored `reasoning_content` / inline `<think>` according to train-time `cot_mode` (`strip` | `keep`).
+
+    - `strip` (default): strips any `<think>...</think>` / `<ctrl1>...<ctrl2>` from assistant `content` and
+      drops `reasoning_content` so training supervises 100% direct answers/ops with zero CoT token overhead.
+    - `keep`: strips historical CoT on earlier turns (`clear_thinking` KV hygiene) and wraps the final
+      assistant turn's `reasoning_content` (or inline `<think>`) as `<think>\\n...\\n</think>\\n<body>`.
+    """
+    mode = str(cot_mode or "strip").strip().lower()
+    last_asst_idx = -1
+    for i, m in enumerate(messages or []):
+        if isinstance(m, dict) and m.get("role") == "assistant":
+            last_asst_idx = i
+
+    out: list[dict[str, str]] = []
+    for i, m in enumerate(messages or []):
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "")
+        raw_content = str(m.get("content") or "")
+        if role != "assistant":
+            out.append({"role": role, "content": raw_content})
+            continue
+
+        clean_body, inline_cot = _split_inline_cot(raw_content)
+        stored_cot = str(m.get("reasoning_content") or m.get("reasoning") or "").strip()
+        cot_text = stored_cot or inline_cot
+
+        if mode == "keep" and i == last_asst_idx and cot_text:
+            final_content = f"<think>\n{cot_text}\n</think>\n{clean_body}" if clean_body else f"<think>\n{cot_text}\n</think>"
+        else:
+            final_content = clean_body or raw_content.strip()
+        out.append({"role": "assistant", "content": final_content})
+    return out
+
+
+def _apply_cot_mode_to_dpo_row(row: dict[str, Any], cot_mode: str = "strip") -> tuple[list[dict[str, str]], str, str]:
+    mode = str(cot_mode or "strip").strip().lower()
+    prompt_msgs = _apply_cot_mode_to_messages(row.get("prompt") or [], "strip")
+    raw_chosen = str(row.get("chosen") or "")
+    clean_chosen, inline_cot = _split_inline_cot(raw_chosen)
+    chosen_cot = str(row.get("chosenReasoning") or "").strip() or inline_cot
+    if mode == "keep" and chosen_cot:
+        chosen_out = f"<think>\n{chosen_cot}\n</think>\n{clean_chosen}"
+    else:
+        chosen_out = clean_chosen or raw_chosen
+    return prompt_msgs, chosen_out, str(row.get("rejected") or "")
+
+
 def _enable_activation_checkpointing_any_arch(
     model: Any,
     use_reentrant: bool = False,
@@ -436,6 +502,7 @@ def run_lora_training(
     probe_max_tokens: int = 256,
     include_tags: str = "",
     exclude_tags: str = "",
+    cot_mode: str = "strip",
 ) -> dict:
     # CRITICAL for Looped-MoE (`Inkling-2-Mini`) on large-VRAM GPUs (`B200` 180 GiB):
     # Unsloth's `auto_fit.py` assumes stored layers == executed layers (24), undercounting Inkling's
@@ -1332,7 +1399,11 @@ def run_lora_training(
             tpl_kwargs["reasoning_effort"] = reasoning_effort
         return tokenizer.apply_chat_template(messages, **tpl_kwargs)
 
-    formatted_texts = [{"text": _render_chat(r["messages"], add_gen=False)} for r in sft_rows] if sft_rows else []
+    formatted_texts = (
+        [{"text": _render_chat(_apply_cot_mode_to_messages(r["messages"], cot_mode), add_gen=False)} for r in sft_rows]
+        if sft_rows
+        else []
+    )
     sft_ds = Dataset.from_list(formatted_texts) if formatted_texts else None
 
     # Compute target `max_steps` cleanly for `--add-steps N` bursts (`blenderbot` 3DGS burst style!):
@@ -1499,11 +1570,11 @@ def run_lora_training(
         dpo_ds = Dataset.from_list(
             [
                 {
-                    "prompt": _render_chat(r["prompt"], add_gen=True),
-                    "chosen": r["chosen"],
-                    "rejected": r["rejected"],
+                    "prompt": _render_chat(p_msgs, add_gen=True),
+                    "chosen": c_txt,
+                    "rejected": r_txt,
                 }
-                for r in dpo_rows
+                for p_msgs, c_txt, r_txt in (_apply_cot_mode_to_dpo_row(r, cot_mode) for r in dpo_rows)
             ]
         )
         if dpo_only:
@@ -1942,6 +2013,7 @@ def main(
     probe_max_tokens: int = 256,
     include_tags: str = "",
     exclude_tags: str = "",
+    cot_mode: str = "strip",
 ) -> None:
     # Fast RPC helper mode for pushing live mid-run control updates (`pause`, `stop_early`, `lr_scale`, `save_checkpoint`)!
     if push_ctl_json and job_id:
@@ -2086,5 +2158,6 @@ def main(
         probe_max_tokens=probe_max_tokens,
         include_tags=include_tags,
         exclude_tags=exclude_tags,
+        cot_mode=cot_mode,
     )
     print("BAFFLE_FORGE_DONE", json.dumps(res), flush=True)

@@ -654,8 +654,8 @@ export function scoreDistillCandidate(cand, ctx = { mode: 'chat' }) {
   if (!cleanBody || cleanBody.length < 12) {
     return { valid: false, score: -1.0, reason: 'empty_or_truncated', formatted: '', rawClean: cleanBody };
   }
-  if (!scanForRawSecrets(cleanBody).clean) {
-    return { valid: false, score: -1.0, reason: 'raw_secret_leak', formatted: '', rawClean: cleanBody };
+  if (!scanForRawSecrets(cleanBody).clean || (extractedThinking && !scanForRawSecrets(extractedThinking).clean)) {
+    return { valid: false, score: -1.0, reason: 'raw_secret_leak', formatted: '', rawClean: cleanBody, thinking: '' };
   }
   if (VENDOR_TOOL_BLEED_RE.test(cleanBody)) {
     return { valid: false, score: -1.0, reason: 'native-tool-bleed', formatted: cleanBody, rawClean: cleanBody };
@@ -706,6 +706,8 @@ export function scoreDistillCandidate(cand, ctx = { mode: 'chat' }) {
       score: finalScore,
       reason: missingSentinels.length ? 'missing_sentinel' : liftedFromInline ? 'ok_lifted_payload' : 'ok',
       formatted,
+      cleanBody,
+      thinking: extractedThinking,
       rawClean: String(cand?.text || '').trim(),
       liftedFromInline,
     };
@@ -751,6 +753,8 @@ export function scoreDistillCandidate(cand, ctx = { mode: 'chat' }) {
     score: Number(score.toFixed(4)),
     reason: 'ok',
     formatted,
+    cleanBody,
+    thinking: extractedThinking,
     rawClean: cleanBody,
   };
 }
@@ -768,6 +772,9 @@ function formatWithCotPolicy(cleanBody, thinking, cotMode) {
 /**
  * Rank `K` multi-model completions for a single perturbed seed prompt:
  *   - Picks the highest-scoring valid completion as SFT `chosen`
+ *   - ALWAYS preserves non-empty `reasoning_content` on the assistant message (even when `cotMode === 'strip'`)
+ *     so expensive $25/hr frontier teacher CoT is banked once on disk and can be toggled on/off at train time
+ *     via `baffle forge train --cot keep|strip`!
  *   - Automatically extracts a natural on-distribution `cDPO` pair (`chosen` vs `rejected`) whenever
  *     another teacher produced a lower-scoring or protocol-violating completion with clear margin!
  *
@@ -793,6 +800,14 @@ export function rankDistillCandidates(item, candidates = [], opts = {}) {
 
   const winner = valid[0];
   const rowTags = inferRecordTags(item, { mode: item.mode });
+  if (winner.thinking && !rowTags.includes('has-cot')) rowTags.push('has-cot');
+
+  const assistantMsg = {
+    role: 'assistant',
+    content: winner.formatted,
+    ...(winner.thinking ? { reasoning_content: winner.thinking } : {}),
+  };
+
   const sftRow = {
     source: `distill:${item.seedId}`,
     ...(item.repo ? { repo: item.repo } : {}),
@@ -802,7 +817,7 @@ export function rankDistillCandidates(item, candidates = [], opts = {}) {
     teacher: winner.model,
     perturbation: item.perturbation || 'none',
     score: winner.score,
-    messages: [...item.messages, { role: 'assistant', content: winner.formatted }],
+    messages: [...item.messages, assistantMsg],
   };
 
   // Build natural multi-teacher contrastive DPO pair if a runner-up failed protocol or trailed by `minDpoScoreGap`!
@@ -818,6 +833,7 @@ export function rankDistillCandidates(item, candidates = [], opts = {}) {
       teacherRejected: winner.model,
       prompt: item.messages,
       chosen: winner.formatted,
+      ...(winner.thinking ? { chosenReasoning: winner.thinking } : {}),
       rejected: winner.rawClean,
     };
   } else {
@@ -860,6 +876,7 @@ export function rankDistillCandidates(item, candidates = [], opts = {}) {
           scoreGap: Number((winner.score - bestNeg.score).toFixed(4)),
           prompt: item.messages,
           chosen: winner.formatted,
+          ...(winner.thinking ? { chosenReasoning: winner.thinking } : {}),
           rejected: rejText,
         };
       }
@@ -1086,18 +1103,48 @@ export class ForgeDistillController extends EventEmitter {
     fs.mkdirSync(path.dirname(cfg.outSft), { recursive: true });
     fs.mkdirSync(path.dirname(cfg.outDpo), { recursive: true });
 
-    // Load already-distilled seed IDs + content hashes so interrupted runs resume with zero wasted GPU!
+    // Load already-distilled seed IDs + attempted/rejected seed IDs + content hashes so resumed sweeps
+    // advance cleanly across `staged_agentic_xl.jsonl` without re-sampling accepted OR rejected prompts!
+    const attemptedLedgerPath = `${cfg.outSft}.attempted.jsonl`;
+    if (!cfg.append && fs.existsSync(attemptedLedgerPath)) {
+      try {
+        fs.unlinkSync(attemptedLedgerPath);
+      } catch {
+        /* ignore */
+      }
+    }
+
     const existingSeedIds = new Set();
     const seenSftHashes = new Set();
+    let skippedAcceptedSeeds = 0;
+    let skippedAttemptedSeeds = 0;
     if (cfg.append && fs.existsSync(cfg.outSft)) {
       forEachJsonlLineSync(cfg.outSft, (ln) => {
         if (!ln.trim()) return;
         try {
           const r = JSON.parse(ln);
           if (typeof r.source === 'string' && r.source.startsWith('distill:')) {
-            existingSeedIds.add(r.source.slice('distill:'.length));
+            const sid = r.source.slice('distill:'.length);
+            if (!existingSeedIds.has(sid)) {
+              existingSeedIds.add(sid);
+              skippedAcceptedSeeds++;
+            }
           }
           if (Array.isArray(r.messages)) seenSftHashes.add(hashConversationMessages(r.messages));
+        } catch {
+          /* ignore */
+        }
+      });
+    }
+    if (cfg.append && fs.existsSync(attemptedLedgerPath)) {
+      forEachJsonlLineSync(attemptedLedgerPath, (ln) => {
+        if (!ln.trim()) return;
+        try {
+          const r = JSON.parse(ln);
+          if (typeof r.seedId === 'string' && r.seedId && !existingSeedIds.has(r.seedId)) {
+            existingSeedIds.add(r.seedId);
+            skippedAttemptedSeeds++;
+          }
         } catch {
           /* ignore */
         }
@@ -1416,6 +1463,7 @@ export class ForgeDistillController extends EventEmitter {
         '--max-tokens',
         String(cfg.maxTokens),
         ...(cfg.explicitMaxTokens ? ['--explicit-max-tokens'] : []),
+        ...(!cfg.append ? ['--no-reply-cache'] : []),
       ],
       hfTok,
     );
@@ -1439,8 +1487,10 @@ export class ForgeDistillController extends EventEmitter {
     const sftFlag = cfg.append ? 'a' : 'w';
     const sftFd = fs.openSync(cfg.outSft, sftFlag);
     const dpoFd = fs.openSync(cfg.outDpo, sftFlag);
+    const attemptedFd = fs.openSync(attemptedLedgerPath, sftFlag);
     let acceptedSft = 0;
     let emittedDpo = 0;
+    let savedReasoningRows = 0;
     const byTeacher = {};
     const rejectedByReason = {};
     const teacherAccum = new Map();
@@ -1470,6 +1520,7 @@ export class ForgeDistillController extends EventEmitter {
           continue;
         }
         const ranked = rankDistillCandidates(item, cands, { cotMode: cfg.cotMode });
+        let hadTransientTransportError = false;
         for (let ci = 0; ci < cands.length; ci++) {
           const rawC = cands[ci];
           const ev = ranked.evaluated[ci];
@@ -1481,7 +1532,10 @@ export class ForgeDistillController extends EventEmitter {
           st.totalThinkChars += thinkLen;
           st.totalTextChars += textLen;
           const fin = String(rawC.finishReason || '');
-          if (fin.startsWith('http_') || fin.startsWith('err:')) st.httpErrors++;
+          if (fin.startsWith('http_') || fin.startsWith('err:')) {
+            st.httpErrors++;
+            hadTransientTransportError = true;
+          }
           if (fin === 'length' || ev?.reason === 'hit_max_tokens_length') st.hitLengthCap++;
           if (ev?.valid) {
             st.valid++;
@@ -1489,6 +1543,16 @@ export class ForgeDistillController extends EventEmitter {
             st.reasons[ev.reason] = (st.reasons[ev.reason] || 0) + 1;
             rejectedByReason[ev.reason] = (rejectedByReason[ev.reason] || 0) + 1;
           }
+        }
+
+        // Record non-transiently evaluated seeds (`accepted` OR verifier-rejected, NEVER `http_500`/`err:*`!)
+        // so `--append` resumes smoothly across 325k rows without re-paying GPU tokens on rejected seeds!
+        if (!hadTransientTransportError) {
+          const rejTag = !ranked.accepted ? ranked.evaluated[0]?.reason || 'rejected' : 'accepted';
+          fs.writeSync(
+            attemptedFd,
+            JSON.stringify({ seedId: item.seedId, status: rejTag }) + '\n',
+          );
         }
 
         if (!ranked.accepted || !ranked.sftRow) continue;
@@ -1501,6 +1565,8 @@ export class ForgeDistillController extends EventEmitter {
 
         fs.writeSync(sftFd, JSON.stringify(ranked.sftRow) + '\n');
         acceptedSft++;
+        const lastMsg = ranked.sftRow.messages[ranked.sftRow.messages.length - 1];
+        if (lastMsg?.reasoning_content) savedReasoningRows++;
         byTeacher[ranked.winnerModel] = (byTeacher[ranked.winnerModel] || 0) + 1;
         ensureTeacherStat(ranked.winnerModel).accepted++;
 
@@ -1512,6 +1578,7 @@ export class ForgeDistillController extends EventEmitter {
     } finally {
       fs.closeSync(sftFd);
       fs.closeSync(dpoFd);
+      fs.closeSync(attemptedFd);
       for (const f of [promptsTmp, repliesTmp]) {
         try {
           if (fs.existsSync(f)) fs.unlinkSync(f);
@@ -1539,8 +1606,11 @@ export class ForgeDistillController extends EventEmitter {
     return {
       totalPrompts: perturbedItems.length,
       acceptedSft,
+      savedReasoningRows,
       emittedDpo,
       skippedExisting: existingSeedIds.size,
+      skippedAcceptedSeeds,
+      skippedAttemptedSeeds,
       sampledBySource,
       byTeacher,
       rejectedByReason,
@@ -1663,10 +1733,16 @@ export function validateDatasetRecord(row, { kind = 'auto', index = 0 } = {}) {
     }
   }
 
+  const reasoningParts = nonSys
+    .map((m) => (typeof m.reasoning_content === 'string' ? m.reasoning_content : ''))
+    .filter(Boolean);
+  if (isDpo && typeof row.chosenReasoning === 'string' && row.chosenReasoning) {
+    reasoningParts.push(row.chosenReasoning);
+  }
   const convoBlob = nonSys.map((m) => m.content).join('\n');
-  const fullCheckBlob = textParts.join('\n');
+  const fullCheckBlob = [...textParts, ...reasoningParts].join('\n');
 
-  // 1. Live secret check across prompt + chosen target (excluding DPO `rejected`, which intentionally tests failure modes, though never raw secrets)
+  // 1. Live secret check across prompt + chosen target + banked `reasoning_content`
   const secretScan = scanForRawSecrets(fullCheckBlob);
   if (!secretScan.clean) {
     issues.push(`row[${index}]: leaked raw secret (${secretScan.findings[0].label})`);
@@ -1675,10 +1751,11 @@ export function validateDatasetRecord(row, { kind = 'auto', index = 0 } = {}) {
     issues.push(`row[${index}]: leaked raw secret in DPO rejected`);
   }
 
-  // 2. Foreign harness protocol bleed check outside literal code/payload spans (so editing `verifier.js`
-  //    or reading a file that mentions `<tool_call>` in backticks/code fences is allowed, while unquoted
-  //    RL scaffolding or emitted `<tool_call>` / `<search>` / `<answer>` protocol tags are caught!)
-  const unquotedCheckBlob = textParts.map((p) => stripPayloadAndCodeSpans(p)).join('\n');
+  // 2. Foreign harness protocol bleed check outside literal code/payload spans AND closed `<think>...</think>` blocks
+  //    (so teacher reasoning noting "no <tool_call> schema is present" never causes false-positive bleed rejections!)
+  const unquotedCheckBlob = textParts
+    .map((p) => stripPayloadAndCodeSpans(String(p || '').replace(/<think>[\s\S]*?<\/think>\s*/gi, '')))
+    .join('\n');
   if (FOREIGN_HARNESS_TAG_RE.test(unquotedCheckBlob) || VENDOR_TOOL_BLEED_RE.test(unquotedCheckBlob)) {
     issues.push(`row[${index}]: foreign tool/RL harness tag bleed (<tool_call>/<search>/<answer>/<tools>)`);
   }

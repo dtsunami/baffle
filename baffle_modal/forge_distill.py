@@ -486,6 +486,26 @@ def fetch_hf_seed_prompts(
     return gzip.compress(payload.encode("utf-8"), compresslevel=6)
 
 
+def _prompt_cache_key(model_repo: str, samples_per_teacher: int, messages: list[dict[str, Any]]) -> str:
+    h = hashlib.sha256()
+    h.update(f"{model_repo}|k={samples_per_teacher}\0".encode("utf-8"))
+    for m in messages or []:
+        role = str(m.get("role") or "")
+        content = str(m.get("content") or "").strip()
+        h.update(f"{role}:{content}\0".encode("utf-8"))
+    return h.hexdigest()[:24]
+
+
+def _is_cacheable_candidates(cands: list[dict[str, Any]], expected_k: int) -> bool:
+    if len(cands) < max(1, expected_k):
+        return False
+    for c in cands:
+        fin = str(c.get("finishReason") or "")
+        if fin.startswith("http_") or fin.startswith("err:"):
+            return False
+    return True
+
+
 def _run_batch_vllm_impl(
     model_repo: str,
     tp_size: int,
@@ -494,6 +514,7 @@ def _run_batch_vllm_impl(
     concurrency: int = 32,
     max_tokens: int = 4096,
     explicit_max_tokens: bool = False,
+    use_reply_cache: bool = True,
 ) -> bytes:
     import httpx
 
@@ -501,10 +522,68 @@ def _run_batch_vllm_impl(
     family_spec = get_model_family_spec(model_repo)
     variant = select_worker_variant(family_spec)
 
+    prompts = [
+        json.loads(ln)
+        for ln in gzip.decompress(prompts_gz).decode("utf-8").splitlines()
+        if ln.strip()
+    ]
+
+    # 0. Durable Modal Volume reply checkpointing (`/cache/forge_distill_ckpt/<slug>_k<K>.jsonl`):
+    #    Streams completed teacher replies to `baffle-hf-cache` every 20 prompts so interrupted $25/hr
+    #    sweeps (Ctrl+C, Wi-Fi drop, container preemption) NEVER lose already-generated completions!
+    hf_vol.reload()
+    ckpt_dir = Path("/cache/forge_distill_ckpt")
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    model_slug = re.sub(r"[^a-z0-9._-]+", "_", model_repo.lower()).strip("_")
+    ckpt_file = ckpt_dir / f"{model_slug}_k{samples_per_teacher}.jsonl"
+
+    results: list[dict[str, Any] | None] = [None] * len(prompts)
+    prompt_hashes = [_prompt_cache_key(model_repo, samples_per_teacher, p.get("messages") or []) for p in prompts]
+
+    cached_by_hash: dict[str, list[dict[str, Any]]] = {}
+    if use_reply_cache and ckpt_file.is_file():
+        try:
+            with open(ckpt_file, "r", encoding="utf-8") as cf:
+                for raw_ln in cf:
+                    if not raw_ln.strip():
+                        continue
+                    try:
+                        rec = json.loads(raw_ln)
+                        ph = rec.get("promptHash")
+                        cands = rec.get("candidates") or []
+                        if ph and _is_cacheable_candidates(cands, samples_per_teacher):
+                            cached_by_hash[ph] = cands
+                    except ValueError:
+                        continue
+        except OSError:
+            pass
+
+    pending_indices: list[int] = []
+    rehydrated = 0
+    for idx, item in enumerate(prompts):
+        ph = prompt_hashes[idx]
+        if ph in cached_by_hash:
+            results[idx] = {"seedId": item["seedId"], "candidates": cached_by_hash[ph]}
+            rehydrated += 1
+        else:
+            pending_indices.append(idx)
+
+    if rehydrated > 0:
+        print(
+            f"[baffle-distill] Volume reply-ckpt HIT: recovered {rehydrated}/{len(prompts)} completed prompt(s) "
+            f"for '{model_repo}' ($0 GPU re-generation; {len(pending_indices)} remaining)!",
+            flush=True,
+        )
+
+    if not pending_indices:
+        out_rows = [r for r in results if r is not None]
+        out_str = "\n".join(json.dumps(r, ensure_ascii=False) for r in out_rows) + ("\n" if out_rows else "")
+        return gzip.compress(out_str.encode("utf-8"), compresslevel=6)
+
     # 1. Resolve cached weights on `baffle-hf-cache` & lock offline env vars
     cache_res = resolve_cached_model_dir(
         model_repo,
-        hf_vol,
+        hf_vol=None,  # already reloaded above
         download_if_missing=False,
         stage_nvme_single_gpu=(tp_size == 1),
         tp_size=tp_size,
@@ -552,13 +631,10 @@ def _run_batch_vllm_impl(
         print(f"BAFFLE_VLLM_FATAL {fatal}", flush=True)
         raise RuntimeError(f"vLLM batch teacher '{model_repo}' exited early: {fatal}")
 
+    ckpt_fp = open(ckpt_file, "a", encoding="utf-8")
+    dirty_ckpt_rows = 0
     try:
         boot_s = round(time.monotonic() - t0, 1)
-        prompts = [
-            json.loads(ln)
-            for ln in gzip.decompress(prompts_gz).decode("utf-8").splitlines()
-            if ln.strip()
-        ]
         sample_payload = build_vllm_chat_payload(
             model=model_repo,
             messages=[],
@@ -570,24 +646,27 @@ def _run_batch_vllm_impl(
         )
         eff_max_tok = sample_payload["max_tokens"]
         print(
-            f"[baffle-distill] ✓ '{model_repo}' ready in {boot_s}s — running {len(prompts)} prompts × "
+            f"[baffle-distill] ✓ '{model_repo}' ready in {boot_s}s — running {len(pending_indices)} prompts × "
             f"{samples_per_teacher} sample(s) @ concurrency={concurrency}, max_tokens={eff_max_tok} (ctx={ctx_len})...",
             flush=True,
         )
 
         async def _drive_all() -> list[dict[str, Any]]:
+            nonlocal dirty_ckpt_rows
             sem = asyncio.Semaphore(concurrency)
-            results: list[dict[str, Any] | None] = [None] * len(prompts)
+            ckpt_lock = asyncio.Lock()
             done_n = 0
             t_gen0 = time.monotonic()
+            last_commit_t = t_gen0
             total_out_toks = 0
             logged_http_errs = 0
 
             limits = httpx.Limits(max_connections=concurrency + 16, max_keepalive_connections=concurrency + 8)
             async with httpx.AsyncClient(timeout=httpx.Timeout(600.0), limits=limits) as client:
 
-                async def _one_prompt(idx: int, item: dict[str, Any]) -> None:
-                    nonlocal done_n, total_out_toks, logged_http_errs
+                async def _one_prompt(idx: int) -> None:
+                    nonlocal done_n, total_out_toks, logged_http_errs, dirty_ckpt_rows, last_commit_t
+                    item = prompts[idx]
                     cands: list[dict[str, Any]] = []
                     for s_i in range(samples_per_teacher):
                         base_temp = family_spec.default_temperature or 0.3
@@ -621,16 +700,22 @@ def _run_batch_vllm_impl(
                                     msg = ch.get("message") or {}
                                     usage = data.get("usage") or {}
                                     total_out_toks += int(usage.get("completion_tokens") or 0)
+                                    text_out = msg.get("content") or ""
+                                    fin_reason = ch.get("finish_reason") or "stop"
+                                    # If a unified parser intercepted an unrequested vendor tool call (`<ctrl3>`),
+                                    # surface it explicitly so `scoreDistillCandidate` flags `native-tool-bleed`!
+                                    if not text_out.strip() and msg.get("tool_calls"):
+                                        text_out = f"<tool_call>{json.dumps(msg['tool_calls'])}</tool_call>"
                                     cands.append(
                                         {
                                             "model": model_label,
-                                            "text": msg.get("content") or "",
+                                            "text": text_out,
                                             "thinking": msg.get("reasoning_content") or msg.get("reasoning") or "",
-                                            "finishReason": ch.get("finish_reason") or "stop",
+                                            "finishReason": fin_reason,
                                         }
                                     )
                                 else:
-                                    err_snip = re.sub(r"\s+", " ", (r.text or "").strip())[:160]
+                                    err_snip = re.sub(r"\s+", " ", (r.text or "").strip())[:220]
                                     if logged_http_errs < 5:
                                         logged_http_errs += 1
                                         print(
@@ -664,22 +749,53 @@ def _run_batch_vllm_impl(
                                     }
                                 )
                     results[idx] = {"seedId": item["seedId"], "candidates": cands}
+
+                    # Stream completed HTTP-200 replies to Modal Volume every 20 prompts (or >= 45s)
+                    if _is_cacheable_candidates(cands, samples_per_teacher):
+                        async with ckpt_lock:
+                            ckpt_fp.write(
+                                json.dumps(
+                                    {
+                                        "promptHash": prompt_hashes[idx],
+                                        "seedId": item["seedId"],
+                                        "candidates": cands,
+                                    },
+                                    ensure_ascii=False,
+                                )
+                                + "\n"
+                            )
+                            ckpt_fp.flush()
+                            dirty_ckpt_rows += 1
+                            now_m = time.monotonic()
+                            if dirty_ckpt_rows >= 20 or (now_m - last_commit_t) >= 45.0:
+                                dirty_ckpt_rows = 0
+                                last_commit_t = now_m
+                                await asyncio.to_thread(hf_vol.commit)
+
                     done_n += 1
-                    if done_n % max(1, min(25, len(prompts) // 4 or 1)) == 0 or done_n == len(prompts):
+                    if done_n % max(1, min(20, len(pending_indices) // 4 or 1)) == 0 or done_n == len(pending_indices):
                         el = max(0.1, time.monotonic() - t_gen0)
                         tps = round(total_out_toks / el, 1)
                         print(
-                            f"[baffle-distill] [{model_repo}] {done_n}/{len(prompts)} prompts complete ({tps} out tok/s)",
+                            f"[baffle-distill] [{model_repo}] {done_n}/{len(pending_indices)} prompts complete "
+                            f"({rehydrated + done_n}/{len(prompts)} total, {tps} out tok/s)",
                             flush=True,
                         )
 
-                await asyncio.gather(*[_one_prompt(i, p) for i, p in enumerate(prompts)])
+                await asyncio.gather(*[_one_prompt(i) for i in pending_indices])
             return [r for r in results if r is not None]
 
         rows = asyncio.run(_drive_all())
         out_str = "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n"
         return gzip.compress(out_str.encode("utf-8"), compresslevel=6)
     finally:
+        try:
+            ckpt_fp.flush()
+            ckpt_fp.close()
+            if dirty_ckpt_rows > 0:
+                hf_vol.commit()
+        except Exception:
+            pass
         proc.terminate()
         try:
             proc.wait(timeout=10)
@@ -703,9 +819,17 @@ def run_vllm_batch_teacher(
     concurrency: int = 32,
     max_tokens: int = 4096,
     explicit_max_tokens: bool = False,
+    use_reply_cache: bool = True,
 ) -> bytes:
     return _run_batch_vllm_impl(
-        model_repo, tp_size, prompts_gz, samples_per_teacher, concurrency, max_tokens, explicit_max_tokens
+        model_repo,
+        tp_size,
+        prompts_gz,
+        samples_per_teacher,
+        concurrency,
+        max_tokens,
+        explicit_max_tokens,
+        use_reply_cache,
     )
 
 
@@ -725,9 +849,17 @@ def run_vllm_batch_teacher_nightly(
     concurrency: int = 32,
     max_tokens: int = 4096,
     explicit_max_tokens: bool = False,
+    use_reply_cache: bool = True,
 ) -> bytes:
     return _run_batch_vllm_impl(
-        model_repo, tp_size, prompts_gz, samples_per_teacher, concurrency, max_tokens, explicit_max_tokens
+        model_repo,
+        tp_size,
+        prompts_gz,
+        samples_per_teacher,
+        concurrency,
+        max_tokens,
+        explicit_max_tokens,
+        use_reply_cache,
     )
 
 
@@ -747,9 +879,17 @@ def run_vllm_batch_teacher_ergo(
     concurrency: int = 32,
     max_tokens: int = 12288,
     explicit_max_tokens: bool = False,
+    use_reply_cache: bool = True,
 ) -> bytes:
     return _run_batch_vllm_impl(
-        model_repo, tp_size, prompts_gz, samples_per_teacher, concurrency, max_tokens, explicit_max_tokens
+        model_repo,
+        tp_size,
+        prompts_gz,
+        samples_per_teacher,
+        concurrency,
+        max_tokens,
+        explicit_max_tokens,
+        use_reply_cache,
     )
 
 
@@ -765,6 +905,7 @@ def main(
     concurrency: int = 32,
     max_tokens: int = 4096,
     explicit_max_tokens: bool = False,
+    no_reply_cache: bool = False,
     per_source_timeout_s: float = 900.0,
 ) -> None:
     if getattr(app, "app_id", None):
@@ -819,6 +960,7 @@ def main(
             concurrency=concurrency,
             max_tokens=max_tokens,
             explicit_max_tokens=explicit_max_tokens,
+            use_reply_cache=not no_reply_cache,
         )
         for ln in gzip.decompress(res_gz).decode("utf-8").splitlines():
             if not ln.strip():

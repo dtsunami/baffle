@@ -212,6 +212,7 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
   let pushToHub = '';
   let includeTags = '';
   let excludeTags = '';
+  let cotMode = 'strip';
   let noDpo = false;
   let noTui = false;
   let dryRun = false;
@@ -271,6 +272,12 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
     } else if (a === '--exclude-tags' || a === '--skip-tags') {
       const v = argv[++i] || '';
       excludeTags = excludeTags ? `${excludeTags},${v}` : v;
+    } else if (a === '--cot') {
+      cotMode = String(argv[++i] || 'strip').toLowerCase() === 'keep' ? 'keep' : 'strip';
+    } else if (a === '--keep-cot' || a === '--keep-think') {
+      cotMode = 'keep';
+    } else if (a === '--strip-cot' || a === '--strip-think' || a === '--no-think') {
+      cotMode = 'strip';
     } else if (a === '--no-dpo') {
       noDpo = true;
       dpoFile = '';
@@ -328,6 +335,7 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
     pushToHub,
     includeTags,
     excludeTags,
+    cotMode,
     sftFile,
     dpoFile: noDpo ? '' : dpoFile,
     noDpo: noDpo || !dpoFile,
@@ -374,6 +382,7 @@ export function formatForgeDryRunSummary(ctl) {
     (ctl.includeTags || ctl.excludeTags
       ? `  Tag Filter : include=[${ctl.includeTags || '*'}] · exclude=[${ctl.excludeTags || 'none'}]\n`
       : '') +
+    `  CoT Policy : ${ctl.cotMode} (stored \`reasoning_content\` ${ctl.cotMode === 'keep' ? 'wrapped in <think>...</think>' : 'filtered out at train time'})\n` +
     `  In-Loop Probe : ${
       ctl.probeEvery > 0
         ? `every ${ctl.probeEvery} steps · ${ctl.probePrompts} held-out prompts · ${ctl.probeMaxTokens} max tokens [zero-gradient, structural subset of \`forge eval\`]`
@@ -421,6 +430,7 @@ export class ForgeTrainController extends EventEmitter {
     this.pushToHub = opts.pushToHub || '';
     this.includeTags = opts.includeTags || '';
     this.excludeTags = opts.excludeTags || '';
+    this.cotMode = opts.cotMode === 'keep' ? 'keep' : 'strip';
     this.sftFile = opts.sftFile || path.join(dataDir, 'sft_trajectories.jsonl');
     this.dpoFile = opts.noDpo ? '' : opts.dpoFile !== undefined ? opts.dpoFile : path.join(dataDir, 'dpo_pairs.jsonl');
     this.home = home;
@@ -626,6 +636,7 @@ export class ForgeTrainController extends EventEmitter {
       ...(this.pushToHub ? ['--push-to-hub', this.pushToHub] : []),
       ...(this.includeTags ? ['--include-tags', this.includeTags] : []),
       ...(this.excludeTags ? ['--exclude-tags', this.excludeTags] : []),
+      ...(this.cotMode && this.cotMode !== 'strip' ? ['--cot-mode', this.cotMode] : []),
     ];
     return { cmd: runner.cmd, args, runner };
   }

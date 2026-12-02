@@ -74,6 +74,11 @@ class ModelFamilySpec:
     always_reasoning: bool = False
     direct_reasoning_parser: str | None = None
     reasoning_parser_candidates: tuple[str, ...] = ()
+    # Required by `vllm-rs` (`VLLM_USE_RUST_FRONTEND=1`) unified parsers such as `ergo`, which fail
+    # `/v1/chat/completions` with HTTP 500 ("unified parsing requires the tool and reasoning selections
+    # to resolve to the same parser; resolved tool=none") unless `--enable-auto-tool-choice --tool-call-parser <p>`
+    # is passed alongside `--reasoning-parser <p>`.
+    unified_tool_call_parser: str | None = None
     default_temperature: float = 0.2
     default_top_p: float | None = None
     default_top_k: int | None = None
@@ -311,10 +316,12 @@ FAMILY_SPECS: dict[str, ModelFamilySpec] = {
         omit_gpu_memory_utilization=True,
         always_reasoning=True,
         # CRITICAL: Ergo delimits CoT with `<ctrl1>...<ctrl2>` (`tokenizer_config.json`), NOT `<think>...</think>`!
-        # Without `--reasoning-parser ergo` (+ `VLLM_USE_RUST_FRONTEND=1`), vLLM strips `<ctrl1>`/`<ctrl2>` as
-        # special tokens and concatenates raw chain-of-thought directly onto `message.content`!
+        # And under `VLLM_USE_RUST_FRONTEND=1`, `vllm-rs` implements `ergo` as a UNIFIED tool+reasoning parser:
+        # passing `--reasoning-parser ergo` alone causes HTTP 500 (`resolved tool=none`) unless
+        # `--enable-auto-tool-choice --tool-call-parser ergo` is ALSO passed!
         direct_reasoning_parser="ergo",
         reasoning_parser_candidates=("ergo",),
+        unified_tool_call_parser="ergo",
         default_temperature=0.2,
         default_top_p=0.95,
         supports_enable_thinking_kwarg=False,

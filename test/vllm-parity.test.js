@@ -23,10 +23,13 @@ import {
   selectSeedsFromFileSync,
   perturbSeedPrompt,
   scoreDistillCandidate,
+  rankDistillCandidates,
+  validateDatasetRecord,
   parseForgeDistillArgs,
   formatForgeDistillDryRun,
   ForgeDistillController,
 } from '../src/forge/distill.js';
+import { parseForgeTrainArgs } from '../src/forge/client.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..');
@@ -130,8 +133,32 @@ describe('Python vllm_runtime.py + ephemeral_vllm.py + forge_distill.py parity',
           '    assert "--enable-expert-parallel" in cmd, f"missing --enable-expert-parallel in {mode}"',
           '    assert "--generation-config" in cmd, f"missing --generation-config vllm in {mode}"',
           '    assert "--reasoning-parser" in cmd and cmd[cmd.index("--reasoning-parser") + 1] == "ergo", f"missing --reasoning-parser ergo in {mode}"',
+          '    assert "--enable-auto-tool-choice" in cmd, f"vllm-rs unified ergo parser requires --enable-auto-tool-choice in {mode}"',
+          '    assert "--tool-call-parser" in cmd and cmd[cmd.index("--tool-call-parser") + 1] == "ergo", f"vllm-rs unified ergo parser requires --tool-call-parser ergo in {mode}"',
           '    assert "--gpu-memory-utilization" not in cmd, f"--gpu-memory-utilization must be omitted for Ergo in {mode}"',
           '    assert "--chat-template" not in cmd, f"Sovereign ChatML must NOT be injected on Ergo in {mode}"',
+          '',
+          '# 4b. Train-time CoT projection (_apply_cot_mode_to_messages) & Volume reply-cache rules',
+          'from baffle_modal.forge_trainer import _apply_cot_mode_to_messages, _apply_cot_mode_to_dpo_row',
+          'from baffle_modal.forge_distill import _prompt_cache_key, _is_cacheable_candidates',
+          'sample_msgs = [',
+          '    {"role": "user", "content": "q1"},',
+          '    {"role": "assistant", "content": "a1", "reasoning_content": "old cot"},',
+          '    {"role": "user", "content": "q2"},',
+          '    {"role": "assistant", "content": "final answer", "reasoning_content": "step-by-step CoT"},',
+          ']',
+          'stripped_msgs = _apply_cot_mode_to_messages(sample_msgs, "strip")',
+          'assert stripped_msgs[-1]["content"] == "final answer" and "reasoning_content" not in stripped_msgs[-1]',
+          'kept_msgs = _apply_cot_mode_to_messages(sample_msgs, "keep")',
+          'assert kept_msgs[1]["content"] == "a1", "historical CoT must stay stripped for KV hygiene"',
+          'assert kept_msgs[-1]["content"] == "<think>\\nstep-by-step CoT\\n</think>\\nfinal answer"',
+          'p_dpo, c_keep, _ = _apply_cot_mode_to_dpo_row({"prompt": sample_msgs[:3], "chosen": "ok", "chosenReasoning": "cot!", "rejected": "bad"}, "keep")',
+          'assert c_keep == "<think>\\ncot!\\n</think>\\nok"',
+          '_, c_strip, _ = _apply_cot_mode_to_dpo_row({"prompt": sample_msgs[:3], "chosen": "<think>\\ncot!\\n</think>\\nok", "rejected": "bad"}, "strip")',
+          'assert c_strip == "ok"',
+          'assert _is_cacheable_candidates([{"model": "ergo", "text": "hi", "thinking": "cot", "finishReason": "stop"}], 1) is True',
+          'assert _is_cacheable_candidates([{"model": "ergo", "text": "", "thinking": "", "finishReason": "http_500:err"}], 1) is False',
+          'assert _prompt_cache_key("Amazon-FMR/Ergo", 1, [{"role": "user", "content": "x"}]) == _prompt_cache_key("Amazon-FMR/Ergo", 1, [{"role": "user", "content": "x"}])',
           '',
           '# Ripple-65B Base MUST inject Sovereign ChatML + --trust-remote-code in BOTH interactive & batch modes!',
           'rip_sp = get_model_family_spec("ripple-65b")',
@@ -503,6 +530,7 @@ describe('Distill Staged-Seed Passthrough, Stratified Sampling & Rejection Telem
 
       expect(res.totalPrompts).toBe(3);
       expect(res.acceptedSft).toBe(1);
+      expect(res.savedReasoningRows).toBe(1);
       expect(res.rejectedByReason).toEqual({
         'hesitant-prose-no-op': 1,
         hit_max_tokens_length: 1,
@@ -515,6 +543,84 @@ describe('Distill Staged-Seed Passthrough, Stratified Sampling & Rejection Telem
         httpErrors: 0,
       });
       expect(res.teacherStats['Amazon-FMR/Ergo'].avgThinkChars).toBeGreaterThan(0);
+
+      // Verify `reasoning_content` is banked on disk even under `--cot strip`, while `content` stays pure!
+      const savedSftRow = JSON.parse(fs.readFileSync(path.join(home, 'smoke_sft.jsonl'), 'utf8').trim());
+      const asstMsg = savedSftRow.messages[savedSftRow.messages.length - 1];
+      expect(asstMsg.content).toBe(
+        'Group commit batches concurrent transactions into a single fsync flush, amortizing rotational/NVMe latency across N writers.',
+      );
+      expect(asstMsg.reasoning_content).toBe('Brief CoT.');
+      expect(savedSftRow.tags).toContain('has-cot');
+      expect(validateDatasetRecord(savedSftRow).ok).toBe(true);
+
+      // Verify train CLI parses `--cot keep` vs default `strip`
+      expect(parseForgeTrainArgs(['-m', 'ripple-65b'], { home }).cotMode).toBe('strip');
+      expect(parseForgeTrainArgs(['-m', 'ripple-65b', '--cot', 'keep'], { home }).cotMode).toBe('keep');
+      expect(parseForgeTrainArgs(['-m', 'ripple-65b', '--keep-cot'], { home }).cotMode).toBe('keep');
+
+      // Verify resume + attempted-seed dedup:
+      // Adding s4 (transient HTTP 500 on run 2) + s5:
+      //   - s1 (accepted) & s2,s3 (verifier-rejected) MUST all be skipped (`skippedExisting = 3`)!
+      //   - s4 fails with HTTP 500 on run 2 -> NOT recorded in `.attempted.jsonl` -> retried & accepted on run 3!
+      fs.appendFileSync(
+        seedsPath,
+        [
+          {
+            seedId: 's4',
+            repo: 'repo/delta',
+            mode: 'chat',
+            perturbation: 'persona_only',
+            expectedSentinels: [],
+            messages: [
+              { role: 'system', content: 'Be concise.' },
+              { role: 'user', content: 'Explain copy-on-write B-tree snapshotting in two sentences.' },
+            ],
+          },
+        ]
+          .map((r) => JSON.stringify(r))
+          .join('\n') + '\n',
+        'utf8',
+      );
+
+      // Run 2: s1..s3 skipped, only s4 dispatched, simulated HTTP 500
+      fs.writeFileSync(
+        shimHelper,
+        [
+          'import fs from "node:fs";',
+          'const argv = process.argv.slice(2);',
+          'const pIdx = argv.indexOf("--prompts-file");',
+          'const outIdx = argv.indexOf("--out-file");',
+          'const sent = fs.readFileSync(argv[pIdx + 1], "utf8").trim().split(/\\r?\\n/).map((l) => JSON.parse(l));',
+          'if (sent.length !== 1 || sent[0].seedId !== "s4") process.exit(42);',
+          'fs.writeFileSync(argv[outIdx + 1], JSON.stringify({ seedId: "s4", candidates: [{ model: "Amazon-FMR/Ergo", text: "", thinking: "", finishReason: "http_500:server error" }] }) + "\\n", "utf8");',
+        ].join('\n'),
+        'utf8',
+      );
+      const ctl2 = new ForgeDistillController(cfg);
+      const res2 = await ctl2.run();
+      expect(res2.skippedExisting).toBe(3);
+      expect(res2.totalPrompts).toBe(1);
+      expect(res2.acceptedSft).toBe(0);
+
+      // Run 3: because s4 failed with transient `http_500`, it is NOT marked attempted and retries cleanly!
+      fs.writeFileSync(
+        shimHelper,
+        [
+          'import fs from "node:fs";',
+          'const argv = process.argv.slice(2);',
+          'const pIdx = argv.indexOf("--prompts-file");',
+          'const outIdx = argv.indexOf("--out-file");',
+          'const sent = fs.readFileSync(argv[pIdx + 1], "utf8").trim().split(/\\r?\\n/).map((l) => JSON.parse(l));',
+          'if (sent.length !== 1 || sent[0].seedId !== "s4") process.exit(43);',
+          'fs.writeFileSync(argv[outIdx + 1], JSON.stringify({ seedId: "s4", candidates: [{ model: "Amazon-FMR/Ergo", thinking: "CoW path copy.", text: "Copy-on-write B-trees write modified leaf-to-root paths to fresh pages and atomically swap the root pointer, leaving readers on the old root lock-free.", finishReason: "stop" }] }) + "\\n", "utf8");',
+        ].join('\n'),
+        'utf8',
+      );
+      const ctl3 = new ForgeDistillController(cfg);
+      const res3 = await ctl3.run();
+      expect(res3.totalPrompts).toBe(1);
+      expect(res3.acceptedSft).toBe(1);
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
     }

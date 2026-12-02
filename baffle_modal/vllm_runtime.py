@@ -408,6 +408,9 @@ def build_vllm_serve_cmd(
     if chosen_reasoning_parser:
         cmd += ["--reasoning-parser", chosen_reasoning_parser]
 
+    if getattr(family_spec, "unified_tool_call_parser", None):
+        cmd += ["--enable-auto-tool-choice", "--tool-call-parser", str(family_spec.unified_tool_call_parser)]
+
     return cmd
 
 

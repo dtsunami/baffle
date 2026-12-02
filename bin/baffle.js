@@ -649,12 +649,16 @@ async function main() {
               (st.httpErrors ? ` · httpErr=${st.httpErrors}` : ''),
           )
           .join('\n');
+        const cotNote =
+          res.savedReasoningRows > 0
+            ? ` (reasoning_content banked on ${res.savedReasoningRows}/${res.acceptedSft} rows)`
+            : '';
         process.stdout.write(
           `✓ Sovereign Modal distillation complete!\n` +
-            `  Prompts processed : ${res.totalPrompts} (${res.skippedExisting} already-distilled seeds skipped)` +
+            `  Prompts processed : ${res.totalPrompts} (${res.skippedExisting} prior seeds skipped)` +
             (srcMix ? ` [${srcMix}]` : '') +
             `\n` +
-            `  Accepted SFT      : ${res.acceptedSft} -> ${res.outSft} [${byT || 'none'}]\n` +
+            `  Accepted SFT      : ${res.acceptedSft} -> ${res.outSft} [${byT || 'none'}]${cotNote}\n` +
             `  Natural cDPO pairs: ${res.emittedDpo} -> ${res.outDpo}\n` +
             (tStatLines ? `  Teacher telemetry :\n${tStatLines}\n` : '') +
             (rejSummary ? `  Rejected reasons  : ${rejSummary}\n` : ''),
