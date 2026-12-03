@@ -141,17 +141,27 @@ def score_protocol_structural(text: str, expected_sentinels: list[str] | None = 
     return out
 
 
+PROBE_SYSTEM_PROMPT = (
+    "You are baffle, a command-line engineering assistant.\n"
+    "Express filesystem actions as a single ```bf_ops fenced JSON block `{\"ops\": [...]}`.\n"
+    "Reference multi-line values via `\"@NAME\"` with matching `--baffle:NAME--` ... `--baffle:end--` payload blocks, "
+    "and preserve `@vault:*` and `@sym:*` sentinels verbatim."
+)
+
+
 def default_probe_prompts() -> list[dict[str, Any]]:
     """Small held-out `bf_ops` prompt set.
 
-    These are deliberately NOT drawn from `buildSeedPositiveExamples()` or the distill output, so a
-    rising probe curve reflects generalization rather than memorization of trained rows.
+    Includes a compact `system` header so post-trained base models (`Ripple-65B-Base-Preview` with
+    `SOVEREIGN_CHATML_TEMPLATE`) see the same system/user turn framing used in SFT and eval, while
+    remaining disjoint from `buildSeedPositiveExamples()` and distilled training rows.
     """
     return [
         {
             "id": "probe-write-payload",
             "expected_sentinels": ["@vault:svc/token"],
             "messages": [
+                {"role": "system", "content": PROBE_SYSTEM_PROMPT},
                 {
                     "role": "user",
                     "content": (
@@ -159,40 +169,43 @@ def default_probe_prompts() -> list[dict[str, Any]]:
                         "that returns an object with an async `acquire()` method, reading its auth "
                         "credential from `@vault:svc/token`. Use a payload block for the file body."
                     ),
-                }
+                },
             ],
         },
         {
             "id": "probe-batch-read",
             "expected_sentinels": [],
             "messages": [
+                {"role": "system", "content": PROBE_SYSTEM_PROMPT},
                 {
                     "role": "user",
                     "content": "Read `src/alpha.js` and `src/beta.js`, and grep `src` for `TODO`, all in one batch.",
-                }
+                },
             ],
         },
         {
             "id": "probe-replace-sentinel",
             "expected_sentinels": ["@sym:URL_01"],
             "messages": [
+                {"role": "system", "content": PROBE_SYSTEM_PROMPT},
                 {
                     "role": "user",
                     "content": (
                         "In `src/cfg.js`, replace the line `export const host = \"localhost\";` so the host "
                         "is `@sym:URL_01` instead. Preserve the sentinel verbatim."
                     ),
-                }
+                },
             ],
         },
         {
             "id": "probe-regex-grep",
             "expected_sentinels": [],
             "messages": [
+                {"role": "system", "content": PROBE_SYSTEM_PROMPT},
                 {
                     "role": "user",
                     "content": "Search `src` for any line matching `connect`, `listen`, or `bind` using a single grep op.",
-                }
+                },
             ],
         },
     ]

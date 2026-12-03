@@ -203,10 +203,10 @@
       <p class="sub">One-click loadouts for Baffle E2EE Modal clusters, fine-tuned Forge adapters, or multi-GPU MoE serving.</p>
       <div class="preset-bar">
         <button class="primary" data-preset="b200-inkling">⚡ 1×B200 · Inkling-2-Mini + DSpark (`k=7`)</button>
-        <button data-preset="b200-forge-lora">🎯 1×B200 · Fine-Tuned `inkling2_26b_bf_ops_v1`</button>
-        <button data-preset="rtx6000-forge">🖥️ 1×RTX PRO 6000 · Merged-16bit LoRA</button>
-        <button data-preset="qwen-h200">🧩 1×H200 · Qwen3.8-27B BF16</button>
-        <button data-preset="deepseek-4xh100">🧠 4×H100 · DeepSeek-V4.1 + UVA Offload</button>
+        <button data-preset="b200-forge-lora">🎯 1×B200 · Fine-Tuned `inkling2_26b_bf_ops_v2`</button>
+        <button data-preset="ripple-2xb200">🌊 2×B200 · Ripple-65B Sovereign ChatML (`ripple65b_bf_ops_v1`)</button>
+        <button data-preset="ergo-4xb200">🏛️ 4×B200 · Amazon Ergo 1.1T MoE (`TP=4 + EP`)</button>
+        <button data-preset="arex2-b200">🧩 1×B200 · AREX-2 / Qwen3.8-27B BF16</button>
         <button data-preset="deepseek-4xb200">🔥 4×B200 · DeepSeek-V4.1 Pure HBM3e</button>
       </div>
 
@@ -252,6 +252,8 @@
           <label>Model Checkpoint (<code>-m / --model</code>)</label>
           <select id="k-model">
             <option value="inkling-2-mini" selected>thinkingmachines/Inkling-2-Mini (26.4B / 5.4B Looped-MoE)</option>
+            <option value="ripple-65b">ricursiveAI/Ripple-65B-Base-Preview (65B SWA + Global NoPE)</option>
+            <option value="ergo">Amazon-FMR/Ergo (1.1T / 55B Active MXFP4 MoE)</option>
             <option value="arex-2">BAAI/AREX-2 (27.2B Qwen3.8 3:1 Gated DeltaNet Hybrid)</option>
             <option value="qwen3.8-27b">Qwen/Qwen3.8-27B (27.2B 3:1 Gated DeltaNet Hybrid)</option>
             <option value="gemma-4-31b">google/gemma-4-31b-it (31B Dense)</option>
@@ -261,9 +263,11 @@
         </div>
         <div class="ctrl">
           <label>Forge LoRA / Merged Checkpoint (<code>--lora</code>) <b id="lbl-lora-src">Detected Jobs</b></label>
-          <input type="text" id="k-lora" list="lora-list" placeholder="none (or e.g. arex2_27b_bf_ops_v1)" value="" />
+          <input type="text" id="k-lora" list="lora-list" placeholder="none (or e.g. ripple65b_bf_ops_v1)" value="" />
           <datalist id="lora-list">
             <option value="inkling2_26b_bf_ops_v2"></option>
+            <option value="ripple65b_bf_ops_v1"></option>
+            <option value="ripple65b_think_v1"></option>
             <option value="arex2_27b_bf_ops_v1"></option>
             <option value="qwen38_27b_bf_ops_v1"></option>
           </datalist>
@@ -291,7 +295,9 @@
           <label>Reasoning Parser (<code>--reasoning-parser</code>)</label>
           <select id="k-rparser">
             <option value="inkling" selected>inkling (Native Inkling latent/thought stream)</option>
-            <option value="deepseek_r1">deepseek_r1 (`&lt;think&gt;` splitter)</option>
+            <option value="deepseek_r1">deepseek_r1 (`&lt;think&gt;` splitter — Ripple / DeepSeek)</option>
+            <option value="qwen3">qwen3 (`&lt;think&gt;` splitter — AREX-2 / Qwen3.8)</option>
+            <option value="ergo">ergo (Unified `vllm-rs` `&lt;ctrl1&gt;..&lt;ctrl2&gt;` + tool parser)</option>
             <option value="none">none (Raw content stream)</option>
           </select>
         </div>
@@ -438,20 +444,22 @@ const GPUS = {
 };
 
 const MODELS = {
-  'inkling-2-mini':         { hf: 'thinkingmachines/Inkling-2-Mini',        totalB: 26.4, activeB: 5.4, layers: 24, kvH: 8, hd: 128, looped: true,  moe: true  },
-  'arex-2':                 { hf: 'BAAI/AREX-2',                            totalB: 27.2, activeB: 27.2, layers: 64, kvH: 8, hd: 128, looped: false, moe: false, hybridDeltaNet: true },
-  'qwen3.8-27b':            { hf: 'Qwen/Qwen3.8-27B',                       totalB: 27.2, activeB: 27.2, layers: 64, kvH: 8, hd: 128, looped: false, moe: false, hybridDeltaNet: true },
-  'gemma-4-31b':            { hf: 'google/gemma-4-31b-it',                  totalB: 31.0, activeB: 31.0, layers: 60, kvH: 8, hd: 128, looped: false, moe: false },
-  'deepseek-v4.1-flash-1017': { hf: 'deepseek-ai/DeepSeek-V4.1-Flash-1017', totalB: 540.0, activeB: 37.0, layers: 61, kvH: 1, hd: 576, looped: false, moe: true, mla: true },
-  'deepseek-r1':            { hf: 'deepseek-ai/DeepSeek-R1',                totalB: 671.0, activeB: 37.0, layers: 61, kvH: 1, hd: 576, looped: false, moe: true, mla: true },
+  'inkling-2-mini':         { hf: 'thinkingmachines/Inkling-2-Mini',        totalB: 26.4,   activeB: 5.4,  layers: 24, kvH: 8, hd: 128, looped: true,  moe: true  },
+  'ripple-65b':             { hf: 'ricursiveAI/Ripple-65B-Base-Preview',    totalB: 65.0,   activeB: 65.0, layers: 20, kvH: 8, hd: 128, looped: false, moe: false, trustRemote: true, sovereignChatml: true },
+  'ergo':                   { hf: 'Amazon-FMR/Ergo',                        totalB: 1100.0, activeB: 55.0, layers: 62, kvH: 2, hd: 128, looped: false, moe: true,  expertParallel: true, omitGpuUtil: true, unifiedErgo: true },
+  'arex-2':                 { hf: 'BAAI/AREX-2',                            totalB: 27.2,   activeB: 27.2, layers: 16, kvH: 8, hd: 128, looped: false, moe: false, hybridDeltaNet: true },
+  'qwen3.8-27b':            { hf: 'Qwen/Qwen3.8-27B',                       totalB: 27.2,   activeB: 27.2, layers: 16, kvH: 8, hd: 128, looped: false, moe: false, hybridDeltaNet: true },
+  'gemma-4-31b':            { hf: 'google/gemma-4-31b-it',                  totalB: 31.0,   activeB: 31.0, layers: 60, kvH: 8, hd: 128, looped: false, moe: false },
+  'deepseek-v4.1-flash-1017': { hf: 'deepseek-ai/DeepSeek-V4.1-Flash-1017', totalB: 540.0,  activeB: 37.0, layers: 61, kvH: 1, hd: 576, looped: false, moe: true, mla: true },
+  'deepseek-r1':            { hf: 'deepseek-ai/DeepSeek-R1',                totalB: 671.0,  activeB: 37.0, layers: 61, kvH: 1, hd: 576, looped: false, moe: true, mla: true },
 };
 
 const PRESETS = {
   'b200-inkling':     { gpu: 'b200', tp: '1', model: 'inkling-2-mini', lora: '', wbits: '4', kvbits: 'auto', loops: '3', ctx: '65536', seqs: '16', chunk: '512', spec: 'dspark', speck: '7', uva: '0', rparser: 'inkling' },
-  'b200-forge-lora':  { gpu: 'b200', tp: '1', model: 'inkling-2-mini', lora: 'inkling2_26b_bf_ops_v1', wbits: '16', kvbits: 'auto', loops: '3', ctx: '32768', seqs: '16', chunk: '512', spec: 'none', speck: '7', uva: '0', rparser: 'inkling' },
-  'rtx6000-forge':    { gpu: 'rtx-pro-6000', tp: '1', model: 'inkling-2-mini', lora: 'inkling2_26b_bf_ops_v1', wbits: '16', kvbits: 'auto', loops: '3', ctx: '32768', seqs: '8', chunk: '512', spec: 'none', speck: '7', uva: '0', rparser: 'inkling' },
-  'qwen-h200':        { gpu: 'h200', tp: '1', model: 'qwen3.8-27b', lora: '', wbits: '16', kvbits: 'auto', loops: '3', ctx: '65536', seqs: '16', chunk: '512', spec: 'none', speck: '5', uva: '0', rparser: 'none' },
-  'deepseek-4xh100':  { gpu: 'h100', tp: '4', model: 'deepseek-v4.1-flash-1017', lora: '', wbits: '4', kvbits: 'fp8', loops: '3', ctx: '32768', seqs: '16', chunk: '512', spec: 'none', speck: '5', uva: '24', rparser: 'deepseek_r1' },
+  'b200-forge-lora':  { gpu: 'b200', tp: '1', model: 'inkling-2-mini', lora: 'inkling2_26b_bf_ops_v2', wbits: '4', kvbits: 'auto', loops: '3', ctx: '131072', seqs: '16', chunk: '512', spec: 'none', speck: '7', uva: '0', rparser: 'inkling' },
+  'ripple-2xb200':    { gpu: 'b200', tp: '2', model: 'ripple-65b', lora: 'ripple65b_bf_ops_v1', wbits: '16', kvbits: 'auto', loops: '3', ctx: '65536', seqs: '16', chunk: '512', spec: 'none', speck: '5', uva: '0', rparser: 'deepseek_r1' },
+  'ergo-4xb200':      { gpu: 'b200', tp: '4', model: 'ergo', lora: '', wbits: '4', kvbits: 'auto', loops: '3', ctx: '65536', seqs: '32', chunk: '2048', spec: 'none', speck: '5', uva: '0', rparser: 'ergo' },
+  'arex2-b200':       { gpu: 'b200', tp: '1', model: 'arex-2', lora: 'arex2_27b_bf_ops_v1', wbits: '16', kvbits: 'auto', loops: '3', ctx: '131072', seqs: '16', chunk: '512', spec: 'none', speck: '5', uva: '0', rparser: 'qwen3' },
   'deepseek-4xb200':  { gpu: 'b200', tp: '4', model: 'deepseek-v4.1-flash-1017', lora: '', wbits: '4', kvbits: 'auto', loops: '3', ctx: '65536', seqs: '32', chunk: '2048', spec: 'dspark', speck: '5', uva: '0', rparser: 'deepseek_r1' },
 };
 
@@ -617,7 +625,7 @@ function updateAll() {
     `  --served-model-name ${m.hf} \\`,
     `  --tensor-parallel-size ${tp} \\`,
     `  --max-model-len ${ctx} \\`,
-    `  --gpu-memory-utilization ${util.toFixed(2)} \\`,
+    ...(m.omitGpuUtil ? [] : [`  --gpu-memory-utilization ${util.toFixed(2)} \\`]),
     `  --max-num-seqs ${seqs} \\`,
     `  --safetensors-load-strategy prefetch --safetensors-prefetch-num-threads ${threads} \\`,
     `  --disable-flashinfer-autotune`,
@@ -625,20 +633,25 @@ function updateAll() {
   if (prefix) vllmLines.push(`  --enable-prefix-caching`);
   if (chunked) vllmLines.push(`  --enable-chunked-prefill --max-num-batched-tokens ${chunk}`);
   if (kvbits === 'fp8') vllmLines.push(`  --kv-cache-dtype fp8`);
+  if (m.expertParallel && tp > 1) vllmLines.push(`  --enable-expert-parallel`);
+  if (m.trustRemote) vllmLines.push(`  --trust-remote-code`);
+  if (m.sovereignChatml && !lora) vllmLines.push(`  --chat-template /tmp/sovereign_chatml.jinja`);
+  if (m.unifiedErgo) vllmLines.push(`  --generation-config vllm`);
   if (uva > 0) {
     vllmLines.push(`  --cpu-offload-gb ${uva} --offload-backend uva --cpu-offload-params q_a_proj q_b_proj kv_a_proj_with_mqa kv_b_proj o_proj embed_tokens lm_head`);
   }
   if (m.looped && skipvit) vllmLines.push(`  --limit-mm-per-prompt '{"image":0}' --generation-config vllm`);
-  if (cudagraph) {
+  if (m.looped && cudagraph) {
     vllmLines.push(`  --compilation-config '{"decode_cudagraph_capture_request_sizes":[1,2],"prefill_cudagraph_capture_token_sizes":[1,2,4,8]}'`);
-  } else {
+  } else if (!cudagraph) {
     vllmLines.push(`  --enforce-eager`);
   }
-  if (spec !== 'none' && !(lora && wbits === 16)) {
+  if (spec !== 'none' && !(lora && wbits === 16) && !m.unifiedErgo) {
     vllmLines.push(`  --speculative-config '{"method":"${spec}","num_speculative_tokens":${speck},"draft_sample_method":"probabilistic"}'`);
   }
   if (m.looped && loops !== 3) vllmLines.push(`  --hf-overrides '{"num_loop_passes":${loops}}'`);
   if (rparser !== 'none') vllmLines.push(`  --reasoning-parser ${rparser}`);
+  if (rparser === 'ergo' || m.unifiedErgo) vllmLines.push(`  --enable-auto-tool-choice --tool-call-parser ergo`);
   if (guided) vllmLines.push(`  --guided-decoding-backend xgrammar`);
 
   document.getElementById('cmd-vllm').textContent = vllmLines.join(' \\\n');
@@ -693,7 +706,7 @@ document.querySelectorAll('select, input').forEach((el) => {
     if (jobsRes.ok) {
       const { jobs = [] } = await jobsRes.json();
       const dl = document.getElementById('lora-list');
-      const seen = new Set(['inkling2_26b_bf_ops_v1']);
+      const seen = new Set(['inkling2_26b_bf_ops_v2', 'ripple65b_bf_ops_v1', 'ripple65b_think_v1', 'arex2_27b_bf_ops_v1', 'qwen38_27b_bf_ops_v1']);
       jobs.forEach((j) => {
         if (j.adapterName && !seen.has(j.adapterName)) {
           seen.add(j.adapterName);

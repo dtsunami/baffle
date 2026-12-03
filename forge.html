@@ -376,9 +376,9 @@
 
 <header>
   <div class="brand">
-    <h1>⚡ Baffle Forge — Looped-MoE LoRA SFT + 5-Way DPO Workbench</h1>
-    <span class="badge">Inkling-2-Mini (26.4B / 5.4B active)</span>
-    <span class="badge purple">48 Recurrent Work Layers</span>
+    <h1>⚡ Baffle Forge — Sovereign LoRA SFT + 9-Way cDPO Workbench</h1>
+    <span class="badge">Ripple-65B-Base · Inkling-2-Mini · AREX-2</span>
+    <span class="badge purple">Ergo 1.1T Distilled CoT (`--cot strip|keep`)</span>
     <span class="badge green">Sentinel-Safe Zero-Secret Corpus</span>
   </div>
   <nav>
@@ -449,6 +449,7 @@
           <option value="lr">Cosine Learning Rate Schedule η(t)</option>
           <option value="ms">Step Time (ms / step)</option>
           <option value="margin">DPO Reward Margin β·Δlog π (when DPO loaded)</option>
+          <option value="probe">In-Loop Protocol Probe % (`--probe-every`)</option>
         </select>
       </div>
       <div style="font-size:12.5px;color:var(--muted);flex:1.2;">
@@ -461,6 +462,7 @@
       <span><i class="swatch" style="background:rgba(56,189,248,0.28)"></i>Raw Batch Loss <code>L(t)</code></span>
       <span><i class="swatch" style="background:#38bdf8"></i>Smoothed EMA Loss <code>L_ema(t)</code></span>
       <span><i class="swatch" style="background:#f59e0b"></i>Selected Secondary Curve (Right Axis)</span>
+      <span><i class="swatch" style="background:#c084fc"></i>In-Loop Protocol Probe Diamonds (<code>--probe-every</code>)</span>
       <span><i class="swatch" style="background:#22c55e"></i>50-Step Rolling Auto-Save Checkpoints (<code>checkpoint-50, 100, …</code>)</span>
     </div>
   </section>
@@ -629,18 +631,20 @@ export const contact = "</span><span class="tok-sentinel">@sym:EMAIL_01</span><s
 ```&lt;|end|&gt;</span></div>
       </div>
 
-      <!-- Stage 2: Interactive 5-Way DPO Explorer -->
+      <!-- Stage 2: Interactive 9-Way cDPO Explorer -->
       <div>
-        <h3 style="margin:0 0 8px;font-size:15px;color:var(--purple);">Stage 2 — 5-Way Contrastive DPO (Click Each Failure Class)</h3>
+        <h3 style="margin:0 0 8px;font-size:15px;color:var(--purple);">Stage 2 — Margin-Capped Conservative DPO (<code>cDPO</code>, <code>β=0.25</code>, <code>cap=4.0</code>)</h3>
         <div class="formula-box">
-          L_DPO(θ) = − log σ( β · [ log(π_θ(y⁺|x)/π_ref(y⁺|x)) − log(π_θ(y⁻|x)/π_ref(y⁻|x)) ] )
+          L_cDPO(θ) = − (1−ε) log σ(β·Δ) − ε log σ(−β·Δ) &nbsp;&nbsp;[auto-stop @ EMA(Δ) ≥ 4.0]
         </div>
         <div class="pill-row" id="dpo-tabs">
-          <button data-dpo="hesitate" class="active">1. Prose Hesitation</button>
-          <button data-dpo="bleed">2. Vendor XML Bleed</button>
-          <button data-dpo="unclosed">3. Unclosed Payload</button>
-          <button data-dpo="nonunique">4. Non-Unique old</button>
-          <button data-dpo="sentinel">5. Mangled Sentinel</button>
+          <button data-dpo="runon" class="active">1. Base Turn Run-On</button>
+          <button data-dpo="hesitate">2. Prose Hesitation</button>
+          <button data-dpo="bleed">3. Vendor XML Bleed</button>
+          <button data-dpo="cotleak">4. Leaked &lt;/think&gt;</button>
+          <button data-dpo="unclosed">5. Unclosed Payload</button>
+          <button data-dpo="nonunique">6. Non-Unique old</button>
+          <button data-dpo="sentinel">7. Mangled Sentinel</button>
         </div>
         <div class="grid-2" style="grid-template-columns:1fr 1fr;gap:10px;">
           <div class="dpo-col good">
@@ -661,12 +665,20 @@ export const contact = "</span><span class="tok-sentinel">@sym:EMAIL_01</span><s
   <!-- SECTION 4: INTERACTIVE VRAM, WALL-TIME, BURST & COST CALCULATOR           -->
   <!-- ═════════════════════════════════════════════════════════════════════════ -->
   <section class="card" id="simulator">
-    <h2>④ Interactive Compute, VRAM, Cosine-LR &amp; Cost Simulator</h2>
+    <h2>④ Multi-Model Compute, VRAM, CoT Policy &amp; Command Simulator</h2>
     <p class="sub">
-      Calibrated directly from your empirical Modal runs (<code>RTX-PRO-6000</code> @ <code>21.0s/step</code>, <code>83.1 GiB</code> reserved vs <code>B200</code> @ ~<code>8.5s/step</code>). Adjust sliders to plan burst training &amp; preview exact CLI commands.
+      Plan <code>Ripple-65B-Base-Preview</code> (native 16-bit BF16 on <code>1×B200</code> vs <code>--4bit</code> QLoRA on <code>RTX-PRO-6000</code>), <code>Inkling-2-Mini</code>, or <code>BAAI/AREX-2</code> bursts with train-time <code>--cot strip|keep</code> &amp; zero-gradient <code>--probe-every</code> checks.
     </p>
 
     <div class="controls-bar">
+      <div class="ctrl-group" style="min-width:210px;">
+        <label>Target Model (<code>-m</code>) <b id="sim-lbl-model">Ripple-65B</b></label>
+        <select id="sim-model">
+          <option value="ripple-65b" selected>ricursiveAI/Ripple-65B-Base-Preview (65B Base)</option>
+          <option value="inkling-2-mini">thinkingmachines/Inkling-2-Mini (26.4B Looped-MoE)</option>
+          <option value="arex-2">BAAI/AREX-2 (27.2B Qwen3.8 Hybrid)</option>
+        </select>
+      </div>
       <div class="ctrl-group">
         <label>Modal GPU Target <b id="sim-lbl-gpu">B200 ($6.25/hr)</b></label>
         <select id="sim-gpu">
@@ -677,22 +689,29 @@ export const contact = "</span><span class="tok-sentinel">@sym:EMAIL_01</span><s
         </select>
       </div>
       <div class="ctrl-group">
-        <label>SFT Steps (<code>--steps</code>) <b id="sim-lbl-steps">300</b></label>
-        <input type="range" id="sim-steps" min="50" max="1000" step="25" value="300" />
+        <label>SFT Steps (<code>--steps</code>) <b id="sim-lbl-steps">500</b></label>
+        <input type="range" id="sim-steps" min="50" max="2000" step="25" value="500" />
       </div>
       <div class="ctrl-group">
         <label>Max Context (<code>--ctx</code>) <b id="sim-lbl-ctx">8192</b></label>
-        <input type="range" id="sim-ctx" min="2048" max="16384" step="1024" value="8192" />
+        <input type="range" id="sim-ctx" min="2048" max="32768" step="2048" value="8192" />
       </div>
       <div class="ctrl-group">
-        <label>LoRA Rank (<code>--rank</code>) <b id="sim-lbl-rank">16</b></label>
-        <input type="range" id="sim-rank" min="8" max="64" step="8" value="16" />
+        <label>LoRA Rank (<code>--rank</code>) <b id="sim-lbl-rank">64</b></label>
+        <input type="range" id="sim-rank" min="8" max="64" step="8" value="64" />
       </div>
-      <div class="ctrl-group" style="max-width:170px;">
-        <label>Include 5-Way DPO? <b id="sim-lbl-dpo">No (--no-dpo)</b></label>
+      <div class="ctrl-group" style="max-width:155px;">
+        <label>Ergo CoT (<code>--cot</code>) <b id="sim-lbl-cot">strip</b></label>
+        <select id="sim-cot">
+          <option value="strip" selected>strip (Direct ops)</option>
+          <option value="keep">keep (&lt;think&gt; CoT)</option>
+        </select>
+      </div>
+      <div class="ctrl-group" style="max-width:165px;">
+        <label>cDPO Stage? <b id="sim-lbl-dpo">No (--no-dpo)</b></label>
         <select id="sim-dpo">
-          <option value="0" selected>SFT Burst Only (--no-dpo)</option>
-          <option value="1">SFT + DPO Stage</option>
+          <option value="0" selected>SFT Only (--no-dpo)</option>
+          <option value="1">SFT + cDPO (cap=4.0)</option>
         </select>
       </div>
     </div>
@@ -930,22 +949,33 @@ function drawTrajectoryChart() {
   ctx.stroke();
 
   // Secondary overlay curve
-  const secVals = currentTicks.map((t) => {
-    if (overlayMode === 'grad') return Math.log10(Math.max(0.05, Math.min(50, t.grad_norm || 0.1)));
-    if (overlayMode === 'lr') return (t.lr || 0) * 1e4;
-    if (overlayMode === 'ms') return (t.step_ms || 0) / 1000;
-    return t.reward_margin ?? 0;
-  });
-  const sMin = Math.min(...secVals), sMax = Math.max(...secVals);
+  const secVals = overlayMode === 'probe' && currentProbes.length
+    ? currentProbes.map((p) => (p.protocol_ok_rate ?? 0) * 100)
+    : currentTicks.map((t) => {
+        if (overlayMode === 'grad') return Math.log10(Math.max(0.05, Math.min(50, t.grad_norm || 0.1)));
+        if (overlayMode === 'lr') return (t.lr || 0) * 1e4;
+        if (overlayMode === 'ms') return (t.step_ms || 0) / 1000;
+        if (overlayMode === 'probe') return 0;
+        return t.reward_margin ?? 0;
+      });
+  const sMin = overlayMode === 'probe' ? 0 : Math.min(...secVals);
+  const sMax = overlayMode === 'probe' ? 100 : Math.max(...secVals);
   const ySec = (v) => pad.t + (1 - (v - sMin) / Math.max(1e-6, sMax - sMin)) * ph;
 
   ctx.strokeStyle = 'rgba(245, 158, 11, 0.78)';
   ctx.lineWidth = 1.6;
   ctx.beginPath();
-  currentTicks.forEach((t, i) => {
-    const xx = xOf(t.step), yy = ySec(secVals[i]);
-    if (i === 0) ctx.moveTo(xx, yy); else ctx.lineTo(xx, yy);
-  });
+  if (overlayMode === 'probe' && currentProbes.length) {
+    currentProbes.forEach((p, i) => {
+      const xx = xOf(p.step), yy = ySec((p.protocol_ok_rate ?? 0) * 100);
+      if (i === 0) ctx.moveTo(xx, yy); else ctx.lineTo(xx, yy);
+    });
+  } else {
+    currentTicks.forEach((t, i) => {
+      const xx = xOf(t.step), yy = ySec(secVals[i]);
+      if (i === 0) ctx.moveTo(xx, yy); else ctx.lineTo(xx, yy);
+    });
+  }
   ctx.stroke();
 
   // Right-axis labels
@@ -953,7 +983,7 @@ function drawTrajectoryChart() {
   for (let i = 0; i <= 2; i++) {
     const yy = pad.t + (i / 2) * ph;
     const sv = sMax - (i / 2) * (sMax - sMin);
-    const txt = overlayMode === 'grad' ? `10^${sv.toFixed(1)}` : overlayMode === 'lr' ? `${sv.toFixed(2)}e-4` : `${sv.toFixed(1)}`;
+    const txt = overlayMode === 'grad' ? `10^${sv.toFixed(1)}` : overlayMode === 'lr' ? `${sv.toFixed(2)}e-4` : overlayMode === 'probe' ? `${Math.round(sv)}%` : `${sv.toFixed(1)}`;
     ctx.fillText(txt, W - pad.r + 6, yy + 4);
   }
 
@@ -966,6 +996,27 @@ function drawTrajectoryChart() {
     if (i === 0) ctx.moveTo(xx, yy); else ctx.lineTo(xx, yy);
   });
   ctx.stroke();
+
+  // Always plot purple probe diamonds when `--probe-every` records exist!
+  if (currentProbes.length) {
+    const yPct = (pct01) => pad.t + (1 - Math.max(0, Math.min(1, pct01))) * ph;
+    ctx.fillStyle = '#c084fc';
+    ctx.strokeStyle = 'rgba(192, 132, 252, 0.55)';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    currentProbes.forEach((p, i) => {
+      const xx = xOf(p.step), yy = yPct(p.protocol_ok_rate ?? 0);
+      if (i === 0) ctx.moveTo(xx, yy); else ctx.lineTo(xx, yy);
+    });
+    ctx.stroke();
+    currentProbes.forEach((p) => {
+      const xx = xOf(p.step), yy = yPct(p.protocol_ok_rate ?? 0);
+      ctx.beginPath();
+      ctx.moveTo(xx, yy - 5); ctx.lineTo(xx + 5, yy); ctx.lineTo(xx, yy + 5); ctx.lineTo(xx - 5, yy);
+      ctx.closePath();
+      ctx.fill();
+    });
+  }
 
   // Hover crosshair
   if (hoverIdx >= 0 && hoverIdx < currentTicks.length) {
@@ -1010,15 +1061,20 @@ cvTraj.addEventListener('mousemove', (e) => {
   drawTrajectoryChart();
 });
 
+let currentProbes = [];
+
 function loadJsonlText(text) {
   const parsed = [];
+  const probes = [];
   for (const ln of text.split(/\r?\n/)) {
     if (!ln.trim()) continue;
     try {
       const ev = JSON.parse(ln);
       if (ev.event === 'telemetry' && typeof ev.loss === 'number') parsed.push(ev);
+      else if (ev.event === 'probe' && typeof ev.protocol_ok_rate === 'number') probes.push(ev);
     } catch {}
   }
+  currentProbes = probes;
   if (parsed.length > 0) {
     currentTicks = parsed;
     hoverIdx = parsed.length - 1;
@@ -1043,24 +1099,43 @@ window.addEventListener('drop', async (e) => {
   if (f) loadJsonlText(await f.text());
 });
 
-// Auto-wire to `baffle --port` monitor server when served over HTTP so all `~/.baffle/forge_jobs/*`
-// runs are 1-click selectable without manual file browsing!
+// Auto-wire to `baffle --port` monitor server + live SSE (`/api/monitor/stream`) so active Forge
+// runs update in real time and all `~/.baffle/forge_jobs/*` runs are 1-click selectable!
 (async function connectForgeMonitor() {
   if (location.protocol === 'file:') return;
   try {
     const res = await fetch('/api/forge/jobs');
-    if (!res.ok) return;
-    const { jobs = [] } = await res.json();
-    if (!jobs.length) return;
-    const sel = document.getElementById('sel-forge-job');
-    sel.style.display = 'inline-block';
-    sel.innerHTML = `<option value="">📡 Monitor: Load ~/.baffle/forge_jobs (${jobs.length} runs)…</option>` +
-      jobs.map((j) => `<option value="${j.jobId}">${j.jobId} · ${j.sftSteps || 0} steps${j.sftLoss ? ` · loss ${Number(j.sftLoss).toFixed(3)}` : ''}</option>`).join('');
-    sel.addEventListener('change', async () => {
-      if (!sel.value) return;
-      const tRes = await fetch(`/api/forge/jobs/${encodeURIComponent(sel.value)}`);
-      if (tRes.ok) loadJsonlText(await tRes.text());
-    });
+    if (res.ok) {
+      const { jobs = [] } = await res.json();
+      if (jobs.length) {
+        const sel = document.getElementById('sel-forge-job');
+        sel.style.display = 'inline-block';
+        sel.innerHTML = `<option value="">📡 Monitor: Load ~/.baffle/forge_jobs (${jobs.length} runs)…</option>` +
+          jobs.map((j) => `<option value="${j.jobId}">${j.jobId} · ${j.sftSteps || 0} steps${j.sftLoss ? ` · loss ${Number(j.sftLoss).toFixed(3)}` : ''}${j.probeOk != null ? ` · probe ${Math.round(j.probeOk * 100)}%` : ''}</option>`).join('');
+        sel.addEventListener('change', async () => {
+          if (!sel.value) return;
+          const tRes = await fetch(`/api/forge/jobs/${encodeURIComponent(sel.value)}`);
+          if (tRes.ok) loadJsonlText(await tRes.text());
+        });
+      }
+    }
+    const es = new EventSource('/api/monitor/stream');
+    let liveActive = false;
+    es.onmessage = (msg) => {
+      try {
+        const ev = JSON.parse(msg.data);
+        if (ev.source === 'forge' && ev.event === 'telemetry' && typeof ev.loss === 'number') {
+          if (!liveActive) { currentTicks = []; currentProbes = []; liveActive = true; }
+          currentTicks.push(ev);
+          hoverIdx = currentTicks.length - 1;
+          updateSummaryTiles();
+          drawTrajectoryChart();
+        } else if (ev.source === 'forge' && ev.event === 'probe' && typeof ev.protocol_ok_rate === 'number') {
+          currentProbes.push(ev);
+          drawTrajectoryChart();
+        }
+      } catch {}
+    };
   } catch { /* static fallback */ }
 })();
 
@@ -1155,19 +1230,31 @@ function tickSignal() {
 }
 requestAnimationFrame(tickSignal);
 
-// ── 3. 5-Way DPO Contrastive Pair Switcher ──
+// ── 3. 9-Way cDPO Contrastive Pair Switcher ──
 const DPO_EXAMPLES = {
+  runon: {
+    badTitle: '✗ REJECTED: base-runon-user-turn (Ripple-65B Base Guard)',
+    chosen: '```bf_ops\n{"ops":[{"op":"read","path":"src/router.js","lines":[1,80]}]}\n```',
+    rejected: '```bf_ops\n{"ops":[{"op":"read","path":"src/router.js","lines":[1,80]}]}\n```\n\n<|im_start|>user\nThanks! Now can you also update the unit tests?\n<|im_start|>assistant\nSure, let me inspect the tests next.',
+    why: 'Prevents pretrain-only checkpoints (Ripple-65B-Base-Preview) from hallucinating the next user turn instead of emitting <|im_end|> and stopping cleanly.'
+  },
   hesitate: {
     badTitle: '✗ REJECTED: hesitant-prose-no-op',
     chosen: '```bf_ops\n{"ops":[{"op":"read","path":"src/router.js","lines":[1,80]}]}\n```',
     rejected: 'I would be happy to inspect src/router.js for you! Would you like me to read lines 1-80 first so we can plan the edit?',
-    why: 'Directly cures Inkling-2-Mini’s baseline AutomationBench hesitation (the exact 1-in-3 failure we measured on pre-train A1 Task 2).'
+    why: 'Cures AutomationBench prose hesitation while cDPO (beta=0.25, label_smoothing=0.1, margin cap 4.0) prevents infinite-read over-optimization.'
   },
   bleed: {
-    badTitle: '✗ REJECTED: vendor-tool-bleed',
+    badTitle: '✗ REJECTED: native-tool-bleed',
     chosen: '```bf_ops\n{"ops":[{"op":"grep","path":"src","pattern":"createServer","regex":false}]}\n```',
-    rejected: '<|content_invoke_tool_json|>{"name":"grep","arguments":{"path":"src","pattern":"createServer"}}</tool_call>',
-    why: 'Suppresses pre-trained OpenAI/XML/<|content_invoke_tool_json|> native tool-call tokens in favor of pure fenced bf_ops.'
+    rejected: '<tool_call>\n{"name":"grep","arguments":{"path":"src","pattern":"createServer"}}\n</tool_call>',
+    why: 'Suppresses OpenAI/XML/<ctrl3> native tool-call tokens in favor of pure fenced bf_ops.'
+  },
+  cotleak: {
+    badTitle: '✗ REJECTED: leaked-cot-think-tag',
+    chosen: '```bf_ops\n{"ops":[{"op":"list","path":"src"}]}\n```',
+    rejected: 'Wait, let me reconsider...\n</think>\nLet me double check before emitting.\n</think>\n```bf_ops\n{"ops":[{"op":"list","path":"src"}]}\n```',
+    why: 'Penalizes orphan/unmatched </think> delimiters bleeding into visible assistant content.'
   },
   unclosed: {
     badTitle: '✗ REJECTED: unclosed-payload',
@@ -1202,9 +1289,9 @@ function renderDpoTab(key) {
 document.querySelectorAll('#dpo-tabs button').forEach((b) => {
   b.addEventListener('click', () => renderDpoTab(b.getAttribute('data-dpo')));
 });
-renderDpoTab('hesitate');
+renderDpoTab('runon');
 
-// ── 4. Compute, VRAM & Burst Command Simulator ──
+// ── 4. Multi-Model Compute, VRAM & Burst Command Simulator ──
 const GPU_SPECS = {
   'b200': { label: 'B200 ($6.25/hr)', rate: 6.25, vram: 178.4, secAt8k: 8.6 },
   'rtx-pro-6000': { label: 'RTX-PRO-6000 ($3.03/hr)', rate: 3.03, vram: 95.0, secAt8k: 21.0 },
@@ -1212,45 +1299,95 @@ const GPU_SPECS = {
   'h100': { label: 'H100 ($3.95/hr)', rate: 3.95, vram: 80.0, secAt8k: 13.5 },
 };
 
+const MODEL_TRAIN_SPECS = {
+  'ripple-65b': {
+    short: 'Ripple-65B',
+    bf16MinGiB: 165.0,
+    bf16WeightsGiB: 131.0,
+    qloraWeightsGiB: 36.5,
+    actPer8kGiB: 18.0,
+    stepMul: 1.45,
+    adapterStrip: 'ripple65b_bf_ops_v1',
+    adapterKeep: 'ripple65b_think_v1',
+  },
+  'inkling-2-mini': {
+    short: 'Inkling-2-Mini',
+    bf16MinGiB: 999.0, // always 4-bit bnb unsloth
+    bf16WeightsGiB: 54.0,
+    qloraWeightsGiB: 24.5,
+    actPer8kGiB: 52.0,
+    stepMul: 1.0,
+    adapterStrip: 'inkling2_26b_bf_ops_v2',
+    adapterKeep: 'inkling2_26b_think_v2',
+  },
+  'arex-2': {
+    short: 'BAAI/AREX-2',
+    bf16MinGiB: 88.0,
+    bf16WeightsGiB: 54.4,
+    qloraWeightsGiB: 17.5,
+    actPer8kGiB: 16.5,
+    stepMul: 0.92,
+    adapterStrip: 'arex2_27b_bf_ops_v1',
+    adapterKeep: 'arex2_27b_think_v1',
+  },
+};
+
 function updateSimulator() {
+  const modelKey = document.getElementById('sim-model').value;
   const gpuKey = document.getElementById('sim-gpu').value;
   const steps = parseInt(document.getElementById('sim-steps').value, 10);
   const ctx = parseInt(document.getElementById('sim-ctx').value, 10);
   const rank = parseInt(document.getElementById('sim-rank').value, 10);
+  const cotMode = document.getElementById('sim-cot').value;
   const withDpo = document.getElementById('sim-dpo').value === '1';
   const spec = GPU_SPECS[gpuKey];
+  const mSpec = MODEL_TRAIN_SPECS[modelKey];
 
+  const auto4bit = spec.vram < mSpec.bf16MinGiB;
+  const baseGiB = auto4bit ? mSpec.qloraWeightsGiB : mSpec.bf16WeightsGiB;
+  const loraOptGiB = (modelKey === 'ripple-65b' && !auto4bit ? 6.2 : 2.1) * (rank / 32);
+  const estVram = baseGiB + loraOptGiB + mSpec.actPer8kGiB * (ctx / 8192);
+  const vramOver = estVram > spec.vram * 0.96;
+
+  document.getElementById('sim-lbl-model').textContent = mSpec.short;
   document.getElementById('sim-lbl-gpu').textContent = spec.label;
   document.getElementById('sim-lbl-steps').textContent = String(steps);
   document.getElementById('sim-lbl-ctx').textContent = String(ctx);
   document.getElementById('sim-lbl-rank').textContent = String(rank);
-  document.getElementById('sim-lbl-dpo').textContent = withDpo ? 'Yes (SFT + DPO)' : 'No (--no-dpo)';
+  document.getElementById('sim-lbl-cot').textContent = cotMode;
+  document.getElementById('sim-lbl-dpo').textContent = withDpo ? 'Yes (cDPO cap=4.0)' : 'No (--no-dpo)';
 
   const ctxScale = 0.25 + 0.75 * (ctx / 8192);
   const rankScale = 0.94 + 0.06 * (rank / 16);
-  const secPerStep = spec.secAt8k * ctxScale * rankScale;
-  const dpoSteps = withDpo ? Math.round(steps * 0.5) : 0;
-  const totalSec = 75 + steps * secPerStep + dpoSteps * (secPerStep * 1.15) + 110;
+  const secPerStep = spec.secAt8k * mSpec.stepMul * ctxScale * rankScale;
+  const dpoSteps = withDpo ? 25 : 0; // cDPO margin guard typically halts around 15-30 steps
+  const bootSec = modelKey === 'ripple-65b' ? 160 : 85;
+  const totalSec = bootSec + steps * secPerStep + dpoSteps * (secPerStep * 1.15) + 110;
   const mins = Math.round(totalSec / 60);
   const cost = (totalSec / 3600) * spec.rate;
-  const estVram = Math.min(spec.vram - 2, 24.5 + 58.6 * (ctx / 8192) + (rank - 16) * 0.18);
-  const vramWarn = estVram > spec.vram * 0.94;
 
   document.getElementById('sim-out-time').textContent = mins >= 60 ? `${Math.floor(mins / 60)}h ${mins % 60}m` : `${mins} min`;
-  document.getElementById('sim-out-rate').textContent = `~${secPerStep.toFixed(1)}s/step (${steps} SFT${withDpo ? ` + ${dpoSteps} DPO` : ''})`;
+  document.getElementById('sim-out-rate').textContent = `~${secPerStep.toFixed(1)}s/step (${steps} SFT${withDpo ? ` + ~${dpoSteps} cDPO` : ''})`;
   document.getElementById('sim-out-cost').textContent = `$${cost.toFixed(2)}`;
-  document.getElementById('sim-out-epoch').textContent = `${Math.min(100, Math.round(((steps * 4) / 2847) * 100))}% of 2,847 SFT trajectories`;
+  document.getElementById('sim-out-epoch').textContent = `${auto4bit ? '4-bit NF4 QLoRA' : 'Native 16-bit BF16 LoRA'} (${steps * 4} trajectories)`;
   const vramEl = document.getElementById('sim-out-vram');
   vramEl.textContent = `${estVram.toFixed(1)} / ${spec.vram} GiB`;
-  vramEl.style.color = vramWarn ? 'var(--red)' : 'var(--cyan)';
-  document.getElementById('sim-out-vram-sub').textContent = vramWarn ? '⚠ Lower --ctx to 4096 for 80GB H100!' : 'Fits comfortably with Unsloth GC';
+  vramEl.style.color = vramOver ? 'var(--red)' : 'var(--cyan)';
+  document.getElementById('sim-out-vram-sub').textContent = vramOver
+    ? (auto4bit ? '⚠ Lower --ctx for this GPU!' : '⚠ Add --4bit or lower --ctx <= 12288 on 1×B200 BF16!')
+    : (auto4bit ? '✓ Auto-selects 4-bit QLoRA + layer GC' : '✓ Fits lossless 16-bit BF16 + embed/lm_head!');
   document.getElementById('sim-out-ckpts').textContent = `${Math.floor(steps / 50)} rolling volume commits`;
 
+  const adapterSlug = cotMode === 'keep' ? mSpec.adapterKeep : mSpec.adapterStrip;
+  const cotFlag = cotMode === 'keep' ? ' --cot keep' : '';
+  const qFlag = (!auto4bit && vramOver) ? ' --4bit' : '';
   document.getElementById('sim-cmd').textContent =
-    `node ./bin/baffle.js forge train --gpu ${gpuKey} --steps ${steps} ${withDpo ? '' : '--no-dpo '}--adapter inkling2_26b_bf_ops_v1 --rank ${rank} --ctx ${ctx} --merge-16bit\n` +
-    `# Later burst (+200 steps preserving 8-bit AdamW momentum): node ./bin/baffle.js forge resume --gpu ${gpuKey} --add-steps 200 --adapter inkling2_26b_bf_ops_v1`;
+    `# 0. Zero-step preflight (<25s, verifies ChatML special tokens, layer GC & response loss mask):\n` +
+    `node ./bin/baffle.js forge inspect -m ${modelKey} --gpu ${gpuKey}\n` +
+    `# 1. Resumable SFT${withDpo ? ' + Margin-Capped cDPO' : ''} + In-Loop Protocol Probe:\n` +
+    `node ./bin/baffle.js forge train -m ${modelKey} --gpu ${gpuKey} --steps ${steps} ${withDpo ? '' : '--no-dpo '}--adapter ${adapterSlug} --rank ${rank} --ctx ${ctx}${cotFlag}${qFlag} --probe-every 50 --merge-16bit`;
 }
-['sim-gpu', 'sim-steps', 'sim-ctx', 'sim-rank', 'sim-dpo'].forEach((id) => {
+['sim-model', 'sim-gpu', 'sim-steps', 'sim-ctx', 'sim-rank', 'sim-cot', 'sim-dpo'].forEach((id) => {
   document.getElementById(id).addEventListener('input', updateSimulator);
   document.getElementById(id).addEventListener('change', updateSimulator);
 });

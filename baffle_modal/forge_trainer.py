@@ -232,7 +232,8 @@ def _unpack_jsonl_arg(val: str | bytes) -> list[dict]:
     if not val:
         return []
     raw_str = gzip.decompress(val).decode("utf-8") if isinstance(val, (bytes, bytearray)) else val
-    return [json.loads(line) for line in raw_str.splitlines() if line.strip()]
+    # Split strictly on `\n` (NOT `.splitlines()`), since valid JSON strings may contain U+2028 / U+2029 / U+0085!
+    return [json.loads(line) for line in raw_str.split("\n") if line.strip()]
 
 
 def _parse_tag_csv(raw: str) -> list[str]:
@@ -859,6 +860,29 @@ def run_lora_training(
             model = PeftModel.from_pretrained(base_m, str(peft_source_dir), is_trainable=not merge_only)
             if not merge_only:
                 _enable_activation_checkpointing_any_arch(model, use_reentrant=False)
+
+        # Ensure resumed / `--dpo-only` / `--from-adapter` / `merge_only` runs on base checkpoints (e.g. Ripple-65B)
+        # preserve `SOVEREIGN_CHATML_TEMPLATE` and bind `<|im_end|>` onto `model.generation_config.eos_token_id`!
+        if family_spec.inject_sovereign_chatml:
+            if not getattr(tokenizer, "chat_template", None):
+                tokenizer.chat_template = SOVEREIGN_CHATML_TEMPLATE
+            unk_id = getattr(tokenizer, "unk_token_id", None)
+            im_end_id = tokenizer.convert_tokens_to_ids("<|im_end|>")
+            if im_end_id is not None and im_end_id != unk_id:
+                orig_eos = getattr(tokenizer, "eos_token_id", None)
+                tokenizer.eos_token = "<|im_end|>"
+                if getattr(tokenizer, "pad_token", None) is None:
+                    tokenizer.pad_token = tokenizer.eos_token
+                for g_owner in (model, getattr(model, "base_model", None), getattr(getattr(model, "base_model", None), "model", None)):
+                    gcfg = getattr(g_owner, "generation_config", None) if g_owner is not None else None
+                    if gcfg is not None:
+                        cur_eos = getattr(gcfg, "eos_token_id", None)
+                        if isinstance(cur_eos, list):
+                            if im_end_id not in cur_eos:
+                                gcfg.eos_token_id = [im_end_id, *cur_eos]
+                        else:
+                            eos_list = [im_end_id] + ([orig_eos] if isinstance(orig_eos, int) and orig_eos != im_end_id else [])
+                            gcfg.eos_token_id = eos_list if len(eos_list) > 1 else im_end_id
     else:
         used_hf_peft_fallback = False
         gc_report = {}
@@ -1163,9 +1187,17 @@ def run_lora_training(
     ctl_state = {"last_seq": 0, "stopped_all": False, "lr_scale": 1.0}
     auto_save_every = 50
 
+    def _persist_chat_template_jinja(dest_dir: Path) -> None:
+        tpl_str = getattr(tokenizer, "chat_template", None) or (
+            SOVEREIGN_CHATML_TEMPLATE if family_spec.inject_sovereign_chatml else None
+        )
+        if tpl_str and isinstance(tpl_str, str):
+            (dest_dir / "chat_template.jinja").write_text(tpl_str, encoding="utf-8")
+
     def _save_rolling_latest(phase: str, step_num: int, reason: str = "periodic") -> None:
         model.save_pretrained(str(out_dir))
         tokenizer.save_pretrained(str(out_dir))
+        _persist_chat_template_jinja(out_dir)
         rolling_meta = {
             "jobId": job_id,
             "adapterName": adapter_name,
@@ -1638,6 +1670,7 @@ def run_lora_training(
         _record_ev({"event": "stage", "stage": "saving_adapter", "job_id": job_id, "out_dir": str(out_dir)})
         model.save_pretrained(str(out_dir))
         tokenizer.save_pretrained(str(out_dir))
+        _persist_chat_template_jinja(out_dir)
         hf_vol.commit()
 
     merged_path = None
@@ -2063,20 +2096,37 @@ def main(
 
     inc_tags = _parse_tag_csv(include_tags)
     exc_tags = _parse_tag_csv(exclude_tags)
+    strip_host_cot = str(cot_mode or "strip").strip().lower() != "keep"
 
     def _read_maybe_slice(file_path: str, limit_lines: int) -> bytes:
-        if limit_lines <= 0 and not inc_tags and not exc_tags:
+        # When `cot_mode == "strip"`, drop banked `reasoning_content` / `chosenReasoning` on the host before
+        # gzipping so large Ergo-distilled corpora (~4.8 KB CoT/row) stay 3-4x smaller over Modal gRPC!
+        if limit_lines <= 0 and not inc_tags and not exc_tags and not strip_host_cot:
             return Path(file_path).read_bytes()
         kept: list[bytes] = []
         with open(file_path, "rb") as f:
             for ln in f:
                 if not ln.strip():
                     continue
-                if inc_tags or exc_tags:
+                if inc_tags or exc_tags or strip_host_cot:
                     try:
                         obj = json.loads(ln)
-                        if not _row_matches_tag_filter(obj, inc_tags, exc_tags):
+                        if (inc_tags or exc_tags) and not _row_matches_tag_filter(obj, inc_tags, exc_tags):
                             continue
+                        if strip_host_cot and isinstance(obj, dict):
+                            mutated = False
+                            if "chosenReasoning" in obj:
+                                obj.pop("chosenReasoning", None)
+                                mutated = True
+                            msgs = obj.get("messages")
+                            if isinstance(msgs, list):
+                                for m in msgs:
+                                    if isinstance(m, dict) and ("reasoning_content" in m or "reasoning" in m):
+                                        m.pop("reasoning_content", None)
+                                        m.pop("reasoning", None)
+                                        mutated = True
+                            if mutated:
+                                ln = (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
                     except ValueError:
                         continue
                 kept.append(ln if ln.endswith(b"\n") else ln + b"\n")

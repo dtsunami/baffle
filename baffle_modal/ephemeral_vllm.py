@@ -704,6 +704,7 @@ def _run_ephemeral_worker_impl(
     image=image,
     gpu="H100:4",  # Overridden dynamically via `.with_options(gpu=...)` in `main()`!
     max_containers=1,  # Hard-cap concurrency to 1 cluster so workspace never exceeds 10-GPU limit!
+    ephemeral_disk=524288,  # 512 GiB NVMe so single-GPU 130 GiB checkpoints stage into `/tmp/model_nvme` without ENOSPC!
     volumes={"/cache": hf_vol},
     timeout=86400,
 )
@@ -757,6 +758,7 @@ ergo_image = (
     image=ergo_image,
     gpu="B200:4",  # Overridden dynamically via `.with_options(gpu=...)` in `main()`!
     max_containers=1,
+    ephemeral_disk=524288,
     volumes={"/cache": hf_vol},
     timeout=86400,
 )
@@ -776,6 +778,7 @@ def run_ephemeral_worker_ergo(
     image=vllm_nightly_image,
     gpu="RTX-PRO-6000",  # Overridden dynamically via `.with_options(gpu=...)` in `main()`!
     max_containers=1,
+    ephemeral_disk=524288,  # 512 GiB NVMe for single-GPU 130 GiB Ripple-65B `/tmp/model_nvme` staging!
     volumes={"/cache": hf_vol},
     timeout=86400,
 )

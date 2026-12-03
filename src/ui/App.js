@@ -512,7 +512,9 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           controller: forgeController,
           onClose: () => setForgeController(null),
           onHotSpawn: (adapterName) => {
-            submitLine(`/modal spawn ${forgeController.gpu} ${forgeController.baseModel} ${adapterName}`);
+            const isRipple = String(forgeController.baseModel || '').toLowerCase().includes('ripple');
+            const serveGpu = isRipple ? '2xb200' : forgeController.gpu;
+            submitLine(`/modal spawn ${serveGpu} ${forgeController.baseModel} ${adapterName}`);
           },
         })
       : null,

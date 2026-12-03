@@ -578,13 +578,17 @@ export function buildForgeDataset({
           }
 
           if (maxSingleTurnChars > 0 && cleanAssistant.length > maxSingleTurnChars) {
-            // Never slice mid-`bf_ops` block (`unterminated` code fence in conversation history!);
-            // compact to prose summary if an assistant turn exceeded `maxSingleTurnChars`.
+            // Never slice mid-`bf_ops` block or mid-``` code fence (`unterminated` code fence in history!);
+            // compact to prose summary before the first fenced block if an assistant turn exceeded `maxSingleTurnChars`.
             const proseHead = cleanAssistant.split(/```(?:bf_ops|da_ops|dr_ops|bl_ops)\b/i)[0].trim();
+            const safeSlice = proseHead.slice(0, 2000);
+            const fenceCount = (safeSlice.match(/```/g) || []).length;
+            const balancedHead =
+              fenceCount % 2 === 1 ? safeSlice.slice(0, safeSlice.lastIndexOf('```')).trim() : safeSlice;
             pushHistory(
               'assistant',
-              proseHead
-                ? `${proseHead.slice(0, 2000)}\n\n[…large ops payload omitted for context budget…]`
+              balancedHead
+                ? `${balancedHead}\n\n[…large ops payload omitted for context budget…]`
                 : '[…large ops payload omitted for context budget…]',
             );
             continue;

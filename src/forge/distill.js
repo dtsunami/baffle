@@ -218,9 +218,11 @@ const SLOP_PHRASES_RE =
 // Matches valid `@sym:<CAT>_<NN>` and `@vault:<slug>` tokens WITHOUT absorbing sentence-final `.` or `,`!
 export const SENTINEL_TOKEN_RE = /@(?:sym:[A-Za-z0-9_]+|vault:[A-Za-z0-9_]+(?:\/[A-Za-z0-9_.-]*[A-Za-z0-9_])?)/g;
 
-// Foreign RL/agent harness tags that must never leak into sovereign ChatML / `bf_ops` prompts or SFT targets
+// Foreign RL/agent harness tags (`<tool_call>`, `<tools>`, `<search>`, `<answer>`) — match actual XML tags
+// (`<tag>` / `<tag ...>`), NOT TypeScript/prose placeholders like `<answer>` inside `<|im_start|>assistant\n<answer><|im_end|>`
+// or generic types unless standalone XML tags! Wait: `<search>`/`<answer>` ARE exact open tags, so exclude `<answer><|im_end|>` template docs!
 export const FOREIGN_HARNESS_TAG_RE =
-  /<(?:search|information|answer|tool_call|tool_response|tools|function_calls)\b/i;
+  /<(?:search|information|tool_call|tool_response|tools|function_calls)\b(?![^>]*<\|im_end\|>)|<answer\b(?!><\|im_end\|>)/i;
 
 // Trailing dangling function-calling boilerplate left behind when `<tools>` headers are stripped
 const DANGLING_FUNC_DIRECTIVE_RE =

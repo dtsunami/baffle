@@ -522,9 +522,12 @@ def _run_batch_vllm_impl(
     family_spec = get_model_family_spec(model_repo)
     variant = select_worker_variant(family_spec)
 
+    # CRITICAL: split strictly on `\n` (NEVER `.splitlines()`!), because JS `JSON.stringify` emits literal
+    # Unicode U+2028 / U+2029 / U+0085 / U+000B / U+000C inside string literals, and Python's `.splitlines()`
+    # splits on ALL Unicode line-break codepoints, tearing valid JSONL rows in half (`Unterminated string`)!
     prompts = [
         json.loads(ln)
-        for ln in gzip.decompress(prompts_gz).decode("utf-8").splitlines()
+        for ln in gzip.decompress(prompts_gz).decode("utf-8").split("\n")
         if ln.strip()
     ]
 
@@ -543,7 +546,7 @@ def _run_batch_vllm_impl(
     cached_by_hash: dict[str, list[dict[str, Any]]] = {}
     if use_reply_cache and ckpt_file.is_file():
         try:
-            with open(ckpt_file, "r", encoding="utf-8") as cf:
+            with open(ckpt_file, "r", encoding="utf-8", newline="\n") as cf:
                 for raw_ln in cf:
                     if not raw_ln.strip():
                         continue
@@ -631,7 +634,7 @@ def _run_batch_vllm_impl(
         print(f"BAFFLE_VLLM_FATAL {fatal}", flush=True)
         raise RuntimeError(f"vLLM batch teacher '{model_repo}' exited early: {fatal}")
 
-    ckpt_fp = open(ckpt_file, "a", encoding="utf-8")
+    ckpt_fp = open(ckpt_file, "a", encoding="utf-8", newline="\n")
     dirty_ckpt_rows = 0
     try:
         boot_s = round(time.monotonic() - t0, 1)
@@ -962,7 +965,7 @@ def main(
             explicit_max_tokens=explicit_max_tokens,
             use_reply_cache=not no_reply_cache,
         )
-        for ln in gzip.decompress(res_gz).decode("utf-8").splitlines():
+        for ln in gzip.decompress(res_gz).decode("utf-8").split("\n"):
             if not ln.strip():
                 continue
             obj = json.loads(ln)

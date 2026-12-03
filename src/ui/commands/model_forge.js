@@ -324,6 +324,7 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
           return true;
         }
         session.activeForgeJob = ctl;
+        session.emitForgeJob?.(ctl);
 
         if (deps.openForgePane && !parsed.inspectOnly && !parsed.cacheOnly) {
           deps.openForgePane(ctl);

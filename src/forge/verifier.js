@@ -55,12 +55,30 @@ export function stripPayloadAndCodeSpans(text) {
   // If this is an ops-result message (`bf_results`/`da_results`...), file contents inside it can
   // themselves contain nested ``` fences (e.g. reading `dataset.js`!). Strip from the outer results
   // fence to the matching final closing fence first!
-  const resOpen = s.search(/^`{3,}[ \t]*(?:bf|da|dr|bl)_results\b/m);
+  // Strip all `bf_results` / `da_results` / `dr_results` / `bl_results` blocks (there can be multiple
+  // merged into a single `user` turn if consecutive result events occurred in a transcript!).
+  // Because file contents inside `*_results` may contain nested ``` fences, match up to the last
+  // standalone closing ``` before the next `*_results` block (or end of message).
   let base = s;
-  if (resOpen !== -1) {
-    const lastClose = s.lastIndexOf('```');
-    if (lastClose > resOpen) {
-      base = s.slice(0, resOpen) + s.slice(lastClose + 3);
+  const resHeaderRe = /^`{3,}[ \t]*(?:bf|da|dr|bl)_results\b/gm;
+  const headers = [];
+  let hm;
+  while ((hm = resHeaderRe.exec(base)) !== null) headers.push(hm.index);
+  for (let hi = headers.length - 1; hi >= 0; hi--) {
+    const startIdx = headers[hi];
+    const limitIdx = hi + 1 < headers.length ? headers[hi + 1] : base.length;
+    const sub = base.slice(startIdx, limitIdx);
+    const closeLineRe = /^`{3,}[ \t]*$/gm;
+    let lastEnd = -1;
+    let cm;
+    while ((cm = closeLineRe.exec(sub)) !== null) {
+      if (cm.index > 0) lastEnd = cm.index + cm[0].length;
+    }
+    if (lastEnd !== -1) {
+      base = base.slice(0, startIdx) + base.slice(startIdx + lastEnd);
+    } else {
+      const lc = sub.lastIndexOf('```');
+      if (lc > 0) base = base.slice(0, startIdx) + base.slice(startIdx + lc + 3);
     }
   }
   // Likewise strip outer `bf_ops` / `da_ops` / `dr_ops` / `bl_ops` blocks (whose `--baffle:NAME--`
@@ -71,9 +89,10 @@ export function stripPayloadAndCodeSpans(text) {
   }
   return base
     .replace(/--(?:baffle|davai|davag|blenderbot):[A-Za-z0-9_-]+--[\s\S]*?--(?:baffle|davai|davag|blenderbot):end--/g, '')
-    .replace(/```[\s\S]*?```/g, '')
-    .replace(/~~~[\s\S]*?~~~/g, '')
-    .replace(/`[^`\n]+`/g, '');
+    .replace(/`{3,}[\s\S]*?`{3,}/g, '')
+    .replace(/~{3,}[\s\S]*?~{3,}/g, '')
+    .replace(/`[^`\n]+`/g, '')
+    .replace(/"[^"\n]*<tool_call>[^"\n]*"/gi, '');
 }
 
 /**

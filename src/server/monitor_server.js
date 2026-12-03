@@ -360,9 +360,22 @@ export async function startMonitorServer({
 
   let activeTurnSteps = [];
   let activeTurnT0 = 0;
+  let unsubForge = null;
+
+  const wireForgeController = (ctl) => {
+    unsubForge?.();
+    if (!ctl || typeof ctl.on !== 'function') return;
+    const onEv = (ev) => broadcast({ ...ev, source: 'forge', jobId: ctl.jobId, adapterName: ctl.adapterName });
+    ctl.on('event', onEv);
+    unsubForge = () => ctl.off('event', onEv);
+  };
 
   const attachSession = (sess) => {
     session = sess;
+    if (sess) {
+      sess.emitForgeJob = (ctl) => wireForgeController(ctl);
+      if (sess.activeForgeJob) wireForgeController(sess.activeForgeJob);
+    }
     if (!sess?.modalManager) return;
     unsubModal?.();
     unsubModal = sess.modalManager.onTelemetry((ev) => {
@@ -619,9 +632,13 @@ export async function startMonitorServer({
           return {
             jobId: j.jobId,
             adapterName: j.adapterName || sum.meta?.adapterName || 'inkling2_26b_bf_ops_v1',
+            baseModel: j.baseModel || sum.meta?.baseModel || null,
             gpu: j.gpu || sum.meta?.gpu || '-',
             sftSteps: j.sftSteps ?? sum.sft?.steps ?? 0,
             sftLoss: j.sftLoss ?? sum.sft?.lastEma ?? null,
+            dpoSteps: sum.dpo?.steps ?? 0,
+            dpoMargin: sum.dpo?.lastRewardMargin ?? null,
+            probeOk: sum.probe?.lastProtocolOk ?? null,
             costUsd: j.costUsd ?? sum.meta?.costUsd ?? null,
             mergedPath: j.mergedPath ?? sum.meta?.mergedPath ?? null,
           };
@@ -693,6 +710,7 @@ export async function startMonitorServer({
     close: async () => {
       if (pollTimer) clearInterval(pollTimer);
       unsubModal?.();
+      unsubForge?.();
       for (const c of sseClients) {
         try {
           c.end();

@@ -351,15 +351,17 @@ def build_vllm_serve_cmd(
         cmd += ["--trust-remote-code"]
 
     lora_attached = False
+    lora_supplied_template = False
     if mode == "interactive" and not serving_merged and lora_name:
         lora_dir = Path(f"/cache/loras/{lora_name}")
         if lora_dir.is_dir():
             lora_attached = True
             cmd += ["--enable-lora", "--lora-modules", f"{lora_name}={lora_dir}"]
             if (lora_dir / "chat_template.jinja").is_file():
+                lora_supplied_template = True
                 cmd += ["--chat-template", str(lora_dir / "chat_template.jinja")]
 
-    if not lora_attached and family_spec.inject_sovereign_chatml and not serving_merged:
+    if not lora_supplied_template and family_spec.inject_sovereign_chatml and not serving_merged:
         if write_template_file and not chatml_template_path.is_file():
             try:
                 chatml_template_path.parent.mkdir(parents=True, exist_ok=True)

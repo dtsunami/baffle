@@ -268,5 +268,72 @@ PS G:\dfstar\baffle> node ./bin/baffle.js forge train -m ripple-65b --adapter ri
 │ [Enter / Esc / q] Close Studio                                                                                                                                                             │
 ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 
+bforge
 
 node ./bin/baffle.js forge distill --preset agentic_xl --stage-only --even-weights --count 2100 --dump-normalized
+
+
+ Here are the two steps — Step A pulls + normalizes + scrubs + validates the full seed set on Modal CPU ($0 GPU), and Step B runs the Modal GPU teacher sweep (resumable, auto-merging into
+ sft_trajectories.jsonl + dpo_pairs.jsonl).
+
+ 1. Stage & validate the full seed corpus ($0 GPU, Modal CPU)
+
+ Drop --even-weights now that inspection is done so it uses the actual training weights (26% Nemotron, 24% Toucan, 14% agent-data, 12% agentforge, 10% Hermes, 8% xLAM, 6% ZeroSearch):
+
+ ─── powershell ───
+ # Pull + scrub + tag + validate e.g. 25,000 agentic_xl seeds ($0 GPU)
+ node ./bin/baffle.js forge distill --preset agentic_xl --stage-only --count 25000 --dump-normalized
+
+ # Optional: if you also want the general SFT slice (Tulu-3 + SmolTalk) staged separately to inspect:
+ node ./bin/baffle.js forge distill --preset general --stage-only --count 50000 --out-staged C:\Users\lostboy\.baffle\forge_data\staged_general.jsonl
+
+ *(Note: voxozi/agentforge-multiturn-toolcall has ~3k–5k total rows upstream and neulab/agent-data-collection agenttuning_alfworld has ~2.5k, so at very high --count those smaller sets will naturally top
+  out at their full size while Nemotron and Toucan-1.5M supply their full quota.)*
+
+ 2. Run the full GPU teacher distillation (resumable + auto-merges into `forge dataset`)
+
+ Once the staged check looks good, drop --stage-only (or pass --seeds to run directly off the exact normalized_seeds.jsonl you just pulled without re-streaming HF):
+
+ ─── powershell ───
+ # Fast pool (BAAI/AREX-2 @ 1xB200 + Inkling-2-Mini @ 1xB200, Best-of-2 + natural cDPO pairs):
+ node ./bin/baffle.js forge distill --seeds C:\Users\lostboy\.baffle\forge_data\normalized_seeds.jsonl --count 25000 --teachers fast
+
+ # OR diverse frontier pool (adds DeepSeek-V4.1-Flash-1017 @ 4xH100 — Best-of-3):
+ node ./bin/baffle.js forge distill --seeds C:\Users\lostboy\.baffle\forge_data\normalized_seeds.jsonl --count 25000 --teachers diverse
+
+ # OR pass Ergo / specific model@gpu directly:
+ node ./bin/baffle.js forge distill --seeds C:\Users\lostboy\.baffle\forge_data\normalized_seeds.jsonl --count 25000 --teachers ergo@4xb200,arex-2@1xb200
+
+ · Resumable by default: sft_distilled.jsonl and dpo_distilled.jsonl append + dedupe by seedId, so you can run --count 5000 first, inspect/validate, and then run --count 25000 — it automatically skips
+ the first 5,000 already-distilled seeds.
+ · Auto-rebuild: When forge distill finishes, it automatically runs forge dataset to merge your 2,058 local multi-harness trajectories (baffle, davai, davag, blenderbot) + sft_distilled.jsonl into
+ sft_trajectories.jsonl (and dpo_distilled.jsonl into dpo_pairs.jsonl), preserving all slice tags.
+ · Re-check everything afterward with:
+ ─── powershell ───
+   node ./bin/baffle.js forge validate
+   · artifact #2 (powershell, 5 lines) — ctrl+a to save or copy
+   · artifact #3 (powershell, 8 lines) — ctrl+a to save or copy
+   · artifact #4 (powershell, 1 lines) — ctrl+a to save or copy
+                                                                             
+
+node ./bin/baffle.js forge distill --preset agentic_xl --stage-only --count 500000 --out-staged C:\Users\lostboy\.baffle\forge_data\staged_agentic_xl.jsonl
+
+
+node ./bin/baffle.js forge distill --seeds C:\\Users\\lostboy\\.baffle\\forge_data\\staged_agentic_xl.jsonl --count 14 --teachers ergo --no-merge-dataset --overwrite --out C:\\Users\\lostboy\\.baffle\\forge_data\\smoke_ergo_sft.jsonl --out-dpo C:\\Users\\lostboy\\.baffle\\forge_data\\smoke_ergo_dpo.jsonl
+
+ node ./bin/baffle.js forge distill `
+   --seeds C:\Users\lostboy\.baffle\forge_data\staged_agentic_xl.jsonl `
+   --teachers ergo `
+   --count 14 `
+   --cot strip `
+   --overwrite `
+   --no-merge-dataset `
+   --out C:\Users\lostboy\.baffle\forge_data\smoke_ergo_sft.jsonl `
+   --out-dpo C:\Users\lostboy\.baffle\forge_data\smoke_ergo_dpo.jsonl
+
+ node ./bin/baffle.js forge distill `
+   --seeds C:\Users\lostboy\.baffle\forge_data\staged_agentic_xl.jsonl `
+   --teachers ergo `
+   --count 5000 `
+   --concurrency 32
+   · artifact #8 (powershell, 8 lines) — ctrl+a to save or copy

@@ -104,9 +104,39 @@ export function stripResidualThinkTags(rawText) {
   let s = String(rawText || '');
   const extracted = [];
 
-  // 1. Strip complete `<think>...</think>` AND Ergo `<ctrl1>...<ctrl2>` spans
+  // Protect code fences, `--<ns>:NAME-- ... --<ns>:end--` payload blocks, and inline `` `...` `` spans
+  // so source edits / prose mentioning literal `` `<think>...</think>` `` are NEVER ripped apart!
+  const maskedSpans = [];
+  const mask = (str) =>
+    str
+      .replace(/--(?:baffle|davai|davag|blenderbot):[A-Za-z0-9_-]+--[\s\S]*?--(?:baffle|davai|davag|blenderbot):end--/g, (m) => {
+        const tok = `\x00SPAN_${maskedSpans.length}\x00`;
+        maskedSpans.push(m);
+        return tok;
+      })
+      .replace(/`{3,}[\s\S]*?`{3,}/g, (m) => {
+        const tok = `\x00SPAN_${maskedSpans.length}\x00`;
+        maskedSpans.push(m);
+        return tok;
+      })
+      .replace(/`[^`\n]+`/g, (m) => {
+        const tok = `\x00SPAN_${maskedSpans.length}\x00`;
+        maskedSpans.push(m);
+        return tok;
+      });
+  const unmask = (str) => {
+    let cur = str;
+    while (/\x00SPAN_\d+\x00/.test(cur)) {
+      cur = cur.replace(/\x00SPAN_(\d+)\x00/g, (_, idx) => maskedSpans[Number(idx)] ?? '');
+    }
+    return cur;
+  };
+
+  s = mask(s);
+
+  // 1. Strip complete `<think>...</think>` AND Ergo `<ctrl1>...<ctrl2>` spans outside code/payloads
   s = s.replace(/(?:<think>([\s\S]*?)<\/think>|<ctrl1>([\s\S]*?)<ctrl2>)\s*/gi, (_, b1, b2) => {
-    const body = b1 ?? b2;
+    const body = unmask(b1 ?? b2 ?? '');
     if (body && body.trim()) extracted.push(body.trim());
     return '';
   });
@@ -114,14 +144,14 @@ export function stripResidualThinkTags(rawText) {
   // 2. Strip prompt-prefilled CoT where `<think>` / `<ctrl1>` was in the prompt and the output has `...</think>` / `...<ctrl2>`
   const lastCtrl2 = s.lastIndexOf('<ctrl2>');
   if (lastCtrl2 !== -1) {
-    const preCtrl = s.slice(0, lastCtrl2).trim();
+    const preCtrl = unmask(s.slice(0, lastCtrl2)).trim();
     if (preCtrl) extracted.push(preCtrl);
     s = s.slice(lastCtrl2 + 7).replace(/^\r?\n/, '');
   }
   //    (use `lastIndexOf` so double `...\n</think>\n...\n</think>\n` strips all CoT cleanly up to the real reply!)
   const lastClose = s.lastIndexOf('</think>');
   if (lastClose !== -1) {
-    const pre = s.slice(0, lastClose).trim();
+    const pre = unmask(s.slice(0, lastClose)).trim();
     if (pre) extracted.push(pre);
     s = s.slice(lastClose + 8).replace(/^\r?\n/, '');
   }
@@ -129,10 +159,12 @@ export function stripResidualThinkTags(rawText) {
   // 3. Strip dangling unclosed `<think>...` if generation hit max_tokens mid-thought
   const danglingOpen = s.indexOf('<think>');
   if (danglingOpen !== -1) {
-    const tailThink = s.slice(danglingOpen + 7).trim();
+    const tailThink = unmask(s.slice(danglingOpen + 7)).trim();
     if (tailThink) extracted.push(tailThink);
     s = s.slice(0, danglingOpen).trimEnd();
   }
+
+  s = unmask(s);
 
   return {
     cleanText: s,

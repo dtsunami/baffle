@@ -60,13 +60,21 @@ describe('monitor_server & CLI --port / --host flags', () => {
         session: sess,
       });
 
-      // 1. Static HTML pages
+      // 1. Static HTML pages + Ripple-65B & Ergo presets wired in Serve & Forge GUIs
       for (const route of ['/', '/serve.html', '/lab.html', '/forge.html', '/inference.html']) {
         const r = await fetch(`${mon.url}${route}`);
         expect(r.status).toBe(200);
         const html = await r.text();
         expect(html).toContain('<!DOCTYPE html>');
       }
+      const serveHtml = await (await fetch(`${mon.url}/serve.html`)).text();
+      expect(serveHtml).toContain('ripple-65b');
+      expect(serveHtml).toContain('ergo-4xb200');
+      expect(serveHtml).toContain('--tool-call-parser ergo');
+      const forgeHtml = await (await fetch(`${mon.url}/forge.html`)).text();
+      expect(forgeHtml).toContain('ripple65b_bf_ops_v1');
+      expect(forgeHtml).toContain('base-runon-user-turn');
+      expect(forgeHtml).toContain('--probe-every');
 
       // 2. Status & Forge job endpoints
       const st = await (await fetch(`${mon.url}/api/monitor/status`)).json();
