@@ -194,7 +194,11 @@ describe('Python vllm_runtime.py + ephemeral_vllm.py + forge_distill.py parity',
           'for pr in default_probe_prompts():',
           '    assert pr["messages"][0]["role"] == "system", "Ripple/base probes need system prompt framing"',
           '',
-          '# 5. Always-reasoning batch max_tokens floor (>= 12288) & HTTP 400 clamping',
+          '# 5. Always-reasoning batch max_tokens floor (>= 24576), dynamic request timeout & HTTP 400 clamping',
+          'from baffle_modal.forge_distill import compute_batch_request_timeout_s',
+          'assert compute_batch_request_timeout_s(24576, 64) >= 2400.0',
+          'assert compute_batch_request_timeout_s(12288, 32) >= 1800.0',
+          'assert compute_batch_request_timeout_s(24576, 64, explicit_timeout_s=900.0) == 900.0',
           'ergo_batch_pl = build_vllm_chat_payload(',
           '    model="Amazon-FMR/Ergo",',
           '    messages=[{"role": "user", "content": "hi"}],',
@@ -204,7 +208,7 @@ describe('Python vllm_runtime.py + ephemeral_vllm.py + forge_distill.py parity',
           '    explicit_max_tokens=False,',
           '    ctx_len=65536,',
           ')',
-          'assert ergo_batch_pl["max_tokens"] >= 12288',
+          'assert ergo_batch_pl["max_tokens"] >= 24576',
           'ergo_explicit_pl = build_vllm_chat_payload(',
           '    model="Amazon-FMR/Ergo",',
           '    messages=[{"role": "user", "content": "hi"}],',
@@ -321,13 +325,17 @@ describe('JS Model Spec, Adapter max_tokens & Bench TTFT Parity', () => {
 });
 
 describe('Distill Staged-Seed Passthrough, Stratified Sampling & Rejection Telemetry', () => {
-  it('raises batch maxTokens floor to >=12288 automatically when Ergo is in --teachers', () => {
+  it('raises batch maxTokens floor to >=24576 automatically when Ergo is in --teachers and parses --request-timeout', () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'baffle-parity-'));
     try {
       const ergoCfg = parseForgeDistillArgs(['--teachers', 'ergo', '--count', '14'], { home });
       expect(ergoCfg.teachers).toEqual([{ model: 'Amazon-FMR/Ergo', gpu: '4xb200' }]);
-      expect(ergoCfg.maxTokens).toBe(12288);
+      expect(ergoCfg.maxTokens).toBe(24576);
       expect(ergoCfg.explicitMaxTokens).toBe(false);
+      expect(ergoCfg.requestTimeoutS).toBe(0);
+
+      const timeoutCfg = parseForgeDistillArgs(['--teachers', 'ergo', '--request-timeout', '3600'], { home });
+      expect(timeoutCfg.requestTimeoutS).toBe(3600);
 
       const overrideCfg = parseForgeDistillArgs(['--teachers', 'ergo', '--max-tokens', '6144'], { home });
       expect(overrideCfg.maxTokens).toBe(6144);

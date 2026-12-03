@@ -337,3 +337,285 @@ node ./bin/baffle.js forge distill --seeds C:\\Users\\lostboy\\.baffle\\forge_da
    --count 5000 `
    --concurrency 32
    · artifact #8 (powershell, 8 lines) — ctrl+a to save or copy
+
+
+
+ How Many SFT Rows Do You Need to Train `Ripple-65B-Base-Preview`?
+
+ Because Ripple-65B-Base-Preview is a pure pretrain checkpoint (12T English+code tokens, zero SFT, zero ChatML exposure), the answer depends on whether you're talking about total SFT rows vs. expensive 
+ $25/hr Ergo-distilled rows — and there is a huge way to save your wallet here:
+
+ 1. Sweet Spot to Start Training: **`12,000 – 20,000` High-Purity Rows** (NOT `120k`!)
+ Modern post-training results on strong base models (LIMA, Tulu-3, s1, OpenThoughts, Thinking Machines' *LoRA Without Regret*) show a sharp phase transition:
+ · < 3,000 rows on a pure Base: Learns <|im_start|>/<|im_end|> and bf_ops grammar quickly (within ~150 steps), but risks "style narrowing" — answering casual math/chat prompts overly tersely or losing
+ multi-domain breadth.
+ · 12,000 – 20,000 diverse rows (~3,000 – 5,000 optimizer steps @ eff. batch 4, r=64 + embed_tokens/lm_head): Hits 90–95% of full SFT alignment on a 65B base model — crisp <|im_end|> turn stopping,
+ general coding/math/writing fluency, AND 100% bf_ops + sentinel fidelity — in a single 1×B200 run (~$40–$65) instead of burning $1,500+ distilling 60k Ergo rows!
+ · 50,000+ rows: Diminishing returns unless you are competing on broad public chat leaderboards rather than building a sovereign coding + general assistant.
+
+ 2. Look at Your Current Mix (`6,650` Rows Today) — What You Have vs. What's Missing
+ Right now sft_trajectories.jsonl (6,650 rows) breaks down as:
+ · 2,086 Sovereign Multi-Harness (bf_ops + @sym/@vault sentinels): 1,795 davai + 134 davag + 101 blenderbot + 53 baffle (2,723 multi-turn!). This slice is already gold — Inkling-2-Mini v2 hit 100% Pass@1
+  on 2,847 rows of this exact distribution.
+ · 4,564 Ergo-Distilled (staged_agentic_xl.jsonl): Agentic reasoning, feasibility checking, tool-less honesty, search QA, ALFWorld.
+ · The 1 gap in your current 6,650 rows: Almost all 4,564 Ergo rows came from staged_agentic_xl.jsonl (tool/MCP/CRM/search prompts), not staged_general.jsonl (allenai/tulu-3-sft-mixture +
+ HuggingFaceTB/smoltalk — general coding, math proofs, system design, writing, multi-turn chat)! Notice only 11 of the 4,564 Ergo rows hit mode:bf_ops, and very few are pure standalone
+ coding/math/general QA.
+
+ ---
+
+ Recommended Game Plan (Best Bang-for-Buck)
+
+ 1. Run 5,000 Ergo rows on staged_general.jsonl (and bump --concurrency 48 or 64 to cut the bill!):
+    · Remember earlier your 4×B200 KV cache was only 20% full at --concurrency 32! Running --concurrency 48 (or 64, the max build_vllm_serve_cmd allows) should push throughput from 825 tok/s $\to$
+ ~1,150–1,300 tok/s and general SFT prompts have shorter CoTs than tricky infeasible MCP prompts — so another 5,000 general/code/math rows should cost ~$75–$90 instead of $120:
+ ─── powershell ───
+    node ./bin/baffle.js forge distill `
+      --seeds C:\Users\lostboy\.baffle\forge_data\staged_general.jsonl `
+      --teachers ergo `
+      --count 5000 `
+      --concurrency 48
+    That brings sft_trajectories.jsonl to ~11,200 ultra-clean rows:
+    · ~4,564 Ergo Agentic/Reasoning (staged_agentic_xl)
+    · ~4,600 Ergo General/Code/Math/Chat (staged_general)
+    · ~2,086 Real Multi-Turn Sovereign bf_ops + Sentinels (davai/baffle/davag/blenderbot)
+
+ 2. (Optional $15 booster if you want ~16k rows without $25/hr 4×B200):
+    · For extra general coding/chat breadth beyond those 9k Ergo rows, you can distill another 5,000 rows of staged_general.jsonl using --teachers arex-2 on a single 1×B200 ($6.25/hr — 4× cheaper than
+ 4×B200!) — 5,000 AREX-2 rows costs ~$12–$15 total.
+
+ 3. Start Ripple-65B Training Right at ~11k–12k Rows (inspect $\to$ 500-step check $\to$ full epoch):
+    Because forge_trainer.py supports lossless resume (--resume --add-steps N preserving 8-bit AdamW momentum!), you do not have to wait until you have 30k rows to find out how Ripple-65B behaves:
+ ─── powershell ───
+    # Gate 0 (~$0.20, 25s): Verify Sovereign ChatML tokens, 80-layer GC & response loss mask on 1×B200
+    node ./bin/baffle.js forge inspect -m ripple-65b --gpu B200 --rank 64
+
+    # Stage 1 (~$18, ~500 steps = 2,000 trajectories): Watch loss + in-loop protocol probe climb!
+    node ./bin/baffle.js forge train -m ripple-65b --gpu B200 --adapter ripple65b_bf_ops_v1 `
+      --rank 64 --ctx 8192 --steps 500 --no-dpo --probe-every 50 --exclude-tags alfworld
+    *(Tip: --exclude-tags alfworld drops the household "go to cabinet 1 / clean egg 2" text-game rows while keeping all code, reasoning, chat, and bf_ops trajectories!)*
+
+ TL;DR: One more 5,000-row Ergo sweep — specifically against staged_general.jsonl at --concurrency 48 (~$80–$95) — puts you at ~11,200 balanced General + Agentic + Sovereign bf_ops rows, which is right
+ in the sweet spot to kick off Ripple-65B-Base-Preview SFT (r=64 on 1×B200) and evaluate before spending another dime on distillation.
+   · artifact #1 (powershell, 5 lines) — ctrl+a to save or copy
+   · artifact #2 (powershell, 6 lines) — ctrl+a to save or copy
+                                                                                                                                                                       71.8 tok/s · ttft 9.22s · 535.5k ctx
+
+ ❯  
+
+ baffle · gemini-4-carbon/high · █████░░░░░ 54% 536.4k/1.0M · 6t 10ops · $4.68 · 72 tok/s ▇▅▆▇▅▆█▆▇▃
+
+
+node ./bin/baffle.js forge distill `
+   --seeds C:\Users\lostboy\.baffle\forge_data\staged_general.jsonl `
+   --teachers ergo `
+   --count 5000 `
+   --concurrency 64
+
+ # 1. Verify merged corpus is 100% valid ($0 local CPU, ~2s)
+ node ./bin/baffle.js forge distill --validate C:\Users\lostboy\.baffle\forge_data\sft_trajectories.jsonl
+
+ # 2. Zero-step Ripple-65B preflight (~25s on 1×B200, ~$0.05) — verifies ChatML special tokens, 80-layer GC & loss mask
+ node ./bin/baffle.js forge inspect -m ripple-65b --gpu B200 --rank 64
+
+ # 3. Stage 1 SFT on 1×B200 (native 16-bit BF16 LoRA r=64 + embed_tokens/lm_head + in-loop probe every 50 steps)
+ node ./bin/baffle.js forge train -m ripple-65b --gpu B200 --adapter ripple65b_bf_ops_v1 `
+   --rank 64 --ctx 8192 --steps 500 --no-dpo --probe-every 50 --exclude-tags alfworld
+   · artifact #5 (powershell, 9 lines) — ctrl+a to save or copy
+
+ 💭
+ The user pasted logs from the --concurrency 64 Ergo run on staged_general.jsonl!
+ Look at those numbers:
+ · Avg generation tput: 1285.1 -> 1304.8 -> 1310.8 toks/s!
+ · Reqs Running: 64, Waiting: 0
+ · GPU KV cache used: ~25–27%
+ · Finishing 40 prompts (120 -> 160) in 40 seconds (~1.0 prompt/s = 5,000 prompts in ~83–95 min ≈ ~$35–$45 instead of $120!).
+ No file ops needed — give a crisp, concrete read on the numbers and what to run once it finishes.1,250 – 1,311 tok/s live decode (~55% faster than the --concurrency 32 run) with Waiting: 0 and KV cache
+ sitting comfortably at 24–27%.
+
+ Look at the completion pace too:
+ · 120 -> 160 finished in 40 seconds (~1.0 prompt/sec — general/code/math CoTs are noticeably tighter than the infeasible MCP/CRM seeds).
+ · At ~0.9–1.0 prompts/sec (~1,260 tok/s), all 5,000 prompts will wrap in ~1.4 – 1.7 hours (~$38 – $45 instead of $120!).
+
+ When this finishes, it will automatically append to sft_distilled.jsonl and rebuild sft_trajectories.jsonl (~11,200 total SFT rows + 3,582 9-way cDPO pairs). Then you're ready to run the 30-second
+ preflight and kick off Ripple-65B-Base-Preview:
+
+ ─── powershell ───
+ # 1. Verify merged corpus is 100% valid ($0 local CPU, ~2s)
+ node ./bin/baffle.js forge distill --validate C:\Users\lostboy\.baffle\forge_data\sft_trajectories.jsonl
+
+ # 2. Zero-step Ripple-65B preflight (~25s on 1×B200, ~$0.05) — verifies ChatML special tokens, 80-layer GC & loss mask
+ node ./bin/baffle.js forge inspect -m ripple-65b --gpu B200 --rank 64
+
+ # 3. Stage 1 SFT on 1×B200 (native 16-bit BF16 LoRA r=64 + embed_tokens/lm_head + in-loop probe every 50 steps)
+ node ./bin/baffle.js forge train -m ripple-65b --gpu B200 --adapter ripple65b_bf_ops_v1 `
+   --rank 64 --ctx 8192 --steps 500 --no-dpo --probe-every 50 --exclude-tags alfworld
+   · artifact #5 (powershell, 9 lines) — ctrl+a to save or copy
+
+ ❯ ok, wrap up session for next agent
+
+ 💭
+ Let's check ERGO_DISTILL_HANDOFF.md / ripple65b.md and git status (read / shell? No need for shell unless checking git status — wait: read ERGO_DISTILL_HANDOFF.md is already in context, let's update
+ ERGO_DISTILL_HANDOFF.md or write a crisp RIPPLE_TRAIN_HANDOFF.md / update ERGO_DISTILL_HANDOFF.md so the next agent has the exact authoritative state on disk, plus deliver a concise wrap-up in chat).
+ Let's check ERGO_DISTILL_HANDOFF.md and see if updating ERGO_DISTILL_HANDOFF.md (which is already tracked/uncommitted or tracked) is cleanest. Let's check recent files in root via list.```da_ops
+ {"ops": [
+   {"op": "list", "path": "."}
+ ]}
+ ─── ───
+
+   · artifact #6 (text, 1 lines) — ctrl+a to save or copy
+   no ops in that turn — asking it to continue (1)
+
+ 💭
+ Oops, wait — why did it say "That turn contained no da_ops block"? Let me check my previous turn — maybe a formatting glitch? Let's write RIPPLE_TRAIN_HANDOFF.md (with overwrite: true) and read
+ ERGO_DISTILL_HANDOFF.md tail if needed? No, we already read all 120 lines of ERGO_DISTILL_HANDOFF.md in turn 1! Let's update ERGO_DISTILL_HANDOFF.md via replace so there is zero file clutter and the
+ next agent immediately sees the current state on disk. Let's read lines 65-120 of ERGO_DISTILL_HANDOFF.md first to be 100% byte-exact.```da_ops
+ {"ops": [
+   {"op": "read", "path": "ERGO_DISTILL_HANDOFF.md", "lines": [65, 120]}
+ ]}
+ ─── ───
+
+   · artifact #7 (text, 1 lines) — ctrl+a to save or copy
+   no ops in that turn — asking it to continue (2)
+
+ 💭
+ Aha! The operator just wants a prose session wrap-up / handoff block (or maybe da_ops wasn't parsed? Wait: why did it say "That turn contained no da_ops block and no conclusion"? Let me emit a clean
+ prose handoff + fenced markdown artifact with no da_ops block so the turn concludes cleanly!). Let's make sure it's crystal-clear, comprehensive, and has a fenced code block the operator can copy or
+ hand directly to the next agent.Session wrap-up complete — 218 / 218 tests passing across 20 suites (npm test), sft_trajectories.jsonl validated 100% clean, and your staged_general.jsonl Ergo sweep
+ (--concurrency 64, ~1,250–1,310 tok/s) is actively running untouched on Modal.
+
+ Here is the handoff card for the next session:
+
+ ─── markdown ───
+ # Session Handoff — Ergo 10k Distillation + Ripple-65B Path-Clearing (2026-12-03)
+
+ ## 1. Corpus & Active Distillation State (`C:\Users\lostboy\.baffle\forge_data\`)
+ - **Sweep 1 (Completed — `staged_agentic_xl.jsonl`, `5,000` seeds @ `concurrency=32`):**
+   - Sustained **`825.0 out tok/s`** (`0` HTTP errors), **`4,564 / 5,000` accepted (`91.3%`)** into `sft_distilled.jsonl` (`44.3 MB`).
+   - `100%` lossless `reasoning_content` banked (`avgThink = 7,750 ch`, `avgText = 1,106 ch`, `0` `<ctrl1>`/`<tool_call>` bleed).
+   - Merged with `2,086` multi-harness (`davai` + `davag` + `blenderbot` + `baffle`) rows -> `6,650 / 6,650` valid in `sft_trajectories.jsonl` + `3,582` 9-way `cDPO` pairs in `dpo_pairs.jsonl`.
+ - **Sweep 2 (In Flight — `staged_general.jsonl`, `5,000` seeds @ `concurrency=64`):**
+   - Sustaining **`1,250–1,311 out tok/s`** (`~25%` GPU KV cache used, `Waiting: 0`).
+   - On completion, auto-appends to `sft_distilled.jsonl` and rebuilds `sft_trajectories.jsonl` to **`~11,200` SFT rows** (`~4.5k` Ergo agentic + `~4.6k` Ergo general/code/math/chat + `~2.1k` multi-turn 
+ sovereign `bf_ops`/sentinels).
+
+ ## 2. Code Fixes Landed This Session (`218 / 218` Tests Passing)
+ 1. **Python JSONL Unicode Line-Break Fix (`baffle_modal/forge_distill.py`, `baffle_modal/forge_trainer.py`):**
+    - Replaced `.splitlines()` with `.split("\n")` (and `newline="\n"` on Volume checkpoint files) so `U+2028`/`U+2029`/`U+0085` inside JS `JSON.stringify` strings (`46` rows in `staged_general.jsonl`) 
+ never tear JSONL lines in half during distillation or training.
+ 2. **Ripple-65B Training & Serving Path-Clearing:**
+    - `baffle_modal/ephemeral_vllm.py`: Provisioned `ephemeral_disk=524288` (`512 GiB` NVMe) on all 3 GPU serving workers (`stable`, `nightly`, `ergo`) so single-GPU 130 GiB `/tmp/model_nvme` staging 
+ never hits `ENOSPC`.
+    - `baffle_modal/forge_trainer.py` + `baffle_modal/vllm_runtime.py`: Persist `chat_template.jinja` into `/cache/loras/<adapter>` on rolling/final saves and fall back to `SOVEREIGN_CHATML_TEMPLATE` 
+ when serving unmerged LoRAs on base checkpoints; also bound `<|im_end|>` onto `model.generation_config.eos_token_id` in the `load_saved_peft_directly` branch (`--resume`, `--dpo-only`, `--from-adapter`,
+  `merge_only`).
+    - `baffle_modal/forge_trainer.py`: Host-side `_read_maybe_slice` now drops banked `reasoning_content` / `chosenReasoning` before `gzip.compress` when `cot_mode != "keep"`, cutting Modal gRPC dataset 
+ uploads `3–4×`.
+    - `baffle_modal/forge_probe.py`: Added `PROBE_SYSTEM_PROMPT` to `default_probe_prompts()` so `--probe-every` evaluates `Ripple-65B-Base-Preview` with `system` + `user` Sovereign ChatML framing.
+    - `src/baffle/modal_ephemeral.js` + `src/ui/App.js`: Added `'b200'`/`'h200'`/`'h100'` aliases to `MODAL_GPU_CONFIGS` and routed `[h]` hot-spawn on `ripple-65b` to `2xb200`.
+ 3. **Harvest & Validator Hygiene (`src/harness/loop.js`, `src/forge/dataset.js`, `src/forge/verifier.js`, `src/forge/distill.js`):**
+    - Masked code fences, `--<ns>:NAME--` payloads, and inline backticks inside `stripResidualThinkTags` (with iterative unmasking) and balanced truncated assistant fences so meta-sessions discussing 
+ `<think>` / `<tool_call>` validate `100%` clean.
+ 4. **Live Monitor SSE & Web Workbenches (`src/server/monitor_server.js`, `serve.html`, `forge.html`):**
+    - Wired active `ForgeTrainController` events (`telemetry`, `probe`, `stage`) into `/api/monitor/stream` SSE.
+    - Updated `serve.html` with `ripple-65b` (`2×B200`) and `ergo` (`4×B200` `TP=4 + EP` + unified `ergo` parser) presets.
+    - Updated `forge.html` with a multi-model (`Ripple-65B`, `Inkling-2-Mini`, `AREX-2`) VRAM/cost/CLI simulator, `--cot strip|keep`, purple diamond `--probe-every` trajectory markers, and 
+ `base-runon-user-turn` / `leaked-cot-think-tag` `cDPO` tabs.
+
+ ## 3. Next Steps Once Sweep 2 Finishes
+ 1. Validate merged ~11.2k SFT + 3.6k cDPO corpus ($0 local CPU)
+ node ./bin/baffle.js forge distill --validate C:\Users\lostboy\.baffle\forge_data\sft_trajectories.jsonl
+
+ 2. Zero-step Ripple-65B preflight (~25s on 1×B200) — verify ChatML special tokens, 80-layer GC & response loss mask
+ node ./bin/baffle.js forge inspect -m ripple-65b --gpu B200 --rank 64
+
+ 3. Launch Stage 1 Ripple-65B SFT burst (native 16-bit BF16 LoRA r=64 + embed_tokens/lm_head + in-loop probe)
+ node ./bin/baffle.js forge train -m ripple-65b --gpu B200 --adapter ripple65b_bf_ops_v1 `
+   --rank 64 --ctx 8192 --steps 1000 --no-dpo --probe-every 50 --exclude-tags alfworld
+
+ 4. Continue full epoch (+2,200 steps preserving 8-bit AdamW momentum) & export 16-bit merged checkpoint
+ node ./bin/baffle.js forge resume -m ripple-65b --gpu B200 --adapter ripple65b_bf_ops_v1 `
+   --rank 64 --ctx 8192 --add-steps 2200 --no-dpo --probe-every 100 --exclude-tags alfworld --merge-16bit
+
+ 5. Stage 2 Margin-Capped cDPO branch + A1 Ablation Eval on 2×B200
+ node ./bin/baffle.js forge train -m ripple-65b --gpu B200 --adapter ripple65b_bf_ops_v2 `
+   --from-adapter ripple65b_bf_ops_v1 --dpo-only --steps 40 --rank 64 --ctx 8192 --merge-16bit
+ node ./bin/baffle.js forge eval A1 --modal 2xb200 -m ripple-65b --lora ripple65b_bf_ops_v2
+ ─── ───
+
+   · artifact #8 (markdown, 47 lines) — ctrl+a to save or copy
+                                                                      
+
+ node ./bin/baffle.js forge distill `
+   --seeds C:\Users\lostboy\.baffle\forge_data\staged_agentic_xl.jsonl `
+   --teachers ergo `
+   --count 5000 `
+   --concurrency 64
+ *(Or add --max-tokens 32768 / --concurrency 96 if you want even longer CoT or higher KV utilization.)*
+
+ node ./bin/baffle.js forge distill `
+   --seeds C:\Users\lostboy\.baffle\forge_data\staged_agentic_xl.jsonl `
+   --teachers ergo --max-tokens 32768 `
+   --count 3400 `
+   --concurrency 96
+
+
+
+
+
+
+
+
+3. Now let's contrast the current ripple65b (baffle forge) strategy against OPD / MOPD / On-Policy Self-Distillation across every concrete engineering axis:
+    · Where you are in the SFT -> RL -> OPD stack right now:
+      Ripple-65B-Base-Preview is a pure pretrain checkpoint (0 ChatML, 0 <|im_end|>, <think>/</think> freshly mean-initialized at IDs 100278/100279). OPD cannot run cold on a raw base model
+  — if you sample y ~ pi_student(. | x) before SFT, Ripple-65B emits raw web/code continuation without <|im_end|> or bf_ops, so the teacher is grading gibberish prefixes. Even
+ DeepSeek-V4.1, Qwen3, Kimi K3, and MiMo-V2 run off-policy SFT first (SFT -> ... -> OPD). Your current ripple65b_bf_ops_v1 run is that mandatory Stage 1 SFT bootstrap.
+    · Core Algorithmic Contrast (Off-Policy SFT + 9-Way cDPO vs. OPD / MOPD):
+      1. Rollout distribution (x, y source):
+         · *Current Ripple-65B (forge distill + SFT + cDPO)*: Off-policy. Amazon-FMR/Ergo (1.1T MoE) + harvested human/agent sessions (davai, baffle, davag, blenderbot) generate the
+ trajectories; Ripple-65B minimizes forward KL / cross-entropy $-\sum_t \log \pi_\theta(y^*_t \mid x, y^*_{<t})$ on teacher prefixes, followed by sequence-level cDPO on
+ synthetic/multi-teacher rejected pairs.
+         · *Exposure-bias gap (the "chess blunder" problem in the video)*: During multi-turn bf_ops execution, the moment Ripple-65B writes a slightly off-distribution thought, sentinel, or
+  partial replace block at turn 2, it lands in a state Ergo never visited. Off-policy SFT never taught it how to recover from *its own* intermediate token distribution.
+         · *OPD*: On-policy student rollouts + token-level reverse KL. Ripple-65B generates its own trajectory $y \sim \pi_\theta(\cdot \mid x)$ (including inside the real baffle
+ filesystem/verifier loop), and the teacher evaluates $\log \pi_{\text{teacher}}(y_t \mid x, y_{<t}) - \log \pi_\theta(y_t \mid x, y_{<t})$ at every token $t$.
+      2. Credit assignment granularity:
+         · *SFT*: Dense per-token, but off-policy (imitates teacher states only).
+         · *RL (GRPO / scoreCompletion verifier)*: On-policy, but sparse sequence-level scalar (0/1 at <|im_end|> — if token 412 had an inline JSON escape or bad path, all 1,500 tokens
+ share one penalty, costing 10–25× more GPU hours).
+         · *cDPO (current Stage 2 in forge_trainer.py)*: Off-policy (unless regenerated from student) and sequence-level log-ratio margin ($\beta \log
+ \frac{\pi_\theta(y^+)}{\pi_{\text{ref}}(y^+)} - \beta \log \frac{\pi_\theta(y^-)}{\pi_{\text{ref}}(y^-)}$). Great for killing categorical syntax attractors (<tool_call>, missing
+ <|im_end|>), weak at pinpointing *which move* in a 6-turn debugging trace went sideways.
+         · *OPD*: On-policy + dense per-token advantage $A_t = \text{clip}(\log \pi_{\text{teacher}}(y_t \mid x, y_{<t}) - \log \pi_\theta(y_t \mid x, y_{<t}), -R_{\max}, R_{\max})$. Grades
+  every token of Ripple-65B's actual rollout.
+      3. Multi-Teacher Routing (Your Best-of-K vs. Xiaomi/DeepSeek/Kimi MOPD):
+         · *Current forge distill*: Runs Best-of-K sequence selection across teachers (ergo, arex-2, deepseek-v4.1-flash) offline, or mixes datasets (staged_agentic_xl + staged_general +
+ local bf_ops) in data space.
+         · *MOPD*: Routes each domain (bf_ops coding, general math/QA, tool-repetition recovery) or reasoning effort (low/high/max via enable_thinking) to a specialized teacher in logit 
+ space on student rollouts—fusing skills without weight-averaging interference or style tug-of-war.
+      4. Cross-Tokenizer Hurdle (Why Ergo -> Ripple-65B did SFT, and what OPD requires):
+         · Crucial practical constraint the video glosses over: Exact token-level OPD ($\log \pi_{\text{teacher}}(y_t \mid x, y_{<t})$) requires the teacher and student to share the same 
+ tokenizer/vocabulary (like Qwen3-235B -> Qwen3-8B, DeepSeek-V4 -> V4-Flash, Inkling-2 -> Inkling-2-Small), OR use a cross-tokenizer alignment loss (ULDs / byte-level span logprobs), OR
+ On-Policy Self-Distillation.
+         · Here, Ripple-65B-Base has ricursive vocab (100,280 tokens, <|im_start|>=100264), whereas Amazon-FMR/Ergo (ergo_moe), Qwen3.8/AREX-2 (151,936), and DeepSeek-V4.1 use different 
+ tokenizers! So Ergo *could not* directly grade Ripple-65B token-by-token without cross-vocab byte-span projection.
+      5. **Where OPD unlocks massive leverage for Ripple-65B *immediately after* your current SFT run finishes**:
+         · Trick 1 — Thinking Machines' On-Policy Self-Distillation (Zero Tokenizer Mismatch!):
+           Once ripple65b_bf_ops_v1 finishes SFT, Ripple-65B itself becomes both student and teacher (100% identical 100,280 tokenizer!):
+           · Context/Rulebook Distillation (Inkling-2 Small pattern): Student rolls out with a lean/zero system prompt; Teacher (ripple65b_bf_ops_v1 frozen base+adapter, i.e.,
+ disable_adapter() vs rulebook-prompted adapter, or same weights conditioned on the full bf_ops rulebook + anti-repetition spec + repo context / verifier error trace) scores the student's
+ exact token IDs in a single forward pass! Internalizes bf_ops rules, conciseness, and tool-repetition avoidance into weights so runtime prompts stay tiny.
+           · CoT-to-Direct Effort Distillation (Kimi K3 pattern): Teacher conditioned with <think>...</think> (enable_thinking=true) or privileged workspace hints grades student rollouts
+ across effort levels.
+         · Trick 2 — Fixing MiMo-style Agentic Failure Modes (Tool-Call Repetition / Bad Edits):
+           Just like MiMo-V2.6-Flash-MOPD targeted read_file("main.py") loops for 4% of RL cost, once you evaluate ripple65b_bf_ops_v1 on baffle forge eval, any multi-turn loops (repeated
+ read/grep, replace mismatch retries) can be fixed with 200–400 steps of on-policy self-distillation or on-policy cDPO (student generates rollout $\to$ verifier catches failure $\to$
+ teacher/prompted-self scores/rewrites from the divergence point).
+         · VRAM / Compute Math on your B200 setup:
+           Right now 1×B200 uses 156.89 / 178.36 GiB (126.72 GiB BF16 base + LoRA + embed_tokens/lm_head + ~30 GiB activations/optimizer).
+           In LoRA Self-OPD, the teacher and student share the exact same 126.7 GiB frozen BF16 base weights in VRAM! You don't load a second 65B model:
+           1. Roll out batch with active student LoRA (fast with SWA + Global NoPE KV cache).
+           2. Forward pass 1 (torch.no_grad(), teacher prompt / rulebook + teacher adapter) $\to$ cache target token logprobs logp_T ([B, T] floats = kilobytes, not full [B, T, 100280]
+ logits!).
+           3. Forward+backward pass 2 (student prompt + student LoRA) $\to$ minimize reverse-KL / OPD policy gradient loss against logp_T. Fits on the exact same 1×B200 ($6.25/hr)!

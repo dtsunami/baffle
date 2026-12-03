@@ -43,7 +43,7 @@ DEFAULT_BAD_WORDS: tuple[str, ...] = (
     "<|content_invoke_tool_json|>",
 )
 
-ALWAYS_REASONING_BATCH_MAX_TOKENS_FLOOR = 12288
+ALWAYS_REASONING_BATCH_MAX_TOKENS_FLOOR = 24576
 
 
 def select_worker_variant(family_spec: ModelFamilySpec) -> WorkerVariant:
@@ -284,7 +284,7 @@ def build_vllm_serve_cmd(
 
     if mode == "batch":
         eff_gpu_util = "0.93"
-        eff_max_seqs = str(min(max(8, concurrency), 16 if is_inkling else 64))
+        eff_max_seqs = str(min(max(8, concurrency), 16 if is_inkling else 128))
     else:
         eff_gpu_util = "0.96" if (is_inkling and ctx_len >= 524288) else "0.92"
         eff_max_seqs = "2" if (is_inkling and ctx_len >= 524288) else ("4" if is_inkling else "16")

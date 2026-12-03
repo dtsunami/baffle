@@ -506,6 +506,26 @@ def _is_cacheable_candidates(cands: list[dict[str, Any]], expected_k: int) -> bo
     return True
 
 
+def compute_batch_request_timeout_s(
+    max_tokens: int,
+    concurrency: int,
+    *,
+    explicit_timeout_s: float = 0.0,
+) -> float:
+    """Size per-request httpx read timeout so high-concurrency long-CoT sweeps never self-abort mid-think.
+
+    At `concurrency=64` on `4xB200` (~1,230 aggregate decode tok/s = ~19.2 tok/s/slot), a single
+    `12,288`-token reasoning trace takes `12288 / 19.2 = 640s` (> 600s!), causing httpx to drop the
+    loopback socket and `vllm-rs` to log `auto-aborting request due to dropped stream` right before
+    completion. Scale timeout conservatively assuming >=10 tok/s/slot at concurrency=64 (with a 1800s floor).
+    """
+    if explicit_timeout_s and explicit_timeout_s > 0:
+        return max(60.0, float(explicit_timeout_s))
+    est_slot_tps = max(4.0, 640.0 / max(8, int(concurrency or 32)))
+    estimated_s = (max(1024, int(max_tokens or 4096)) / est_slot_tps) * 1.5 + 180.0
+    return float(min(7200.0, max(1800.0, round(estimated_s))))
+
+
 def _run_batch_vllm_impl(
     model_repo: str,
     tp_size: int,
@@ -515,6 +535,7 @@ def _run_batch_vllm_impl(
     max_tokens: int = 4096,
     explicit_max_tokens: bool = False,
     use_reply_cache: bool = True,
+    request_timeout_s: float = 0.0,
 ) -> bytes:
     import httpx
 
@@ -648,9 +669,15 @@ def _run_batch_vllm_impl(
             ctx_len=ctx_len,
         )
         eff_max_tok = sample_payload["max_tokens"]
+        eff_req_timeout_s = compute_batch_request_timeout_s(
+            eff_max_tok,
+            concurrency,
+            explicit_timeout_s=request_timeout_s,
+        )
         print(
             f"[baffle-distill] ✓ '{model_repo}' ready in {boot_s}s — running {len(pending_indices)} prompts × "
-            f"{samples_per_teacher} sample(s) @ concurrency={concurrency}, max_tokens={eff_max_tok} (ctx={ctx_len})...",
+            f"{samples_per_teacher} sample(s) @ concurrency={concurrency}, max_tokens={eff_max_tok}, "
+            f"req_timeout={int(eff_req_timeout_s)}s (ctx={ctx_len})...",
             flush=True,
         )
 
@@ -665,7 +692,8 @@ def _run_batch_vllm_impl(
             logged_http_errs = 0
 
             limits = httpx.Limits(max_connections=concurrency + 16, max_keepalive_connections=concurrency + 8)
-            async with httpx.AsyncClient(timeout=httpx.Timeout(600.0), limits=limits) as client:
+            http_timeout = httpx.Timeout(eff_req_timeout_s, connect=60.0)
+            async with httpx.AsyncClient(timeout=http_timeout, limits=limits) as client:
 
                 async def _one_prompt(idx: int) -> None:
                     nonlocal done_n, total_out_toks, logged_http_errs, dirty_ckpt_rows, last_commit_t
@@ -823,6 +851,7 @@ def run_vllm_batch_teacher(
     max_tokens: int = 4096,
     explicit_max_tokens: bool = False,
     use_reply_cache: bool = True,
+    request_timeout_s: float = 0.0,
 ) -> bytes:
     return _run_batch_vllm_impl(
         model_repo,
@@ -833,6 +862,7 @@ def run_vllm_batch_teacher(
         max_tokens,
         explicit_max_tokens,
         use_reply_cache,
+        request_timeout_s,
     )
 
 
@@ -853,6 +883,7 @@ def run_vllm_batch_teacher_nightly(
     max_tokens: int = 4096,
     explicit_max_tokens: bool = False,
     use_reply_cache: bool = True,
+    request_timeout_s: float = 0.0,
 ) -> bytes:
     return _run_batch_vllm_impl(
         model_repo,
@@ -863,6 +894,7 @@ def run_vllm_batch_teacher_nightly(
         max_tokens,
         explicit_max_tokens,
         use_reply_cache,
+        request_timeout_s,
     )
 
 
@@ -880,9 +912,10 @@ def run_vllm_batch_teacher_ergo(
     prompts_gz: bytes,
     samples_per_teacher: int = 1,
     concurrency: int = 32,
-    max_tokens: int = 12288,
+    max_tokens: int = 24576,
     explicit_max_tokens: bool = False,
     use_reply_cache: bool = True,
+    request_timeout_s: float = 0.0,
 ) -> bytes:
     return _run_batch_vllm_impl(
         model_repo,
@@ -893,6 +926,7 @@ def run_vllm_batch_teacher_ergo(
         max_tokens,
         explicit_max_tokens,
         use_reply_cache,
+        request_timeout_s,
     )
 
 
@@ -909,6 +943,7 @@ def main(
     max_tokens: int = 4096,
     explicit_max_tokens: bool = False,
     no_reply_cache: bool = False,
+    request_timeout_s: float = 0.0,
     per_source_timeout_s: float = 900.0,
 ) -> None:
     if getattr(app, "app_id", None):
@@ -964,6 +999,7 @@ def main(
             max_tokens=max_tokens,
             explicit_max_tokens=explicit_max_tokens,
             use_reply_cache=not no_reply_cache,
+            request_timeout_s=request_timeout_s,
         )
         for ln in gzip.decompress(res_gz).decode("utf-8").split("\n"):
             if not ln.strip():

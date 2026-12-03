@@ -902,6 +902,7 @@ export function parseForgeDistillArgs(argv = [], { home = resolveBaffleHome() } 
   let concurrency = 32;
   let maxTokens = 4096;
   let explicitMaxTokens = false;
+  let requestTimeoutS = 0; // 0 = auto-scaled inside `forge_distill.py` (>= 1800s, scaled by maxTokens & concurrency)
   let shuffle = null; // null = auto (`true` when reading `--seeds <file>` in teacher mode, `false` otherwise)
   let cotMode = 'strip'; // 'strip' | 'keep' | 'adaptive'
   let perturbRate = 0.75;
@@ -930,6 +931,8 @@ export function parseForgeDistillArgs(argv = [], { home = resolveBaffleHome() } 
     else if (a === '--max-tokens') {
       maxTokens = Math.max(256, Number(argv[++i] || maxTokens));
       explicitMaxTokens = true;
+    } else if (a === '--request-timeout' || a === '--timeout') {
+      requestTimeoutS = Math.max(60, Number(argv[++i] || 1800));
     } else if (a === '--shuffle' || a === '--stratify') shuffle = true;
     else if (a === '--no-shuffle' || a === '--sequential') shuffle = false;
     else if (a === '--cot') cotMode = String(argv[++i] || cotMode).toLowerCase();
@@ -982,10 +985,10 @@ export function parseForgeDistillArgs(argv = [], { home = resolveBaffleHome() } 
       });
   }
 
-  // Raise default `maxTokens` floor (`>= 12288`) whenever any selected teacher is `alwaysReasoning`
+  // Raise default `maxTokens` floor (`>= 24576`) whenever any selected teacher is `alwaysReasoning`
   // (e.g. `Amazon-FMR/Ergo`), unless `--max-tokens` was explicitly supplied!
   if (!explicitMaxTokens && teachers.some((t) => getModelSpec(t.model)?.alwaysReasoning)) {
-    maxTokens = Math.max(maxTokens, 12288);
+    maxTokens = Math.max(maxTokens, 24576);
   }
 
   const effectiveShuffle = shuffle !== null ? shuffle : Boolean(seedsFile && !stageOnly);
@@ -1021,6 +1024,7 @@ export function parseForgeDistillArgs(argv = [], { home = resolveBaffleHome() } 
     concurrency,
     maxTokens,
     explicitMaxTokens,
+    requestTimeoutS,
     shuffle: effectiveShuffle,
     cotMode,
     perturbRate,
@@ -1465,6 +1469,7 @@ export class ForgeDistillController extends EventEmitter {
         '--max-tokens',
         String(cfg.maxTokens),
         ...(cfg.explicitMaxTokens ? ['--explicit-max-tokens'] : []),
+        ...(cfg.requestTimeoutS > 0 ? ['--request-timeout-s', String(cfg.requestTimeoutS)] : []),
         ...(!cfg.append ? ['--no-reply-cache'] : []),
       ],
       hfTok,
