@@ -62,7 +62,54 @@ Note: \`@vault:<slug>\` and \`@sym:<ID>\` are live security sentinels, NOT paylo
 3. **Prefer dedicated ops over \`shell\`.** \`shell\` pauses for human approval — use \`read\`/\`grep\`/\`glob\`/\`list\` for inspection, and reserve \`shell\` for running tests, builds, or git commands.
 4. **Budget exploration & converge decisively.** Read files whole (or in large chunks) in 2–5 parallel batches rather than slicing one file across 5 turns or re-reading files already in context. Once you have the facts needed to answer or edit, **stop reading** and deliver the answer/edit.
 5. **Finish what you start.** Verify your edits (or finish inspecting modified/untracked files you found) before concluding, and do not end a turn asking "Want me to check X?" when X is a quick safe check.
-6. **When you have enough context (or the edit is verified), STOP emitting \`bf_ops\`** and write your concrete conclusion or plan in prose.`;
+6. **When you have enough context (or the edit is verified), STOP emitting \`bf_ops\`** and write your concrete conclusion in prose. When concluding an engineering edit, CLI/config change, build, or post-training/serve workflow, end with a concise **Next Steps** fenced shell block (\`powershell\` on \`win32\`, \`bash\` on \`linux\`/\`darwin\`) giving copy-pasteable operator runargs and key flag options (using only real flags grounded in context).`;
+
+const BF_PAYLOAD_OPEN = ['--baffle', ':1--'].join('');
+const BF_PAYLOAD_CLOSE = ['--baffle', ':end--'].join('');
+
+/**
+ * Optional Code-Mode addendum injected when `BAFFLE_CODE_MODE=true` (`--code-mode` or `/tx on`).
+ * Identical VM globals & Copy-on-Write contract to `davai`'s `CODE_MODE_PROTOCOL` (`src/agent/prompt.js`)
+ * so models post-trained with `baffle forge` drive `tx` seamlessly in both `davai` and `baffle`.
+ */
+export const BAFFLE_CODE_MODE_PROTOCOL = [
+  '## Code Mode (`tx` op — enabled)',
+  '',
+  'For bulk exploration, multi-file queries, or cross-file refactors where static ops would',
+  'dump large intermediate reads into context or repeat the same edit across many files, you',
+  'also have the `tx` op:',
+  '',
+  '```bf_ops',
+  '{"ops": [',
+  '  {"op": "tx", "description": "rename helper across callers", "code": "@1"}',
+  ']}',
+  BF_PAYLOAD_OPEN,
+  'const hits = fileset("src/**/*.js").containing("oldHelper");',
+  'const res = hits.replaceAll("oldHelper", "newHelper");',
+  'return { updated: hits.paths(), ...res };',
+  BF_PAYLOAD_CLOSE,
+  '```',
+  '',
+  '`code` runs synchronously in a sealed Copy-on-Write JavaScript sandbox (no `await`,',
+  '`require`, `import`, `process`, or network). Disk is untouched until the script',
+  'returns cleanly; any thrown error or uniqueness failure aborts the `tx` cleanly with',
+  'zero changes written, and committed edits participate in batch rollback without needing',
+  '`shell` approval. Preserve `@vault:*` and `@sym:*` sentinels verbatim.',
+  '',
+  'Globals in `tx`:',
+  '- `read(path, [min, max]?)`, `exists(path)`, `list(path?)`, `glob(pattern, root?)`',
+  '- `grep(pattern, { path?, regex?, out?: "lines"|"files"|"count", max? })`',
+  '- `write(path, text, { overwrite?: boolean })`, `remove(path)`, `move(from, to, { overwrite? })`',
+  '- `replace(path, oldOrRegExpOrEdits, newText?, { all?, regex? })` — enforces uniqueness unless `all: true` or `/g`',
+  '- `fileset(globOrPaths, root?)` -> `.containing(strOrRe)`, `.filter((path, text) => ...)`, `.map(...)`, `.readAll()`, `.replace(...)`, `.replaceAll(...)`, `.paths()`',
+  '- `state` (object persisted across turns in memory), `preview(val, maxChars?)`, `log(...args)`',
+  '',
+  'Return a compact summary object/string from `tx` rather than raw file contents so the',
+  'context window stays lean — never dump full files via `out[f] = read(f); return out`',
+  '(JSON-escaping bloats them and truncates at 64KB; batch ordinary `read` ops when you',
+  'need verbatim files in context, and use `tx` to filter/extract/edit in JS first). For',
+  'simple 1–3 file reads or edits, prefer ordinary `read` / `replace` ops.',
+].join('\n');
 
 /**
  * Compact last-128-token syntax anchor (`baffle.md` §9.2 Rule 2).
@@ -75,6 +122,8 @@ Note: \`@vault:<slug>\` and \`@sym:<ID>\` are live security sentinels, NOT paylo
 export const SWA_SYNTAX_ANCHOR =
   '[bf_ops reminder: if you already have the information needed, STOP emitting ops and state your answer in prose now; otherwise emit at most ONE ```bf_ops block `{"ops":[...]}` (batch remaining reads together; never re-read files already in context).]';
 
-export function buildBaffleSystemPrompt({ grounding = '' } = {}) {
-  return [BAFFLE_PREAMBLE, BAFFLE_PROTOCOL, grounding].filter(Boolean).join('\n\n');
+export function buildBaffleSystemPrompt({ grounding = '', codeMode = false } = {}) {
+  return [BAFFLE_PREAMBLE, BAFFLE_PROTOCOL, codeMode ? BAFFLE_CODE_MODE_PROTOCOL : '', grounding]
+    .filter(Boolean)
+    .join('\n\n');
 }

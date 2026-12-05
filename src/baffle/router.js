@@ -122,7 +122,7 @@ export class BaffleRouter {
     return this.poolFactory(target);
   }
 
-  async *send({ system, messages, signal, isFollowUpStep = false }) {
+  async *send({ system, messages, signal, isFollowUpStep = false, chatTemplateKwargs = undefined }) {
     const adapter = this.pickAdapter({ isFollowUpStep });
     const isSovereign =
       adapter.name.startsWith('modal-e2ee') ||
@@ -156,7 +156,12 @@ export class BaffleRouter {
       });
     }
 
-    yield* adapter.send({ system, messages, signal });
+    yield* adapter.send({
+      system,
+      messages,
+      signal,
+      ...(chatTemplateKwargs ? { chatTemplateKwargs } : {}),
+    });
   }
 
   async countTokens(args) {

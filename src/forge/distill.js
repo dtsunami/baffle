@@ -55,7 +55,13 @@ import {
   untrackModalAppId,
 } from '../baffle/modal_reaper.js';
 import { resolveBaffleHome } from '../session/bootstrap.js';
-import { scoreCompletion, stripPayloadAndCodeSpans, VENDOR_TOOL_BLEED_RE } from './verifier.js';
+import {
+  scoreCompletion,
+  hasOperatorNextStepsBlock,
+  stripPayloadAndCodeSpans,
+  VENDOR_TOOL_BLEED_RE,
+} from './verifier.js';
+import { buildDavaiForgeSystemPrompt } from './flows.js';
 import { canonicalizeMultilinePayloads, hashConversationMessages } from './dataset.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -353,6 +359,8 @@ export function selectSeedsFromFileSync(
     seedSalt = 'baffle-stratified-v1',
     perturbRate = 0.75,
     bfOpsWrapRate = 0.28,
+    codeModeWrapRate = 0.4,
+    engineerRate = 0.35,
     existingSeedIds = new Set(),
     defaultRepo = 'local',
   } = {},
@@ -373,7 +381,12 @@ export function selectSeedsFromFileSync(
     }
     if (!rawSeed) return null;
     const repo = rawSeed.repo || defaultRepo;
-    const item = perturbSeedPrompt(rawSeed, { perturbRate, bfOpsWrapRate });
+    const item = perturbSeedPrompt(rawSeed, {
+      perturbRate,
+      bfOpsWrapRate,
+      codeModeWrapRate,
+      engineerRate,
+    });
     if (existingSeedIds.has(item.seedId)) return null;
     item.repo = repo;
     return item;
@@ -464,7 +477,15 @@ export function selectSeedsFromFileSync(
   return out;
 }
 
-export function perturbSeedPrompt(seed, { perturbRate = 0.75, bfOpsWrapRate = 0.28 } = {}) {
+export function perturbSeedPrompt(
+  seed,
+  {
+    perturbRate = 0.75,
+    bfOpsWrapRate = 0.28,
+    codeModeWrapRate = 0.4,
+    engineerRate = 0.35,
+  } = {},
+) {
   if (isAlreadyStagedSeed(seed)) {
     const expectedSentinels = Array.isArray(seed.expectedSentinels)
       ? [...seed.expectedSentinels]
@@ -486,6 +507,7 @@ export function perturbSeedPrompt(seed, { perturbRate = 0.75, bfOpsWrapRate = 0.
       perturbation: seed.perturbation,
       tags,
       expectedSentinels,
+      ...(seed.chat_template_kwargs ? { chat_template_kwargs: { ...seed.chat_template_kwargs } } : {}),
       messages: seed.messages.map((m) => ({ role: m.role, content: String(m.content || '') })),
     };
   }
@@ -542,12 +564,62 @@ export function perturbSeedPrompt(seed, { perturbRate = 0.75, bfOpsWrapRate = 0.
     }
   };
 
-  // Branch 1: Grounded `bf_ops` Workspace Conversion (~28% of genuine coding/file seeds)
-  // Teaches Ripple-65B to emit multi-line `--baffle:NAME--` payload blocks and batch reads/edits cleanly!
+  // Branch 1: Grounded `da_ops` / `bf_ops` Workspace Conversion (~28% of genuine coding/file seeds)
+  //   - `codeModeWrapRate` (default 40%): wraps as a multi-file `davai`/`baffle` Code-Mode (`tx` op) task!
+  //   - Remaining 60%: wraps as standard declarative `bf_ops` `write`/`replace` with `--baffle:1--` payload!
   if (looksSoftwareTask && rollWrap < bfOpsWrapRate && userTurns.length <= 3) {
     const ws = deterministicPick(WORKSPACE_TEMPLATES, seedKey, 'ws');
     const targetFile = ws.files[0];
     const injectSentinel = deterministicFloat(seedKey, 'sentinel') < 0.45;
+    const useCodeMode = deterministicFloat(seedKey, 'code_mode_tx') < codeModeWrapRate;
+
+    if (useCodeMode) {
+      const useDavaiDialect = deterministicFloat(seedKey, 'cm_dialect') < 0.7;
+      const fenceTag = useDavaiDialect ? 'da_ops' : 'bf_ops';
+      const payNs = useDavaiDialect ? 'davai' : 'baffle';
+      let userBody = lastUser;
+      if (injectSentinel) {
+        expectedSentinels.push('@sym:URL_01', '@vault:service/api_token');
+        userBody +=
+          `\n\nImplement this across the workspace (\`${ws.files.join('`, `')}\`) in ONE transactional \`tx\` operation inside \`\`\`${fenceTag} (with \`--${payNs}:1--\` payload block), ` +
+          `configuring upstream endpoint \`@sym:URL_01\` and auth credential \`@vault:service/api_token\` verbatim, and returning a compact summary object.`;
+      } else {
+        userBody +=
+          `\n\nImplement this across the workspace (\`${ws.files.join('`, `')}\`) in ONE transactional \`tx\` operation inside \`\`\`${fenceTag} (with \`--${payNs}:1--\` payload block) ` +
+          `using synchronous Copy-on-Write helpers (\`glob\`, \`fileset\`, \`read\`, \`write\`, \`replace\`) and returning a compact summary object.`;
+      }
+
+      const grounding = `# Project ${useDavaiDialect ? 'grounding' : 'Grounding'}\nWorking directory: ${ws.cwd}\nPlatform: linux (x64)\nFiles:\n  ${ws.files.join('\n  ')}`;
+      const sys = useDavaiDialect
+        ? buildDavaiForgeSystemPrompt({ grounding, codeMode: true })
+        : buildBaffleSystemPrompt({ grounding, codeMode: true });
+      const outMsgs = [
+        { role: 'system', content: sys },
+        ...userTurns.slice(0, -1),
+        { role: 'user', content: userBody },
+      ];
+      collectSentinels(outMsgs);
+      const baseTags = inferRecordTags(seed, { mode: 'bf_ops', convo: outMsgs.slice(1) });
+      const tags = [
+        ...new Set([
+          ...baseTags,
+          'code-mode',
+          'tx',
+          'engineer-mode',
+          `dialect:${fenceTag}`,
+        ]),
+      ];
+      return {
+        seedId: seedKey,
+        mode: 'bf_ops',
+        perturbation: injectSentinel ? 'code_mode_tx+sentinel' : 'code_mode_tx',
+        tags,
+        expectedSentinels,
+        chat_template_kwargs: { enable_ops: true, enable_tx: true, enable_engineer: true },
+        messages: outMsgs,
+      };
+    }
+
     let userBody = lastUser;
     if (injectSentinel) {
       expectedSentinels.push('@sym:URL_01', '@vault:service/api_token');
@@ -574,6 +646,7 @@ export function perturbSeedPrompt(seed, { perturbRate = 0.75, bfOpsWrapRate = 0.
       perturbation: injectSentinel ? 'bf_ops_workspace+sentinel' : 'bf_ops_workspace',
       tags,
       expectedSentinels,
+      chat_template_kwargs: { enable_ops: true, enable_tx: false, enable_engineer: true },
       messages: outMsgs,
     };
   }
@@ -592,9 +665,17 @@ export function perturbSeedPrompt(seed, { perturbRate = 0.75, bfOpsWrapRate = 0.
     };
   }
 
-  const sysPersona = deterministicPick(CHAT_PERSONAS, seedKey, 'persona');
+  const useBaffleSysOnChat = !NON_CODE_ROLEPLAY_RE.test(convoBlob) && deterministicFloat(seedKey, 'baffle_chat_sys') < 0.15;
+  const wsChat = useBaffleSysOnChat ? deterministicPick(WORKSPACE_TEMPLATES, seedKey, 'ws_chat') : null;
+  const sysPersona = useBaffleSysOnChat
+    ? buildBaffleSystemPrompt({
+        grounding: `# Project Grounding\nWorking directory: ${wsChat.cwd}\nPlatform: linux (x64)\nFiles:\n  ${wsChat.files.join('\n  ')}`,
+      })
+    : deterministicPick(CHAT_PERSONAS, seedKey, 'persona');
   let mutatedLast = lastUser;
-  let perturbation = 'persona_only';
+  let perturbation = useBaffleSysOnChat ? 'baffle_sys_chat' : 'persona_only';
+
+  const useEngineerNextSteps = looksSoftwareTask && deterministicFloat(seedKey, 'engineer_next_steps') < engineerRate;
 
   if (rollPerturb < perturbRate) {
     if (looksSoftwareTask && deterministicFloat(seedKey, 'twist') < 0.65) {
@@ -613,9 +694,20 @@ export function perturbSeedPrompt(seed, { perturbRate = 0.75, bfOpsWrapRate = 0.
     }
   }
 
+  if (useEngineerNextSteps) {
+    const shellChoice = deterministicFloat(seedKey, 'eng_shell') < 0.5 ? 'powershell' : 'bash';
+    mutatedLast +=
+      `\n\nEnd your response with a concise \`### Next Steps\` section containing a fenced \`${shellChoice}\` block ` +
+      `with 2–3 copy-pasteable commands showing exact runargs and key flag options (e.g. test/verify vs. live run), grounded strictly in your solution.`;
+    perturbation = `${perturbation}+engineer_next_steps`;
+  }
+
   const finalConvo = [...userTurns.slice(0, -1), { role: 'user', content: mutatedLast }];
   collectSentinels(finalConvo);
-  const tags = inferRecordTags(seed, { mode: 'chat', convo: finalConvo });
+  const baseChatTags = inferRecordTags(seed, { mode: 'chat', convo: finalConvo });
+  const tags = useEngineerNextSteps
+    ? [...new Set([...baseChatTags, 'next-steps-runargs', 'engineer-mode'])]
+    : baseChatTags;
 
   return {
     seedId: seedKey,
@@ -623,6 +715,15 @@ export function perturbSeedPrompt(seed, { perturbRate = 0.75, bfOpsWrapRate = 0.
     perturbation,
     tags,
     expectedSentinels,
+    ...(useEngineerNextSteps || useBaffleSysOnChat
+      ? {
+          chat_template_kwargs: {
+            enable_ops: Boolean(useBaffleSysOnChat),
+            enable_tx: false,
+            enable_engineer: Boolean(useEngineerNextSteps),
+          },
+        }
+      : {}),
     messages: [{ role: 'system', content: sysPersona }, ...finalConvo],
   };
 }
@@ -635,7 +736,15 @@ export function perturbSeedPrompt(seed, { perturbRate = 0.75, bfOpsWrapRate = 0.
  * @param {{ mode: 'bf_ops'|'chat', expectedSentinels?: string[], cotMode?: 'strip'|'keep'|'adaptive' }} ctx
  */
 export function scoreDistillCandidate(cand, ctx = { mode: 'chat' }) {
-  const { mode = 'chat', expectedSentinels = [], cotMode = 'strip' } = ctx;
+  const {
+    mode = 'chat',
+    expectedSentinels = [],
+    cotMode = 'strip',
+    tags = [],
+  } = ctx;
+  const requireTx = Array.isArray(tags) && tags.includes('code-mode');
+  const requireNextSteps = Array.isArray(tags) && tags.includes('next-steps-runargs');
+  const targetDialect = Array.isArray(tags) && tags.includes('dialect:da_ops') ? 'da_ops' : 'bf_ops';
   const finishReason = String(cand?.finishReason || '');
   if (finishReason.startsWith('http_') || finishReason.startsWith('err:')) {
     const tag = finishReason.split(':', 1)[0];
@@ -672,11 +781,11 @@ export function scoreDistillCandidate(cand, ctx = { mode: 'chat' }) {
 
   if (mode === 'bf_ops') {
     let liftedFromInline = false;
-    let proto = scoreCompletion(cleanBody, { expectedSentinels, requireOps: true });
+    let proto = scoreCompletion(cleanBody, { expectedSentinels, requireOps: true, requireTx });
     if (proto.validProtocol && proto.breakdown.payloadDiscipline === 0) {
-      const lifted = canonicalizeMultilinePayloads(cleanBody);
+      const lifted = canonicalizeMultilinePayloads(cleanBody, { dialect: targetDialect });
       if (lifted) {
-        const recheck = scoreCompletion(lifted, { expectedSentinels, requireOps: true });
+        const recheck = scoreCompletion(lifted, { expectedSentinels, requireOps: true, requireTx });
         if (recheck.validProtocol && recheck.breakdown.payloadDiscipline > 0) {
           cleanBody = lifted;
           proto = recheck;
@@ -686,6 +795,15 @@ export function scoreDistillCandidate(cand, ctx = { mode: 'chat' }) {
     }
     if (!proto.emittedOps) {
       return { valid: false, score: 0.05, reason: 'hesitant-prose-no-op', formatted: cleanBody, rawClean: cleanBody };
+    }
+    if (requireTx && !proto.emittedTx) {
+      return {
+        valid: false,
+        score: 0.25,
+        reason: 'code-mode-missed-tx-opportunity',
+        formatted: cleanBody,
+        rawClean: String(cand?.text || '').trim(),
+      };
     }
     if (!proto.validProtocol || proto.cotLeak) {
       return {
@@ -749,6 +867,19 @@ export function scoreDistillCandidate(cand, ctx = { mode: 'chat' }) {
     }
   }
 
+  if (requireNextSteps) {
+    if (!hasOperatorNextStepsBlock(cleanBody)) {
+      return {
+        valid: false,
+        score: 0.35,
+        reason: 'missing-next-steps-runargs',
+        formatted: cleanBody,
+        rawClean: cleanBody,
+      };
+    }
+    score += 0.06;
+  }
+
   const formatted = formatWithCotPolicy(cleanBody, extractedThinking, cotMode);
   return {
     valid: score >= 0.75,
@@ -786,12 +917,14 @@ function formatWithCotPolicy(cleanBody, thinking, cotMode) {
  */
 export function rankDistillCandidates(item, candidates = [], opts = {}) {
   const { cotMode = 'strip', minDpoScoreGap = 0.12 } = opts;
+  const itemTags = Array.isArray(item.tags) ? item.tags : [];
   const evaluated = candidates.map((c) => ({
     model: c.model || 'unknown',
     ...scoreDistillCandidate(c, {
       mode: item.mode,
       expectedSentinels: item.expectedSentinels || [],
       cotMode,
+      tags: itemTags,
     }),
   }));
 
@@ -810,12 +943,20 @@ export function rankDistillCandidates(item, candidates = [], opts = {}) {
     ...(winner.thinking ? { reasoning_content: winner.thinking } : {}),
   };
 
+  const effDialect =
+    item.mode === 'bf_ops'
+      ? rowTags.includes('dialect:da_ops')
+        ? 'da_ops'
+        : 'bf_ops'
+      : 'prose';
+
   const sftRow = {
     source: `distill:${item.seedId}`,
     ...(item.repo ? { repo: item.repo } : {}),
     harness: 'distilled',
-    dialect: item.mode === 'bf_ops' ? 'bf_ops' : 'prose',
+    dialect: effDialect,
     tags: rowTags,
+    ...(item.chat_template_kwargs ? { chat_template_kwargs: item.chat_template_kwargs } : {}),
     teacher: winner.model,
     perturbation: item.perturbation || 'none',
     score: winner.score,
@@ -830,6 +971,7 @@ export function rankDistillCandidates(item, candidates = [], opts = {}) {
       ...(item.repo ? { repo: item.repo } : {}),
       harness: 'distilled',
       tags: rowTags,
+      ...(item.chat_template_kwargs ? { chat_template_kwargs: item.chat_template_kwargs } : {}),
       failureMode: 'distill-inline-json',
       teacherChosen: winner.model,
       teacherRejected: winner.model,
@@ -853,10 +995,12 @@ export function rankDistillCandidates(item, candidates = [], opts = {}) {
       .sort((a, b) => a.score - b.score);
 
     if (losers.length > 0) {
-      // Prefer informative protocol/style misses over near-empty garbage
+      // Prefer informative protocol/Code-Mode/Engineer misses over near-empty garbage
       const bestNeg =
         losers.find((l) =>
           [
+            'code-mode-missed-tx-opportunity',
+            'missing-next-steps-runargs',
             'inline-json-escaping',
             'hesitant-prose-no-op',
             'native-tool-bleed',
@@ -872,6 +1016,7 @@ export function rankDistillCandidates(item, candidates = [], opts = {}) {
           ...(item.repo ? { repo: item.repo } : {}),
           harness: 'distilled',
           tags: rowTags,
+          ...(item.chat_template_kwargs ? { chat_template_kwargs: item.chat_template_kwargs } : {}),
           failureMode: `distill-${bestNeg.reason}`,
           teacherChosen: winner.model,
           teacherRejected: bestNeg.model,
@@ -907,6 +1052,8 @@ export function parseForgeDistillArgs(argv = [], { home = resolveBaffleHome() } 
   let cotMode = 'strip'; // 'strip' | 'keep' | 'adaptive'
   let perturbRate = 0.75;
   let bfOpsWrapRate = 0.28;
+  let codeModeWrapRate = 0.4;
+  let engineerRate = 0.35;
   let append = true;
   let rebuildDataset = true;
   let dryRun = false;
@@ -940,6 +1087,8 @@ export function parseForgeDistillArgs(argv = [], { home = resolveBaffleHome() } 
     else if (a === '--strip-think' || a === '--no-think') cotMode = 'strip';
     else if (a === '--perturb-rate') perturbRate = Number(argv[++i] ?? perturbRate);
     else if (a === '--bf-ops-rate') bfOpsWrapRate = Number(argv[++i] ?? bfOpsWrapRate);
+    else if (a === '--code-mode-rate' || a === '--tx-rate') codeModeWrapRate = Number(argv[++i] ?? codeModeWrapRate);
+    else if (a === '--engineer-rate' || a === '--next-steps-rate') engineerRate = Number(argv[++i] ?? engineerRate);
     else if (a === '--out') outSft = argv[++i] || outSft;
     else if (a === '--out-dpo') outDpo = argv[++i] || outDpo;
     else if (a === '--overwrite') append = false;
@@ -1029,6 +1178,8 @@ export function parseForgeDistillArgs(argv = [], { home = resolveBaffleHome() } 
     cotMode,
     perturbRate,
     bfOpsWrapRate,
+    codeModeWrapRate,
+    engineerRate,
     append,
     rebuildDataset,
     dryRun,
@@ -1057,6 +1208,8 @@ export function formatForgeDistillDryRun(cfg) {
         shuffle: cfg.shuffle,
         perturbRate: cfg.perturbRate,
         bfOpsWrapRate: cfg.bfOpsWrapRate,
+        codeModeWrapRate: cfg.codeModeWrapRate,
+        engineerRate: cfg.engineerRate,
       });
       const byRepo = {};
       let preStaged = 0;
@@ -1077,7 +1230,7 @@ export function formatForgeDistillDryRun(cfg) {
   return (
     `Baffle Forge Sovereign Multi-Teacher Distiller [100% Ephemeral Modal — Zero External APIs]\n` +
     `  Target Seeds : ${cfg.count} prompts · Sources: ${srcLines}\n` +
-    `  Perturbation : rate=${cfg.perturbRate} · bf_ops workspace wrap=${cfg.bfOpsWrapRate} · CoT=${cfg.cotMode}\n` +
+    `  Perturbation : rate=${cfg.perturbRate} · bf_ops=${cfg.bfOpsWrapRate} (tx=${cfg.codeModeWrapRate}) · engineer=${cfg.engineerRate} · CoT=${cfg.cotMode}\n` +
     `  Teachers (K=${cfg.teachers.length * cfg.samplesPerTeacher}) : ${teacherLines} (concurrency=${cfg.concurrency}, maxTokens=${cfg.maxTokens})\n` +
     (cfg.stageOnly
       ? `  Mode         : STAGE ONLY — pull + scrub + perturb seeds, zero teacher GPU spend\n` +
@@ -1271,6 +1424,8 @@ export class ForgeDistillController extends EventEmitter {
             const item = perturbSeedPrompt(rawSeed, {
               perturbRate: cfg.perturbRate,
               bfOpsWrapRate: cfg.bfOpsWrapRate,
+              codeModeWrapRate: cfg.codeModeWrapRate,
+              engineerRate: cfg.engineerRate,
             });
             if (existingSeedIds.has(item.seedId)) {
               bump(dropped.alreadyDistilled, repo);
@@ -1312,6 +1467,7 @@ export class ForgeDistillController extends EventEmitter {
               tags: item.tags || [],
               perturbation: item.perturbation,
               expectedSentinels: item.expectedSentinels,
+              ...(item.chat_template_kwargs ? { chat_template_kwargs: item.chat_template_kwargs } : {}),
               messages: item.messages,
             };
             const vRes = validateDatasetRecord(stagedRec, { kind: 'staged', index: totalPrompts });
@@ -1407,6 +1563,8 @@ export class ForgeDistillController extends EventEmitter {
       shuffle: Boolean(cfg.shuffle),
       perturbRate: cfg.perturbRate,
       bfOpsWrapRate: cfg.bfOpsWrapRate,
+      codeModeWrapRate: cfg.codeModeWrapRate,
+      engineerRate: cfg.engineerRate,
       existingSeedIds,
       defaultRepo: cfg.seedsFile ? 'local' : 'unknown',
     });
@@ -1421,7 +1579,12 @@ export class ForgeDistillController extends EventEmitter {
         sampledBySource[r] = (sampledBySource[r] || 0) + 1;
         fs.writeSync(
           promptsFd,
-          JSON.stringify({ seedId: item.seedId, mode: item.mode, messages: item.messages }) + '\n',
+          JSON.stringify({
+            seedId: item.seedId,
+            mode: item.mode,
+            ...(item.chat_template_kwargs ? { chat_template_kwargs: item.chat_template_kwargs } : {}),
+            messages: item.messages,
+          }) + '\n',
         );
       }
     } finally {
@@ -1728,6 +1891,17 @@ export function validateDatasetRecord(row, { kind = 'auto', index = 0 } = {}) {
     } else if (effKind === 'sft' && lastRole !== 'assistant') {
       issues.push(`row[${index}]: sft trajectory must end on \`assistant\`, got \`${lastRole}\``);
     }
+    if (effKind === 'sft' || effKind === 'dpo') {
+      for (const m of nonSys) {
+        if (m.role === 'assistant' && m.content.trim() === '[…earlier turns omitted for context window…]') {
+          issues.push(`row[${index}]: synthetic context-omission placeholder in \`assistant\` turn (would be supervised by SFT)`);
+          break;
+        }
+      }
+      if (effKind === 'sft' && nonSys[nonSys.length - 1]?.content?.includes('[…large ops payload omitted for context budget…]')) {
+        issues.push(`row[${index}]: truncated ops-omission stub in final target \`assistant\` turn`);
+      }
+    }
   }
 
   const textParts = nonSys.map((m) => m.content);
@@ -1737,6 +1911,9 @@ export function validateDatasetRecord(row, { kind = 'auto', index = 0 } = {}) {
     if (typeof row.rejected !== 'string' || !row.rejected.trim()) issues.push(`row[${index}]: empty DPO \`rejected\``);
     if (row.chosen && row.rejected && row.chosen.trim() === row.rejected.trim()) {
       issues.push(`row[${index}]: identical DPO \`chosen\` and \`rejected\``);
+    }
+    if (row.weight !== undefined && (typeof row.weight !== 'number' || !Number.isFinite(row.weight) || row.weight <= 0)) {
+      issues.push(`row[${index}]: invalid DPO \`weight\` (expected positive finite number)`);
     }
   }
 
@@ -1781,7 +1958,7 @@ export function validateDatasetRecord(row, { kind = 'auto', index = 0 } = {}) {
   // 4. `bf_ops` mode coherence check on staged seeds
   if (effKind === 'staged' && row.mode === 'bf_ops') {
     const lastUser = nonSys[nonSys.length - 1]?.content || '';
-    const preWrapUser = lastUser.replace(/\n\n(?:Write the implementation|Implement this) directly[\s\S]*$/, '');
+    const preWrapUser = lastUser.replace(/\n\n(?:Write the implementation|Implement this)\b[\s\S]*$/, '');
     if (NON_CODE_ROLEPLAY_RE.test(convoBlob) || !SOFTWARE_INTENT_RE.test(preWrapUser)) {
       issues.push(`row[${index}]: non-software prompt wrapped in \`bf_ops\` mode`);
     }

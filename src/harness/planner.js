@@ -13,6 +13,7 @@
 import fs from 'node:fs';
 import { classifyOp, validateDialDestination } from './policy.js';
 import { scanForRawSecrets } from '../baffle/leak_guard.js';
+import { evaluateBfTx, TOMBSTONE } from './tx.js';
 
 function scanWriteForExposedCredentials(text) {
   const res = scanForRawSecrets(text);
@@ -33,6 +34,7 @@ export const BF_OPS_SPEC = {
   replace: { required: ['path'], optional: ['old', 'new', 'all', 'regex', 'edits'] },
   delete: { required: ['path'], optional: ['recursive'] },
   move: { required: ['from', 'to'], optional: ['overwrite'] },
+  tx: { required: ['code'], optional: ['description'], codeModeOnly: true },
   shell: { required: ['cmd'], optional: ['cwd'] },
 
   // Voice switchboard ops
@@ -225,7 +227,7 @@ export function planBfBatch(ops, ctx) {
         case 'grep':
         case 'glob': {
           const abs = ctx.sandbox.resolveForRead(hydrateForPlan(op.path));
-          if (pending.get(abs) === 'deleted') {
+          if (pending.get(abs) === 'deleted' || pending.get(abs) === 'moved-away') {
             return fail(i, op, `${ctx.sandbox.rel(abs)} is deleted earlier in this batch`);
           }
           const created = pending.get(abs) === 'written';
@@ -242,7 +244,9 @@ export function planBfBatch(ops, ctx) {
 
         case 'write': {
           const abs = ctx.sandbox.resolveForWrite(hydrateForPlan(op.path));
-          const exists = (fs.existsSync(abs) && pending.get(abs) !== 'deleted') || pending.get(abs) === 'written';
+          const exists =
+            (fs.existsSync(abs) && pending.get(abs) !== 'deleted' && pending.get(abs) !== 'moved-away') ||
+            pending.get(abs) === 'written';
           if (exists && !op.overwrite) {
             return fail(i, op, `${ctx.sandbox.rel(abs)} already exists — set "overwrite": true`);
           }
@@ -262,6 +266,9 @@ export function planBfBatch(ops, ctx) {
         case 'replace': {
           const abs = ctx.sandbox.resolveForWrite(hydrateForPlan(op.path));
           const rel = ctx.sandbox.rel(abs);
+          if (pending.get(abs) === 'deleted' || pending.get(abs) === 'moved-away') {
+            return fail(i, op, `${rel} is removed earlier in this batch`);
+          }
           const created = pending.get(abs) === 'written';
           if (!created && !fs.existsSync(abs)) return fail(i, op, `${rel} does not exist`);
           if (!ctx.cfg?.allowSecretWrite) {
@@ -284,6 +291,9 @@ export function planBfBatch(ops, ctx) {
         case 'delete': {
           const abs = ctx.sandbox.resolveForWrite(hydrateForPlan(op.path));
           if (abs === ctx.sandbox.writeRoot) return fail(i, op, 'refusing to delete working directory');
+          if (pending.get(abs) === 'deleted' || pending.get(abs) === 'moved-away') {
+            return fail(i, op, `${ctx.sandbox.rel(abs)} is already removed in this batch`);
+          }
           if (!fs.existsSync(abs) && pending.get(abs) !== 'written') {
             return fail(i, op, `${ctx.sandbox.rel(abs)} does not exist`);
           }
@@ -298,14 +308,61 @@ export function planBfBatch(ops, ctx) {
         case 'move': {
           const from = ctx.sandbox.resolveForWrite(hydrateForPlan(op.from));
           const to = ctx.sandbox.resolveForWrite(hydrateForPlan(op.to));
-          if (!fs.existsSync(from) && pending.get(from) !== 'written') {
+          if (pending.get(from) === 'deleted' || pending.get(from) === 'moved-away') {
+            return fail(i, op, `${ctx.sandbox.rel(from)} is removed earlier in this batch`);
+          }
+          const fromCreated = pending.get(from) === 'written';
+          if (!fromCreated && !fs.existsSync(from)) {
             return fail(i, op, `${ctx.sandbox.rel(from)} does not exist`);
           }
-          if (fs.existsSync(to) && !op.overwrite) {
+          const destOnDisk = fs.existsSync(to) && pending.get(to) !== 'deleted' && pending.get(to) !== 'moved-away';
+          if ((destOnDisk || pending.get(to) === 'written') && !op.overwrite) {
             return fail(i, op, `${ctx.sandbox.rel(to)} already exists — set "overwrite": true`);
           }
-          pending.set(from, 'deleted');
+          if (fromCreated) {
+            overlay.set(to, overlay.get(from) ?? '');
+          } else if (fs.existsSync(from) && fs.statSync(from).isFile()) {
+            overlay.set(to, readVirtual(from));
+          }
+          overlay.delete(from);
+          pending.set(from, 'moved-away');
           pending.set(to, 'written');
+          return;
+        }
+
+        case 'tx': {
+          const codeModeEnabled = Boolean(ctx.codeMode ?? ctx.cfg?.codeMode);
+          if (!codeModeEnabled) {
+            return fail(
+              i,
+              op,
+              'op "tx" requires Code Mode (set BAFFLE_CODE_MODE=true, launch with --code-mode, or run `/tx on`) — use declarative bf_ops instead',
+            );
+          }
+          if (typeof op.code !== 'string' || !op.code.trim()) {
+            return fail(i, op, 'op "tx" requires a non-empty "code" string');
+          }
+          const { staged } = evaluateBfTx(op, {
+            sandbox: ctx.sandbox,
+            sanitizer: ctx.sanitizer,
+            vault: ctx.vault,
+            cfg: ctx.cfg,
+            txState: ctx.txState,
+            txTimeoutMs: ctx.txTimeoutMs,
+            initialOverlay: overlay,
+            initialPending: pending,
+            dryRun: true,
+          });
+          for (const [abs, meta] of staged.mutations.entries()) {
+            if (meta.action === 'deleted') {
+              pending.set(abs, 'deleted');
+              overlay.delete(abs);
+            } else {
+              const v = staged.files.get(abs);
+              pending.set(abs, 'written');
+              overlay.set(abs, typeof v === 'string' && v !== TOMBSTONE ? hydrateForPlan(v) : '');
+            }
+          }
           return;
         }
 

@@ -20,6 +20,7 @@ USAGE
   baffle -p "summarize README.md"  one-shot headless print mode (wipes keys on exit)
   baffle --pocket                  serve Baffle Pocket iOS PWA + print terminal QR to install offline!
   baffle --resume [id]             resume sentinel-redacted session (hydrates w/ vault unlock)
+  baffle serve [-m <model>] [--modal [gpu]] [--lora <id>] [--port 8090]  serve E2EE Modal worker as local OpenAI /v1 API (for davai --baffle!)
   baffle doctor [--json]           check environment, keys, vault, sandbox, audit chain & audio (also /doctor)
       --fix [-y]                   print a fix command for each failing check and run it only on explicit "y"
   baffle model teardown [--all|--dry-run|--json|<ap-...>]  destroy active Modal app instances (also baffle modal ...)
@@ -30,6 +31,7 @@ OPTIONS
       --json               newline-delimited JSON event stream
   -y, --yes                auto-approve irreversible ops in headless mode
       --yolo               auto-approve irreversible ops in REPL too
+      --code-mode          enable transactional Copy-on-Write JS DSL (\`tx\` op; also BAFFLE_CODE_MODE=true)
   -m, --model <id>         override model id (e.g. inkling-2-mini | deepseek-v4.1-flash-1017)
       --provider <name>    anthropic | openrouter | gemini | openai | grok | ollama | llamacpp
       --modal [gpu]        spawn ephemeral E2EE Modal cluster (1xb200 | 4xh100 | 4xb200) on launch!
@@ -147,6 +149,21 @@ export function parseBaffleArgs(argv) {
       case '--yolo':
         out.yes = true;
         out.overrides.BAFFLE_YOLO = 'true';
+        break;
+      case '--code-mode':
+        out.codeMode = true;
+        out.overrides.BAFFLE_CODE_MODE = 'true';
+        break;
+      case '--extended':
+      case '--all':
+        out.extended = true;
+        break;
+      case '--core':
+        out.core = true;
+        break;
+      case '--verbose':
+      case '-V':
+        out.verbose = true;
         break;
       case '-m':
       case '--model': {
@@ -389,8 +406,168 @@ export async function runModelCli(
   return 0;
 }
 
+export async function runServeCli(argv = [], { stdout = process.stdout, stderr = process.stderr } = {}) {
+  let model = 'inkling-2-mini';
+  let gpu = null;
+  let lora = undefined;
+  let maxModelLen = undefined;
+  let host = '127.0.0.1';
+  let port = 8090;
+  let apiKey = process.env.BAFFLE_BRIDGE_API_KEY || undefined;
+  let idleKillSec = 900;
+
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    const next = () => argv[++i];
+    if (a === '-h' || a === '--help') {
+      stdout.write(
+        `Usage: baffle serve [options]\n\n` +
+          `Spawns an ephemeral E2EE open-weights model on Modal and exposes a local\n` +
+          `OpenAI-compatible endpoint (http://127.0.0.1:8090/v1) for \`davai --baffle\`.\n\n` +
+          `Options:\n` +
+          `  -m, --model <id>       model alias or HF repo (default: inkling-2-mini; e.g. ripple-65b-preview, arex-2, deepseek-v4.1-flash-1017)\n` +
+          `      --modal [gpu]      GPU preset (default: auto for model; e.g. 1xb200, rtx-pro-6000, 4xh100, 4xb200)\n` +
+          `      --gpu <gpu>        alias for --modal <gpu>\n` +
+          `      --lora <name>      LoRA adapter on baffle-hf-cache (or "none" for base weights)\n` +
+          `      --ctx <tokens>     override vLLM --max-model-len (e.g. 65536, 256k, 1m)\n` +
+          `      --port <port>      local HTTP port (default: 8090)\n` +
+          `      --host <addr>      bind address (default: 127.0.0.1)\n` +
+          `      --api-key <token>  require Bearer token (required when --host is non-loopback)\n` +
+          `      --idle-kill <sec>  Modal worker dead-man idle timeout (default: 900)\n`,
+      );
+      return 0;
+    } else if (a === '-m' || a === '--model') {
+      model = next() || model;
+    } else if (a === '--modal') {
+      if (argv[i + 1] && !argv[i + 1].startsWith('-')) gpu = next();
+    } else if (a === '--gpu') {
+      gpu = next() || gpu;
+    } else if (a === '--lora') {
+      lora = next();
+    } else if (a === '--ctx' || a === '--max-model-len') {
+      const rawCtx = next() || '';
+      const parsed = /^\d+[km]$/i.test(rawCtx)
+        ? Number(rawCtx.slice(0, -1)) * (rawCtx.toLowerCase().endsWith('m') ? 1048576 : 1024)
+        : Number(rawCtx);
+      if (!Number.isInteger(parsed) || parsed < 4096 || parsed > 1048576) {
+        throw new UsageError(`Invalid --ctx value: ${rawCtx}`);
+      }
+      maxModelLen = parsed;
+    } else if (a === '--port') {
+      const p = Number(next());
+      if (!Number.isInteger(p) || p < 0 || p > 65535) throw new UsageError(`Invalid --port`);
+      port = p;
+    } else if (a === '--host') {
+      host = next() || '127.0.0.1';
+    } else if (a === '--api-key') {
+      apiKey = next();
+    } else if (a === '--idle-kill') {
+      idleKillSec = Math.max(60, Number(next()) || 900);
+    } else {
+      throw new UsageError(`Unknown flag for \`baffle serve\`: ${a}`);
+    }
+  }
+
+  const { ModalEphemeralManager, defaultGpuForModel, resolveHfModelId } = await import(
+    '../src/baffle/modal_ephemeral.js'
+  );
+  const { startOpenAiBridge, writeActiveBridgeFile, removeActiveBridgeFile } = await import(
+    '../src/server/openai_bridge.js'
+  );
+  const { resolveBaffleHome } = await import('../src/session/bootstrap.js');
+
+  const hfModel = resolveHfModelId(model);
+  const chosenGpu = gpu || defaultGpuForModel(hfModel);
+  const baffleHome = resolveBaffleHome();
+
+  const manager = new ModalEphemeralManager({
+    defaultModel: hfModel,
+    defaultGpu: chosenGpu,
+    idleKillSec,
+  });
+
+  let bridge = null;
+  let cleanedUp = false;
+  const cleanup = async () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    removeActiveBridgeFile(baffleHome);
+    try {
+      await bridge?.close();
+    } catch {
+      /* ignore */
+    }
+    stderr.write('\n  [baffle serve] Tearing down ephemeral Modal GPU cluster…\n');
+    await manager.kill();
+    stderr.write('  [baffle serve] ✓ Cleanly stopped.\n');
+  };
+
+  stderr.write(
+    `\n  [baffle serve] Spawning E2EE Modal ${chosenGpu.toUpperCase()} worker for ${model} (${hfModel})` +
+      `${lora ? ` [lora=${lora}]` : ''}…\n`,
+  );
+
+  try {
+    const st = await manager.spawn({
+      model: hfModel,
+      gpu: chosenGpu,
+      lora,
+      maxModelLen,
+      onLog: (line) => stderr.write(`    ${line}\n`),
+    });
+
+    bridge = await startOpenAiBridge({
+      modalManager: manager,
+      host,
+      port,
+      apiKey,
+      modelAlias: model,
+    });
+
+    const bridgeMeta = {
+      baseURL: bridge.baseURL,
+      apiKey: bridge.apiKey,
+      model,
+      hfModel: st.model,
+      lora: st.lora || null,
+      gpu: st.gpu,
+      maxModelLen: st.maxModelLen,
+      workerUrl: st.workerUrl,
+      pubkeyBase64: st.workerPubKeyBase64,
+      pid: process.pid,
+      startedAt: new Date().toISOString(),
+    };
+    const metaPath = writeActiveBridgeFile(baffleHome, bridgeMeta);
+
+    stdout.write(
+      `\n  ✓ Baffle E2EE OpenAI Bridge READY (${((st.timings.spinupTotalMs || 0) / 1000).toFixed(1)}s GPU spin-up)\n` +
+        `    model       -> ${model} (${st.model}${st.lora ? ` + lora:${st.lora}` : ''})\n` +
+        `    gpu / ctx   -> ${st.gpuLabel} · ${st.maxModelLen.toLocaleString()} ctx · E2EE X25519+XChaCha20\n` +
+        `    local API   -> ${bridge.baseURL}\n` +
+        `    bridge file -> ${metaPath}\n\n` +
+        `  Connect davai (local Windows — add --code-mode to unlock transactional \`tx\` DSL):\n` +
+        `    davai --baffle --code-mode\n\n` +
+        `  Connect davai (Modal Linux session — direct E2EE inside Modal):\n` +
+        `    davai --modal restart -d --baffle --code-mode\n\n` +
+        `  Press Ctrl+C to tear down the Modal GPU worker.\n\n`,
+    );
+
+    await new Promise((resolve) => {
+      process.once('SIGINT', resolve);
+      process.once('SIGTERM', resolve);
+      if (process.platform === 'win32') process.once('SIGBREAK', resolve);
+    });
+  } finally {
+    await cleanup();
+  }
+  return 0;
+}
+
 async function main() {
   const rawArgv = process.argv.slice(2);
+  if (rawArgv[0] === 'serve') {
+    return runServeCli(rawArgv.slice(1));
+  }
   if (rawArgv[0] === 'doctor') {
     return runDoctorCli(rawArgv.slice(1));
   }
@@ -475,10 +652,14 @@ async function main() {
         .join(', ');
       const mbSft = (ds.sftBytes / (1024 * 1024)).toFixed(2);
       const mbDpo = (ds.dpoBytes / (1024 * 1024)).toFixed(2);
+      const mbInst = ((ds.instructSftBytes || 0) / (1024 * 1024)).toFixed(2);
       process.stdout.write(
         `✓ Baffle Forge dataset written to ${outDir}\n` +
           `  Sessions scanned : ${ds.scannedSessions} (${ds.dedupedPrefixTurns} prefix sub-turns + ${ds.dedupedDuplicateRows} duplicate rows deduped; ${ds.skippedRawSecretTurns} raw-secret turns skipped)\n` +
-          `  SFT trajectories : ${ds.sftCount} (${mbSft} MB) -> sft_trajectories.jsonl [${byH || 'seeds'}]\n` +
+          `  SFT trajectories : ${ds.sftCount} (${mbSft} MB) -> sft_trajectories.jsonl [${byH || 'seeds'}] (baffle-grounded chat=${ds.baffleGroundedChatCount || 0})\n` +
+          (ds.instructSftCount > 0
+            ? `  Instruct SFT mix : ${ds.instructSftCount} (${mbInst} MB) -> sft_instruct.jsonl [curated for Ripple-65B-Preview / AREX-2]\n`
+            : '') +
           `  Contrastive DPO  : ${ds.dpoCount} (${mbDpo} MB) -> dpo_pairs.jsonl\n`,
       );
       return 0;
@@ -492,7 +673,7 @@ async function main() {
       const files =
         targets.length > 0
           ? targets
-          : ['staged_seeds.jsonl', 'sft_trajectories.jsonl', 'dpo_pairs.jsonl']
+          : ['staged_seeds.jsonl', 'sft_trajectories.jsonl', 'sft_instruct.jsonl', 'dpo_pairs.jsonl']
               .map((fn) => path.join(dataDir, fn))
               .filter((fp) => fs.existsSync(fp));
       if (!files.length) {
@@ -940,7 +1121,13 @@ async function main() {
             `[forge eval] ✓ E2EE worker ready in ${spinupSec.toFixed(1)}s — running [${arm}] benchmark…\n`,
           );
         }
-        const suite = rawTail.includes('--core') ? 'core' : 'full';
+        const suite = rawTail.includes('--extended') || rawTail.includes('--all')
+          ? 'extended'
+          : rawTail.includes('--code-mode')
+            ? 'code-mode'
+            : rawTail.includes('--core')
+              ? 'core'
+              : 'full';
         const rep = await runForgeEval({ adapter: s.router, arm, suite, padContext: rawTail.includes('--pad-context') });
         if (parsedEvalArgs.json) {
           process.stdout.write(JSON.stringify(rep, null, 2) + '\n');
@@ -951,6 +1138,7 @@ async function main() {
                 spinupSec,
                 lora: loraArg || s.modalManager?.activeLora || null,
                 color: Boolean(process.stdout.isTTY),
+                verbose: Boolean(parsedEvalArgs.verbose),
               }) +
               '\n',
           );

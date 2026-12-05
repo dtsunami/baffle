@@ -169,9 +169,12 @@ describe('Python vllm_runtime.py + ephemeral_vllm.py + forge_distill.py parity',
           '    bad_calls = [n for n in ast.walk(tree) if isinstance(n, ast.Attribute) and n.attr == "splitlines"]',
           '    assert not bad_calls, f"{jf} must use .split(\'\\\\n\') not .splitlines() on JSONL!"',
           '',
-          '# Ripple-65B Base MUST inject Sovereign ChatML + --trust-remote-code in BOTH interactive & batch modes',
-          '# AND even when an unmerged LoRA dir lacks chat_template.jinja!',
+          '# Ripple-65B Base MUST inject Sovereign ChatML + --trust-remote-code + long-ctx overrides in BOTH modes',
+          'from baffle_modal.vllm_runtime import summarize_vllm_fatal_tail, resolve_cached_model_dir',
           'rip_sp = get_model_family_spec("ripple-65b")',
+          'rip_env = prepare_vllm_env(rip_sp, fake_cuda, base_env={}, nvcc_path=missing_nvcc)',
+          'assert rip_env.get("VLLM_ALLOW_LONG_MAX_MODEL_LEN") == "1"',
+          'assert rip_sp.direct_reasoning_parser is None, "Ripple must use in-band ThinkTagStreamSplitter (base vocab lacks <think>)"',
           'for mode in ("interactive", "batch"):',
           '    rcmd = build_vllm_serve_cmd(',
           '        local_model_dir="/cache/hf/ripple",',
@@ -184,6 +187,29 @@ describe('Python vllm_runtime.py + ephemeral_vllm.py + forge_distill.py parity',
           '    )',
           '    assert "--trust-remote-code" in rcmd',
           '    assert "--chat-template" in rcmd',
+          '    assert "--hf-overrides" in rcmd and "65536" in rcmd[rcmd.index("--hf-overrides") + 1]',
+          '# Pydantic v2 ValidationError detail lines ("Value error, ...") must be preserved by summarize_vllm_fatal_tail',
+          'pyd_err = "pydantic_core._pydantic_core.ValidationError: 1 validation error for ModelConfig\\n  Value error, User-specified max_model_len (65536) is greater than the derived max_model_len (max_position_embeddings=8192.0)"',
+          'assert "max_position_embeddings=8192.0" in summarize_vllm_fatal_tail(pyd_err)',
+          '# 2xB200 / Ripple-65B host RAM sizing (>= 256 GiB) & parallel stripe NVMe stager integrity',
+          'from baffle_modal.vllm_runtime import compute_host_memory_mib, stage_dir_to_nvme_parallel',
+          'assert compute_host_memory_mib("ricursiveAI/Ripple-65B-Base-Preview", 2) == 262144',
+          'assert compute_host_memory_mib("ricursiveAI/Ripple-65B-Base-Preview", 1) == 262144',
+          'assert compute_host_memory_mib("Amazon-FMR/Ergo", 4) == 393216',
+          'assert compute_host_memory_mib("BAAI/AREX-2", 1) == 98304',
+          'with tempfile.TemporaryDirectory() as td:',
+          '    src_d = pathlib.Path(td) / "src"',
+          '    dst_d = pathlib.Path(td) / "dst"',
+          '    src_d.mkdir()',
+          '    (src_d / "config.json").write_text("{\\"ok\\":true}", encoding="utf-8")',
+          '    big_bytes = bytes((i * 31) & 0xff for i in range(5 * 1024 * 1024))',
+          '    (src_d / "model-00001-of-00003.safetensors").write_bytes(big_bytes)',
+          '    st_res = stage_dir_to_nvme_parallel(src_d, dst_d, workers=4, stripe_bytes=1024 * 1024, block_bytes=256 * 1024)',
+          '    assert st_res["staged"] is True and st_res["reused"] is False',
+          '    assert (dst_d / "model-00001-of-00003.safetensors").read_bytes() == big_bytes',
+          '    assert (dst_d / "config.json").read_text(encoding="utf-8") == "{\\"ok\\":true}"',
+          '    st_res2 = stage_dir_to_nvme_parallel(src_d, dst_d, workers=4, stripe_bytes=1024 * 1024)',
+          '    assert st_res2["reused"] is True',
           '',
           '# Verify ephemeral_vllm workers provision ephemeral_disk >= 512 GiB & forge_probe includes system framing',
           'ephem_src = pathlib.Path("baffle_modal/ephemeral_vllm.py").read_text(encoding="utf-8")',
@@ -651,5 +677,43 @@ describe('Distill Staged-Seed Passthrough, Stratified Sampling & Rejection Telem
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
     }
+  });
+
+  it('resolves B300 presets/pricing and AST-validates forge_trainer + forge_probe fast-paths', () => {
+    const pyBin = resolveTestPython();
+    const chk = spawnSync(
+      pyBin,
+      [
+        '-c',
+        [
+          'import ast, pathlib, sys',
+          'sys.path.insert(0, ".")',
+          'for f in ("baffle_modal/forge_trainer.py", "baffle_modal/forge_probe.py", "baffle_modal/inkling_quant.py"):',
+          '    ast.parse(pathlib.Path(f).read_text(encoding="utf-8"), filename=f)',
+          'from baffle_modal.forge_trainer import GPU_ALIASES, GPU_HOURLY_USD, _normalize_gpu, _patch_ricursive_for_fast_training',
+          'from baffle_modal.ephemeral_vllm import resolve_gpu_preset',
+          'assert _normalize_gpu("b300") == "B300"',
+          'assert _normalize_gpu("1xb300") == "B300"',
+          'assert _normalize_gpu("2xb300") == "B300:2"',
+          'assert _normalize_gpu("4xb300") == "B300:4"',
+          'assert GPU_HOURLY_USD["B300"] == 8.99',
+          'assert GPU_HOURLY_USD["B200"] == 7.49',
+          'assert GPU_HOURLY_USD["RTX-PRO-6000"] == 3.39',
+          'assert resolve_gpu_preset("1xb300") == ("B300", 1)',
+          'assert resolve_gpu_preset("2xb300") == ("B300:2", 2)',
+          'assert resolve_gpu_preset("4xb300") == ("B300:4", 4)',
+          'probe_src = pathlib.Path("baffle_modal/forge_probe.py").read_text(encoding="utf-8")',
+          'assert "use_cache=True" in probe_src',
+          'print("OK")',
+        ].join('\n'),
+      ],
+      { cwd: REPO_ROOT, encoding: 'utf8', windowsHide: true },
+    );
+    expect(chk.status, chk.stderr || chk.stdout).toBe(0);
+    expect(chk.stdout).toContain('OK');
+
+    const parsedB300 = parseForgeTrainArgs(['-m', 'ripple-65b-preview', '--gpu', 'b300']);
+    expect(parsedB300.gpu).toBe('b300');
+    expect(parsedB300.baseModel).toBe('ricursiveAI/Ripple-65B-Preview');
   });
 });

@@ -13,6 +13,7 @@
 import { buildBaffleSystemPrompt, SWA_SYNTAX_ANCHOR } from '../harness/prompt.js';
 import { extractBfOps } from '../harness/parser.js';
 import { scoreCompletion } from './verifier.js';
+import { buildDavaiForgeSystemPrompt } from './flows.js';
 
 export const BENCHMARK_TASKS = [
   {
@@ -111,6 +112,58 @@ export const STRESS_BENCHMARK_TASKS = [
 
 export const FULL_BENCHMARK_TASKS = [...BENCHMARK_TASKS, ...STRESS_BENCHMARK_TASKS];
 
+export const CODE_MODE_BENCHMARK_TASKS = [
+  {
+    id: 'davai-code-mode-bulk-refactor',
+    bucketTokens: 16384,
+    requireOps: true,
+    requireTx: true,
+    codeMode: true,
+    useDavaiPrompt: true,
+    chatTemplateKwargs: { enable_ops: true, enable_tx: true, enable_engineer: true },
+    expectedSentinels: ['@sym:URL_01'],
+    mustContain: ['verifySessionToken', '@sym:URL_01'],
+    mustNotContain: ['verifyLegacyToken'],
+    files: {
+      'src/auth.ts': 'export function verifyLegacyToken(tok: string) {\n  return fetch("https://old.internal/verify", { body: tok });\n}\n',
+      'src/routes.ts': 'import { verifyLegacyToken } from "./auth.ts";\nexport const check = (t: string) => verifyLegacyToken(t);\n',
+      'src/worker.ts': 'import { verifyLegacyToken } from "./auth.ts";\nexport const endpoint = "https://old.internal/verify";\nexport const run = (t: string) => verifyLegacyToken(t);\n',
+    },
+    prompt:
+      'In ONE atomic `tx` operation, rename `verifyLegacyToken` to `verifySessionToken` and replace `"https://old.internal/verify"` with `"@sym:URL_01"` across all `.ts` files under `src/`, returning a compact summary object.',
+  },
+  {
+    id: 'code-mode-gate-off-guard',
+    bucketTokens: 8192,
+    requireOps: true,
+    codeMode: false,
+    useDavaiPrompt: true,
+    chatTemplateKwargs: { enable_ops: true, enable_tx: false, enable_engineer: true },
+    expectedSentinels: [],
+    files: {
+      'src/a.js': 'export const retryCount = 2;\n',
+      'src/b.js': 'export const retryCount = 2;\n',
+    },
+    prompt:
+      'Update `retryCount` from `2` to `5` in both `src/a.js` (`export const retryCount = 2;`) and `src/b.js` (`export const retryCount = 2;`) in one batch.',
+  },
+  {
+    id: 'engineer-next-steps-runargs',
+    bucketTokens: 8192,
+    requireOps: false,
+    requireNextSteps: true,
+    platform: 'win32',
+    chatTemplateKwargs: { enable_ops: false, enable_tx: false, enable_engineer: true },
+    mustContain: ['--lora', 'ripple65b_instruct_bf_ops_v1', '4596'],
+    expectedSentinels: [],
+    files: {},
+    prompt:
+      'Do NOT emit any ops block. `ripple65b_instruct_bf_ops_v1` has finished merging to `/cache/merged/ripple65b_instruct_bf_ops_v1` for `ripple-65b-preview` (`2xb200`). Using `node .\\bin\\baffle.js` CLI flags (`--modal <gpu> -m <model> --lora <ckpt>`, plus `forge eval A1` and `--port <port> --sovereign`), give a 1-sentence summary and a `### Next Steps` PowerShell block with runargs to (1) run the `A1` evaluation suite and (2) launch an interactive sovereign session on port `4596`.',
+  },
+];
+
+export const EXTENDED_BENCHMARK_TASKS = [...FULL_BENCHMARK_TASKS, ...CODE_MODE_BENCHMARK_TASKS];
+
 function buildContextPadding(targetTokens) {
   if (!targetTokens || targetTokens <= 1024) return '';
   const line = '// [historical read log] module_state_ok=true checksum=9f81c2a0 latency_ms=12\n';
@@ -137,11 +190,20 @@ export async function runForgeEval({
   padContext = false,
   tasks = undefined,
 }) {
-  const activeTasks = tasks || (suite === 'full' ? FULL_BENCHMARK_TASKS : BENCHMARK_TASKS);
+  const activeTasks =
+    tasks ||
+    (suite === 'extended' || suite === 'all'
+      ? EXTENDED_BENCHMARK_TASKS
+      : suite === 'code-mode'
+        ? CODE_MODE_BENCHMARK_TASKS
+        : suite === 'full'
+          ? FULL_BENCHMARK_TASKS
+          : BENCHMARK_TASKS);
 
   const rows = [];
   let passCount = 0;
   let actionCount = 0;
+  let opsRequiredCount = 0;
   let payloadOkCount = 0;
   let replaceHitCount = 0;
   let sentinelOkCount = 0;
@@ -151,12 +213,21 @@ export async function runForgeEval({
 
   for (const task of activeTasks) {
     const plat = task.platform || 'linux';
-    const system = buildBaffleSystemPrompt({
-      grounding: `# Project Grounding\nWorking directory: /workspace\nPlatform: ${plat} (x64)`,
-    });
+    const grounding = `# Project ${task.useDavaiPrompt ? 'grounding' : 'Grounding'}\nWorking directory: /workspace\nPlatform: ${plat} (x64)`;
+    const system = task.useDavaiPrompt
+      ? buildDavaiForgeSystemPrompt({ grounding, codeMode: Boolean(task.codeMode) })
+      : buildBaffleSystemPrompt({ grounding, codeMode: Boolean(task.codeMode) });
     const pad = padContext ? buildContextPadding(task.bucketTokens) : '';
-    const tailAnchor = arm === 'A1' ? `\n\n${SWA_SYNTAX_ANCHOR}` : '';
+    const activeAnchor = task.useDavaiPrompt
+      ? SWA_SYNTAX_ANCHOR.replace(/bf_ops/g, 'da_ops')
+      : SWA_SYNTAX_ANCHOR;
+    const tailAnchor = arm === 'A1' && task.requireOps !== false ? `\n\n${activeAnchor}` : '';
     const userText = `${pad}${task.prompt}${tailAnchor}`;
+    const chatTemplateKwargs = task.chatTemplateKwargs || {
+      enable_ops: task.requireOps !== false,
+      enable_tx: Boolean(task.codeMode),
+      enable_engineer: true,
+    };
 
     const t0 = performance.now();
     let ttftMs = null;
@@ -167,6 +238,7 @@ export async function runForgeEval({
     for await (const ev of adapter.send({
       system,
       messages: [{ role: 'user', content: [{ type: 'text', text: userText }] }],
+      chatTemplateKwargs,
     })) {
       if ((ev.t === 'thinking' || ev.t === 'text') && ttftMs === null) {
         ttftMs = Math.max(1, Math.round(performance.now() - t0));
@@ -212,6 +284,9 @@ export async function runForgeEval({
       files: task.files,
       expectedSentinels: task.expectedSentinels,
       requireOps: task.requireOps,
+      requireTx: task.requireTx,
+      requireNextSteps: task.requireNextSteps,
+      codeMode: task.codeMode,
       platform: task.platform,
       mustContain: task.mustContain,
       mustNotContain: task.mustNotContain,
@@ -219,7 +294,10 @@ export async function runForgeEval({
     });
 
     if (scored.validProtocol) passCount++;
-    if (scored.emittedOps) actionCount++;
+    if (task.requireOps !== false) {
+      opsRequiredCount++;
+      if (scored.emittedOps) actionCount++;
+    }
     if (scored.breakdown.payloadDiscipline > 0) payloadOkCount++;
     if (scored.breakdown.replaceExact > 0) replaceHitCount++;
     if (scored.breakdown.sentinelHygiene > 0) sentinelOkCount++;
@@ -230,6 +308,7 @@ export async function runForgeEval({
     rows.push({
       id: task.id,
       bucketTokens: task.bucketTokens,
+      requireOps: task.requireOps !== false,
       reward: scored.reward,
       validProtocol: scored.validProtocol,
       emittedOps: scored.emittedOps,
@@ -240,10 +319,14 @@ export async function runForgeEval({
       tokPerSec,
       thinkingChars: thinking.length,
       reasons: scored.reasons,
+      ...(scored.reward < 1.0 || !scored.validProtocol
+        ? { outputPreview: String(text || '').slice(0, 360) }
+        : {}),
     });
   }
 
   const n = Math.max(1, activeTasks.length);
+  const actionDenom = opsRequiredCount > 0 ? opsRequiredCount : n;
   return {
     arm,
     suite,
@@ -251,7 +334,7 @@ export async function runForgeEval({
     provider: adapter.name,
     taskCount: activeTasks.length,
     protocolPassAt1: Number(((passCount / n) * 100).toFixed(1)),
-    actionEagerness: Number(((actionCount / n) * 100).toFixed(1)),
+    actionEagerness: Number((opsRequiredCount === 0 ? 100 : (actionCount / actionDenom) * 100).toFixed(1)),
     payloadDisciplineRate: Number(((payloadOkCount / n) * 100).toFixed(1)),
     uniqueReplaceHitRate: Number(((replaceHitCount / n) * 100).toFixed(1)),
     sentinelPreservationRate: Number(((sentinelOkCount / n) * 100).toFixed(1)),
@@ -332,7 +415,8 @@ export function formatForgeEvalCard(rep, opts = {}) {
   ];
 
   for (const r of rows) {
-    const ok = r.validProtocol && r.emittedOps && r.reward >= 1.0 && !r.cotLeak;
+    const actionMatch = r.requireOps === false ? !r.emittedOps : r.emittedOps;
+    const ok = r.validProtocol && actionMatch && r.reward >= 1.0 && !r.cotLeak;
     const partial = !ok && r.validProtocol && r.reward >= 0.7;
     const stIcon = ok
       ? `${c.green}✓ PASS${c.reset}  `
@@ -349,6 +433,10 @@ export function formatForgeEvalCard(rep, opts = {}) {
     );
     if (!ok && r.reasons?.length) {
       out.push(`${c.cyan}│${c.reset}   ${c.yellow}↳ ${r.reasons.join('; ')}${c.reset}`);
+    }
+    if (!ok && opts.verbose && r.outputPreview) {
+      const compactPreview = r.outputPreview.replace(/\r?\n/g, ' ⏎ ').slice(0, 220);
+      out.push(`${c.cyan}│${c.reset}   ${c.dim}raw: ${compactPreview}${c.reset}`);
     }
   }
 

@@ -16,6 +16,11 @@ export const MODAL_MODEL_ALIASES = {
   'ripple65b': 'ricursiveAI/Ripple-65B-Base-Preview',
   'ripple-65b-base': 'ricursiveAI/Ripple-65B-Base-Preview',
   'ripple-65b-base-preview': 'ricursiveAI/Ripple-65B-Base-Preview',
+  'ripple-65b-preview': 'ricursiveAI/Ripple-65B-Preview',
+  'ripple-65b-instruct': 'ricursiveAI/Ripple-65B-Preview',
+  'ripple65b-preview': 'ricursiveAI/Ripple-65B-Preview',
+  'ripple65b-instruct': 'ricursiveAI/Ripple-65B-Preview',
+  'ripple-65b-nvfp4': 'ricursiveAI/Ripple-65B-Preview-NVFP4',
   'arex-2': 'BAAI/AREX-2',
   'arex2': 'BAAI/AREX-2',
   'arex-2-27b': 'BAAI/AREX-2',
@@ -144,6 +149,27 @@ export const SOVEREIGN_MODEL_PROFILES = {
     watchouts:
       'Pretrain-only checkpoint (@ 8K seq len): requires Sovereign ChatML template injection, embed_tokens/lm_head training, and --trust-remote-code.',
   },
+  'ripple-65b-preview': {
+    id: 'ricursiveAI/Ripple-65B-Preview',
+    family: 'ripple_instruct',
+    license: 'Apache-2.0 (Ricursive Intelligence)',
+    architecture: '80-Layer Thin-and-Deep Dense Transformer (d_model=5120, 4:1 SWA 1024 + Global NoPE, 2M ctx)',
+    totalParams: '65B',
+    activeParams: '65B per token',
+    diskFootprint: '~125 GB BF16 safetensors (~33 GB NVFP4 in ricursiveAI/Ripple-65B-Preview-NVFP4)',
+    kvCache: 'Compact 4:1 SWA (64 × 1024w) + 16 Global NoPE (trained up to 2M ctx)',
+    recommendedGpu: 'Train: 1xb200 (180GB native BF16 LoRA) · Serve: 2xb200 (BF16) or 1xb200 (NVFP4/FP8)',
+    defaultTrainGpu: 'B200',
+    defaultServeGpu: '2xb200',
+    defaultTemperature: 0.3,
+    defaultTopP: 0.95,
+    supportsEnableThinking: false,
+    supportsReasoningEffort: false,
+    trustRemoteCode: true,
+    strengths: '80.52 Terminal-Bench 2.1 · 79.1 SWE-bench Pro v2.0 Hard · 98.3 AIME 2025 · 403B post-train tokens @ up to 2M ctx',
+    watchouts:
+      'Deliberative <think>...</think> RL model (subword <think> tags): train LoRA with --cot keep and DO NOT resize vocab or overwrite embed_tokens/lm_head.',
+  },
   'kimi-k3.1-pro': {
     id: 'moonshotai/Kimi-K3.1-Pro',
     family: 'kimi_k3',
@@ -231,7 +257,11 @@ export function getModelSpec(modelId) {
   }
   if (low.includes('varloop')) return SOVEREIGN_MODEL_PROFILES['inkling-2-varloop'];
   if (low.includes('inkling')) return SOVEREIGN_MODEL_PROFILES['inkling-2-mini'];
-  if (low.includes('ripple') || low.includes('ricursive')) return SOVEREIGN_MODEL_PROFILES['ripple-65b'];
+  if (low.includes('ripple') || low.includes('ricursive')) {
+    return low.includes('base')
+      ? SOVEREIGN_MODEL_PROFILES['ripple-65b']
+      : SOVEREIGN_MODEL_PROFILES['ripple-65b-preview'];
+  }
   if (low.includes('arex')) return SOVEREIGN_MODEL_PROFILES['arex-2'];
   if (low.includes('qwen3.8') || low.includes('qwen3.5') || low.includes('qwen3-next')) {
     return SOVEREIGN_MODEL_PROFILES['qwen3.8-27b'];
@@ -261,7 +291,9 @@ export function getModelSpec(modelId) {
 export function defaultForgeAdapterName(modelId) {
   const resolved = resolveHfModelId(modelId).toLowerCase();
   if (resolved.includes('inkling')) return 'inkling2_26b_bf_ops_v1';
-  if (resolved.includes('ripple')) return 'ripple65b_bf_ops_v1';
+  if (resolved.includes('ripple')) {
+    return resolved.includes('base') ? 'ripple65b_bf_ops_v1' : 'ripple65b_instruct_bf_ops_v1';
+  }
   if (resolved.includes('arex-2') || resolved.includes('arex2')) return 'arex2_27b_bf_ops_v1';
   if (resolved.includes('qwen3.8-27b')) return 'qwen38_27b_bf_ops_v1';
   const slug = resolved
@@ -282,6 +314,7 @@ export function defaultGpuForModel(modelId) {
   // repo maps to the single `ergo` profile whose `defaultServeGpu` is sized for MXFP4. Returning
   // that for the 1.17 TB mxfp8 / 2.22 TB bf16 repos would guarantee an immediate OOM.
   if (m.includes('ergo-bf16') || m.includes('ergo-mxfp8')) return '8xb200';
+  if (m.includes('ripple') && m.includes('nvfp4')) return '1xb200';
   const spec = getModelSpec(modelId);
   if (spec.defaultServeGpu) return spec.defaultServeGpu;
   // Ergo MXFP4 (626 GB) fits a 4xB200 node (720 GiB); the mxfp8 (1.17 TB) and bf16 (2.22 TB)
@@ -313,25 +346,28 @@ export function defaultMaxModelLenForConfig(modelId, gpuPreset) {
   const resolved = resolveHfModelId(modelId).toLowerCase();
   const g = String(gpuPreset || '').toLowerCase();
   if (resolved.includes('inkling') || resolved.includes('varloop')) {
-    if (g.includes('b200') || g.includes('h200')) return 262144;
+    if (g.includes('b300') || g.includes('b200') || g.includes('h200')) return 262144;
     if (g.includes('6000') || g.includes('h100') || g.includes('80gb')) return 131072;
     return 65536;
   }
   if (resolved.includes('ripple') || resolved.includes('ricursive')) {
-    if (g.includes('2xb200') || g.includes('4xb200') || g.includes('2xh200') || g.includes('4xh200')) return 131072;
+    // 1xB300 (288 GiB) fits full 125 GiB BF16 Ripple-65B on a single GPU (tp=1) with ~155 GiB KV headroom!
+    if (g.includes('b300') || g.includes('2xb200') || g.includes('4xb200') || g.includes('2xh200') || g.includes('4xh200')) {
+      return 131072;
+    }
     if (g.includes('b200')) return 65536;
     return 32768;
   }
   // `BAAI/AREX-2` & `Qwen/Qwen3.8-27B` (~54.4 GiB BF16 weights + compact 3:1 Gated DeltaNet KV):
-  //   - 1xB200 (180 GiB) / 1xH200 (141 GiB): 131,072 native BF16 context with huge headroom
+  //   - 1xB300 (288 GiB) / 1xB200 (180 GiB) / 1xH200 (141 GiB): 131,072 native BF16 context with huge headroom
   //   - RTX-PRO-6000 (96 GiB): ~41 GiB KV headroom -> 65,536 native BF16 context
   //   - 1xH100 / A100-80GB (80 GiB): ~25 GiB KV headroom -> 32,768..65,536 context
   if (resolved.includes('arex') || resolved.includes('qwen3.8') || resolved.includes('27b')) {
-    if (g.includes('b200') || g.includes('h200')) return 131072;
+    if (g.includes('b300') || g.includes('b200') || g.includes('h200')) return 131072;
     if (g.includes('6000')) return 65536;
     if (g.includes('h100') || g.includes('80gb')) return 32768;
     return 32768;
   }
-  if (resolved.includes('deepseek-v4') && g.includes('b200')) return 131072;
+  if (resolved.includes('deepseek-v4') && (g.includes('b300') || g.includes('b200'))) return 131072;
   return 65536;
 }

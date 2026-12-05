@@ -333,5 +333,88 @@ describe('seed scrubbing happens before anything leaves the host', () => {
     });
     expect(badBfOps.ok).toBe(false);
     expect(badBfOps.issues[0]).toMatch(/non-software prompt wrapped in `bf_ops`/);
+
+    const poisonedOmission = validateDatasetRecord({
+      messages: [
+        { role: 'system', content: 'sys' },
+        { role: 'user', content: 'Fix router' },
+        { role: 'assistant', content: '[…earlier turns omitted for context window…]' },
+        { role: 'user', content: 'Continue' },
+        { role: 'assistant', content: 'Done.' },
+      ],
+    });
+    expect(poisonedOmission.ok).toBe(false);
+    expect(poisonedOmission.issues[0]).toMatch(/synthetic context-omission placeholder/);
+  });
+
+  it('bounds long session histories without emitting assistant omission stubs and stages ripple-65b-preview cleanly', () => {
+    const home = tmpHome();
+    const sDir = path.join(home, 'sessions', 's1');
+    fs.mkdirSync(sDir, { recursive: true });
+    const events = [];
+    for (let t = 0; t < 18; t++) {
+      events.push(JSON.stringify({ type: 'user', text: `Turn ${t}: ${'x'.repeat(600)}` }));
+      events.push(
+        JSON.stringify({
+          type: 'assistant',
+          text: '```bf_ops\n{"ops":[{"op":"read","path":"src/a.js","lines":[1,20]}]}\n```',
+        }),
+      );
+    }
+    fs.writeFileSync(path.join(sDir, 'transcript.jsonl'), events.join('\n') + '\n', 'utf8');
+
+    const dataDir = path.join(home, 'forge_data');
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dataDir, 'sft_distilled.jsonl'),
+      Array.from({ length: 24 }, (_, idx) =>
+        JSON.stringify({
+          source: `distill:chat_${idx}`,
+          harness: 'distilled',
+          dialect: 'chat',
+          tags: ['distilled', 'mode:chat', 'has-cot', 'code'],
+          messages: [
+            { role: 'system', content: 'You are a concise systems engineer.' },
+            { role: 'user', content: `Explain lock-free ring buffer invariant #${idx}.` },
+            {
+              role: 'assistant',
+              content: `Invariant #${idx}: single-producer head advances with release semantics.`,
+              reasoning_content: 'Check acquire/release ordering.',
+            },
+          ],
+        }),
+      ).join('\n') + '\n',
+      'utf8',
+    );
+
+    const ds = buildForgeDataset({
+      sessionsDir: path.join(home, 'sessions'),
+      outDir: dataDir,
+      maxPromptChars: 4500,
+      includeSeeds: true,
+    });
+    // Zero assistant turns may contain the synthetic omission placeholder!
+    for (const row of ds.sftRows) {
+      for (const m of row.messages) {
+        if (m.role === 'assistant') {
+          expect(m.content).not.toBe('[…earlier turns omitted for context window…]');
+        }
+      }
+    }
+    expect(ds.baffleGroundedChatCount).toBeGreaterThan(0);
+    expect(ds.instructSftCount).toBeGreaterThan(0);
+    expect(ds.dpoByMode['unnecessary-ops-on-chat']).toBeGreaterThan(0);
+    expect(validateForgeJsonlFile(path.join(dataDir, 'sft_trajectories.jsonl')).ok).toBe(true);
+    expect(validateForgeJsonlFile(path.join(dataDir, 'sft_instruct.jsonl')).ok).toBe(true);
+
+    // Non-base Ripple-65B-Preview (`ripple_instruct`) auto-selects `--cot keep`, `r=32`, `lr=5e-5`, `16k` ctx, and `sft_instruct.jsonl`!
+    const trainCfg = parseForgeTrainArgs(['-m', 'ripple-65b-preview'], { home });
+    expect(trainCfg.baseModel).toBe('ricursiveAI/Ripple-65B-Preview');
+    expect(trainCfg.adapterName).toBe('ripple65b_instruct_bf_ops_v1');
+    expect(trainCfg.cotMode).toBe('keep');
+    expect(trainCfg.loraRank).toBe(32);
+    expect(trainCfg.learningRate).toBe(5e-5);
+    expect(trainCfg.maxSeqLength).toBe(16384);
+    expect(trainCfg.sftFile).toBe(path.join(dataDir, 'sft_instruct.jsonl'));
   });
 });

@@ -69,6 +69,8 @@ GPU_ALIASES = {
     "rtx-pro-6000": "RTX-PRO-6000",
     "rtc-pro-6000": "RTX-PRO-6000",
     "1xrtx-pro-6000": "RTX-PRO-6000",
+    "b300": "B300",
+    "1xb300": "B300",
     "b200": "B200",
     "1xb200": "B200",
     "h100": "H100",

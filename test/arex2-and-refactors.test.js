@@ -26,6 +26,10 @@ import {
   formatForgeEvalCard,
   scoreCompletion,
   buildForgeDataset,
+  synthesizeNegativeVariant,
+  computeDpoPairWeight,
+  DPO_FAILURE_MODE_WEIGHTS,
+  validateDatasetRecord,
 } from '../src/forge/index.js';
 import { ThinkTagStreamSplitter, discoverLocalHfToken } from '../src/baffle/modal_ephemeral.js';
 import { stripResidualThinkTags } from '../src/harness/loop.js';
@@ -400,6 +404,175 @@ describe('Post-be670670 Hardening: Prompt-Prefilled </think>, Verifier Traps & D
       // Also catches common HT_TOKEN=hf_... typo in ~/.baffle/.env
       fs.writeFileSync(path.join(iso.home, '.env'), 'HT_TOKEN=hf_typo_token_67890\n', 'utf8');
       expect(discoverLocalHfToken({ home: iso.home, env: {}, cwd: iso.work })).toBe('hf_typo_token_67890');
+    } finally {
+      iso.dispose();
+    }
+  });
+
+  it('calibrates Robust DPO defaults, failure-mode weights, context-matched negatives & Python marginality gating', () => {
+    const iso = isolatedHome();
+    try {
+      // 1. Calibrated Robust DPO defaults (`loss=robust`, `beta=0.35`, `lr=2e-6`, `maxMargin=1.5`, `rpo=0.1`)
+      const defParsed = parseForgeTrainArgs(['-m', 'ripple-65b-preview', '--dpo-only'], {
+        sub: 'train',
+        home: iso.home,
+      });
+      expect(defParsed.dpoLossType).toBe('robust');
+      expect(defParsed.dpoLabelSmoothing).toBe(0.1);
+      expect(defParsed.dpoRpoAlpha).toBe(0.1);
+      expect(defParsed.dpoBeta).toBe(0.35);
+      expect(defParsed.dpoLr).toBe(2e-6);
+      expect(defParsed.dpoMaxMargin).toBe(1.5);
+
+      const customParsed = parseForgeTrainArgs(
+        [
+          '-m',
+          'ripple-65b-preview',
+          '--dpo-loss',
+          'ipo',
+          '--label-smoothing',
+          '0.15',
+          '--rpo-alpha',
+          '0.2',
+          '--dpo-steps',
+          '18',
+        ],
+        { sub: 'train', home: iso.home },
+      );
+      const ctl = new ForgeTrainController(customParsed);
+      const spawnArgs = ctl.buildModalSpawnSpec({ includeJobId: false }).args;
+      expect(spawnArgs).toContain('--dpo-loss-type');
+      expect(spawnArgs).toContain('ipo');
+      expect(spawnArgs).toContain('--dpo-label-smoothing');
+      expect(spawnArgs).toContain('0.15');
+      expect(spawnArgs).toContain('--dpo-rpo-alpha');
+      expect(spawnArgs).toContain('0.2');
+      expect(spawnArgs).toContain('--dpo-steps');
+      expect(spawnArgs).toContain('18');
+
+      // 2. Per-failure-mode weights & context-matched synthetic negatives
+      expect(DPO_FAILURE_MODE_WEIGHTS['real-session-inline-json']).toBe(1.0);
+      expect(DPO_FAILURE_MODE_WEIGHTS['native-tool-bleed']).toBe(1.0);
+      expect(DPO_FAILURE_MODE_WEIGHTS['hesitant-prose-no-op']).toBe(0.25);
+      expect(DPO_FAILURE_MODE_WEIGHTS['unnecessary-ops-on-chat']).toBe(0.3);
+      expect(computeDpoPairWeight({ failureMode: 'distill-ok', scoreGap: 0.25 })).toBeCloseTo(0.275, 3);
+
+      const realChosen = [
+        'Inspecting target module.',
+        '',
+        '```bf_ops',
+        '{"ops":[{"op":"replace","path":"baffle/src/router.js","old":"@1","new":"@2"}]}',
+        '--baffle:1--',
+        'const retries = 1;\nexport default retries;',
+        '--baffle:end--',
+        '--baffle:2--',
+        'const retries = 3;\nconst backoff = 250;\nexport { retries, backoff };',
+        '--baffle:end--',
+        '```',
+      ].join('\n');
+
+      const badSchema = synthesizeNegativeVariant(realChosen, 'hallucinated-field');
+      expect(badSchema).toContain('baffle/src/router.js');
+      expect(badSchema).toContain('"file_path"');
+      expect(badSchema).toContain('"old_string"');
+      expect(badSchema).not.toContain('src/auth.js');
+
+      const badInline = synthesizeNegativeVariant(realChosen, 'inline-json-escaping');
+      expect(badInline).toContain('baffle/src/router.js');
+      expect(badInline).not.toContain('--baffle:1--');
+      expect(badInline).toContain('\\n');
+
+      const badBleed = synthesizeNegativeVariant(realChosen, 'native-tool-bleed');
+      expect(badBleed).toContain('<tool_call>');
+      expect(badBleed).toContain('baffle/src/router.js');
+
+      const valOk = validateDatasetRecord({
+        prompt: [{ role: 'user', content: 'Update router.js' }],
+        chosen: realChosen,
+        rejected: badSchema,
+        weight: 0.75,
+        tags: ['sovereign', 'single-turn'],
+      });
+      expect(valOk.ok).toBe(true);
+
+      // 3. Python helpers: `_compute_dpo_pair_weight`, `_order_and_weight_dpo_rows`, `_apply_cot_mode_to_dpo_row`,
+      //    and `_compute_weighted_marginal_dpo_losses`
+      const venvPy =
+        process.platform === 'win32'
+          ? path.join(REPO_ROOT, '.venv', 'Scripts', 'python.exe')
+          : path.join(REPO_ROOT, '.venv', 'bin', 'python');
+      const pyBin = fs.existsSync(venvPy) ? venvPy : process.platform === 'win32' ? 'python' : 'python3';
+      const pyCheck = spawnSync(
+        pyBin,
+        [
+          '-c',
+          [
+            'import sys',
+            'sys.path.insert(0, ".")',
+            'from baffle_modal.model_specs import get_model_family_spec',
+            'from baffle_modal.forge_trainer import (',
+            '    _apply_cot_mode_to_dpo_row,',
+            '    _compute_dpo_pair_weight,',
+            '    _order_and_weight_dpo_rows,',
+            '    _compute_weighted_marginal_dpo_losses,',
+            ')',
+            'base_sp = get_model_family_spec("ripple-65b")',
+            'inst_sp = get_model_family_spec("ripple-65b-preview")',
+            'assert _compute_dpo_pair_weight({"failureMode": "base-runon-user-turn"}, base_sp) == 0.85',
+            'assert _compute_dpo_pair_weight({"failureMode": "base-runon-user-turn"}, inst_sp) == 0.35',
+            'assert _compute_dpo_pair_weight({"failureMode": "hesitant-prose-no-op"}, inst_sp) == 0.25',
+            'assert _compute_dpo_pair_weight({"failureMode": "native-tool-bleed"}, inst_sp) == 1.0',
+            '# Verify round-robin source interleaving + priority ordering',
+            'rows = [',
+            '    {"source": "sessA", "failureMode": "hesitant-prose-no-op"},',
+            '    {"source": "sessA", "failureMode": "native-tool-bleed"},',
+            '    {"source": "sessB", "failureMode": "unclosed-payload"},',
+            ']',
+            'ord_rows, ord_w, summ = _order_and_weight_dpo_rows(rows, inst_sp)',
+            'assert [r["source"] for r in ord_rows[:2]] == ["sessA", "sessB"]',
+            'assert ord_w[0] == 1.0 and ord_w[1] == 0.95 and ord_w[2] == 0.25',
+            '# Verify --cot keep shares identical <think> prefix on CoT-less rejected so CoT log-ratio cancels!',
+            '_, c_keep, r_keep = _apply_cot_mode_to_dpo_row({',
+            '    "prompt": [{"role": "user", "content": "hi"}],',
+            '    "chosen": "```bf_ops\\n{\\"ops\\":[]}\\n```",',
+            '    "chosenReasoning": "check path first",',
+            '    "rejected": "<tool_call>{}</tool_call>",',
+            '    "failureMode": "native-tool-bleed",',
+            '}, "keep")',
+            'assert c_keep.startswith("<think>\\ncheck path first\\n</think>\\n")',
+            'assert r_keep.startswith("<think>\\ncheck path first\\n</think>\\n")',
+            '# Verify leaked-cot-think-tag does NOT get masked with clean <think>',
+            '_, _, r_leak = _apply_cot_mode_to_dpo_row({',
+            '    "prompt": [{"role": "user", "content": "hi"}],',
+            '    "chosen": "ok",',
+            '    "chosenReasoning": "step 1",',
+            '    "rejected": "bad\\n</think>\\nok",',
+            '    "failureMode": "leaked-cot-think-tag",',
+            '}, "keep")',
+            'assert r_leak == "bad\\n</think>\\nok"',
+            'try:',
+            '    import torch',
+            '    raw = torch.tensor([1.0, 1.0], dtype=torch.float32)',
+            '    c_r = torch.tensor([0.1, 2.5], dtype=torch.float32)',
+            '    r_r = torch.tensor([0.0, -1.5], dtype=torch.float32)',
+            '    live_c = torch.tensor([-0.4, 0.2], dtype=torch.float32, requires_grad=True)',
+            '    pw = torch.tensor([1.0, 0.25], dtype=torch.float32)',
+            '    adj = _compute_weighted_marginal_dpo_losses(raw, c_r, r_r, live_chosen_rewards=live_c, pair_weights=pw, max_margin=1.5)',
+            '    # Pair 1 (margin=4.0 >> 1.5, weight=0.25) must be heavily attenuated vs Pair 0 (margin=0.1, squeezed chosen)',
+            '    assert float(adj[1]) < 0.01 and float(adj[0]) > 0.9',
+            '    adj.sum().backward()',
+            '    assert live_c.grad is not None and float(live_c.grad[0]) < 0.0',
+            'except ImportError:',
+            '    pass',
+            'print("ROBUST_DPO_OK")',
+          ].join('\n'),
+        ],
+        { cwd: REPO_ROOT, encoding: 'utf8', windowsHide: true },
+      );
+      if (!pyCheck.error || pyCheck.error.code !== 'ENOENT') {
+        expect(pyCheck.status).toBe(0);
+        expect(pyCheck.stdout).toContain('ROBUST_DPO_OK');
+      }
     } finally {
       iso.dispose();
     }

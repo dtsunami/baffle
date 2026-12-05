@@ -91,7 +91,10 @@ export function ForgeTrainPane({ controller, onClose, onHotSpawn }) {
   });
 
   const isDpo = snap.stage.startsWith('dpo') || (snap.dpoTicks.length > 0 && snap.stage === 'done');
-  const ticks = isDpo ? snap.dpoTicks : snap.sftTicks;
+  // cDPO warmup: the phase flips before the first DPO tick (TRL re-tokenizes pairs, then step 1 ~= 60s). Keep
+  // the finished SFT step/bar on screen instead of rendering a 0/0 bar with no ETA and $0.000 burn.
+  const dpoWarmup = isDpo && snap.dpoTicks.length === 0;
+  const ticks = isDpo && snap.dpoTicks.length ? snap.dpoTicks : snap.sftTicks;
   const last = ticks[ticks.length - 1] || null;
   const step = last?.step || 0;
   const total = last?.total_steps || snap.smokeSteps || 0;
@@ -147,8 +150,8 @@ export function ForgeTrainPane({ controller, onClose, onHotSpawn }) {
         Text,
         { color: 'gray' },
         `${snap.gpuInfo?.name || snap.gpu.toUpperCase()}` +
-          (snap.gpuInfo?.vramGiB ? ` (${last?.vram_gib ?? snap.modelInfo?.reservedGiB ?? 0}/${snap.gpuInfo.vramGiB} GiB)` : '') +
-          ` · $${(snap.doneMeta?.costUsd ?? last?.cost_usd ?? 0).toFixed(3)}`,
+          (snap.gpuInfo?.vramGiB ? ` (${snap.lastAnyTick?.vram_gib ?? last?.vram_gib ?? snap.modelInfo?.reservedGiB ?? 0}/${snap.gpuInfo.vramGiB} GiB)` : '') +
+          ` · $${(snap.doneMeta?.costUsd ?? snap.lastAnyTick?.cost_usd ?? last?.cost_usd ?? 0).toFixed(3)}`,
       ),
     ),
 
@@ -164,7 +167,8 @@ export function ForgeTrainPane({ controller, onClose, onHotSpawn }) {
         total > 0
           ? `  [${renderBar(step, total, 24)}] ${step}/${total} (${pct}%)` +
               (avgStepSec > 0 ? ` · ${avgStepSec.toFixed(1)}s/it` : '') +
-              (etaSec !== null ? ` · ETA ${fmtSec(etaSec)}` : '')
+              (etaSec !== null ? ` · ETA ${fmtSec(etaSec)}` : '') +
+              (dpoWarmup ? ' · DPO warmup (building preference pairs)' : '')
           : '',
         snap.modelInfo
           ? ` · LoRA ${(snap.modelInfo.trainableParams / 1e6).toFixed(1)}M (${snap.loraRank}r${snap.modelInfo.resumed ? ', RESUMED' : ''})`

@@ -234,7 +234,13 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
       if (sub === 'eval') {
         const arm = (rest[1] || 'A1').toUpperCase() === 'A0' ? 'A0' : 'A1';
         push({ role: 'system', text: `Running Baffle Forge Ablation Eval [${arm}] against ${session.router.name}/${session.router.model}…` });
-        const suite = rest.includes('--core') ? 'core' : 'full';
+        const suite = rest.includes('--extended') || rest.includes('--all')
+          ? 'extended'
+          : rest.includes('--code-mode')
+            ? 'code-mode'
+            : rest.includes('--core')
+              ? 'core'
+              : 'full';
         const rep = await runForgeEval({ adapter: session.router, arm, suite, padContext: rest.includes('--pad-context') });
         push({
           role: 'system',

@@ -11,7 +11,8 @@ import { EventEmitter } from 'node:events';
 import { extractBfOps } from './parser.js';
 import { normalizeBfBatch } from './planner.js';
 import { executeBfBatch, formatBfResults } from './executor.js';
-import { SWA_SYNTAX_ANCHOR } from './prompt.js';
+import { opBfTx, saveBaffleTxState } from './tx.js';
+import { buildBaffleSystemPrompt, SWA_SYNTAX_ANCHOR } from './prompt.js';
 
 const MAX_STEPS = 48;
 const MAX_REPAIRS = 2;
@@ -214,6 +215,22 @@ export class BaffleAgent extends EventEmitter {
     this.busy = false;
     this.controller = null;
     this.steers = [];
+    /** Operator `tx` snippets typed mid-run, applied atomically at the next turn boundary. */
+    this.pendingTx = [];
+    /** Chronological session log of both agent and operator `tx` REPL executions. */
+    this.txHistory = [];
+    this.nextTxSeq = 1;
+    /** Staged system prompt rebuild when `/tx on|off` is toggled while a turn is in flight. */
+    this.pendingSystemPrompt = null;
+    this.txState =
+      deps.txState && typeof deps.txState === 'object' && !Array.isArray(deps.txState)
+        ? deps.txState
+        : {};
+    if (Array.isArray(deps.txHistory) && deps.txHistory.length) {
+      this.txHistory = deps.txHistory.slice(-500);
+      const maxSeq = this.txHistory.reduce((m, e) => Math.max(m, Number(e?.seq) || 0), 0);
+      this.nextTxSeq = maxSeq + 1;
+    }
     this.stats = { turns: 0, ops: 0, inTokens: 0, outTokens: 0, cost: 0 };
   }
 
@@ -225,6 +242,223 @@ export class BaffleAgent extends EventEmitter {
 
   cancel() {
     this.controller?.abort();
+  }
+
+  /**
+   * Toggle LLM Code Mode (`cfg.codeMode`) cleanly: rebuilds `this.systemPrompt` immediately
+   * when idle, or stages the rebuild for the next turn boundary when `this.busy` is true so
+   * an in-flight turn's cached prefix is never mutated mid-stream.
+   */
+  setCodeMode(enabled) {
+    const next = Boolean(enabled);
+    if (this.cfg) this.cfg.codeMode = next;
+    const basePrompt = this.pendingSystemPrompt ?? this.systemPrompt ?? '';
+    const groundIdx = basePrompt.indexOf('# Project Grounding');
+    const grounding = groundIdx >= 0 ? basePrompt.slice(groundIdx) : '';
+    const rebuilt = buildBaffleSystemPrompt({ grounding, codeMode: next });
+    if (this.busy) {
+      this.pendingSystemPrompt = rebuilt;
+      return { codeMode: next, staged: true, applied: false };
+    }
+    this.pendingSystemPrompt = null;
+    this.systemPrompt = rebuilt;
+    return { codeMode: next, staged: false, applied: true, chars: rebuilt.length };
+  }
+
+  /**
+   * Run an operator `tx` REPL snippet immediately when idle, or queue it for atomic
+   * application at the next turn/step boundary when a model turn is in flight.
+   */
+  runOperatorTx(code, opts = {}) {
+    const src = String(code || '').trim();
+    if (!src) throw new Error('empty tx snippet');
+    if (this.busy) {
+      this.pendingTx.push({ code: src, description: opts.description, ts: Date.now() });
+      const safePreview = this.sanitizer ? this.sanitizer.scrub(src) : src;
+      this.emit('tx-queued', { code: safePreview, queued: this.pendingTx.length });
+      return { queued: true, position: this.pendingTx.length };
+    }
+    const entry = this.#execSingleOperatorTx({ code: src, description: opts.description });
+    void this.#persistKeymap();
+    this.emit('tx-applied', { applied: 1, entries: [entry], immediate: true });
+    return { queued: false, entry };
+  }
+
+  /**
+   * Sentinel-scrubbed snapshot of the shared `tx` REPL transcript and live `state` keys/values.
+   */
+  txSnapshot() {
+    const statePreview = {};
+    for (const [k, v] of Object.entries(this.txState || {})) {
+      let s;
+      try {
+        s = typeof v === 'string' ? v : JSON.stringify(v);
+      } catch {
+        s = String(v);
+      }
+      if (s === undefined) s = String(v);
+      if (this.sanitizer) s = this.sanitizer.scrub(s);
+      statePreview[k] = s.length > 400 ? `${s.slice(0, 400)}… (${s.length} chars)` : s;
+    }
+    return {
+      codeMode: Boolean(this.cfg?.codeMode),
+      queued: this.pendingTx.map((p, i) => ({
+        position: i + 1,
+        code: this.sanitizer ? this.sanitizer.scrub(p.code) : p.code,
+        description: p.description ? (this.sanitizer ? this.sanitizer.scrub(p.description) : p.description) : null,
+        ts: p.ts,
+      })),
+      stateKeys: Object.keys(this.txState || {}),
+      statePreview,
+      entries: this.txHistory.slice(-200),
+    };
+  }
+
+  #recordTxEntry(spec) {
+    const entry = {
+      seq: this.nextTxSeq++,
+      ts: Date.now(),
+      ...spec,
+    };
+    this.txHistory.push(entry);
+    if (this.txHistory.length > 500) this.txHistory.shift();
+    return entry;
+  }
+
+  #appendUserMessage(text) {
+    if (!text) return;
+    const prev = this.messages[this.messages.length - 1];
+    if (prev && prev.role === 'user') {
+      prev.content[0].text = `${prev.content[0].text}\n\n${text}`;
+    } else {
+      this.messages.push({ role: 'user', content: [{ type: 'text', text }] });
+    }
+  }
+
+  #execSingleOperatorTx({ code, description }) {
+    const started = Date.now();
+    const safeCode = this.sanitizer ? this.sanitizer.scrub(code) : code;
+    const safeDesc = description
+      ? this.sanitizer
+        ? this.sanitizer.scrub(description)
+        : description
+      : null;
+
+    try {
+      const { result } = opBfTx(
+        { op: 'tx', code: safeCode, description: safeDesc, allowImplicitReturn: true },
+        {
+          sandbox: this.sandbox,
+          journal: this.journal,
+          sanitizer: this.sanitizer,
+          vault: this.vault,
+          cfg: this.cfg,
+          txState: this.txState,
+        },
+      );
+      const durationMs = Date.now() - started;
+      const safeResult = this.sanitizer ? this.sanitizer.scrubValue(result) : result;
+      const entry = this.#recordTxEntry({
+        origin: 'operator',
+        code: safeCode,
+        description: safeDesc,
+        ok: true,
+        durationMs,
+        opsCount: safeResult.opsCount,
+        changes: safeResult.changes || [],
+        logs: safeResult.logs || [],
+        output: safeResult.output,
+        note: safeResult.note || null,
+      });
+
+      const summaryLines = [
+        `The operator ran a \`tx\` script in the shared Code Mode REPL:`,
+        '```js',
+        safeCode,
+        '```',
+        `Result: ${(safeResult.changes || []).length} file(s) changed (${safeResult.opsCount} fs ops, ${durationMs}ms)` +
+          (safeResult.note ? ` [${safeResult.note}]` : ''),
+      ];
+      for (const c of safeResult.changes || []) {
+        summaryLines.push(`  ${c.path} ${c.action} (${c.delta >= 0 ? '+' : ''}${c.delta} lines)`);
+      }
+      if (safeResult.logs?.length) summaryLines.push(`logs:\n${safeResult.logs.join('\n')}`);
+      if (safeResult.output !== undefined) summaryLines.push(`return:\n${safeResult.output}`);
+
+      const ledgerText = summaryLines.join('\n');
+      this.#appendUserMessage(ledgerText);
+      this.audit?.append('op.operator-tx', {
+        ok: true,
+        opsCount: safeResult.opsCount,
+        changes: (safeResult.changes || []).length,
+      });
+      this.logEvent?.('operator-tx', {
+        code: safeCode,
+        ...(safeDesc ? { description: safeDesc } : {}),
+        ok: true,
+        durationMs,
+        opsCount: safeResult.opsCount,
+        changes: safeResult.changes,
+        logs: safeResult.logs,
+        output: safeResult.output,
+        ...(safeResult.note ? { note: safeResult.note } : {}),
+        text: ledgerText,
+      });
+      saveBaffleTxState(this.sessionDir, this.txState, this.sanitizer);
+      this.stats.ops += 1;
+      return entry;
+    } catch (err) {
+      const durationMs = Date.now() - started;
+      const rawMsg = err?.message || String(err);
+      const safeMsg = this.sanitizer ? this.sanitizer.scrub(rawMsg) : rawMsg;
+      const entry = this.#recordTxEntry({
+        origin: 'operator',
+        code: safeCode,
+        description: safeDesc,
+        ok: false,
+        durationMs,
+        error: safeMsg,
+      });
+      const ledgerText = [
+        `The operator ran a \`tx\` script in the shared Code Mode REPL, and it threw (no changes written):`,
+        '```js',
+        safeCode,
+        '```',
+        `Error: ${safeMsg}`,
+      ].join('\n');
+      this.#appendUserMessage(ledgerText);
+      this.audit?.append('op.operator-tx.error', { error: safeMsg });
+      this.logEvent?.('operator-tx', {
+        code: safeCode,
+        ...(safeDesc ? { description: safeDesc } : {}),
+        ok: false,
+        error: safeMsg,
+        text: ledgerText,
+      });
+      return entry;
+    }
+  }
+
+  #applyPendingTx() {
+    if (!this.pendingTx.length) return 0;
+    const batch = this.pendingTx.splice(0, this.pendingTx.length);
+    const entries = [];
+    for (const item of batch) {
+      entries.push(this.#execSingleOperatorTx(item));
+    }
+    void this.#persistKeymap();
+    this.emit('tx-applied', { applied: entries.length, entries, immediate: false });
+    return entries.length;
+  }
+
+  #applyPendingSystemPrompt() {
+    if (this.pendingSystemPrompt == null) return false;
+    this.systemPrompt = this.pendingSystemPrompt;
+    this.pendingSystemPrompt = null;
+    const result = { applied: true, codeMode: Boolean(this.cfg?.codeMode) };
+    this.logEvent?.('prompts-applied', result);
+    this.emit('prompts-applied', result);
+    return true;
   }
 
   async #persistKeymap() {
@@ -247,12 +481,15 @@ export class BaffleAgent extends EventEmitter {
       const safeInput = this.sanitizer.scrub(rawUserInput);
       await this.#persistKeymap();
 
-      this.messages.push({ role: 'user', content: [{ type: 'text', text: safeInput }] });
+      this.#appendUserMessage(safeInput);
       this.logEvent?.('user', { text: safeInput });
 
       let repairs = 0;
       let nudges = 0;
       let consecutiveReadOnlySteps = 0;
+      let lastFailedOpsSignature = '';
+      let duplicateBatchBreaks = 0;
+      let forcedSynthesisSent = false;
       const seenReadRanges = new Set();
 
       for (let step = 0; step < MAX_STEPS; step++) {
@@ -261,20 +498,15 @@ export class BaffleAgent extends EventEmitter {
           return;
         }
 
-        // Drain mid-run operator steers
+        // Drain mid-run operator `tx` REPL interactions, steers, and staged Code-Mode prompt toggles
+        // atomically at the turn boundary so neither `txState` nor `systemPrompt` mutates mid-stream!
+        this.#applyPendingTx();
         if (this.steers.length > 0) {
           const combined = this.steers.splice(0).join('\n');
-          this.messages.push({
-            role: 'user',
-            content: [
-              {
-                type: 'text',
-                text: `Operator steer (supersedes prior instruction):\n${combined}`,
-              },
-            ],
-          });
+          this.#appendUserMessage(`Operator steer (supersedes prior instruction):\n${combined}`);
           this.logEvent?.('steered', { text: combined });
         }
+        this.#applyPendingSystemPrompt();
 
         // Auto-compact older multi-file `bf_results` payloads ONLY when approaching ~80% of the active
         // context window (e.g. ~680 KB / ~210k tokens on 256k B200, or ~2.5 MB on `--ctx 1m`!).
@@ -303,6 +535,11 @@ export class BaffleAgent extends EventEmitter {
             messages: this.messages,
             signal,
             isFollowUpStep: step > 0,
+            chatTemplateKwargs: {
+              enable_ops: true,
+              enable_tx: Boolean(this.cfg?.codeMode),
+              enable_engineer: true,
+            },
           })) {
             if (ev.t === 'thinking') {
               fullThinking += ev.delta;
@@ -387,7 +624,7 @@ export class BaffleAgent extends EventEmitter {
         // No ops emitted -> check whether the model prematurely stalled (announced intent without
         // emitting a `bf_ops` block, or emitted empty output) before treating it as done!
         if (!extracted.ops) {
-          if (this.steers.length > 0) {
+          if (this.pendingTx.length > 0 || this.steers.length > 0) {
             nudges = 0;
             continue;
           }
@@ -414,6 +651,32 @@ export class BaffleAgent extends EventEmitter {
           continue;
         }
 
+        // Circuit breaker when a model ignores `[CONVERGENCE_REQUIRED]` or repeats an identical all-failing
+        // `bf_ops` batch (prevents 40-step degenerated loops on nonexistent paths or OOD context collapse!).
+        const curOpsSig = JSON.stringify(norm.ops);
+        const batchAllReadOnly = norm.ops.length > 0 && norm.ops.every((o) => READ_ONLY_OPS.has(o.op));
+        if ((curOpsSig === lastFailedOpsSignature && lastFailedOpsSignature !== '') || (forcedSynthesisSent && batchAllReadOnly)) {
+          duplicateBatchBreaks++;
+          if (duplicateBatchBreaks >= 2) {
+            this.emit('error', {
+              message: 'Halted repeated bf_ops loop — model failed to transition to prose synthesis after [CONVERGENCE_REQUIRED].',
+            });
+            return;
+          }
+          this.messages.push({
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text:
+                  '[CONVERGENCE_REQUIRED] [DUPLICATE_OPS_BLOCKED] Your `bf_ops` batch repeated a failed operation or ignored `[CONVERGENCE_REQUIRED]`. ' +
+                  'Do NOT emit any `bf_ops` code block — answer the user directly in plain prose right now.',
+              },
+            ],
+          });
+          continue;
+        }
+
         this.emit('ops-parsed', norm.ops);
 
         const outcome = await executeBfBatch(norm.ops, {
@@ -425,6 +688,7 @@ export class BaffleAgent extends EventEmitter {
           voice: this.voice,
           mandate: this.cfg?.mandate,
           cfg: this.cfg,
+          txState: this.txState,
           sessionDir: this.sessionDir,
           shellTimeout: this.cfg?.shellTimeout || 120_000,
           signal,
@@ -435,7 +699,69 @@ export class BaffleAgent extends EventEmitter {
             }),
         });
 
-        this.stats.ops += outcome.results.filter((r) => r.ok).length;
+        let hadCommittedTx = false;
+        for (let i = 0; i < norm.ops.length; i++) {
+          if (norm.ops[i].op !== 'tx') continue;
+          const res = outcome.results?.find((r) => r.index === i);
+          const err = outcome.errors?.find((e) => e.index === i);
+          const safeCode = this.sanitizer ? this.sanitizer.scrub(norm.ops[i].code) : norm.ops[i].code;
+          const safeDesc = norm.ops[i].description
+            ? this.sanitizer
+              ? this.sanitizer.scrub(norm.ops[i].description)
+              : norm.ops[i].description
+            : null;
+          if (res?.ok && res.result) {
+            hadCommittedTx = true;
+            const txEntry = this.#recordTxEntry({
+              origin: 'agent',
+              turn: this.stats.turns,
+              code: safeCode,
+              description: safeDesc,
+              ok: true,
+              opsCount: res.result.opsCount,
+              changes: res.result.changes || [],
+              logs: res.result.logs || [],
+              output: res.result.output,
+              note: res.result.note || null,
+            });
+            this.logEvent?.('agent-tx', {
+              turn: txEntry.turn,
+              code: txEntry.code,
+              ...(txEntry.description ? { description: txEntry.description } : {}),
+              ok: true,
+              opsCount: txEntry.opsCount,
+              changes: txEntry.changes,
+              ...(txEntry.logs?.length ? { logs: txEntry.logs } : {}),
+              ...(txEntry.output !== undefined ? { output: txEntry.output } : {}),
+              ...(txEntry.note ? { note: txEntry.note } : {}),
+            });
+          } else if (err || outcome.status !== 'ok') {
+            const txEntry = this.#recordTxEntry({
+              origin: 'agent',
+              turn: this.stats.turns,
+              code: safeCode,
+              description: safeDesc,
+              ok: false,
+              error:
+                err?.message ||
+                (outcome.status === 'plan-failed' ? 'batch rejected at plan time' : `batch ${outcome.status}`),
+            });
+            this.logEvent?.('agent-tx', {
+              turn: txEntry.turn,
+              code: txEntry.code,
+              ...(txEntry.description ? { description: txEntry.description } : {}),
+              ok: false,
+              error: txEntry.error,
+            });
+          }
+        }
+        if (hadCommittedTx) {
+          saveBaffleTxState(this.sessionDir, this.txState, this.sanitizer);
+        }
+
+        const okOpsCount = outcome.results.filter((r) => r.ok).length;
+        this.stats.ops += okOpsCount;
+        lastFailedOpsSignature = okOpsCount === 0 && norm.ops.length > 0 ? curOpsSig : '';
         await this.#persistKeymap();
 
         const formatted = formatBfResults(outcome);
@@ -470,6 +796,7 @@ export class BaffleAgent extends EventEmitter {
 
         let convergenceHint = '';
         if (forceSynthesisNow) {
+          forcedSynthesisSent = true;
           convergenceHint =
             `\n\n[CONVERGENCE_REQUIRED] You have executed ${consecutiveReadOnlySteps} consecutive read-only inspection turns` +
             (duplicateReadCount > 0 ? ' (including duplicate reads of files already in context)' : '') +
@@ -509,6 +836,8 @@ export class BaffleAgent extends EventEmitter {
         message: `Stopped after ${MAX_STEPS} turns without a final prose conclusion (try narrowing the prompt or steering with follow-up instructions).`,
       });
     } finally {
+      this.#applyPendingTx();
+      this.#applyPendingSystemPrompt();
       this.busy = false;
       this.controller = null;
     }

@@ -11,9 +11,62 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 
-SOVEREIGN_CHATML_TEMPLATE = """{%- if messages[0]['role'] == 'system' %}
-    {{- '<|im_start|>system\\n' + messages[0]['content'] + '<|im_end|>\\n' }}
-{%- endif %}
+SOVEREIGN_CHATML_TEMPLATE = """{%- set has_sys = (messages | length > 0) and (messages[0]['role'] == 'system') -%}
+{%- set raw_sys = messages[0]['content'] if has_sys else '' -%}
+{%- if enable_ops is defined -%}
+    {%- set eff_ops = true if enable_ops else false -%}
+{%- elif enable_da_ops is defined -%}
+    {%- set eff_ops = true if enable_da_ops else false -%}
+{%- elif enable_bf_ops is defined -%}
+    {%- set eff_ops = true if enable_bf_ops else false -%}
+{%- elif ops_mode is defined -%}
+    {%- set eff_ops = false if ops_mode in ['none', 'off', 'false', ''] else true -%}
+{%- elif '# The da_ops protocol' in raw_sys or '# The bf_ops protocol' in raw_sys or '```da_ops' in raw_sys or '```bf_ops' in raw_sys -%}
+    {%- set eff_ops = true -%}
+{%- else -%}
+    {%- set eff_ops = false -%}
+{%- endif -%}
+{%- if enable_tx is defined -%}
+    {%- set eff_tx = true if enable_tx else false -%}
+{%- elif code_mode is defined -%}
+    {%- set eff_tx = true if code_mode else false -%}
+{%- elif 'Code Mode (`tx` op' in raw_sys -%}
+    {%- set eff_tx = true -%}
+{%- else -%}
+    {%- set eff_tx = false -%}
+{%- endif -%}
+{%- if enable_engineer is defined -%}
+    {%- set eff_eng = true if enable_engineer else false -%}
+{%- elif engineer_mode is defined -%}
+    {%- set eff_eng = true if engineer_mode else false -%}
+{%- elif enable_next_steps is defined -%}
+    {%- set eff_eng = true if enable_next_steps else false -%}
+{%- else -%}
+    {%- set eff_eng = true if (eff_ops or eff_tx) else false -%}
+{%- endif -%}
+{%- set any_kwarg_set = (enable_ops is defined) or (enable_da_ops is defined) or (enable_bf_ops is defined) or (ops_mode is defined) or (enable_tx is defined) or (code_mode is defined) or (enable_engineer is defined) or (engineer_mode is defined) or (enable_next_steps is defined) -%}
+{%- set emit_mode_tag = any_kwarg_set or eff_ops or eff_tx or eff_eng -%}
+{%- if has_sys or emit_mode_tag -%}
+    {{- '<|im_start|>system\\n' -}}
+    {%- if emit_mode_tag and '<harness_mode ' not in raw_sys -%}
+        {{- '<harness_mode ops="' + ('enabled' if eff_ops else 'disabled') + '" tx="' + ('enabled' if eff_tx else 'disabled') + '" engineer="' + ('enabled' if eff_eng else 'disabled') + '" />' -}}
+        {%- if eff_ops and '# The da_ops protocol' not in raw_sys and '# The bf_ops protocol' not in raw_sys and '```da_ops' not in raw_sys and '```bf_ops' not in raw_sys -%}
+            {{- '\\nExpress actions as at most ONE ```da_ops (or ```bf_ops alias) fenced block `{"ops": [...]}`. Reference multi-line strings as `"@NAME"` with `--davai:NAME--` ... `--davai:end--` (or `--baffle:NAME--` ... `--baffle:end--`) payload blocks, and preserve `@vault:*` and `@sym:*` sentinels verbatim.' -}}
+        {%- endif -%}
+        {%- if eff_tx and 'Code Mode (`tx` op' not in raw_sys -%}
+            {{- '\\n## Code Mode (`tx` op — enabled)\\nFor multi-file queries, bulk exploration, or cross-file refactors, emit `{"op": "tx", "description": "...", "code": "@1"}` inside ```da_ops (or ```bf_ops). `code` runs synchronously in a sealed Copy-on-Write JS sandbox (`read`, `exists`, `list`, `glob`, `grep`, `write`, `replace`, `remove`, `move`, `fileset`, `state`, `preview`, `log` — no `await`, `require`, `import`, or `process`) and must return a compact summary rather than raw full files.' -}}
+        {%- endif -%}
+        {%- if eff_eng and 'Engineer mode:' not in raw_sys -%}
+            {{- '\\nEngineer mode: be concise and direct. When concluding an engineering edit, CLI/config change, build, or operational workflow, end with a `Next Steps` fenced shell block showing exact copy-pasteable operator runargs and key flag options.' -}}
+        {%- endif -%}
+        {%- if raw_sys -%}
+            {{- '\\n\\n' + raw_sys -}}
+        {%- endif -%}
+    {%- else -%}
+        {{- raw_sys -}}
+    {%- endif -%}
+    {{- '<|im_end|>\\n' -}}
+{%- endif -%}
 {%- for message in messages %}
     {%- set content = message.content or '' %}
     {%- if message.role == 'assistant' and message.reasoning_content and not (clear_thinking | default(true)) and not content.lstrip().startswith('<think>') %}
@@ -51,6 +104,10 @@ class ModelFamilySpec:
     unsloth_16bit_merge_repo: str | None = None
     trust_remote_code: bool = False
     inject_sovereign_chatml: bool = False
+    # Attaches `SOVEREIGN_CHATML_TEMPLATE` (`enable_thinking`, `ops_mode`/`enable_da_ops`/`enable_bf_ops`,
+    # `enable_tx`/`code_mode`, `enable_next_steps`, zero `<tool_call>` bleed) onto LoRA & merged adapters
+    # without resizing vocab or touching `save_embed_and_lm_head` on already-aligned Instruct checkpoints!
+    use_sovereign_template_on_lora: bool = False
     save_embed_and_lm_head: bool = False
 
     # Serving defaults (`ephemeral_vllm.py`)
@@ -90,6 +147,13 @@ class ModelFamilySpec:
     default_ctx_140g: int = 131072
     default_ctx_75g: int = 65536
     default_ctx_small: int = 32768
+    # Pretrain-only SWA + Global NoPE checkpoints (e.g. `Ripple-65B-Base-Preview`) ship
+    # `max_position_embeddings: 8192` in `config.json` (`model_max_length: 8192` in `tokenizer_config.json`)
+    # even though sliding layers compute dynamic FP32 RoPE over `sliding_window=1024` and global layers
+    # use NoPE. Without `VLLM_ALLOW_LONG_MAX_MODEL_LEN=1` + `--hf-overrides '{"max_position_embeddings": ...}'`,
+    # vLLM's Pydantic `ModelConfig` rejects any `--max-model-len > 8192`.
+    allow_long_max_model_len: bool = False
+    base_max_position_embeddings: int = 0
     extra_bad_words: tuple[str, ...] = field(default_factory=tuple)
 
 
@@ -102,6 +166,11 @@ MODEL_ALIASES: dict[str, str] = {
     "ripple65b": "ricursiveAI/Ripple-65B-Base-Preview",
     "ripple-65b-base": "ricursiveAI/Ripple-65B-Base-Preview",
     "ripple-65b-base-preview": "ricursiveAI/Ripple-65B-Base-Preview",
+    "ripple-65b-preview": "ricursiveAI/Ripple-65B-Preview",
+    "ripple-65b-instruct": "ricursiveAI/Ripple-65B-Preview",
+    "ripple65b-preview": "ricursiveAI/Ripple-65B-Preview",
+    "ripple65b-instruct": "ricursiveAI/Ripple-65B-Preview",
+    "ripple-65b-nvfp4": "ricursiveAI/Ripple-65B-Preview-NVFP4",
     "arex-2": "BAAI/AREX-2",
     "arex2": "BAAI/AREX-2",
     "arex-2-27b": "BAAI/AREX-2",
@@ -286,10 +355,15 @@ FAMILY_SPECS: dict[str, ModelFamilySpec] = {
         fallback_response_parts=("<|im_start|>assistant",),
         trust_remote_code=True,
         inject_sovereign_chatml=True,
+        use_sovereign_template_on_lora=True,
         save_embed_and_lm_head=True,
         use_nightly_vllm=True,
-        direct_reasoning_parser="deepseek_r1",
-        reasoning_parser_candidates=("deepseek_r1", "qwen3"),
+        # Base `Ripple-65B-Base-Preview` lacks `<think>`/`</think>` in `tokenizer_config.json` (crashing
+        # vLLM's `deepseek_r1`/`qwen3` token-ID lookup on unmerged checkpoints), and `--cot strip` SFT
+        # emits direct `bf_ops` without `<think>`, which `deepseek_r1` misroutes into `reasoning_content`.
+        # `ThinkTagStreamSplitter` handles both `--cot strip` and `--cot keep` cleanly in-band.
+        direct_reasoning_parser=None,
+        reasoning_parser_candidates=(),
         default_temperature=0.2,
         default_top_p=0.95,
         supports_enable_thinking_kwarg=True,
@@ -297,6 +371,48 @@ FAMILY_SPECS: dict[str, ModelFamilySpec] = {
         default_ctx_140g=65536,
         default_ctx_75g=32768,
         default_ctx_small=16384,
+        allow_long_max_model_len=True,
+        base_max_position_embeddings=8192,
+    ),
+    # `ricursiveAI/Ripple-65B-Preview` (Non-Base Instruct/RL checkpoint, 80.52 Terminal-Bench 2.1):
+    #   - Already post-trained on 403B tokens (200B midtrain @ 64K + 6.5B @ 2M + 196.5B SFT @ 128K-2M + RL @ 128K).
+    #   - `max_position_embeddings: 2097152`, `eos_token_id: [100265, 100257]`, `<think>`/`</think>` trained as
+    #     native subwords (`vocab_size: 100352`) -> MUST keep `inject_sovereign_chatml=False` and
+    #     `save_embed_and_lm_head=False` so vocab & aligned embeddings are never resized or overwritten,
+    #     while `use_sovereign_template_on_lora=True` writes `SOVEREIGN_CHATML_TEMPLATE` into `chat_template.jinja`!
+    "ripple_instruct": ModelFamilySpec(
+        family="ripple_instruct",
+        default_load_in_4bit=False,
+        min_vram_gib_for_16bit_lora=165.0,
+        use_unsloth_auto_lora_modules=True,
+        lora_target_modules=(
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "g_proj",
+            "o_proj",
+            "gate_proj",
+            "up_proj",
+            "down_proj",
+        ),
+        instruction_part="<|im_start|>user\n",
+        response_part="<|im_start|>assistant\n",
+        fallback_instruction_parts=("<|im_start|>user",),
+        fallback_response_parts=("<|im_start|>assistant",),
+        trust_remote_code=True,
+        inject_sovereign_chatml=False,
+        use_sovereign_template_on_lora=True,
+        save_embed_and_lm_head=False,
+        use_nightly_vllm=True,
+        direct_reasoning_parser=None,
+        reasoning_parser_candidates=(),
+        default_temperature=0.3,
+        default_top_p=0.95,
+        supports_enable_thinking_kwarg=True,
+        default_max_tokens=16384,
+        default_ctx_140g=131072,
+        default_ctx_75g=65536,
+        default_ctx_small=32768,
     ),
     # `Amazon-FMR/Ergo` — 1.1T MoE (256 routed experts/layer, 8 active + 1 shared), 55B active/token.
     # The default HF repo ships MXFP4 (626 GB); `-mxfp8` is 1.17 TB and `-bf16` is 2.22 TB.
@@ -361,7 +477,7 @@ def get_model_family_spec(model_repo: str) -> ModelFamilySpec:
     if "inkling" in low:
         return FAMILY_SPECS["inkling2"]
     if "ripple" in low or "ricursive" in low:
-        return FAMILY_SPECS["ripple_dense"]
+        return FAMILY_SPECS["ripple_dense"] if "base" in low else FAMILY_SPECS["ripple_instruct"]
     if "arex" in low or "qwen3.8" in low or "qwen3.5" in low or "qwen3-next" in low:
         return FAMILY_SPECS["qwen3_hybrid_27b"]
     if "qwen" in low or "qwq" in low:
@@ -400,3 +516,123 @@ def detect_response_delimiters(rendered_sample: str, spec: ModelFamilySpec) -> t
         if inst_p in rendered_sample and resp_p in rendered_sample:
             return inst_p, resp_p
     return None
+
+
+HARNESS_TEMPLATE_KWARG_KEYS = (
+    "enable_thinking",
+    "enable_ops",
+    "enable_tx",
+    "enable_engineer",
+    # Compatibility aliases normalized below:
+    "enable_da_ops",
+    "enable_bf_ops",
+    "ops_mode",
+    "code_mode",
+    "engineer_mode",
+    "enable_next_steps",
+)
+
+
+def normalize_harness_template_kwargs(raw_kwargs: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Canonicalize template-level boolean switches (`enable_thinking`, `enable_ops`, `enable_tx`, `enable_engineer`).
+
+    `da_ops` and `bf_ops` are symmetric aliases in both `davai` and `baffle`, so `enable_da_ops`,
+    `enable_bf_ops`, and `ops_mode` collapse cleanly into `enable_ops: bool`, `code_mode` into
+    `enable_tx: bool`, and `engineer_mode` / `enable_next_steps` into `enable_engineer: bool`.
+    """
+    if not isinstance(raw_kwargs, dict) or not raw_kwargs:
+        return {}
+    out: dict[str, Any] = {}
+    if "enable_thinking" in raw_kwargs and raw_kwargs["enable_thinking"] is not None:
+        out["enable_thinking"] = bool(raw_kwargs["enable_thinking"])
+
+    if "enable_ops" in raw_kwargs and raw_kwargs["enable_ops"] is not None:
+        out["enable_ops"] = bool(raw_kwargs["enable_ops"])
+    elif "enable_da_ops" in raw_kwargs and raw_kwargs["enable_da_ops"] is not None:
+        out["enable_ops"] = bool(raw_kwargs["enable_da_ops"])
+    elif "enable_bf_ops" in raw_kwargs and raw_kwargs["enable_bf_ops"] is not None:
+        out["enable_ops"] = bool(raw_kwargs["enable_bf_ops"])
+    elif "ops_mode" in raw_kwargs and raw_kwargs["ops_mode"] is not None:
+        s = str(raw_kwargs["ops_mode"]).strip().lower()
+        out["enable_ops"] = s not in ("none", "off", "false", "")
+
+    if "enable_tx" in raw_kwargs and raw_kwargs["enable_tx"] is not None:
+        out["enable_tx"] = bool(raw_kwargs["enable_tx"])
+    elif "code_mode" in raw_kwargs and raw_kwargs["code_mode"] is not None:
+        out["enable_tx"] = bool(raw_kwargs["code_mode"])
+
+    if "enable_engineer" in raw_kwargs and raw_kwargs["enable_engineer"] is not None:
+        out["enable_engineer"] = bool(raw_kwargs["enable_engineer"])
+    elif "engineer_mode" in raw_kwargs and raw_kwargs["engineer_mode"] is not None:
+        out["enable_engineer"] = bool(raw_kwargs["engineer_mode"])
+    elif "enable_next_steps" in raw_kwargs and raw_kwargs["enable_next_steps"] is not None:
+        out["enable_engineer"] = bool(raw_kwargs["enable_next_steps"])
+
+    return out
+
+
+def apply_harness_mode_to_messages(
+    messages: list[dict[str, Any]],
+    raw_kwargs: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Mirror `SOVEREIGN_CHATML_TEMPLATE`'s 3-flag `<harness_mode ops="..." tx="..." engineer="..." />`
+    synthesis onto `messages` for non-Sovereign-ChatML model families (`inkling2`, `qwen3_hybrid_27b`,
+    `gemma`, `deepseek_frontier`) so `chat_template_kwargs` work identically across EVERY model family!
+    """
+    kw = normalize_harness_template_kwargs(raw_kwargs)
+    has_sys = bool(messages and isinstance(messages[0], dict) and messages[0].get("role") == "system")
+    raw_sys = str(messages[0].get("content") or "") if has_sys else ""
+
+    if "<harness_mode " in raw_sys:
+        return messages
+
+    if "enable_ops" in kw:
+        eff_ops = bool(kw["enable_ops"])
+    elif any(tag in raw_sys for tag in ("# The da_ops protocol", "# The bf_ops protocol", "```da_ops", "```bf_ops")):
+        eff_ops = True
+    else:
+        eff_ops = False
+
+    if "enable_tx" in kw:
+        eff_tx = bool(kw["enable_tx"])
+    elif "Code Mode (`tx` op" in raw_sys:
+        eff_tx = True
+    else:
+        eff_tx = False
+
+    if "enable_engineer" in kw:
+        eff_eng = bool(kw["enable_engineer"])
+    else:
+        eff_eng = bool(eff_ops or eff_tx)
+
+    any_kwarg = any(k in kw for k in ("enable_ops", "enable_tx", "enable_engineer"))
+    if not (any_kwarg or eff_ops or eff_tx or eff_eng):
+        return messages
+
+    parts = [
+        f'<harness_mode ops="{"enabled" if eff_ops else "disabled"}" tx="{"enabled" if eff_tx else "disabled"}" engineer="{"enabled" if eff_eng else "disabled"}" />'
+    ]
+    if eff_ops and not any(t in raw_sys for t in ("# The da_ops protocol", "# The bf_ops protocol", "```da_ops", "```bf_ops")):
+        parts.append(
+            'Express actions as at most ONE ```da_ops (or ```bf_ops alias) fenced block `{"ops": [...]}`. '
+            'Reference multi-line strings as `"@NAME"` with `--davai:NAME--` ... `--davai:end--` (or `--baffle:NAME--` ... `--baffle:end--`) payload blocks, '
+            'and preserve `@vault:*` and `@sym:*` sentinels verbatim.'
+        )
+    if eff_tx and "Code Mode (`tx` op" not in raw_sys:
+        parts.append(
+            "## Code Mode (`tx` op — enabled)\n"
+            'For multi-file queries, bulk exploration, or cross-file refactors, emit `{"op": "tx", "description": "...", "code": "@1"}` '
+            "inside ```da_ops (or ```bf_ops). "
+            "`code` runs synchronously in a sealed Copy-on-Write JS sandbox (`read`, `exists`, `list`, `glob`, `grep`, `write`, `replace`, "
+            "`remove`, `move`, `fileset`, `state`, `preview`, `log` — no `await`, `require`, `import`, or `process`) and must return a compact summary rather than raw full files."
+        )
+    if eff_eng and "Engineer mode:" not in raw_sys:
+        parts.append(
+            "Engineer mode: be concise and direct. When concluding an engineering edit, CLI/config change, build, or operational workflow, end with a `Next Steps` fenced shell block showing exact copy-pasteable operator runargs and key flag options."
+        )
+
+    header = "\n".join(parts)
+    merged_sys = f"{header}\n\n{raw_sys}" if raw_sys else header
+    if has_sys:
+        return [{"role": "system", "content": merged_sys}, *messages[1:]]
+    return [{"role": "system", "content": merged_sys}, *messages]

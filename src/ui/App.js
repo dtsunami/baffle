@@ -8,14 +8,16 @@
  *   - Irreversible Op Approval Gate + Animated Luby-Transform Fountain-QR Pane
  */
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { Box, Text, Static, useApp, useInput } from 'ink';
+import { Box, Text, Static, useApp, useInput, useStdout } from 'ink';
 import Spinner from 'ink-spinner';
 import { handleSlashCommand } from './commands.js';
 import { useLineEditor } from './editor.js';
 import { FountainQrPane } from './FountainQrPane.js';
 import { ForgeTrainPane } from './ForgeTrainPane.js';
+import { TxPane, formatPreviewBlock, truncateInline } from './TxPane.js';
 
 const h = React.createElement;
+const COMPOSER_RESERVED_CTRL = new Set(['x']);
 let nextId = 1;
 
 /** Grounded slash command table for tab completion (strictly matches `commands.js` handlers!). */
@@ -31,6 +33,8 @@ const SLASH_COMMANDS = [
   { cmd: '/audit', desc: 'verify SHA-256 receipt hash chain' },
   { cmd: '/vault', desc: 'Argon2id secret vault', subs: ['unlock', 'set', 'list', 'lock', 'wipe'] },
   { cmd: '/obfuscate', desc: 'sentinel redaction level', subs: ['off', 'pii', 'full-ast', 'term'] },
+  { cmd: '/tx', desc: 'Code Mode JS REPL & toggle', subs: ['on', 'off', 'status', 'state', '--state', '--clear-state', '--prompt'] },
+  { cmd: '/repl', desc: 'open Code Mode tx REPL pane', subs: ['on', 'off', 'state', '--clear-state'] },
   { cmd: '/shard', desc: 'ZDR multi-provider turn rotation', subs: ['on', 'off'] },
   { cmd: '/sovereign', desc: 'hard-block 3rd-party clouds', subs: ['on', 'off'] },
   { cmd: '/chaff', desc: 'synthetic decoy queries per turn', subs: ['0', '1', '2', '3', '4'] },
@@ -107,6 +111,7 @@ function ApprovalGate({ request, onRespond }) {
 
 export function App({ session, initialInput, modalAutoSpawn }) {
   const { exit } = useApp();
+  const { stdout } = useStdout();
   const { agent, sanitizer, vault, router, voice, modalManager } = session;
 
   const [history, setHistory] = useState([]);
@@ -116,6 +121,8 @@ export function App({ session, initialInput, modalAutoSpawn }) {
   const [approval, setApproval] = useState(null);
   const [fountainState, setFountainState] = useState(null);
   const [forgeController, setForgeController] = useState(null);
+  const [txPaneOpen, setTxPaneOpen] = useState(false);
+  const [txMode, setTxMode] = useState(false);
   const [modalLogs, setModalLogs] = useState([]);
   const [showModalLogs, setShowModalLogs] = useState(true);
   const [perfSnap, setPerfSnap] = useState({ ttftMs: null, tps: 0 });
@@ -215,18 +222,95 @@ export function App({ session, initialInput, modalAutoSpawn }) {
       }
     };
 
+    const formatTxSummary = (label, r) => {
+      const cols = Math.max(32, (stdout?.columns || 80) - 12);
+      const changes = r.changes || [];
+      const lines = [
+        `  ✓ ${label}: ${changes.length} file(s) changed (${r.opsCount ?? 0} fs ops)${r.note ? ` [${r.note}]` : ''}`,
+      ];
+      for (const c of changes.slice(0, 6)) {
+        const p = sanitizer.hydrate(String(c.path || ''), { includeVault: false });
+        lines.push(`      ${truncateInline(p, cols - 20)} ${c.action} (${c.delta >= 0 ? '+' : ''}${c.delta} lines)`);
+      }
+      if (changes.length > 6) lines.push(`      … +${changes.length - 6} more file(s)`);
+      if (r.logs?.length) {
+        const logHydrated = sanitizer.hydrate(r.logs.slice(0, 3).join(' | '), { includeVault: false });
+        lines.push(`      logs: ${truncateInline(logHydrated, cols - 8)}`);
+      }
+      if (r.output !== undefined) {
+        const outHydrated = sanitizer.hydrate(String(r.output), { includeVault: false });
+        const prev = formatPreviewBlock(outHydrated, { maxLines: 4, maxCols: cols - 6 });
+        prev.lines.forEach((ln, li) => {
+          lines.push(li === 0 ? `      → ${ln}` : `        ${ln}`);
+        });
+        if (prev.truncated) {
+          lines.push(`        … (${prev.totalChars} chars, ${prev.totalLines} lines — /tx for full output)`);
+        }
+      }
+      return lines.join('\n');
+    };
+
     const onOpsParsed = (ops) => {
       push({
         role: 'op',
-        text: ops.map((o) => `  · ${o.op} ${o.path || o.to || o.cmd || o.profile || ''}`).join('\n'),
+        text: ops
+          .map((o) => {
+            if (o.op === 'tx') {
+              const first = String(o.description || o.code || '').trim().split(/\r?\n/)[0];
+              const label = sanitizer.hydrate(first, { includeVault: false });
+              return `  · tx${label ? ` — ${truncateInline(label, 64)}` : ''}`;
+            }
+            return `  · ${o.op} ${o.path || o.to || o.cmd || o.profile || ''}`;
+          })
+          .join('\n'),
       });
     };
     const onOpsResult = (outcome) => {
-      if (outcome.status !== 'ok') {
+      if (outcome.status === 'ok') {
+        for (const r of outcome.results || []) {
+          if (r.op === 'tx' && r.ok && r.result) {
+            push({ role: 'system', text: formatTxSummary('tx', r.result) });
+          }
+        }
+      } else {
         for (const e of outcome.errors || []) {
           push({ role: 'error', text: `  ✗ [${e.index}] ${e.op}: ${e.message}` });
         }
       }
+      forceTick((t) => t + 1);
+    };
+    const onTxQueued = ({ queued }) => {
+      push({
+        role: 'info',
+        text:
+          queued > 1
+            ? `  ⏳ tx queued (${queued} waiting) — applied atomically at next turn boundary`
+            : '  ⏳ tx queued — applied atomically at next turn boundary',
+      });
+      forceTick((t) => t + 1);
+    };
+    const onTxApplied = ({ entries = [], immediate }) => {
+      if (!immediate && entries.length) {
+        push({
+          role: 'info',
+          text: `  ⚡ queued operator tx applied at turn boundary (${entries.length})`,
+        });
+      }
+      for (const entry of entries) {
+        if (entry.ok) {
+          push({ role: 'system', text: formatTxSummary(`tx #${entry.seq}`, entry) });
+        } else {
+          const msg = sanitizer.hydrate(String(entry.error || 'failed'), { includeVault: false });
+          push({ role: 'error', text: `  ✗ tx #${entry.seq} failed (no changes written): ${msg}` });
+        }
+      }
+      forceTick((t) => t + 1);
+    };
+    const onPromptsApplied = ({ codeMode }) => {
+      push({
+        role: 'system',
+        text: `  ✓ Code Mode (${codeMode ? 'ON' : 'OFF'}) applied at turn boundary — system prompt rebuilt.`,
+      });
       forceTick((t) => t + 1);
     };
     const onApproval = (req) => setApproval(req);
@@ -255,6 +339,9 @@ export function App({ session, initialInput, modalAutoSpawn }) {
     agent.on('turn-end', onTurnEnd);
     agent.on('ops-parsed', onOpsParsed);
     agent.on('ops-result', onOpsResult);
+    agent.on('tx-queued', onTxQueued);
+    agent.on('tx-applied', onTxApplied);
+    agent.on('prompts-applied', onPromptsApplied);
     agent.on('approval-request', onApproval);
     agent.on('compact', onCompact);
     agent.on('nudge', onNudge);
@@ -270,6 +357,9 @@ export function App({ session, initialInput, modalAutoSpawn }) {
       agent.off('turn-end', onTurnEnd);
       agent.off('ops-parsed', onOpsParsed);
       agent.off('ops-result', onOpsResult);
+      agent.off('tx-queued', onTxQueued);
+      agent.off('tx-applied', onTxApplied);
+      agent.off('prompts-applied', onPromptsApplied);
       agent.off('approval-request', onApproval);
       agent.off('compact', onCompact);
       agent.off('nudge', onNudge);
@@ -277,13 +367,13 @@ export function App({ session, initialInput, modalAutoSpawn }) {
       agent.off('error', onError);
       agent.off('cancelled', onCancelled);
     };
-  }, [agent, push, sanitizer]);
+  }, [agent, push, sanitizer, stdout]);
 
   useInput((ch, key) => {
-    if (key.ctrl && ch === 'l' && !approval && !fountainState && !forgeController) {
+    if (key.ctrl && ch === 'l' && !approval && !fountainState && !forgeController && !txPaneOpen) {
       setShowModalLogs((v) => !v);
     }
-    if (key.ctrl && ch === 'c' && !forgeController) {
+    if (key.ctrl && ch === 'c' && !forgeController && !txPaneOpen) {
       if (busy) {
         agent.cancel();
       } else if (!composerHasTextRef.current) {
@@ -297,6 +387,29 @@ export function App({ session, initialInput, modalAutoSpawn }) {
       const text = line.trim();
       if (!text) return;
 
+      // Top-level `tx` / `tx <code>`: interactive Code Mode JS REPL (runs now if idle, queues for next boundary if busy!)
+      if (text === 'tx' || /^tx[\s\n]/.test(text)) {
+        const rawCode = text.slice(2).trim();
+        if (!rawCode) {
+          setTxPaneOpen(true);
+          return;
+        }
+        const { text: expanded, referenced } = session.pastes.expand(rawCode);
+        let finalCode = expanded;
+        for (const p of referenced) {
+          finalCode = finalCode.replace(`[paste#${p.n}]`, p.text);
+        }
+        session.history.add(sanitizer.scrub(`tx ${rawCode}`));
+        push({ role: 'user', text: `tx ${finalCode}` });
+        try {
+          agent.runOperatorTx(finalCode);
+        } catch (err) {
+          push({ role: 'error', text: `tx error: ${err.message}` });
+        }
+        forceTick((t) => t + 1);
+        return;
+      }
+
       if (text.startsWith('/')) {
         await handleSlashCommand(text, {
           session,
@@ -305,6 +418,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           toggleModalLogs: () => setShowModalLogs((v) => !v),
           openFountainPane: (st) => setFountainState(st),
           openForgePane: (ctl) => setForgeController(ctl),
+          openTxPane: () => setTxPaneOpen(true),
           onReplay: (replayText) => submitLineRef.current(replayText),
           exit,
         });
@@ -347,10 +461,11 @@ export function App({ session, initialInput, modalAutoSpawn }) {
 
   const editor = useLineEditor({
     initialHistory: session.history?.all() ?? [],
-    isActive: !approval && !fountainState && !forgeController,
+    isActive: !approval && !fountainState && !forgeController && !txPaneOpen,
     multiline: true,
     enableHistory: true,
     enableSearch: true,
+    reservedCtrl: COMPOSER_RESERVED_CTRL,
     complete: completeSlashCommand,
     onPaste: (raw, { insert }) => {
       const captured = session.pastes.capture(raw);
@@ -365,7 +480,16 @@ export function App({ session, initialInput, modalAutoSpawn }) {
       if (!text.trim()) return;
       editor.pushHistory(text);
       editor.setBuffer('', 0);
+      if (txMode && !text.startsWith('/') && text !== 'tx' && !/^tx[\s\n]/.test(text)) {
+        submitLine(`tx ${text}`);
+        return;
+      }
       submitLine(text);
+    },
+    onEffect: (effect) => {
+      if (effect.type === 'ctrl' && effect.key === 'x') {
+        setTxMode((m) => !m);
+      }
     },
     onEscape: () => {
       if (busy) agent.cancel();
@@ -513,7 +637,8 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           onClose: () => setForgeController(null),
           onHotSpawn: (adapterName) => {
             const isRipple = String(forgeController.baseModel || '').toLowerCase().includes('ripple');
-            const serveGpu = isRipple ? '2xb200' : forgeController.gpu;
+            const trainGpuLow = String(forgeController.gpu || '').toLowerCase();
+            const serveGpu = isRipple ? (trainGpuLow.includes('b300') ? '1xb300' : '2xb200') : forgeController.gpu;
             submitLine(`/modal spawn ${serveGpu} ${forgeController.baseModel} ${adapterName}`);
           },
         })
@@ -527,14 +652,27 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           },
         })
       : null,
-    !approval && !fountainState && !forgeController
+    txPaneOpen
+      ? h(TxPane, {
+          session,
+          width: stdout?.columns || 80,
+          rows: stdout?.rows || 30,
+          onClose: () => setTxPaneOpen(false),
+          onSubmit: submitLine,
+        })
+      : null,
+    !approval && !fountainState && !forgeController && !txPaneOpen
       ? h(
           Box,
           { flexDirection: 'column', paddingX: 1, marginTop: 1 },
           h(
             Box,
             {},
-            h(Text, { color: busy ? 'yellow' : 'cyan', bold: true }, busy ? 'steer❯ ' : 'baffle❯ '),
+            h(
+              Text,
+              { color: txMode ? 'magenta' : busy ? 'yellow' : 'cyan', bold: true },
+              txMode ? 'tx❯ ' : busy ? 'steer❯ ' : 'baffle❯ ',
+            ),
             editor.value
               ? h(
                   Text,
@@ -559,8 +697,15 @@ export function App({ session, initialInput, modalAutoSpawn }) {
               )
             : null,
           editor.hint ? h(Text, { color: 'gray' }, `  ${editor.hint}`) : null,
-          busy && editor.value.trim()
+          busy && editor.value.trim() && !txMode
             ? h(Text, { color: 'gray' }, '  enter steers the run in progress')
+            : null,
+          txMode
+            ? h(
+                Text,
+                { color: 'gray' },
+                `  tx repl mode — ${busy ? 'queues for next turn boundary' : 'sentinel-safe CoW JS sandbox, added to context'} (ctrl+x to exit, /tx for pane)`,
+              )
             : null,
         )
       : null,
@@ -573,6 +718,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
         h(Text, { color: vault.unlocked ? 'green' : 'yellow' }, vault.unlocked ? '🔓vault' : '🔒vault'),
         h(Text, { color: 'gray' }, ' · '),
         h(Text, { color: 'cyan' }, `obf:${sanitizer.level}(${sanitizer.symbolCount} @sym)`),
+        session.cfg?.codeMode ? h(Text, { color: 'magenta' }, ' · tx') : null,
         h(Text, { color: 'gray' }, ' · '),
         h(Text, { color: 'white' }, `${router.name}/${router.model}`),
         router.chaffCount > 0 ? h(Text, { color: 'magenta' }, ` +${router.chaffCount}chaff`) : null,

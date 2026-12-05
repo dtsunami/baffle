@@ -91,6 +91,7 @@ export async function handleVaultAndPostureCommand(cmdLower, rest, argStr, deps)
           `Session ${session.id} (${process.platform}/${process.arch})`,
           `  Vault       : ${session.vault.unlocked ? `UNLOCKED (${session.vault.list().length} secrets)` : 'LOCKED'}`,
           `  Obfuscator  : level=${session.sanitizer.level} · ${session.sanitizer.symbolCount} active @sym:* sentinels`,
+          `  Code Mode   : ${session.cfg.codeMode ? 'ON' : 'OFF'} (${Object.keys(session.agent.txState || {}).length} state key(s), ${session.agent.txHistory?.length || 0} tx run(s))`,
           `  Router      : ${session.router.name} (${session.router.model}) · shard=${session.router.sharding} · chaff=${session.router.chaffCount}`,
           `  Modal E2EE  : ${mStatus.state}${mStatus.workerPubKeyFp ? ` (X25519 fp ${mStatus.workerPubKeyFp})` : ''}`,
           `  SIP Line    : ${vStatus.mode}${vStatus.registered ? ` REGISTERED @ ${vStatus.server}` : ''}${vStatus.call ? ` · CALL ${vStatus.call.state}` : ''}`,
@@ -200,6 +201,128 @@ export async function handleVaultAndPostureCommand(cmdLower, rest, argStr, deps)
       const k = Number(rest[0] ?? 0);
       session.router.setChaff(k);
       push({ role: 'system', text: `✓ Synthetic chaff decoys per real turn: k=${k}` });
+      return true;
+    }
+
+    case '/tx':
+    case '/repl':
+    case '/codemode': {
+      const trimmedArg = argStr.trim();
+      const sub = (rest[0] || '').toLowerCase();
+
+      if (!trimmedArg) {
+        if (deps.openTxPane) {
+          deps.openTxPane();
+          return true;
+        }
+        const snap = session.agent?.txSnapshot?.() || { stateKeys: [], entries: [], queued: [] };
+        push({
+          role: 'info',
+          text:
+            `Code Mode (\`tx\` op): ${session.cfg.codeMode ? 'ON' : 'OFF'} · ` +
+            `${snap.stateKeys.length} state key(s) · ${snap.entries.length} REPL run(s)` +
+            (snap.queued.length ? ` · ${snap.queued.length} queued` : '') +
+            ' · Usage: /tx <on | off | state | --clear-state | --prompt | JS snippet>',
+        });
+        return true;
+      }
+
+      if (sub === 'status') {
+        const snap = session.agent?.txSnapshot?.() || { stateKeys: [], entries: [], queued: [] };
+        push({
+          role: 'info',
+          text:
+            `Code Mode (\`tx\` op): ${session.cfg.codeMode ? 'ON' : 'OFF'} · ` +
+            `${snap.stateKeys.length} state key(s) · ${snap.entries.length} REPL run(s)` +
+            (snap.queued.length ? ` · ${snap.queued.length} queued` : ''),
+        });
+        return true;
+      }
+
+      if (/^(--on|on|--enable|enable|--off|off|--disable|disable)$/i.test(trimmedArg)) {
+        const want = /^(--on|on|--enable|enable)$/i.test(trimmedArg);
+        const { setBaffleCodeMode } = await import('../../session/bootstrap.js');
+        const r = setBaffleCodeMode(session, want);
+        session.agent?.logEvent?.('code-mode', { enabled: want, staged: r.staged });
+        push({
+          role: 'system',
+          text: want
+            ? r.staged
+              ? '✓ Code Mode (`tx` op) ON — staged for next turn boundary (preserves in-flight prompt cache).'
+              : '✓ Code Mode (`tx` op) ON — transactional Copy-on-Write JS sandbox enabled in system prompt & planner.'
+            : r.staged
+              ? '✓ Code Mode (`tx` op) OFF — staged for next turn boundary.'
+              : '✓ Code Mode (`tx` op) OFF — LLM `tx` protocol removed from system prompt.',
+        });
+        return true;
+      }
+
+      if (trimmedArg === '--prompt' || trimmedArg === 'prompt') {
+        const { BAFFLE_CODE_MODE_PROTOCOL } = await import('../../harness/prompt.js');
+        push({
+          role: 'info',
+          text: [
+            `Code Mode LLM Addendum — ${session.cfg.codeMode ? 'ACTIVE in system prompt' : 'INACTIVE (enable with /tx on or --code-mode)'}`,
+            '',
+            BAFFLE_CODE_MODE_PROTOCOL,
+          ].join('\n'),
+        });
+        return true;
+      }
+
+      if (trimmedArg === '--state' || trimmedArg === 'state') {
+        const snap = session.agent?.txSnapshot?.() || { stateKeys: [], statePreview: {}, queued: [] };
+        const keys = snap.stateKeys || [];
+        const lines = [
+          `Code Mode REPL state (${keys.length} key${keys.length === 1 ? '' : 's'}${snap.queued?.length ? `, ${snap.queued.length} queued` : ''})`,
+          ...(keys.length
+            ? keys.map((k) => {
+                const pv = session.sanitizer
+                  ? session.sanitizer.hydrate(String(snap.statePreview[k] ?? ''), { includeVault: false })
+                  : String(snap.statePreview[k] ?? '');
+                return `  ${k} = ${pv}`;
+              })
+            : ['  (empty)']),
+        ];
+        push({ role: 'info', text: lines.join('\n') });
+        return true;
+      }
+
+      if (trimmedArg === '--clear-state' || trimmedArg === 'clear-state') {
+        if (session.agent?.txState) {
+          for (const k of Object.keys(session.agent.txState)) delete session.agent.txState[k];
+        }
+        const { saveBaffleTxState } = await import('../../harness/tx.js');
+        saveBaffleTxState(session.dir, session.agent?.txState, session.sanitizer);
+        session.agent?.logEvent?.('tx-state-clear', {});
+        push({ role: 'system', text: '✓ Cleared Code Mode `tx` state.' });
+        return true;
+      }
+
+      let expandedCode = trimmedArg;
+      if (session.pastes) {
+        const exp = session.pastes.expand(trimmedArg);
+        expandedCode = exp.text;
+        for (const p of exp.referenced) {
+          expandedCode = expandedCode.replace(`[paste#${p.n}]`, p.text);
+        }
+      }
+      push({ role: 'user', text: `tx ${expandedCode}` });
+      const res = session.agent.runOperatorTx(expandedCode);
+      // If invoked outside App.js (no `tx-applied` / `tx-queued` TUI listener attached), emit summary directly.
+      if (session.agent.listenerCount('tx-applied') === 0 && session.agent.listenerCount('tx-queued') === 0) {
+        if (res.queued) {
+          push({ role: 'info', text: `⏳ tx queued (#${res.position}) for next turn boundary.` });
+        } else if (res.entry?.ok) {
+          const outText = res.entry.output ?? JSON.stringify(res.entry.changes || []);
+          const hydratedOut = session.sanitizer
+            ? session.sanitizer.hydrate(String(outText), { includeVault: false })
+            : String(outText);
+          push({ role: 'system', text: `✓ tx (${res.entry.opsCount} fs ops): ${hydratedOut}` });
+        } else {
+          push({ role: 'error', text: `✗ tx failed (no changes written): ${res.entry?.error || 'failed'}` });
+        }
+      }
       return true;
     }
 

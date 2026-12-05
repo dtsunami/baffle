@@ -17,6 +17,8 @@ export const BAFFLE_HELP = `Baffle Slash Commands
   /vault set <slug> <secret>       save secret as @vault:<slug> (scrubbed everywhere!)
   /vault list                      list stored @vault:<slug> handles
   /obfuscate <off|pii|full-ast>    set sentinel redaction level (or /obfuscate term <word>)
+  tx <code>                        run JS in the sentinel-safe CoW tx REPL (queues if busy; Ctrl+X toggles mode)
+  /tx [on|off|state|--clear-state] toggle LLM Code Mode (\`tx\` op), open the tx REPL pane, or inspect/clear state
   /shard <on|off>                  rotate turns across uncorrelated ZDR providers
   /sovereign <on|off>              block ALL 3rd-party cloud APIs (allow ONLY local / E2EE Modal!)
   /chaff <0..4>                    fire k synthetic decoy queries per real turn

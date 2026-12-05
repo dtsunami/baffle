@@ -37,6 +37,12 @@ export async function runBaffleHeadless(input, opts = {}) {
   agent.on('ops-result', (outcome) => {
     emitJson({ type: 'ops-result', status: outcome.status, errors: outcome.errors });
   });
+  agent.on('tx-queued', (ev) => {
+    emitJson({ type: 'tx-queued', ...ev });
+  });
+  agent.on('tx-applied', (ev) => {
+    emitJson({ type: 'tx-applied', ...ev });
+  });
   agent.on('approval-request', ({ op, respond }) => {
     if (opts.yes || session.cfg.yolo) {
       respond({ allow: true });

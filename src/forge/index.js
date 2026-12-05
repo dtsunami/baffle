@@ -1,12 +1,26 @@
 /**
  * `baffle forge` Public API & Ablation Matrix Specification (`src/forge/index.js`).
  */
-export { scoreCompletion, VENDOR_TOOL_BLEED_RE } from './verifier.js';
+export {
+  scoreCompletion,
+  hasOperatorNextStepsBlock,
+  verifyTxCodePayload,
+  VENDOR_TOOL_BLEED_RE,
+} from './verifier.js';
+export {
+  buildDavaiForgeSystemPrompt,
+  buildOperatorNextStepsFlows,
+  buildCodeModeFlows,
+  synthesizeCodeModeNegative,
+  CODE_MODE_FAILURE_MODES,
+} from './flows.js';
 export {
   buildForgeDataset,
   buildSeedPositiveExamples,
   synthesizeNegativeVariant,
   hashConversationMessages,
+  DPO_FAILURE_MODE_WEIGHTS,
+  computeDpoPairWeight,
 } from './dataset.js';
 export {
   DISTILL_DATASET_PRESETS,
@@ -33,7 +47,14 @@ export {
   packMultiHarnessSyncArchive,
   unpackMultiHarnessSyncArchive,
 } from './multi_harvest.js';
-export { runForgeEval, formatForgeEvalCard, BENCHMARK_TASKS, FULL_BENCHMARK_TASKS } from './eval.js';
+export {
+  runForgeEval,
+  formatForgeEvalCard,
+  BENCHMARK_TASKS,
+  FULL_BENCHMARK_TASKS,
+  CODE_MODE_BENCHMARK_TASKS,
+  EXTENDED_BENCHMARK_TASKS,
+} from './eval.js';
 export {
   BENCH_PROMPTS,
   measureDecode,

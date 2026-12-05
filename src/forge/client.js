@@ -181,14 +181,19 @@ export function pushForgeControl(jobId, updates) {
 export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBaffleHome() } = {}) {
   const dataDir = path.join(home, 'forge_data');
   let sftFile = path.join(dataDir, 'sft_trajectories.jsonl');
+  let sftFileExplicit = false;
   let dpoFile = path.join(dataDir, 'dpo_pairs.jsonl');
   let modelRaw = 'inkling-2-mini';
   let adapterExplicit = '';
   let gpuExplicit = '';
   let loraRank = 16;
+  let rankExplicit = false;
   let maxSeqLength = 8192;
+  let ctxExplicit = false;
   let numEpochs = 1;
   let learningRate = 1e-4;
+  let lrExplicit = false;
+  let cotExplicit = false;
   let loadIn4bitMode = 'auto';
   let probeEvery = 0;
   let probePrompts = 4;
@@ -202,9 +207,13 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
   let sftOnlyBackup = false;
   let fromAdapter = '';
   let mergedName = '';
-  let dpoBeta = 0.25;
-  let dpoLr = 5e-6;
-  let dpoMaxMargin = 4.0;
+  let dpoBeta = 0.35;
+  let dpoLr = 2e-6;
+  let dpoMaxMargin = 1.5;
+  let dpoLossType = 'robust';
+  let dpoLabelSmoothing = 0.1;
+  let dpoRpoAlpha = 0.1;
+  let dpoSteps = 0;
   let noHesitantDpo = false;
   let resumeAdapter = sub === 'resume' || mergeOnly;
   let merge16bit = mergeOnly;
@@ -225,8 +234,17 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
     else if (a === '--from' || a === '--from-adapter') fromAdapter = argv[++i] || '';
     else if (a === '--beta' || a === '--dpo-beta') dpoBeta = Number(argv[++i] || dpoBeta);
     else if (a === '--dpo-lr') dpoLr = Number(argv[++i] || dpoLr);
-    else if (a === '--lr' || a === '--learning-rate') learningRate = Number(argv[++i] || learningRate);
-    else if (a === '--max-margin' || a === '--dpo-max-margin') dpoMaxMargin = Number(argv[++i] ?? dpoMaxMargin);
+    else if (a === '--lr' || a === '--learning-rate') {
+      learningRate = Number(argv[++i] || learningRate);
+      lrExplicit = true;
+    } else if (a === '--max-margin' || a === '--dpo-max-margin') dpoMaxMargin = Number(argv[++i] ?? dpoMaxMargin);
+    else if (a === '--dpo-loss' || a === '--dpo-loss-type' || a === '--loss-type')
+      dpoLossType = String(argv[++i] || dpoLossType).toLowerCase();
+    else if (a === '--label-smoothing' || a === '--dpo-label-smoothing')
+      dpoLabelSmoothing = Number(argv[++i] ?? dpoLabelSmoothing);
+    else if (a === '--rpo-alpha' || a === '--dpo-rpo-alpha')
+      dpoRpoAlpha = Number(argv[++i] ?? dpoRpoAlpha);
+    else if (a === '--dpo-steps') dpoSteps = Math.max(0, Number(argv[++i] || 0));
     else if (a === '--no-hesitant-dpo' || a === '--syntax-dpo-only') noHesitantDpo = true;
     else if (a === '--4bit' || a === '--qlora') loadIn4bitMode = 'true';
     else if (a === '--16bit' || a === '--bf16' || a === '--no-4bit') loadIn4bitMode = 'false';
@@ -240,10 +258,13 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
       merge16bit = true;
     } else if (a === '--out-name' || a === '--merged-name') mergedName = argv[++i] || '';
     else if (a === '--gpu') gpuExplicit = argv[++i] || '';
-    else if (a === '--rank') loraRank = Number(argv[++i] || loraRank);
-    else if (a === '--max-seq-length' || a === '--ctx') {
+    else if (a === '--rank') {
+      loraRank = Number(argv[++i] || loraRank);
+      rankExplicit = true;
+    } else if (a === '--max-seq-length' || a === '--ctx') {
       const rawCtx = String(argv[++i] || maxSeqLength);
       maxSeqLength = /^\d+k$/i.test(rawCtx) ? Number(rawCtx.slice(0, -1)) * 1024 : Number(rawCtx);
+      ctxExplicit = true;
     } else if (a === '--epochs') numEpochs = Number(argv[++i] || numEpochs);
     else if (a === '--add-steps') {
       addSteps = Number(argv[++i] || 100);
@@ -264,8 +285,10 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
     else if (a === '--merge' || a === '--merge-16bit') merge16bit = true;
     else if (a === '--export-gguf') exportGguf = argv[++i] || 'q4_k_m';
     else if (a === '--push-to-hub' || a === '--hub-repo') pushToHub = argv[++i] || '';
-    else if (a === '--sft-file') sftFile = argv[++i] || sftFile;
-    else if (a === '--dpo-file') dpoFile = argv[++i] || dpoFile;
+    else if (a === '--sft-file') {
+      sftFile = argv[++i] || sftFile;
+      sftFileExplicit = true;
+    } else if (a === '--dpo-file') dpoFile = argv[++i] || dpoFile;
     else if (a === '--include-tags' || a === '--only-tags') {
       const v = argv[++i] || '';
       includeTags = includeTags ? `${includeTags},${v}` : v;
@@ -274,10 +297,13 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
       excludeTags = excludeTags ? `${excludeTags},${v}` : v;
     } else if (a === '--cot') {
       cotMode = String(argv[++i] || 'strip').toLowerCase() === 'keep' ? 'keep' : 'strip';
+      cotExplicit = true;
     } else if (a === '--keep-cot' || a === '--keep-think') {
       cotMode = 'keep';
+      cotExplicit = true;
     } else if (a === '--strip-cot' || a === '--strip-think' || a === '--no-think') {
       cotMode = 'strip';
+      cotExplicit = true;
     } else if (a === '--no-dpo') {
       noDpo = true;
       dpoFile = '';
@@ -293,6 +319,20 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
   const spec = getModelSpec(baseModel);
   const adapterName = adapterExplicit || defaultForgeAdapterName(baseModel);
   const gpu = gpuExplicit || spec.defaultTrainGpu || 'RTX-PRO-6000';
+
+  // Non-base `ricursiveAI/Ripple-65B-Preview` (`ripple_instruct`) surgical post-train defaults:
+  // preserve its `<think>...</think>` RL circuit (`--cot keep`), gentler `5e-5` LR, `r=32`, `16k` ctx,
+  // and auto-select the curated `sft_instruct.jsonl` slice when present!
+  if (spec.family === 'ripple_instruct') {
+    if (!cotExplicit) cotMode = 'keep';
+    if (!lrExplicit) learningRate = 5e-5;
+    if (!rankExplicit) loraRank = 32;
+    if (!ctxExplicit) maxSeqLength = 16384;
+    const instructCandidate = path.join(dataDir, 'sft_instruct.jsonl');
+    if (!sftFileExplicit && fs.existsSync(instructCandidate)) {
+      sftFile = instructCandidate;
+    }
+  }
 
   if (resumeAdapter && !fromAdapter && smokeSteps > 0 && addSteps === 0) {
     addSteps = smokeSteps;
@@ -328,6 +368,10 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
     dpoBeta,
     dpoLr,
     dpoMaxMargin,
+    dpoLossType,
+    dpoLabelSmoothing,
+    dpoRpoAlpha,
+    dpoSteps,
     noHesitantDpo,
     resumeAdapter,
     merge16bit,
@@ -375,7 +419,7 @@ export function formatForgeDryRunSummary(ctl) {
     `Baffle Forge LoRA SFT + DPO Trainer\n` +
     `  Base Model : ${ctl.baseModel} (family=${getModelSpec(ctl.baseModel).family || 'auto'}, 4bit=${ctl.loadIn4bitMode})\n` +
     `  Adapter    : /cache/loras/${ctl.adapterName}${ctl.fromAdapter ? ` (branched from /cache/loras/${ctl.fromAdapter}/sft_final_backup!)` : ctl.sftOnlyBackup ? '/sft_final_backup [UNWRAP DPO -> SFT-ONLY]' : ''} (rank=${ctl.loraRank}, maxSeq=${ctl.maxSeqLength}, lr=${ctl.learningRate})\n` +
-    `  GPU        : ${ctl.gpu}${modeTag}${ctl.resumeAdapter ? ' [RESUME]' : ''}${ctl.dpoOnly ? ` [DPO-ONLY · beta=${ctl.dpoBeta} · lr=${ctl.dpoLr} · maxMargin=${ctl.dpoMaxMargin}${ctl.noHesitantDpo ? ' · syntax-only' : ''}]` : ''}\n` +
+    `  GPU        : ${ctl.gpu}${modeTag}${ctl.resumeAdapter ? ' [RESUME]' : ''}${ctl.dpoOnly ? ` [DPO-ONLY · loss=${ctl.dpoLossType} · smooth=${ctl.dpoLabelSmoothing} · rpo=${ctl.dpoRpoAlpha} · beta=${ctl.dpoBeta} · lr=${ctl.dpoLr} · maxMargin=${ctl.dpoMaxMargin}${ctl.noHesitantDpo ? ' · syntax-only' : ''}]` : ''}\n` +
     `  Exports    : merge16bit=${ctl.merge16bit} (-> /cache/merged/${targetMergedLabel}) · gguf=${ctl.exportGguf || 'none'}${ctl.pushToHub ? ` · hub=${ctl.pushToHub} (private)` : ''}\n` +
     `  SFT Data   : ${sftDesc}\n` +
     `  DPO Data   : ${dpoDesc}\n` +
@@ -418,9 +462,13 @@ export class ForgeTrainController extends EventEmitter {
     this.sftOnlyBackup = Boolean(opts.sftOnlyBackup);
     this.fromAdapter = opts.fromAdapter || '';
     this.mergedName = opts.mergedName || '';
-    this.dpoBeta = Number(opts.dpoBeta || 0.25);
-    this.dpoLr = Number(opts.dpoLr || 5e-6);
-    this.dpoMaxMargin = opts.dpoMaxMargin !== undefined ? Number(opts.dpoMaxMargin) : 4.0;
+    this.dpoBeta = Number(opts.dpoBeta || 0.35);
+    this.dpoLr = Number(opts.dpoLr || 2e-6);
+    this.dpoMaxMargin = opts.dpoMaxMargin !== undefined ? Number(opts.dpoMaxMargin) : 1.5;
+    this.dpoLossType = String(opts.dpoLossType || 'robust').toLowerCase();
+    this.dpoLabelSmoothing = opts.dpoLabelSmoothing !== undefined ? Number(opts.dpoLabelSmoothing) : 0.1;
+    this.dpoRpoAlpha = opts.dpoRpoAlpha !== undefined ? Number(opts.dpoRpoAlpha) : 0.1;
+    this.dpoSteps = Number(opts.dpoSteps || 0);
     this.noHesitantDpo = Boolean(opts.noHesitantDpo);
     this.resumeAdapter = Boolean(
       opts.resumeAdapter || this.addSteps > 0 || this.mergeOnly || this.sftOnlyBackup || this.fromAdapter,
@@ -454,8 +502,12 @@ export class ForgeTrainController extends EventEmitter {
   }
 
   snapshot() {
-    const activeTicks = this.stage.startsWith('dpo') || (this.dpoTicks.length && this.state !== 'idle') ? this.dpoTicks : this.sftTicks;
+    // `dpo_train` flips BEFORE the first DPO telemetry tick lands (TRL re-tokenizes the preference pairs, then
+    // step 1 takes ~60s), so fall back to the SFT series instead of nulling step/VRAM/$ out from under the UI.
+    const dpoActive = this.stage.startsWith('dpo') || (this.dpoTicks.length && this.state !== 'idle');
+    const activeTicks = dpoActive && this.dpoTicks.length ? this.dpoTicks : this.sftTicks;
     const latest = activeTicks[activeTicks.length - 1] || null;
+    const lastAnyTick = this.dpoTicks[this.dpoTicks.length - 1] || this.sftTicks[this.sftTicks.length - 1] || null;
     return {
       jobId: this.jobId,
       adapterName: this.adapterName,
@@ -479,6 +531,7 @@ export class ForgeTrainController extends EventEmitter {
       probeTicks: this.probeTicks,
       latestProbe: this.probeTicks[this.probeTicks.length - 1] || null,
       latestTick: latest,
+      lastAnyTick,
       logs: this.logs,
       doneMeta: this.doneMeta,
       error: this.error,
@@ -542,6 +595,29 @@ export class ForgeTrainController extends EventEmitter {
           totalParams: ev.total_params,
           resumed: ev.resumed,
         };
+      } else if (ev.stage === 'sft_train') {
+        this.#pushLog(
+          `▶ SFT: ${ev.rows} rows · step ${ev.start_step} -> ${ev.target_steps} · micro=${ev.micro_batch_size}×accum=${ev.grad_accum}`,
+        );
+      } else if (ev.stage === 'dpo_train') {
+        const wNote = ev.weight_summary?.meanWeight ? ` (meanW=${ev.weight_summary.meanWeight})` : '';
+        const lossTag = ev.loss_type ? `loss=${ev.loss_type}` : 'loss=robust';
+        const smTag = ev.label_smoothing !== undefined ? ` · smooth=${ev.label_smoothing}` : '';
+        this.#pushLog(
+          `▶ Robust DPO [${lossTag}${smTag}]: ${ev.pairs} pairs${wNote} · steps=${ev.target_steps ?? '—'} · beta=${ev.beta} · lr=${ev.dpo_lr} · maxMargin=${ev.max_margin}`,
+        );
+      } else if (ev.stage === 'dpo_margin_guard_stop') {
+        this.#pushLog(
+          `✓ Robust DPO margin guard: EMA margin ${ev.margin_ema} >= cap ${ev.cap} at step ${ev.step} ` +
+            `(chosenEMA=${ev.chosen_reward_ema ?? '—'}) — stopping DPO cleanly`,
+        );
+      } else if (ev.stage === 'dpo_chosen_drift_guard_stop') {
+        this.#pushLog(
+          `✓ Robust DPO chosen-anchor guard: chosenEMA ${ev.chosen_reward_ema} drifted negative at step ${ev.step} ` +
+            `with marginEMA=${ev.margin_ema} — stopping DPO to preserve SFT fluency`,
+        );
+      } else if (ev.stage === 'stopped_early_saving') {
+        this.#pushLog(`⏹ Stop requested at ${ev.phase} step ${ev.step} — saving & committing adapter…`);
       }
     } else if (ev.event === 'telemetry') {
       this.state = 'running';
@@ -629,6 +705,13 @@ export class ForgeTrainController extends EventEmitter {
       String(this.dpoLr),
       '--dpo-max-margin',
       String(this.dpoMaxMargin),
+      '--dpo-loss-type',
+      String(this.dpoLossType || 'robust'),
+      '--dpo-label-smoothing',
+      String(this.dpoLabelSmoothing),
+      '--dpo-rpo-alpha',
+      String(this.dpoRpoAlpha),
+      ...(this.dpoSteps > 0 ? ['--dpo-steps', String(this.dpoSteps)] : []),
       ...(this.noHesitantDpo ? ['--no-hesitant-dpo'] : []),
       ...(this.resumeAdapter ? ['--resume-adapter'] : []),
       ...(this.merge16bit ? ['--merge-16bit'] : []),

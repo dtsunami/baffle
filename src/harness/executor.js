@@ -15,6 +15,7 @@ import { spawn } from 'node:child_process';
 import picomatch from 'picomatch';
 import { Journal, renameOver } from './journal.js';
 import { planBfBatch, simulateReplaceContent } from './planner.js';
+import { opBfTx, verifyWrittenBuffer } from './tx.js';
 import { classifyOp, validateDialDestination } from './policy.js';
 import { screenUntrustedInput } from '../baffle/injection_guard.js';
 import { isRepoPublishCommand, scanForRawSecrets } from '../baffle/leak_guard.js';
@@ -86,8 +87,10 @@ export async function executeBfBatch(ops, ctx) {
       : effectiveOp;
 
     try {
-      const { entry, result, untrustedSource } = await applySingleOp(hydrated, ctx);
+      const { entry, entries, result, untrustedSource } =
+        rawOp.op === 'tx' ? opBfTx(rawOp, ctx) : await applySingleOp(hydrated, ctx);
       if (entry) appliedJournal.push(entry);
+      if (Array.isArray(entries) && entries.length) appliedJournal.push(...entries);
 
       // Scrub any secrets/PII out of the result before it leaves RAM!
       let safeResult = ctx.sanitizer ? ctx.sanitizer.scrubValue(result) : result;
@@ -214,14 +217,18 @@ async function applySingleOp(op, ctx) {
 
     case 'write': {
       const abs = ctx.sandbox.resolveForWrite(op.path);
+      const rel = ctx.sandbox.rel(abs);
       const existed = fs.existsSync(abs);
+      const buf = Buffer.from(op.text, 'utf8');
+      const bad = verifyWrittenBuffer(buf, { created: !existed });
+      if (bad) throw new Error(`${rel} — ${bad}`);
       const pre = ctx.journal.snapshot(abs);
       const entry = ctx.journal.record({ op: 'write', path: abs, pre, existed });
-      Journal.atomicWrite(abs, Buffer.from(op.text, 'utf8'));
+      Journal.atomicWrite(abs, buf);
       return {
         entry,
         result: {
-          path: ctx.sandbox.rel(abs),
+          path: rel,
           action: existed ? 'overwritten' : 'created',
           lines: op.text.split('\n').length,
         },
@@ -233,9 +240,12 @@ async function applySingleOp(op, ctx) {
       const rel = ctx.sandbox.rel(abs);
       const orig = fs.readFileSync(abs, 'utf8');
       const { updated, occurrences } = simulateReplaceContent(orig, op, rel);
+      const buf = Buffer.from(updated, 'utf8');
+      const bad = verifyWrittenBuffer(buf, { created: false });
+      if (bad) throw new Error(`${rel} — ${bad}`);
       const pre = ctx.journal.snapshot(abs);
       const entry = ctx.journal.record({ op: 'replace', path: abs, pre, existed: true });
-      Journal.atomicWrite(abs, Buffer.from(updated, 'utf8'));
+      Journal.atomicWrite(abs, buf);
       return {
         entry,
         result: {
@@ -488,12 +498,35 @@ export function formatBfResults(outcome) {
       lines.push(`[${r.index}] ${r.op} FAILED: ${r.error}`);
     } else if (r.op === 'read') {
       lines.push(`[${r.index}] read: ${r.result.path} lines ${r.result.lines[0]}-${r.result.lines[1]} of ${r.result.totalLines}\n${r.result.content}`);
+    } else if (r.op === 'tx') {
+      const changes = Array.isArray(r.result?.changes) ? r.result.changes : [];
+      const head =
+        `[${r.index}] tx: ${changes.length} file(s) changed (${r.result?.opsCount ?? 0} fs ops)` +
+        (r.result?.note ? ` [${r.result.note}]` : '');
+      const txLines = [head];
+      for (const c of changes) {
+        txLines.push(`  ${c.path} ${c.action} (${c.delta >= 0 ? '+' : ''}${c.delta} lines)`);
+      }
+      if (r.result?.logs?.length) txLines.push(`logs:\n${r.result.logs.join('\n')}`);
+      if (r.result?.output !== undefined) txLines.push(`return:\n${r.result.output}`);
+      lines.push(txLines.join('\n'));
     } else {
       lines.push(`[${r.index}] ${r.op}: ${JSON.stringify(r.result)}`);
     }
   }
   for (const e of outcome.errors || []) {
     lines.push(`[${e.index}] ${e.op} ERROR: ${e.message}`);
+  }
+  if (outcome.status === 'apply-failed') {
+    const hadIrreversible = (outcome.results || []).some((r) => classifyOp({ op: r.op }) === 'irreversible');
+    lines.push(
+      hadIrreversible
+        ? 'BATCH STOPPED after an irreversible op — earlier changes were kept. Remaining ops did not run.'
+        : 'BATCH ABORTED — file changes were rolled back. Remaining ops did not run.',
+    );
+  }
+  if (outcome.rollbackFailures?.length) {
+    lines.push(`ROLLBACK INCOMPLETE: ${outcome.rollbackFailures.join('; ')}`);
   }
   return '```bf_results\n' + lines.join('\n') + '\n```';
 }

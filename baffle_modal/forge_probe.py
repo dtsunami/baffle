@@ -28,10 +28,10 @@ import time
 from typing import Any
 
 FENCE_RE = re.compile(r"```(?:bf_ops|da_ops)\s*\n(.*?)```", re.DOTALL)
-# `(?!end--)` is load-bearing: without it the terminator `--baffle:end--` also matches as an OPEN,
+# `(?!end--)` is load-bearing: without it the terminator `--baffle:end--` / `--davai:end--` also matches as an OPEN,
 # so every well-formed block counts 2 opens / 1 close and fails the balance check.
-PAYLOAD_OPEN_RE = re.compile(r"^--baffle:(?!end--)([A-Za-z0-9_.-]+)--[ \t]*$", re.MULTILINE)
-PAYLOAD_CLOSE_RE = re.compile(r"^--baffle:end--[ \t]*$", re.MULTILINE)
+PAYLOAD_OPEN_RE = re.compile(r"^--(?:baffle|davai):(?!end--)([A-Za-z0-9_.-]+)--[ \t]*$", re.MULTILINE)
+PAYLOAD_CLOSE_RE = re.compile(r"^--(?:baffle|davai):end--[ \t]*$", re.MULTILINE)
 SENTINEL_RE = re.compile(r"@(?:vault|sym):[A-Za-z0-9_./-]+")
 REF_RE = re.compile(r"^@([A-Za-z0-9_.-]+)$")
 
@@ -119,13 +119,13 @@ def score_protocol_structural(text: str, expected_sentinels: list[str] | None = 
         out["reason"] = f"unresolved_payload_ref:{missing_refs[0]}"
         return out
 
-    # Penalize inline `\n`-escaped multi-line strings — the exact failure payload blocks exist to prevent.
+    # Penalize inline `\n`-escaped multi-line strings (including `tx` `"code"`) — the exact failure payload blocks exist to prevent.
     inline_multiline = False
     for op in env["ops"]:
         if not isinstance(op, dict):
             continue
         for k, v in op.items():
-            if k in ("text", "old", "new") and isinstance(v, str) and v.count("\n") >= 2:
+            if k in ("text", "old", "new", "code") and isinstance(v, str) and v.count("\n") >= 2:
                 inline_multiline = True
     out["payload_ok"] = not inline_multiline
     if inline_multiline:
@@ -211,6 +211,35 @@ def default_probe_prompts() -> list[dict[str, Any]]:
     ]
 
 
+CODE_MODE_PROBE_SYSTEM_PROMPT = (
+    "You are davai, a command-line engineering assistant.\n"
+    "Express actions as a single ```da_ops fenced JSON block `{\"ops\": [...]}` with `--davai:NAME--` ... `--davai:end--` payloads.\n"
+    "## Code Mode (`tx` op — enabled)\n"
+    "Use `{\"op\": \"tx\", \"description\": \"...\", \"code\": \"@1\"}` for multi-file queries or refactors via synchronous "
+    "`fileset`, `glob`, `grep`, `read`, `replace`, `write`, and `state`, returning a compact summary."
+)
+
+
+def code_mode_probe_prompts() -> list[dict[str, Any]]:
+    """Held-out `davai` / `baffle` Code Mode (`tx`) structural probe prompts."""
+    return [
+        {
+            "id": "probe-davai-code-mode-tx",
+            "expected_sentinels": ["@sym:URL_01"],
+            "messages": [
+                {"role": "system", "content": CODE_MODE_PROBE_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": (
+                        "Across all `.ts` files under `src/`, rename `legacyEndpoint` to `primaryEndpoint` "
+                        "and replace `https://old.internal` with `@sym:URL_01` in one atomic `tx` operation."
+                    ),
+                },
+            ],
+        },
+    ]
+
+
 def run_probe(
     *,
     model,
@@ -242,6 +271,7 @@ def run_probe(
                 gen = model.generate(
                     **inputs,
                     max_new_tokens=max_new_tokens,
+                    use_cache=True,
                     do_sample=False,
                     temperature=None,
                     top_p=None,

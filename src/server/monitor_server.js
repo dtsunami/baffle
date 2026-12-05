@@ -597,6 +597,8 @@ export async function startMonitorServer({
                 provider: session.router.name,
                 model: session.router.model,
                 cwd: session.sandbox.writeRoot,
+                codeMode: Boolean(session.cfg?.codeMode),
+                txStateKeys: session.agent?.txSnapshot ? session.agent.txSnapshot().stateKeys : [],
               }
             : null,
           modal: session?.modalManager?.status() || { state: 'detached' },

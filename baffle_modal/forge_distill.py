@@ -46,6 +46,7 @@ from baffle_modal.vllm_runtime import (
     boot_vllm_and_wait_healthy,
     build_vllm_chat_payload,
     build_vllm_serve_cmd,
+    compute_host_memory_mib,
     clamp_max_tokens_from_400,
     compute_effective_ctx_and_offload,
     prepare_vllm_env,
@@ -609,17 +610,15 @@ def _run_batch_vllm_impl(
         model_repo,
         hf_vol=None,  # already reloaded above
         download_if_missing=False,
-        stage_nvme_single_gpu=(tp_size == 1),
+        stage_nvme_single_gpu=True,
         tp_size=tp_size,
         log_prefix="[baffle-distill]",
     )
     local_model_dir = cache_res["local_model_dir"]
 
-    # 2. Prepare clean CUDA/vLLM environment (skips `_setup_cuda13_toolkit` on `ergo` & `nightly` images!)
-    vllm_env = prepare_vllm_env(family_spec, _setup_cuda13_toolkit)
-
-    # 3. Probe cluster VRAM & compute family-aware context ceiling + CPU offload
+    # 2. Probe cluster VRAM + SM arch & prepare CUDA/vLLM environment (`sm103` B300 JIT-safe!)
     _, sm_tag, total_vram = probe_gpu_cluster(tp_size)
+    vllm_env = prepare_vllm_env(family_spec, _setup_cuda13_toolkit, sm_tag=sm_tag)
     ctx_len, cpu_offload_gb = compute_effective_ctx_and_offload(
         model_repo,
         family_spec,
@@ -708,6 +707,7 @@ def _run_batch_vllm_impl(
                             family_spec=family_spec,
                             max_tokens=max_tokens,
                             temperature=temp,
+                            chat_template_kwargs=item.get("chat_template_kwargs"),
                             mode="batch",
                             explicit_max_tokens=explicit_max_tokens,
                             ctx_len=ctx_len,
@@ -988,7 +988,7 @@ def main(
             base_fn = run_vllm_batch_teacher_nightly
         else:
             base_fn = run_vllm_batch_teacher
-        host_mem = 393216 if ("deepseek-v4" in m_repo.lower() or tp_size >= 4) else 98304
+        host_mem = compute_host_memory_mib(m_repo, tp_size)
         fn = base_fn.with_options(gpu=modal_gpu, memory=host_mem)
         res_gz = fn.remote(
             model_repo=m_repo,

@@ -140,6 +140,17 @@ function formatStructuredOpsResultEvent(payload, ev) {
       const l1 = r.result.lines?.[1] ?? '';
       const tot = r.result.totalLines ?? '';
       lines.push(`[${idx}] read: ${r.result.path} lines ${l0}-${l1} of ${tot}\n${r.result.content}`);
+    } else if (opName === 'tx' && r.result && typeof r.result === 'object') {
+      const changes = Array.isArray(r.result.changes) ? r.result.changes : [];
+      const txLines = [
+        `[${idx}] tx: ${changes.length} file(s) changed (${r.result.opsCount ?? 0} fs ops)${r.result.note ? ` [${r.result.note}]` : ''}`,
+      ];
+      for (const c of changes) {
+        txLines.push(`  ${c.path} ${c.action} (${c.delta >= 0 ? '+' : ''}${c.delta} lines)`);
+      }
+      if (r.result.logs?.length) txLines.push(`logs:\n${r.result.logs.join('\n')}`);
+      if (r.result.output !== undefined) txLines.push(`return:\n${r.result.output}`);
+      lines.push(txLines.join('\n'));
     } else {
       lines.push(`[${idx}] ${opName}: ${JSON.stringify(r.result ?? { ok: true })}`);
     }
@@ -157,6 +168,7 @@ export function parseAnyHarnessTranscript(rawJsonl) {
     t === 'ops-result' ||
     t === 'op-result' ||
     t === 'op_result' ||
+    t === 'operator-tx' ||
     t === 'results' ||
     t === 'bf_results' ||
     t === 'da_results' ||
@@ -246,6 +258,7 @@ const CORE_FILE_SHELL_OPS = new Set([
   'replace',
   'delete',
   'move',
+  'tx',
   'shell',
 ]);
 
@@ -352,6 +365,7 @@ export function inspectMultiHarnessTurn(text) {
   }
 
   const allCoreOps = parsed.ops.every((o) => o && typeof o.op === 'string' && CORE_FILE_SHELL_OPS.has(o.op));
+  const hasTx = parsed.ops.some((o) => o && o.op === 'tx');
   return {
     hasOps: true,
     valid: true,
@@ -359,6 +373,7 @@ export function inspectMultiHarnessTurn(text) {
     ops: parsed.ops,
     payloadCount: payloads.size,
     allCoreOps,
+    hasTx,
   };
 }
 

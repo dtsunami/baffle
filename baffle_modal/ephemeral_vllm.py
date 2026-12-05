@@ -44,6 +44,7 @@ from baffle_modal.vllm_runtime import (
     build_vllm_serve_cmd,
     clamp_max_tokens_from_400,
     compute_effective_ctx_and_offload,
+    compute_host_memory_mib,
     is_inkling_repo,
     prepare_vllm_env,
     probe_gpu_cluster,
@@ -67,18 +68,23 @@ GPU_PRESETS = {
     "4xh100": ("H100:4", 4),
     "4xh200": ("H200:4", 4),
     "4xb200": ("B200:4", 4),
+    "4xb300": ("B300:4", 4),
     "2xh100": ("H100:2", 2),
     "2xh200": ("H200:2", 2),
     "2xb200": ("B200:2", 2),
+    "2xb300": ("B300:2", 2),
     "1xh100": ("H100", 1),
     "1xh200": ("H200", 1),
     "1xb200": ("B200", 1),
+    "1xb300": ("B300", 1),
     "h100": ("H100", 1),
     "h200": ("H200", 1),
     "b200": ("B200", 1),
+    "b300": ("B300", 1),
     "8xh100": ("H100:8", 8),
     "8xh200": ("H200:8", 8),
     "8xb200": ("B200:8", 8),
+    "8xb300": ("B300:8", 8),
 }
 
 # `MODEL_ALIASES` & `resolve_model_repo` imported from `baffle_modal.model_specs`
@@ -136,6 +142,15 @@ vllm_nightly_image = (
             "HF_XET_HIGH_PERFORMANCE": "1",
             "HF_HOME": "/cache/hf",
         }
+    )
+    # Append lightweight C++/CUDA 13 JIT toolchain layer ON TOP of cached `vllm_nightly_image` so architectures
+    # without prebuilt `flashinfer_jit_cache` wheels (e.g. Blackwell Ultra `B300` `sm103`!) have `nvcc` + `g++` + `ninja`!
+    .apt_install("build-essential", "ninja-build")
+    .run_commands(
+        "uv pip install --system --no-deps "
+        "--extra-index-url https://download.pytorch.org/whl/cu132 "
+        "\"nvidia-cuda-nvcc>=13.0\" \"nvidia-cuda-crt>=13.0\" \"nvidia-nvvm>=13.0\" \"nvidia-cuda-cccl>=13.0\" && "
+        "ln -sfn /usr/local/cuda-13.0 /usr/local/cuda"
     )
     .add_local_python_source("baffle_modal")
 )
@@ -286,15 +301,14 @@ def _run_ephemeral_worker_impl(
     lora_name = cache_res["lora_name"]
     merged_dir = cache_res["merged_dir"]
 
-    # 2. Prepare clean CUDA/vLLM environment (runs `_setup_cuda13_toolkit` ONLY on `stable` wheel image!)
+    # 2. Inspect GPU VRAM + SM arch FIRST (subprocess keeps 0 CUDA context in parent!) so `prepare_vllm_env`
+    #    can configure `sm103` (`B300`) CUDA 13 JIT + `VLLM_USE_FLASHINFER_SAMPLER=0` before spawning vLLM!
     t_vllm0 = time.monotonic()
     family_spec = get_model_family_spec(model_repo)
     variant = select_worker_variant(family_spec)
     is_inkling_model = is_inkling_repo(model_repo)
-    vllm_env = prepare_vllm_env(family_spec, _setup_cuda13_toolkit)
-
-    # Inspect GPU VRAM + SM arch BEFORE spawning vLLM (subprocess keeps 0 CUDA context in parent!)
     _, sm_tag, total_cluster_vram_gib = probe_gpu_cluster(tp_size)
+    vllm_env = prepare_vllm_env(family_spec, _setup_cuda13_toolkit, sm_tag=sm_tag)
 
     # Restore SM-arch + CUDA-version partitioned JIT cache (`/cache/jit_cu132_sm120.tar` etc.) into fast local NVMe!
     cuda_tag = "cu132" if family_spec.use_nightly_vllm else "cu130"
@@ -575,6 +589,7 @@ def _run_ephemeral_worker_impl(
             presence_penalty=inner.get("presence_penalty"),
             bad_words=inner.get("bad_words"),
             reasoning_effort=inner.get("reasoning_effort", "low"),
+            chat_template_kwargs=inner.get("chat_template_kwargs"),
             stream=True,
             guided_protocol=bool(inner.get("guidedProtocol")),
             mode="interactive",
@@ -1077,7 +1092,7 @@ def main(
         base_fn = run_ephemeral_worker_nightly
     else:
         base_fn = run_ephemeral_worker
-    host_mem_mib = 393216 if ("deepseek-v4" in model_repo.lower() or tp_size >= 4) else 98304
+    host_mem_mib = compute_host_memory_mib(model_repo, tp_size)
     worker_fn = base_fn.with_options(gpu=modal_gpu, memory=host_mem_mib)
     worker_fn.remote(
         model_repo=model_repo,

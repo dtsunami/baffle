@@ -100,18 +100,23 @@ export const MODAL_GPU_CONFIGS = {
   '4xh100': { gpu: '4xh100', modalSpec: 'H100:4', tp: 4, label: '4× NVIDIA H100 (320 GB HBM3)' },
   '4xh200': { gpu: '4xh200', modalSpec: 'H200:4', tp: 4, label: '4× NVIDIA H200 (564 GB HBM3e)' },
   '4xb200': { gpu: '4xb200', modalSpec: 'B200:4', tp: 4, label: '4× NVIDIA Blackwell B200 (720 GB HBM3e)' },
+  '4xb300': { gpu: '4xb300', modalSpec: 'B300:4', tp: 4, label: '4× NVIDIA Blackwell Ultra B300 (1.15 TB HBM3e)' },
   '2xh100': { gpu: '2xh100', modalSpec: 'H100:2', tp: 2, label: '2× NVIDIA H100 (160 GB HBM3)' },
   '2xh200': { gpu: '2xh200', modalSpec: 'H200:2', tp: 2, label: '2× NVIDIA H200 (282 GB HBM3e)' },
   '2xb200': { gpu: '2xb200', modalSpec: 'B200:2', tp: 2, label: '2× NVIDIA Blackwell B200 (360 GB HBM3e)' },
+  '2xb300': { gpu: '2xb300', modalSpec: 'B300:2', tp: 2, label: '2× NVIDIA Blackwell Ultra B300 (576 GB HBM3e)' },
   'h100': { gpu: '1xh100', modalSpec: 'H100', tp: 1, label: '1× NVIDIA H100 (80 GB HBM3)' },
   'h200': { gpu: '1xh200', modalSpec: 'H200', tp: 1, label: '1× NVIDIA H200 (141 GB HBM3e)' },
   'b200': { gpu: '1xb200', modalSpec: 'B200', tp: 1, label: '1× NVIDIA Blackwell B200 (180 GB HBM3e)' },
+  'b300': { gpu: '1xb300', modalSpec: 'B300', tp: 1, label: '1× NVIDIA Blackwell Ultra B300 (288 GB HBM3e)' },
   '1xh100': { gpu: '1xh100', modalSpec: 'H100', tp: 1, label: '1× NVIDIA H100 (80 GB HBM3)' },
   '1xh200': { gpu: '1xh200', modalSpec: 'H200', tp: 1, label: '1× NVIDIA H200 (141 GB HBM3e)' },
   '1xb200': { gpu: '1xb200', modalSpec: 'B200', tp: 1, label: '1× NVIDIA Blackwell B200 (180 GB HBM3e)' },
+  '1xb300': { gpu: '1xb300', modalSpec: 'B300', tp: 1, label: '1× NVIDIA Blackwell Ultra B300 (288 GB HBM3e)' },
   '8xh100': { gpu: '8xh100', modalSpec: 'H100:8', tp: 8, label: '8× NVIDIA H100 (640 GB HBM3)' },
   '8xh200': { gpu: '8xh200', modalSpec: 'H200:8', tp: 8, label: '8× NVIDIA H200 (1.13 TB HBM3e)' },
   '8xb200': { gpu: '8xb200', modalSpec: 'B200:8', tp: 8, label: '8× NVIDIA Blackwell B200 (1.44 TB HBM3e)' },
+  '8xb300': { gpu: '8xb300', modalSpec: 'B300:8', tp: 8, label: '8× NVIDIA Blackwell Ultra B300 (2.30 TB HBM3e)' },
 };
 
 import {
@@ -371,6 +376,7 @@ export class ModalEphemeralManager {
       gpuLabel: this.gpuConfig.label,
       tensorParallel: this.gpuConfig.tp,
       workerUrl: this.workerUrl,
+      workerPubKeyBase64: this.workerPubKey ? this.workerPubKey.toString('base64') : null,
       workerPubKeyFp: this.workerPubKey ? this.workerPubKey.subarray(0, 8).toString('hex') : null,
       uptimeSec: this.startedAt ? Math.round((Date.now() - this.startedAt) / 1000) : 0,
       idleKillSec: this.idleKillSec,
@@ -891,12 +897,13 @@ export class ModalEphemeralManager {
     return {
       name: `modal-e2ee(${self.gpuConfig.gpu})`,
       model: self.model,
-      async *send({ system, messages, signal, maxTokens }) {
+      async *send({ system, messages, signal, maxTokens, temperature, reasoningEffort, chatTemplateKwargs }) {
         if (!self.isReady()) {
           throw new Error('Modal E2EE worker is not running — run `/modal spawn 4xh100` or `/modal spawn 4xb200` first');
         }
         const modelSpec = getModelSpec(self.model);
-        const effReasoning = self.reasoningEffort || process.env.BAFFLE_REASONING_EFFORT || 'low';
+        const effReasoning =
+          reasoningEffort || self.reasoningEffort || process.env.BAFFLE_REASONING_EFFORT || 'low';
         const startsInThink = Boolean(
           modelSpec.promptPrefillsThink && !(modelSpec.supportsEnableThinking && effReasoning === 'minimal'),
         );
@@ -906,11 +913,20 @@ export class ModalEphemeralManager {
         try {
           const isInkling = Boolean(modelSpec.supportsReasoningEffort);
           const flatMessages = [
-            { role: 'system', content: system },
-            ...messages.map((m) => ({
-              role: m.role,
-              content: m.content.map((p) => p.text || '').join('\n'),
-            })),
+            ...(typeof system === 'string' && system.length > 0 ? [{ role: 'system', content: system }] : []),
+            ...messages.map((m) => {
+              const text =
+                typeof m.content === 'string'
+                  ? m.content
+                  : Array.isArray(m.content)
+                    ? m.content.map((p) => (typeof p === 'string' ? p : p?.text || '')).join('\n')
+                    : '';
+              const extra =
+                m.role === 'assistant' && (m.reasoning_content || m.thinking)
+                  ? { reasoning_content: m.reasoning_content || m.thinking }
+                  : {};
+              return { role: m.role, content: text, ...extra };
+            }),
           ];
           // Dynamically clamp `max_tokens` against estimated input tokens so `prompt_tokens + max_tokens`
           // NEVER exceeds vLLM's `--max-model-len` (`65536`) and triggers `400 Bad Request -> Error: terminated`!
@@ -933,18 +949,26 @@ export class ModalEphemeralManager {
           const desiredMax = Number(maxTokens) > 0 ? Math.min(Number(maxTokens), familyMax) : familyMax;
           const safeMaxTokens = Math.max(1, Math.min(desiredMax, ctxCeiling - estPromptTokens - 512));
 
+          const effTemp =
+            typeof temperature === 'number' && Number.isFinite(temperature)
+              ? temperature
+              : (modelSpec.defaultTemperature ?? 0.2);
+
           const inner = {
             model: self.model,
             ...(self.activeLora ? { lora: self.activeLora } : {}),
             ...(self.guidedProtocol ? { guidedProtocol: true } : {}),
             ...(isInkling || modelSpec.supportsEnableThinking ? { reasoning_effort: effReasoning } : {}),
+            ...(chatTemplateKwargs && typeof chatTemplateKwargs === 'object'
+              ? { chat_template_kwargs: chatTemplateKwargs }
+              : {}),
             ...(modelSpec.defaultTopP !== undefined ? { top_p: modelSpec.defaultTopP } : {}),
             ...(modelSpec.defaultTopK !== undefined ? { top_k: modelSpec.defaultTopK } : {}),
             ...(modelSpec.defaultPresencePenalty !== undefined
               ? { presence_penalty: modelSpec.defaultPresencePenalty }
               : {}),
             max_tokens: safeMaxTokens,
-            temperature: modelSpec.defaultTemperature ?? 0.2,
+            temperature: effTemp,
             replyKey: replyKey.toString('base64'),
             messages: flatMessages,
           };

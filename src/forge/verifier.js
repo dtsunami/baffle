@@ -14,8 +14,14 @@
  *   -1.00 — Emits native vendor tool-call tokens (`<tool_call>`, `DSML`, `tool_calls_begin`),
  *           multiple `bf_ops` blocks, invalid JSON, or hallucinated file paths
  */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import vm from 'node:vm';
 import { scanBlocks, extractBfOps } from '../harness/parser.js';
 import { normalizeBfBatch, simulateReplaceContent } from '../harness/planner.js';
+import { Sandbox } from '../harness/sandbox.js';
+import { evaluateBfTx, TOMBSTONE } from '../harness/tx.js';
 import { scanForRawSecrets } from '../baffle/leak_guard.js';
 
 export const VENDOR_TOOL_BLEED_RE =
@@ -106,6 +112,171 @@ function hasLeakedThinkOutsidePayloads(text) {
   return LEAKED_THINK_TAG_RE.test(strippedPayloads);
 }
 
+const SHELL_ARTIFACT_LANGS = new Set([
+  'powershell',
+  'pwsh',
+  'ps1',
+  'bash',
+  'sh',
+  'shell',
+  'zsh',
+  'cmd',
+  'bat',
+  'console',
+]);
+
+const NEXT_STEPS_HEADING_RE =
+  /(?:^|\n)\s*(?:#{1,4}\s*|\*\*|\d+\.\s*)?(?:next\s+steps?|run\s*\/\s*(?:verify|eval|serve|test)|eval\s*\/\s*serve|operator\s+(?:runargs|commands|options)|how\s+to\s+(?:run|verify|launch))\b/i;
+
+const CLI_COMMAND_LINE_RE =
+  /^\s*(?:[$>#]\s*)?(?:node|npm|npx|pnpm|yarn|bun|python3?|uv|pytest|ruff|cargo|go|dotnet|docker|git|baffle|davai|blenderbot|curl|\.\/|\.\\|[A-Za-z0-9_.-]+\.(?:js|py|ps1|sh))\b/m;
+
+const CLI_RUNARGS_FLAG_RE = /(?:^|\s)(?:--[A-Za-z0-9][A-Za-z0-9_-]*|-[A-Za-z])\b/;
+
+/**
+ * Detect whether a concluding assistant turn provides a clean `Next Steps` copy-pasteable
+ * fenced shell artifact with concrete operator runargs / flag options (`[paste#1]` contract).
+ */
+export function hasOperatorNextStepsBlock(text) {
+  const str = String(text || '');
+  if (!str.trim()) return false;
+  const { blocks, prose } = scanBlocks(str);
+  if (blocks.some((b) => b.kind === 'bf_ops' || b.unterminated)) return false;
+
+  const hasHeading = NEXT_STEPS_HEADING_RE.test(prose) || NEXT_STEPS_HEADING_RE.test(str);
+  if (!hasHeading) return false;
+
+  for (const b of blocks) {
+    if (b.kind !== 'artifact') continue;
+    const lang = String(b.lang || '').toLowerCase();
+    const body = String(b.body || '').trim();
+    if (!body) continue;
+    const nonCommentLines = body
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('#') && !l.startsWith('//') && !l.startsWith('REM '));
+    if (nonCommentLines.length === 0) continue;
+
+    const joined = nonCommentLines.join('\n');
+    const isShellFence = SHELL_ARTIFACT_LANGS.has(lang) || lang === 'text' || lang === '';
+    if (isShellFence && CLI_COMMAND_LINE_RE.test(joined) && CLI_RUNARGS_FLAG_RE.test(joined)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Strip JS string literals, template literals, and comments so static identifier checks on `tx.code`
+// never false-positive on search patterns like `fileset("src/**/*.js").containing("require(")`.
+function stripJsStringsAndComments(src) {
+  return String(src || '')
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/\/\/[^\n]*/g, ' ')
+    .replace(/'(?:\\.|[^'\\])*'/g, '""')
+    .replace(/"(?:\\.|[^"\\])*"/g, '""')
+    .replace(/`(?:\\.|[^`\\])*`/g, '``');
+}
+
+/**
+ * Deterministically validate a `tx` JavaScript DSL payload for:
+ *   1. Valid strict-mode synchronous JS syntax (`vm.Script` catches syntax errors + top-level `await`/`import`/`export`).
+ *   2. Zero unavailable ambient Node/Web globals (`require`, `process`, `child_process`, `fetch`, `fs.*`, timers, `async`/`await`).
+ *   3. Zero raw-file context-bloat anti-patterns (`return fileset(...).readAll()` or `out[f] = read(f); return out`).
+ */
+export function verifyTxCodePayload(code) {
+  if (typeof code !== 'string' || !code.trim()) {
+    return { ok: false, hard: true, reason: 'tx "code" is empty' };
+  }
+
+  try {
+    new vm.Script(`'use strict';\n(function() {\n${code}\n})()`, { filename: 'verify-tx.js' });
+  } catch (err) {
+    return {
+      ok: false,
+      hard: true,
+      reason: `tx syntax/async error: ${err.message}`,
+    };
+  }
+
+  const skeleton = stripJsStringsAndComments(code);
+
+  if (/\b(?:async\s+function|\bawait\b)/.test(skeleton)) {
+    return {
+      ok: false,
+      hard: true,
+      reason: 'tx scripts must be synchronous (no async/await inside Copy-on-Write sandbox)',
+    };
+  }
+
+  if (
+    /\b(?:require|fetch|setTimeout|setInterval|setImmediate)\s*\(/.test(skeleton) ||
+    /\b(?:process|child_process)\s*\./.test(skeleton) ||
+    /\bfs\s*\.\s*(?:readFile|writeFile|readdir|stat|unlink|rm|mkdir)/.test(skeleton)
+  ) {
+    return {
+      ok: false,
+      hard: true,
+      reason:
+        'tx references unavailable ambient Node/Web API (use sandbox globals: read, write, replace, glob, grep, list, exists, remove, move, fileset, state)',
+    };
+  }
+
+  if (
+    /\breturn\s+[^;\n]*\.readAll\s*\(\s*\)/.test(skeleton) ||
+    (/\[\s*[A-Za-z_$][\w$]*\s*\]\s*=\s*read\s*\(/.test(skeleton) &&
+      /\breturn\s+[A-Za-z_$][\w$]*\s*;?\s*$/.test(skeleton.trim()))
+  ) {
+    return {
+      ok: false,
+      hard: false,
+      reason: 'tx dumps raw full-file contents to context instead of returning a compact summary',
+    };
+  }
+
+  return { ok: true, hard: false, reason: 'ok' };
+}
+
+/**
+ * Execute a `tx` op against an ephemeral temp copy of `files` (`Record<string, string>`)
+ * to verify grounded execution, file mutations, and return value.
+ */
+function verifyTxAgainstFiles(op, files) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bf-verify-tx-'));
+  try {
+    for (const [rel, body] of Object.entries(files)) {
+      const full = path.join(tmpDir, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, body, 'utf8');
+    }
+    const sandbox = new Sandbox({ cwd: tmpDir });
+    const { staged, rawReturn } = evaluateBfTx(op, {
+      sandbox,
+      txState: {},
+      txTimeoutMs: 2500,
+      dryRun: true,
+    });
+    const postFiles = { ...files };
+    for (const [abs, val] of staged.files.entries()) {
+      const rel = sandbox.rel(abs);
+      if (val === TOMBSTONE) delete postFiles[rel];
+      else if (typeof val === 'string') postFiles[rel] = val;
+    }
+    return {
+      ok: true,
+      postFiles,
+      rawReturnStr: typeof rawReturn === 'string' ? rawReturn : JSON.stringify(rawReturn ?? null),
+    };
+  } catch (err) {
+    return { ok: false, error: err.message, postFiles: files, rawReturnStr: '' };
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
 /**
  * Deterministically score a single model completion against `baffle` protocol & workspace truth.
  *
@@ -169,11 +340,36 @@ export function scoreCompletion(completionText, ctx = {}) {
       reasons.push('hesitated / emitted prose only when bf_ops action was required');
       return finalizeScore(breakdown, reasons, { validProtocol: false, emittedOps: false, cotLeak });
     }
+    const nextStepsOk = ctx.requireNextSteps ? hasOperatorNextStepsBlock(text) : true;
+    if (!nextStepsOk) {
+      reasons.push('missing concluding Next Steps fenced block with operator runargs/options');
+    }
+    let groundedProseOk = nextStepsOk;
+    if (Array.isArray(ctx.mustContain)) {
+      for (const needle of ctx.mustContain) {
+        if (!text.includes(needle)) {
+          groundedProseOk = false;
+          reasons.push(`missing required grounded token "${needle}"`);
+        }
+      }
+    }
+    if (Array.isArray(ctx.mustNotContain)) {
+      for (const forbidden of ctx.mustNotContain) {
+        if (text.includes(forbidden)) {
+          groundedProseOk = false;
+          reasons.push(`emitted hallucinated/forbidden token "${forbidden}"`);
+        }
+      }
+    }
     breakdown.envelopeSchema = cotLeak ? 0.15 : 0.4;
     breakdown.payloadDiscipline = 0.3;
-    breakdown.replaceExact = 0.3;
+    breakdown.replaceExact = groundedProseOk ? 0.3 : 0;
     breakdown.sentinelHygiene = checkSentinels(text, expectedSentinels, reasons);
-    return finalizeScore(breakdown, reasons, { validProtocol: !cotLeak, emittedOps: false, cotLeak });
+    return finalizeScore(breakdown, reasons, {
+      validProtocol: !cotLeak && groundedProseOk,
+      emittedOps: false,
+      cotLeak,
+    });
   }
 
   const singleBlock = opBlocks[0];
@@ -197,6 +393,13 @@ export function scoreCompletion(completionText, ctx = {}) {
     return finalizeScore(breakdown, reasons, { validProtocol: false, emittedOps: true, cotLeak });
   }
 
+  const emittedTx = norm.ops.some((o) => o.op === 'tx');
+  if (ctx.codeMode === false && emittedTx) {
+    breakdown.penalty = -1.0;
+    reasons.push('emitted "tx" op when Code Mode is disabled');
+    return finalizeScore(breakdown, reasons, { validProtocol: false, emittedOps: true, cotLeak });
+  }
+
   // Passed single fenced envelope + schema! (+0.40, deduction if auto-repair or CoT tag leak occurred)
   breakdown.envelopeSchema = cotLeak ? 0.15 : extracted.recovered ? 0.25 : 0.4;
   if (extracted.recovered) {
@@ -210,16 +413,44 @@ export function scoreCompletion(completionText, ctx = {}) {
     reasons.push('used inline escaped multi-line JSON string instead of @NAME payload');
   }
 
-  // 3. Workspace truth, byte-exact `replace`, tool-flag discipline & grounded assertions (+0.30)
+  // 3. Workspace truth, byte-exact `replace`, `tx` Code-Mode execution & grounded assertions (+0.30)
+  let workingFiles = { ...files };
   const fileKeys = Object.keys(files);
   let allPathsValid = true;
   let allToolSemanticsValid = true;
   let totalReplaceHunks = 0;
+  let txExecOutputs = '';
   const serializedOpsContent = JSON.stringify(norm.ops);
 
+  if (ctx.requireTx && !emittedTx) {
+    allToolSemanticsValid = false;
+    reasons.push('missed Code Mode opportunity: expected "tx" op instead of static ops');
+  }
+
   for (const op of norm.ops) {
+    if (op.op === 'tx') {
+      const txStatic = verifyTxCodePayload(op.code);
+      if (!txStatic.ok) {
+        allToolSemanticsValid = false;
+        if (txStatic.hard) breakdown.penalty = -1.0;
+        reasons.push(txStatic.reason);
+        break;
+      }
+      if (fileKeys.length > 0) {
+        const txRun = verifyTxAgainstFiles(op, workingFiles);
+        if (!txRun.ok) {
+          allToolSemanticsValid = false;
+          reasons.push(`tx execution failed: ${txRun.error}`);
+        } else {
+          workingFiles = txRun.postFiles;
+          txExecOutputs += `\n${txRun.rawReturnStr}`;
+        }
+      }
+      continue;
+    }
+
     if (fileKeys.length > 0 && (op.op === 'read' || op.op === 'replace' || op.op === 'delete') && op.path) {
-      if (!(op.path in files)) {
+      if (!(op.path in workingFiles)) {
         allPathsValid = false;
         breakdown.penalty = -1.0;
         reasons.push(`hallucinated file path "${op.path}"`);
@@ -229,7 +460,8 @@ export function scoreCompletion(completionText, ctx = {}) {
     if (fileKeys.length > 0 && op.op === 'replace') {
       totalReplaceHunks += Array.isArray(op.edits) ? op.edits.length : 1;
       try {
-        simulateReplaceContent(files[op.path], op, op.path);
+        const sim = simulateReplaceContent(workingFiles[op.path], op, op.path);
+        workingFiles[op.path] = sim.updated;
       } catch (err) {
         allToolSemanticsValid = false;
         reasons.push(`replace mismatch: ${err.message}`);
@@ -263,17 +495,32 @@ export function scoreCompletion(completionText, ctx = {}) {
     allToolSemanticsValid = false;
     reasons.push(`expected batched replace with >= ${ctx.minReplaceHunks} hunks, got ${totalReplaceHunks}`);
   }
+  const postFilesBlob = fileKeys.length > 0 ? Object.values(workingFiles).join('\n') : '';
   if (Array.isArray(ctx.mustContain)) {
     for (const needle of ctx.mustContain) {
-      if (!serializedOpsContent.includes(needle) && !text.includes(needle)) {
+      if (
+        !serializedOpsContent.includes(needle) &&
+        !text.includes(needle) &&
+        !postFilesBlob.includes(needle) &&
+        !txExecOutputs.includes(needle)
+      ) {
         allToolSemanticsValid = false;
         reasons.push(`missing required grounded token "${needle}"`);
       }
     }
   }
   if (Array.isArray(ctx.mustNotContain)) {
+    const targetCheckBlob =
+      fileKeys.length > 0
+        ? postFilesBlob
+        : JSON.stringify(
+            norm.ops.map(({ old: _o, edits, ...rest }) => ({
+              ...rest,
+              ...(Array.isArray(edits) ? { edits: edits.map(({ old: _ho, ...hr }) => hr) } : {}),
+            })),
+          );
     for (const forbidden of ctx.mustNotContain) {
-      if (serializedOpsContent.includes(forbidden)) {
+      if (targetCheckBlob.includes(forbidden)) {
         allToolSemanticsValid = false;
         reasons.push(`emitted hallucinated/forbidden token "${forbidden}"`);
       }
@@ -285,11 +532,13 @@ export function scoreCompletion(completionText, ctx = {}) {
   }
 
   // 4. Sentinel preservation (+0.10)
-  breakdown.sentinelHygiene = checkSentinels(text, expectedSentinels, reasons);
+  breakdown.sentinelHygiene = checkSentinels(`${text}\n${postFilesBlob}`, expectedSentinels, reasons);
 
+  const txGatePassed = !ctx.requireTx || (emittedTx && allToolSemanticsValid);
   return finalizeScore(breakdown, reasons, {
-    validProtocol: breakdown.penalty === 0 && breakdown.envelopeSchema > 0 && !cotLeak,
+    validProtocol: breakdown.penalty === 0 && breakdown.envelopeSchema > 0 && !cotLeak && txGatePassed,
     emittedOps: true,
+    emittedTx,
     cotLeak,
     ops: norm.ops,
   });

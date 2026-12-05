@@ -28,6 +28,7 @@ import { DEFAULT_MANDATE } from '../harness/policy.js';
 import { Sandbox } from '../harness/sandbox.js';
 import { Journal } from '../harness/journal.js';
 import { formatBfResults } from '../harness/executor.js';
+import { TX_STATE_FILE, saveBaffleTxState, restoreBaffleTxSession } from '../harness/tx.js';
 import { buildBaffleSystemPrompt, SWA_SYNTAX_ANCHOR } from '../harness/prompt.js';
 import { BaffleAgent, compactMessagesInPlace, stripResidualThinkTags } from '../harness/loop.js';
 import { VoiceManager } from '../channels/voice/transport.js';
@@ -107,6 +108,7 @@ export function loadBaffleConfig({ cwd = process.cwd(), overrides = {} } = {}) {
     sovereignOnly: /^(1|true|on|yes)$/i.test(merged.BAFFLE_SOVEREIGN_ONLY || ''),
     chaffCount: Number(merged.BAFFLE_CHAFF || 0),
     yolo: /^(1|true|on|yes)$/i.test(merged.BAFFLE_YOLO || ''),
+    codeMode: /^(1|true|on|yes)$/i.test(merged.BAFFLE_CODE_MODE || ''),
     mandate: { ...DEFAULT_MANDATE },
     shellTimeout: 120_000,
   };
@@ -247,8 +249,14 @@ export async function createBaffleSession(opts = {}) {
     }
   };
 
+  const restoredTx = prior ? restoreBaffleTxSession(prior.dir) : { state: {}, history: [] };
+  if (prior && Object.keys(restoredTx.state).length > 0) {
+    saveBaffleTxState(sessionDir, restoredTx.state, sanitizer);
+  }
+
   const systemPrompt = buildBaffleSystemPrompt({
     grounding: buildWorkspaceGrounding(sandbox),
+    codeMode: Boolean(cfg.codeMode),
   });
 
   const agent = new BaffleAgent({
@@ -264,10 +272,12 @@ export async function createBaffleSession(opts = {}) {
     sessionDir,
     systemPrompt,
     logEvent,
+    txState: restoredTx.state,
+    txHistory: restoredTx.history,
   });
 
-  // Restore prior sentinel transcript (including `ops-result` blocks + `steered` notes so strict
-  // user/assistant role alternation AND previously read file slices survive `--resume`!)
+  // Restore prior sentinel transcript (including `ops-result` + `operator-tx` + `steered` blocks so strict
+  // user/assistant role alternation, shared REPL `txState`, AND previously read file slices survive `--resume`!)
   let resumedInfo = null;
   if (prior) {
     const priorTranscript = path.join(prior.dir, 'transcript.jsonl');
@@ -297,6 +307,12 @@ export async function createBaffleSession(opts = {}) {
           appendRoleMerged('user', `Operator steer (supersedes prior instruction):\n${ev.text}`);
         } else if (ev.type === 'assistant' && ev.text) {
           appendRoleMerged('assistant', stripResidualThinkTags(ev.text).cleanText);
+        } else if (ev.type === 'operator-tx') {
+          const opTxText =
+            ev.text ||
+            `The operator ran a \`tx\` script in an earlier session:\n\`\`\`js\n${ev.code || ''}\n\`\`\``;
+          appendRoleMerged('user', opTxText);
+          restoredOpsResults++;
         } else if (ev.type === 'ops-result') {
           const formatted = formatBfResults({
             status: ev.status || 'ok',
@@ -342,6 +358,7 @@ export async function createBaffleSession(opts = {}) {
   const teardown = async (reason = 'exit') => {
     if (tornDown) return;
     tornDown = true;
+    saveBaffleTxState(sessionDir, agent.txState, sanitizer);
     if (vault.unlocked) {
       await keymap.save(sanitizer.exportMap()).catch(() => {});
     }
@@ -357,6 +374,9 @@ export async function createBaffleSession(opts = {}) {
         ? sessionObj.activeForgeJob.hardKill()
         : Promise.resolve(),
     ]);
+    if (agent.txState) {
+      for (const k of Object.keys(agent.txState)) delete agent.txState[k];
+    }
     sanitizer.wipe();
     vault.wipe();
   };
@@ -388,4 +408,19 @@ export async function createBaffleSession(opts = {}) {
     teardown,
   };
   return sessionObj;
+}
+
+export { TX_STATE_FILE };
+
+/**
+ * Toggle Code Mode (`cfg.codeMode`) for a live Baffle session: rebuilds `agent.systemPrompt`
+ * immediately when idle, or stages the rebuild for the next turn boundary when a turn is in flight.
+ */
+export function setBaffleCodeMode(session, enabled) {
+  const next = Boolean(enabled);
+  if (session?.cfg) session.cfg.codeMode = next;
+  if (session?.agent?.setCodeMode) {
+    return session.agent.setCodeMode(next);
+  }
+  return { codeMode: next, staged: false, applied: false };
 }

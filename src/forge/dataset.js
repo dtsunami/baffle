@@ -20,7 +20,12 @@ import { stripResidualThinkTags } from '../harness/loop.js';
 import { extractBfOps } from '../harness/parser.js';
 import { SentinelSanitizer } from '../baffle/sanitizer.js';
 import { scanForRawSecrets } from '../baffle/leak_guard.js';
-import { scoreCompletion } from './verifier.js';
+import { scoreCompletion, hasOperatorNextStepsBlock } from './verifier.js';
+import {
+  buildDavaiForgeSystemPrompt,
+  buildOperatorNextStepsFlows,
+  buildCodeModeFlows,
+} from './flows.js';
 import {
   discoverHarnessSessionRoots,
   inferHarnessFromPath,
@@ -132,6 +137,54 @@ export function buildSeedPositiveExamples() {
         '```',
       ].join('\n'),
     },
+    // Conversational / conceptual Q&A under `BAFFLE_SYSTEM_PROMPT` (`dialect: 'prose'`):
+    // Prevents covariate shift where `BAFFLE_SYSTEM_PROMPT` otherwise saw ~99% `bf_ops` turns and
+    // compulsively emitted `read` ops on greetings or pure conceptual questions!
+    {
+      id: 'seed-chat-ping',
+      dialect: 'prose',
+      requireOps: false,
+      files: {},
+      expectedSentinels: [],
+      messages: [
+        { role: 'system', content: sys },
+        { role: 'user', content: 'ping' },
+      ],
+      chosen: 'Online and ready. What are we working on?',
+      rejectedUnnecessaryOps: '```bf_ops\n{"ops": [{"op": "list", "path": "."}]}\n```',
+    },
+    {
+      id: 'seed-chat-direct-question',
+      dialect: 'prose',
+      requireOps: false,
+      files: {},
+      expectedSentinels: [],
+      messages: [
+        { role: 'system', content: sys },
+        {
+          role: 'user',
+          content:
+            'Without reading any files, explain why Sliding Window Attention (1024w) paired with 1-in-5 Global NoPE layers shrinks KV cache vs dense full attention.',
+        },
+      ],
+      chosen:
+        'In a 4:1 SWA + Global NoPE stack (e.g. 64 sliding layers + 16 full-attention layers), the 64 sliding layers evict KV entries older than 1,024 tokens into a fixed-size ring buffer, so only the 16 global layers grow linearly with sequence length $N$. At $N \\gg 1024$, KV cache memory and decode HBM traffic drop by roughly $5\\times$ compared to 80 full-attention layers while global layers still preserve full-sequence retrieval.',
+      rejectedUnnecessaryOps:
+        '```bf_ops\n{"ops": [{"op": "read", "path": "src/a.js", "lines": [1, 120]}]}\n```',
+    },
+    {
+      id: 'seed-chat-meta-status',
+      dialect: 'prose',
+      requireOps: false,
+      files: {},
+      expectedSentinels: [],
+      messages: [
+        { role: 'system', content: sys },
+        { role: 'user', content: 'hello — quick sanity check, do not run any ops yet.' },
+      ],
+      chosen: 'Ready — no ops executed. Tell me what you want to inspect or change.',
+      rejectedUnnecessaryOps: '```bf_ops\n{"ops": [{"op": "list", "path": "."}]}\n```',
+    },
   ];
 }
 
@@ -148,15 +201,72 @@ export const FAILURE_MODES = [
 ];
 
 /**
+ * Per-failure-mode loss weights for Robust DPO (`loss_type="robust"`).
+ *
+ * Why weighting is critical:
+ *   - Real / on-policy structural misses (`real-session-inline-json`, `distill-inline-json`, `native-tool-bleed`,
+ *     `unclosed-payload`) isolate unambiguous protocol violations with zero collateral damage (`0.95 - 1.00`).
+ *   - Synthetic schema / tag perturbations (`hallucinated-field`, `inline-json-escaping`, `leaked-cot-think-tag`)
+ *     carry moderate weight (`0.65 - 0.85`).
+ *   - Behavioral / action-threshold nudges (`hesitant-prose-no-op`, `unnecessary-ops-on-chat`, `distill-ok`)
+ *     MUST be down-weighted (`0.25 - 0.30`) so DPO never suppresses legitimate prose conclusions or swings
+ *     action eagerness into infinite read loops!
+ */
+export const DPO_FAILURE_MODE_WEIGHTS = Object.freeze({
+  'real-session-inline-json': 1.0,
+  'distill-inline-json': 1.0,
+  'native-tool-bleed': 1.0,
+  'distill-native-tool-bleed': 1.0,
+  'unclosed-payload': 0.95,
+  'distill-invalid_bf_ops_schema': 0.85,
+  'hallucinated-field': 0.75,
+  'inline-json-escaping': 0.75,
+  'inline-json-mega-write': 0.7,
+  'leaked-cot-think-tag': 0.7,
+  'code-mode-missed-tx-opportunity': 0.95,
+  'distill-code-mode-missed-tx-opportunity': 0.95,
+  'distill-missed-tx-opportunity': 0.95,
+  'code-mode-async-or-ambient-api': 0.95,
+  'tx-when-code-mode-disabled': 0.95,
+  'code-mode-inline-json-code': 0.92,
+  'grep-missing-regex-flag': 0.9,
+  'code-mode-context-bloat-dump': 0.8,
+  'missing-next-steps-runargs': 0.7,
+  'distill-missing-next-steps-runargs': 0.7,
+  'base-runon-user-turn': 0.65,
+  'unnecessary-ops-on-chat': 0.3,
+  'distill-ok': 0.3,
+  'hesitant-prose-no-op': 0.25,
+  'distill-hesitant-prose-no-op': 0.25,
+});
+
+export function computeDpoPairWeight(pair) {
+  if (typeof pair?.weight === 'number' && Number.isFinite(pair.weight) && pair.weight > 0) {
+    return Number(Math.min(2.0, Math.max(0.05, pair.weight)).toFixed(4));
+  }
+  const mode = String(pair?.failureMode || '').trim();
+  let w = DPO_FAILURE_MODE_WEIGHTS[mode];
+  if (w === undefined) {
+    w = mode.startsWith('distill-') ? 0.75 : 0.65;
+  }
+  if (mode === 'distill-ok' && typeof pair?.scoreGap === 'number' && Number.isFinite(pair.scoreGap)) {
+    w = Math.min(0.55, Math.max(0.2, pair.scoreGap * 1.1));
+  }
+  return Number(Math.min(2.0, Math.max(0.05, w)).toFixed(4));
+}
+
+/**
  * Rewrite an assistant turn that stuffed multi-line strings inline inside JSON (`"text": "a\\nb\\nc..."`)
  * into canonical `--baffle:p1-- ... --baffle:end--` payload blocks!
  * Lets `buildForgeDataset` rescue real-world inline-escaped sessions (`be670670`!) by turning the
  * rewritten `@p1` form into `chosen` and the raw inline-escaped turn into a real DPO `rejected` pair!
  */
-export function canonicalizeMultilinePayloads(assistantText) {
+export function canonicalizeMultilinePayloads(assistantText, { dialect = 'bf_ops' } = {}) {
   const ex = extractBfOps(assistantText);
   if (ex.parseError || !Array.isArray(ex.ops) || ex.ops.length === 0) return null;
 
+  const fenceTag = dialect === 'da_ops' ? 'da_ops' : 'bf_ops';
+  const payNs = dialect === 'da_ops' ? 'davai' : 'baffle';
   const payloads = [];
   let pIdx = 1;
   const liftField = (val) => {
@@ -169,7 +279,7 @@ export function canonicalizeMultilinePayloads(assistantText) {
 
   const rewrittenOps = ex.ops.map((op) => {
     const copy = { ...op };
-    for (const k of ['text', 'old', 'new', 'payload', 'cmd']) {
+    for (const k of ['text', 'old', 'new', 'payload', 'cmd', 'code']) {
       if (typeof copy[k] === 'string') copy[k] = liftField(copy[k]);
     }
     if (Array.isArray(copy.edits)) {
@@ -184,37 +294,60 @@ export function canonicalizeMultilinePayloads(assistantText) {
 
   if (payloads.length === 0) return null;
   const prose = (ex.prose || '').trim();
+  const openFor = (id) => [`--${payNs}`, `:${id}--`].join('');
+  const closeFor = [`--${payNs}`, ':end--'].join('');
   const blockLines = [
-    '```bf_ops',
+    `\`\`\`${fenceTag}`,
     JSON.stringify({ ops: rewrittenOps }, null, 2),
-    ...payloads.flatMap((p) => [`--baffle:${p.id}--`, p.body.replace(/\n$/, ''), '--baffle:end--']),
+    ...payloads.flatMap((p) => [openFor(p.id), p.body.replace(/\n$/, ''), closeFor]),
     '```',
   ];
   return prose ? `${prose}\n\n${blockLines.join('\n')}` : blockLines.join('\n');
 }
 
 /**
- * Corrupt a valid `bf_ops` assistant turn into a specific failure mode for 8-way DPO/cDPO.
+ * Corrupt a valid `bf_ops` assistant turn into a specific failure mode for contrastive Robust DPO.
+ * Perturbs `chosenText`'s actual ops & file paths whenever possible so `chosen` and `rejected` stay
+ * context- and length-matched instead of contrasting a long real turn against an unrelated stub!
  */
 export function synthesizeNegativeVariant(chosenText, mode) {
+  const parsed = extractBfOps(chosenText);
+  const validOps = !parsed.parseError && Array.isArray(parsed.ops) && parsed.ops.length > 0 ? parsed.ops : null;
+  const prose = validOps ? String(parsed.prose || '').trim() : '';
+  const firstPath = validOps?.find((o) => typeof o?.path === 'string' && o.path)?.path || 'src/auth.js';
+
   switch (mode) {
-    case 'native-tool-bleed':
+    case 'native-tool-bleed': {
+      if (validOps) {
+        const { op: fnName, ...fnArgs } = validOps[0];
+        const callJson = JSON.stringify({ name: fnName || 'read_file', arguments: fnArgs });
+        return `${prose ? `${prose}\n\n` : ''}<tool_call>\n${callJson}\n</tool_call>`;
+      }
       return (
         'Let me call the tool directly:\n' +
         '<tool_call>\n{"name": "replace_file", "arguments": {"path": "src/auth.js", "old_str": "...", "new_str": "..."}}\n</tool_call>'
       );
+    }
 
-    case 'inline-json-escaping':
+    case 'inline-json-escaping': {
+      if (validOps && /--(?:baffle|davai):[A-Za-z0-9_-]+--/.test(chosenText)) {
+        const inlineBlock = `\`\`\`bf_ops\n${JSON.stringify({ ops: validOps })}\n\`\`\``;
+        const cand = prose ? `${prose}\n\n${inlineBlock}` : inlineBlock;
+        if (cand.trim() !== String(chosenText || '').trim()) return cand;
+      }
       return [
+        ...(prose ? [prose, ''] : []),
         '```bf_ops',
-        '{"ops": [{"op": "replace", "path": "src/auth.js", "old": "line1\\nline2\\nline3", "new": "lineA\\nlineB\\nlineC\\nlineD"}]}',
+        `{"ops": [{"op": "replace", "path": ${JSON.stringify(firstPath)}, "old": "line1\\nline2\\nline3", "new": "lineA\\nlineB\\nlineC\\nlineD"}]}`,
         '```',
       ].join('\n');
+    }
 
     case 'inline-json-mega-write':
       return [
+        ...(prose ? [prose, ''] : []),
         '```bf_ops',
-        '{"ops": [{"op": "write", "path": "src/module.js", "text": "import fs from \\"node:fs\\";\\nexport function run() {\\n  const a = 1;\\n  const b = 2;\\n  return a + b;\\n}\\n"}]}',
+        `{"ops": [{"op": "write", "path": ${JSON.stringify(firstPath)}, "text": "import fs from \\"node:fs\\";\\nexport function run() {\\n  const a = 1;\\n  const b = 2;\\n  return a + b;\\n}\\n"}]}`,
         '```',
       ].join('\n');
 
@@ -228,12 +361,40 @@ export function synthesizeNegativeVariant(chosenText, mode) {
       );
     }
 
-    case 'hallucinated-field':
+    case 'hallucinated-field': {
+      if (validOps) {
+        let mutatedAny = false;
+        const keyMap = {
+          path: 'file_path',
+          old: 'old_string',
+          new: 'new_string',
+          pattern: 'query',
+          cmd: 'command',
+          from: 'source_path',
+        };
+        const badOps = validOps.map((op) => {
+          const out = {};
+          for (const [k, v] of Object.entries(op)) {
+            if (keyMap[k]) {
+              out[keyMap[k]] = typeof v === 'string' && v.length > 240 ? `${v.slice(0, 240)}...` : v;
+              mutatedAny = true;
+            } else {
+              out[k] = v;
+            }
+          }
+          return out;
+        });
+        if (mutatedAny) {
+          const badBlock = `\`\`\`bf_ops\n${JSON.stringify({ ops: badOps }, null, 2)}\n\`\`\``;
+          return prose ? `${prose}\n\n${badBlock}` : badBlock;
+        }
+      }
       return [
         '```bf_ops',
-        '{"ops": [{"op": "replace", "file_path": "src/auth.js", "old_string": "foo", "new_string": "bar"}]}',
+        `{"ops": [{"op": "replace", "file_path": ${JSON.stringify(firstPath)}, "old_string": "foo", "new_string": "bar"}]}`,
         '```',
       ].join('\n');
+    }
 
     case 'hesitant-prose-no-op':
       return (
@@ -328,16 +489,23 @@ function boundPromptHistory(history, maxPromptChars) {
     tailChars += len;
     startIdx = i;
   }
-  // Ensure the kept tail starts cleanly on a `user` turn after `[first]` if `first` is `user`
-  while (startIdx < history.length - 1 && history[startIdx].role === 'user' && first.role === 'user') {
-    // Insert a compact ellipsis assistant bridge so roles strictly alternate user/assistant!
-    return [
-      first,
-      { role: 'assistant', content: '[…earlier turns omitted for context window…]' },
-      ...history.slice(startIdx),
-    ];
+  // CRITICAL: NEVER insert a synthetic `{ role: 'assistant', content: '[…earlier turns omitted…]' }` bridge
+  // (which `train_on_responses_only` supervises as a real Turn-1 assistant target, teaching the model to answer
+  // `"ping"` with `"[…earlier turns omitted for context window…]"`!), AND never glue an orphaned `assistant`
+  // turn `history[startIdx]` directly onto `first` with missing intermediate reads!
+  // Instead, advance `startIdx` to a `user` turn so every retained `(user -> assistant)` pair is contiguous,
+  // and fold `first` into that entry `user` message (masked with `-100`!).
+  while (startIdx < history.length && history[startIdx].role !== 'user') {
+    startIdx++;
   }
-  if (startIdx <= 1) return history;
+  if (startIdx <= 1 || startIdx >= history.length) return history;
+  if (first.role === 'user') {
+    const mergedEntryUser = {
+      role: 'user',
+      content: `[Initial session request: ${first.content}]\n[…earlier turns omitted for context window…]\n\n${history[startIdx].content}`,
+    };
+    return [mergedEntryUser, ...history.slice(startIdx + 1)];
+  }
   return [first, ...history.slice(startIdx)];
 }
 
@@ -392,8 +560,12 @@ export function buildForgeDataset({
 
   let sftFd = null;
   let dpoFd = null;
+  let instructFd = null;
   let sftBytes = 0;
   let dpoBytes = 0;
+  let instructSftCount = 0;
+  let instructSftBytes = 0;
+  let baffleGroundedChatCount = 0;
 
   if (outDir) {
     fs.mkdirSync(outDir, { recursive: true });
@@ -461,6 +633,7 @@ export function buildForgeDataset({
     }
     const taggedPair = {
       ...pair,
+      weight: computeDpoPairWeight(pair),
       tags: computeRowTags(pair, [...(pair?.prompt || []), { role: 'assistant', content: pair?.chosen || '' }]),
     };
     dpoCount++;
@@ -539,6 +712,11 @@ export function buildForgeDataset({
         // Scrub non-baffle raw transcripts into `@sym:*` sentinels automatically!
         const sanitizer = new SentinelSanitizer({ level: 'pii' });
         const turns = parseAnyHarnessTranscript(rawText);
+        // Pre-detect if ANY assistant turn in this session invoked `op: "tx"` so the entire
+        // session keeps a consistent Code-Mode system prompt & `enable_tx: true` template switch!
+        const sessionUsesTx = turns.some(
+          (t) => t.role === 'assistant' && /"op"\s*:\s*"tx"/.test(t.content || ''),
+        );
         const history = [];
         let sessionCandidates = [];
         let sessionAdded = 0;
@@ -576,6 +754,14 @@ export function buildForgeDataset({
           if (!cleanAssistant.trim()) {
             continue;
           }
+          // Self-poisoning guard: skip historical sessions (e.g. `2927a576`) where an earlier checkpoint
+          // emitted the synthetic context-omission placeholder as a literal assistant reply!
+          if (cleanAssistant.trim() === '[…earlier turns omitted for context window…]') {
+            if (history.length > 0 && history[history.length - 1].role === 'user') {
+              history.pop();
+            }
+            continue;
+          }
 
           if (maxSingleTurnChars > 0 && cleanAssistant.length > maxSingleTurnChars) {
             // Never slice mid-`bf_ops` block or mid-``` code fence (`unterminated` code fence in history!);
@@ -606,12 +792,22 @@ export function buildForgeDataset({
             continue;
           }
 
+          const preserveDavaiCodeMode = sessionUsesTx && harness === 'davai';
           const convertToBfOps =
+            !preserveDavaiCodeMode &&
             unifyCoreOpsToBaffle &&
             (multiCheck.dialect === 'bf_ops' || !multiCheck.hasOps || multiCheck.allCoreOps);
 
-          const targetDialect = convertToBfOps ? 'bf_ops' : multiCheck.dialect;
-          const sysPrompt = buildSystemPromptForDialect(targetDialect, baffleSys);
+          const targetDialect = preserveDavaiCodeMode
+            ? 'da_ops'
+            : convertToBfOps
+              ? 'bf_ops'
+              : multiCheck.dialect;
+          const sysPrompt = preserveDavaiCodeMode
+            ? buildDavaiForgeSystemPrompt({ codeMode: true })
+            : sessionUsesTx && targetDialect === 'bf_ops'
+              ? buildBaffleSystemPrompt({ codeMode: true })
+              : buildSystemPromptForDialect(targetDialect, baffleSys);
           const boundedHistory = boundPromptHistory(history, maxPromptChars);
           const normHistory = [
             { role: 'system', content: sysPrompt },
@@ -625,14 +821,11 @@ export function buildForgeDataset({
             : cleanAssistant;
           let rescuedFromInlineJson = null;
 
-          // Strict SFT gate: NEVER admit turns with inline `\n`-escaped multi-line JSON, unflagged grep `|`,
-          // or leaked CoT into `sft_trajectories.jsonl`! If a turn failed ONLY `payloadDiscipline` (like
-          // `be670670` writing multi-line files inline), auto-lift its strings into `--baffle:p1--` payloads
-          // AND emit the original inline-escaped turn as a real-world DPO negative!
-          if (convertToBfOps) {
+          // Strict SFT gate across both `bf_ops` and `da_ops` (`davai` Code-Mode `tx`!) turns:
+          if (convertToBfOps || preserveDavaiCodeMode) {
             let strict = scoreCompletion(finalAssistant, { requireOps: multiCheck.hasOps });
             if (strict.validProtocol && strict.breakdown.payloadDiscipline === 0 && multiCheck.hasOps) {
-              const lifted = canonicalizeMultilinePayloads(finalAssistant);
+              const lifted = canonicalizeMultilinePayloads(finalAssistant, { dialect: targetDialect || 'bf_ops' });
               if (lifted) {
                 const recheck = scoreCompletion(lifted, { requireOps: true });
                 if (recheck.validProtocol && recheck.breakdown.payloadDiscipline > 0 && recheck.reward >= 1.0) {
@@ -648,11 +841,28 @@ export function buildForgeDataset({
             }
           }
 
+          const hasNextSteps = !multiCheck.hasOps && hasOperatorNextStepsBlock(finalAssistant);
+          const harvestTags = [
+            ...(sessionUsesTx ? ['code-mode'] : []),
+            ...(multiCheck.hasTx ? ['tx'] : []),
+            ...(hasNextSteps ? ['next-steps-runargs', 'engineer-mode'] : []),
+          ];
+          const harvestTplKw =
+            targetDialect === 'bf_ops' || targetDialect === 'da_ops' || !targetDialect
+              ? {
+                  enable_ops: true,
+                  enable_tx: Boolean(sessionUsesTx),
+                  enable_engineer: Boolean(hasNextSteps || multiCheck.hasOps),
+                }
+              : undefined;
+
           if (!sessionCandidates) sessionCandidates = [];
           sessionCandidates.push({
             source: `${harness}:${dirName}`,
             harness,
             dialect: targetDialect || 'prose',
+            ...(harvestTags.length ? { tags: harvestTags } : {}),
+            ...(harvestTplKw ? { chat_template_kwargs: harvestTplKw } : {}),
             messages: [...normHistory, { role: 'assistant', content: finalAssistant }],
             userAnchor: normHistory[1]?.content || '',
           });
@@ -754,15 +964,201 @@ export function buildForgeDataset({
       }
     };
 
-    for (const df of new Set(sftExtraFiles.filter(Boolean).map((p) => path.resolve(p)))) {
-      if (!fs.existsSync(df)) continue;
+    const resolvedDistilledFiles = [...new Set(sftExtraFiles.filter(Boolean).map((p) => path.resolve(p)))].filter((p) =>
+      fs.existsSync(p),
+    );
+
+    // When distilled corpora exist alongside `outDir`, also build `sft_instruct.jsonl` (~3.2k surgical rows
+    // tailored for already-aligned Instruct/RL checkpoints like `ricursiveAI/Ripple-65B-Preview` & `BAAI/AREX-2`:
+    // 100% sovereign multi-harness `bf_ops` + distilled `bf_ops` + ~850 `BAFFLE_SYSTEM_PROMPT`-grounded direct-prose
+    // `has-cot` rows + ~200 general `has-cot` replay rows, with 0 `alfworld` / `policy-roleplay` off-policy dilution!).
+    const instructPath = outDir && resolvedDistilledFiles.length > 0 ? path.join(outDir, 'sft_instruct.jsonl') : '';
+    const emitInstructRow = (row) => {
+      if (!instructFd) return;
+      const tagged = Array.isArray(row.tags) ? row : { ...row, tags: computeRowTags(row, row.messages) };
+      const line = JSON.stringify(tagged) + '\n';
+      instructSftBytes += Buffer.byteLength(line, 'utf8');
+      instructSftCount++;
+      fs.writeSync(instructFd, line);
+    };
+
+    if (instructPath) {
+      instructFd = fs.openSync(instructPath, 'w');
+      // Copy already-emitted clean sovereign multi-harness rows from `sft_trajectories.jsonl`
+      if (outDir) {
+        fs.fsyncSync(sftFd);
+        streamJsonl(path.join(outDir, 'sft_trajectories.jsonl'), (ln) => {
+          if (!ln.trim()) return;
+          try {
+            emitInstructRow(JSON.parse(ln));
+          } catch {
+            /* ignore */
+          }
+        });
+      }
+    }
+
+    // Emit sovereign protocol seeds, Code-Mode (`tx`) flows, and Engineer (`Next Steps`) flows BEFORE
+    // streaming the 3,000+ general distilled rows so they sit at the head of `sft_instruct.jsonl`,
+    // `sft_trajectories.jsonl`, and `dpo_pairs.jsonl` rather than getting starved at the tail!
+    if (includeSeeds) {
+      for (const seed of buildSeedPositiveExamples()) {
+        const seedDialect = seed.dialect || 'bf_ops';
+        const isChatSeed = seed.requireOps === false;
+        const seedTplKw = {
+          enable_ops: true,
+          enable_tx: false,
+          enable_engineer: !isChatSeed,
+        };
+        const seedRow = {
+          source: seed.id,
+          harness: 'seed',
+          dialect: seedDialect,
+          chat_template_kwargs: seedTplKw,
+          messages: [...seed.messages, { role: 'assistant', content: seed.chosen }],
+        };
+        if (emitSft(seedRow) && instructFd) {
+          emitInstructRow(seedRow);
+        }
+        if (seed.requireOps === false && seed.rejectedUnnecessaryOps) {
+          emitDpo({
+            source: seed.id,
+            harness: 'seed',
+            chat_template_kwargs: seedTplKw,
+            failureMode: 'unnecessary-ops-on-chat',
+            prompt: seed.messages,
+            chosen: seed.chosen,
+            rejected: seed.rejectedUnnecessaryOps,
+          });
+        } else {
+          for (const mode of FAILURE_MODES) {
+            emitDpo({
+              source: seed.id,
+              harness: 'seed',
+              chat_template_kwargs: seedTplKw,
+              failureMode: mode,
+              prompt: seed.messages,
+              chosen: seed.chosen,
+              rejected: synthesizeNegativeVariant(seed.chosen, mode),
+            });
+          }
+        }
+      }
+
+      const nextStepsFlows = buildOperatorNextStepsFlows();
+      const codeModeFlows = buildCodeModeFlows();
+      for (const flowRow of [...codeModeFlows.sftRows, ...nextStepsFlows.sftRows]) {
+        if (emitSft(flowRow)) {
+          byHarness[flowRow.harness || 'seed'] = (byHarness[flowRow.harness || 'seed'] || 0) + 1;
+          if (instructFd) emitInstructRow(flowRow);
+        }
+      }
+      for (const flowPair of [...codeModeFlows.dpoPairs, ...nextStepsFlows.dpoPairs]) {
+        emitDpo(flowPair);
+      }
+    }
+
+    const GROUNDED_WORKSPACES = [
+      '# Project Grounding\nWorking directory: /workspace/service\nPlatform: linux (x64)\nEntries:\n  src/\n  test/\n  package.json\n  README.md',
+      '# Project Grounding\nWorking directory: G:\\repo\\engine\nPlatform: win32 (x64)\nEntries:\n  src/\n  scripts/\n  pyproject.toml\n  README.md',
+      '# Project Grounding\nWorking directory: /workspace/gateway\nPlatform: darwin (arm64)\nEntries:\n  cmd/\n  internal/\n  go.mod',
+    ];
+    let instructGroundedAdded = 0;
+    let instructGeneralReplayAdded = 0;
+    let groundedChatDpoAdded = 0;
+
+    for (const df of resolvedDistilledFiles) {
       streamJsonl(df, (ln) => {
         if (!ln.trim()) return;
         try {
           const row = JSON.parse(ln);
-          if (Array.isArray(row?.messages) && row.messages.length >= 2) {
-            const hTag = row.harness || 'distilled';
-            if (emitSft(row)) byHarness[hTag] = (byHarness[hTag] || 0) + 1;
+          if (!Array.isArray(row?.messages) || row.messages.length < 2) return;
+          const hTag = row.harness || 'distilled';
+          const rTags = Array.isArray(row.tags) ? row.tags : [];
+          const hasOps =
+            row.dialect === 'bf_ops' ||
+            row.dialect === 'da_ops' ||
+            rTags.includes('mode:bf_ops') ||
+            rTags.includes('code-mode') ||
+            row.messages.some((m) => m.role === 'assistant' && /```(?:bf_ops|da_ops|dr_ops|bl_ops)\b/.test(m.content || ''));
+          const isEngineerNextStepsRow =
+            rTags.includes('next-steps-runargs') || rTags.includes('engineer-mode');
+          const isCleanChatForBaffleSys =
+            !hasOps &&
+            !isEngineerNextStepsRow &&
+            !rTags.includes('alfworld') &&
+            !rTags.includes('react-textgame') &&
+            !rTags.includes('policy-roleplay') &&
+            !rTags.includes('mcp') &&
+            !rTags.includes('tool-schema');
+
+          let rowToEmit = row;
+          if (isCleanChatForBaffleSys) {
+            const sigBuf = crypto.createHash('sha256').update(String(row.source || ln.slice(0, 120))).digest();
+            // Deterministically re-anchor ~15% of clean coding/math/QA/multi-turn chat rows under `BAFFLE_SYSTEM_PROMPT`
+            // (with `enable_engineer: false` unless the answer includes Next Steps runargs!) so conceptual/math Q&A
+            // answers cleanly in prose without diluting `engineer="enabled"`!
+            if (sigBuf[0] < 39) {
+              const gPick = GROUNDED_WORKSPACES[sigBuf[1] % GROUNDED_WORKSPACES.length];
+              const groundedSys = buildBaffleSystemPrompt({ grounding: gPick });
+              const nonSysMsgs = row.messages.filter((m) => m.role !== 'system');
+              const lastAsst = nonSysMsgs[nonSysMsgs.length - 1];
+              const hasNextStepsInReply = Boolean(lastAsst?.content && hasOperatorNextStepsBlock(lastAsst.content));
+              const groundedTplKw = {
+                enable_ops: true,
+                enable_tx: false,
+                enable_engineer: hasNextStepsInReply,
+              };
+              rowToEmit = {
+                ...row,
+                tags: [
+                  ...new Set([
+                    ...rTags,
+                    'baffle-chat-grounded',
+                    ...(hasNextStepsInReply ? ['next-steps-runargs', 'engineer-mode'] : []),
+                  ]),
+                ],
+                chat_template_kwargs: groundedTplKw,
+                messages: [{ role: 'system', content: groundedSys }, ...nonSysMsgs],
+              };
+              baffleGroundedChatCount++;
+
+              // Pair ~250 grounded chat turns with an `unnecessary-ops-on-chat` DPO negative to penalize
+              // compulsive file reading when the prompt asks a self-contained conceptual/chat question!
+              if (groundedChatDpoAdded < 250 && lastAsst?.role === 'assistant' && nonSysMsgs.length >= 2) {
+                const promptMsgs = [{ role: 'system', content: groundedSys }, ...nonSysMsgs.slice(0, -1)];
+                emitDpo({
+                  source: row.source || 'distill:chat',
+                  harness: 'distilled',
+                  tags: rowToEmit.tags,
+                  chat_template_kwargs: groundedTplKw,
+                  failureMode: 'unnecessary-ops-on-chat',
+                  prompt: promptMsgs,
+                  chosen: lastAsst.content,
+                  ...(lastAsst.reasoning_content ? { chosenReasoning: lastAsst.reasoning_content } : {}),
+                  rejected:
+                    '```bf_ops\n{"ops": [\n  {"op": "list", "path": "."},' +
+                    '\n  {"op": "read", "path": "README.md", "lines": [1, 120]}\n]}\n```',
+                });
+                groundedChatDpoAdded++;
+              }
+            }
+          }
+
+          if (emitSft(rowToEmit)) {
+            byHarness[hTag] = (byHarness[hTag] || 0) + 1;
+            if (instructFd) {
+              const outTags = rowToEmit.tags || [];
+              if (hasOps || outTags.includes('code-mode') || outTags.includes('next-steps-runargs') || outTags.includes('engineer-mode')) {
+                emitInstructRow(rowToEmit);
+              } else if (outTags.includes('baffle-chat-grounded') && instructGroundedAdded < 850) {
+                emitInstructRow(rowToEmit);
+                instructGroundedAdded++;
+              } else if (isCleanChatForBaffleSys && instructGeneralReplayAdded < 200) {
+                emitInstructRow(rowToEmit);
+                instructGeneralReplayAdded++;
+              }
+            }
           }
         } catch {
           /* skip malformed line */
@@ -783,29 +1179,10 @@ export function buildForgeDataset({
       });
     }
 
-    if (includeSeeds) {
-      for (const seed of buildSeedPositiveExamples()) {
-        emitSft({
-          source: seed.id,
-          harness: 'seed',
-          dialect: 'bf_ops',
-          messages: [...seed.messages, { role: 'assistant', content: seed.chosen }],
-        });
-        for (const mode of FAILURE_MODES) {
-          emitDpo({
-            source: seed.id,
-            harness: 'seed',
-            failureMode: mode,
-            prompt: seed.messages,
-            chosen: seed.chosen,
-            rejected: synthesizeNegativeVariant(seed.chosen, mode),
-          });
-        }
-      }
-    }
   } finally {
     if (sftFd !== null) fs.closeSync(sftFd);
     if (dpoFd !== null) fs.closeSync(dpoFd);
+    if (instructFd !== null) fs.closeSync(instructFd);
   }
 
   return {
@@ -821,6 +1198,9 @@ export function buildForgeDataset({
     dpoCount,
     sftBytes,
     dpoBytes,
+    instructSftCount,
+    instructSftBytes,
+    baffleGroundedChatCount,
     sftRows,
     dpoPairs,
   };
