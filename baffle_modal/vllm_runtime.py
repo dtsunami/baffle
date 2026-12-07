@@ -448,6 +448,96 @@ def probe_gpu_cluster(tp_size: int) -> tuple[int, str, int]:
     return per_gpu_gib, sm_tag, per_gpu_gib * max(1, tp_size)
 
 
+CHATML_ATOMIC_STOP_TOKENS: tuple[str, ...] = ("<|im_end|>", "<|im_start|>", "<|endoftext|>")
+
+
+def resolve_chatml_stop_token_ids(
+    local_model_dir: str | Path,
+    family_spec: ModelFamilySpec,
+    *,
+    lora_dir: str | Path | None = None,
+) -> list[int]:
+    """Resolve atomic integer special-token IDs for ChatML turn boundaries (`<|im_end|>`, `<|im_start|>`, `<|endoftext|>`).
+
+    Why integer `stop_token_ids` instead of string `stop=["<|im_end|>", ...]`:
+      - vLLM's string `stop` list matches *detokenized output substrings*, so whenever a reasoning model
+        like `Ripple-65B-Preview` spells literal `` `<|im_end|>` `` out of ordinary subword tokens inside
+        `<think>...</think>` or a code block, vLLM halts generation mid-thought with 0 visible reply!
+      - Reading `added_tokens_decoder` (`tokenizer_config.json`), `added_tokens` (`tokenizer.json`), and
+        `eos_token_id` (`generation_config.json` / `config.json`) collects ONLY genuine atomic special-token
+        IDs (e.g. `[100265, 100264, 100257]`) with zero HuggingFace/CUDA import overhead.
+    """
+    if not (family_spec.instruction_part or "").startswith("<|im_start|>"):
+        return []
+
+    search_dirs: list[Path] = []
+    for cand in (lora_dir, local_model_dir):
+        if cand:
+            p = Path(cand)
+            if p.is_dir() and p not in search_dirs:
+                search_dirs.append(p)
+
+    by_token: dict[str, int] = {}
+    eos_ids: list[int] = []
+
+    for d in search_dirs:
+        tcfg_p = d / "tokenizer_config.json"
+        if tcfg_p.is_file():
+            try:
+                tcfg = json.loads(tcfg_p.read_text(encoding="utf-8"))
+                dec = tcfg.get("added_tokens_decoder")
+                if isinstance(dec, dict):
+                    for raw_id, meta in dec.items():
+                        if not isinstance(meta, dict) or meta.get("special") is False:
+                            continue
+                        content = meta.get("content")
+                        if content in CHATML_ATOMIC_STOP_TOKENS and content not in by_token:
+                            by_token[content] = int(raw_id)
+            except (OSError, ValueError, TypeError):
+                pass
+
+        tok_p = d / "tokenizer.json"
+        if len(by_token) < len(CHATML_ATOMIC_STOP_TOKENS) and tok_p.is_file():
+            try:
+                tok_obj = json.loads(tok_p.read_text(encoding="utf-8"))
+                added = tok_obj.get("added_tokens")
+                if isinstance(added, list):
+                    for entry in added:
+                        if not isinstance(entry, dict) or entry.get("special") is False:
+                            continue
+                        content = entry.get("content")
+                        tid = entry.get("id")
+                        if content in CHATML_ATOMIC_STOP_TOKENS and isinstance(tid, int) and content not in by_token:
+                            by_token[content] = tid
+            except (OSError, ValueError, TypeError):
+                pass
+
+        for cfg_name in ("generation_config.json", "config.json"):
+            cfg_p = d / cfg_name
+            if cfg_p.is_file():
+                try:
+                    cobj = json.loads(cfg_p.read_text(encoding="utf-8"))
+                    raw_eos = cobj.get("eos_token_id")
+                    if isinstance(raw_eos, int):
+                        eos_ids.append(raw_eos)
+                    elif isinstance(raw_eos, list):
+                        for x in raw_eos:
+                            if isinstance(x, int):
+                                eos_ids.append(x)
+                except (OSError, ValueError, TypeError):
+                    pass
+
+    ordered: list[int] = []
+    for tok_name in CHATML_ATOMIC_STOP_TOKENS:
+        tid = by_token.get(tok_name)
+        if tid is not None and tid >= 0 and tid not in ordered:
+            ordered.append(tid)
+    for eid in eos_ids:
+        if eid >= 0 and eid not in ordered:
+            ordered.append(eid)
+    return ordered
+
+
 def resolve_reasoning_parser(family_spec: ModelFamilySpec) -> str | None:
     """Resolve `--reasoning-parser` flag for `vllm serve`.
 
@@ -522,8 +612,8 @@ def build_vllm_serve_cmd(
         eff_gpu_util = "0.93"
         eff_max_seqs = str(min(max(8, concurrency), 16 if is_inkling else 128))
     else:
-        eff_gpu_util = "0.96" if (is_inkling and ctx_len >= 524288) else "0.92"
-        eff_max_seqs = "2" if (is_inkling and ctx_len >= 524288) else ("4" if is_inkling else "16")
+        eff_gpu_util = "0.96" if ctx_len >= 524288 else "0.92"
+        eff_max_seqs = "2" if ctx_len >= 524288 else ("4" if (is_inkling or ctx_len >= 262144) else "16")
 
     cmd: list[str] = [
         "vllm",
@@ -582,9 +672,9 @@ def build_vllm_serve_cmd(
     if getattr(family_spec, "requires_expert_parallel", False) and tp_size > 1:
         cmd += ["--enable-expert-parallel"]
 
-    # Ergo's upstream `generation_config.json` sets `temperature: 1.0, top_p: 0.99, max_tokens: 131072`
-    # and prints a startup warning unless `--generation-config vllm` is passed.
-    if getattr(family_spec, "use_ergo_image", False):
+    # Both Ergo and Ripple/AREX nightly checkpoints ship `generation_config.json` with `temperature: 1.0`,
+    # which overrides vLLM defaults unless `--generation-config vllm` is passed.
+    if getattr(family_spec, "use_ergo_image", False) or getattr(family_spec, "use_nightly_vllm", False):
         cmd += ["--generation-config", "vllm"]
 
     if family_spec.trust_remote_code:
@@ -605,15 +695,40 @@ def build_vllm_serve_cmd(
                     lora_rank = 64
             cmd += ["--enable-lora", "--max-lora-rank", str(lora_rank), "--lora-modules", f"{lora_name}={lora_dir}"]
             if (lora_dir / "chat_template.jinja").is_file():
+                lora_tpl_p = lora_dir / "chat_template.jinja"
+                use_upgraded_sovereign = False
+                if write_template_file and (
+                    family_spec.inject_sovereign_chatml or getattr(family_spec, "use_sovereign_template_on_lora", False)
+                ):
+                    try:
+                        if "<harness_mode " in lora_tpl_p.read_text(encoding="utf-8"):
+                            chatml_template_path.parent.mkdir(parents=True, exist_ok=True)
+                            chatml_template_path.write_text(SOVEREIGN_CHATML_TEMPLATE, encoding="utf-8")
+                            use_upgraded_sovereign = True
+                    except OSError:
+                        pass
                 lora_supplied_template = True
-                cmd += ["--chat-template", str(lora_dir / "chat_template.jinja")]
+                cmd += ["--chat-template", str(chatml_template_path if use_upgraded_sovereign else lora_tpl_p)]
 
+    uses_sovereign_tpl = bool(
+        family_spec.inject_sovereign_chatml or getattr(family_spec, "use_sovereign_template_on_lora", False)
+    )
     if serving_merged and (Path(local_model_dir) / "chat_template.jinja").is_file():
+        merged_tpl_p = Path(local_model_dir) / "chat_template.jinja"
+        # Refresh NVMe-staged Sovereign ChatML templates (`<harness_mode `) with latest `SOVEREIGN_CHATML_TEMPLATE`
+        # so already-merged Volume checkpoints immediately gain `prefill_thinking` Pass-2 continuation!
+        if write_template_file and uses_sovereign_tpl and str(local_model_dir).startswith("/tmp/"):
+            try:
+                cur_tpl = merged_tpl_p.read_text(encoding="utf-8")
+                if "<harness_mode " in cur_tpl and cur_tpl != SOVEREIGN_CHATML_TEMPLATE:
+                    merged_tpl_p.write_text(SOVEREIGN_CHATML_TEMPLATE, encoding="utf-8")
+            except OSError:
+                pass
         lora_supplied_template = True
-        cmd += ["--chat-template", str(Path(local_model_dir) / "chat_template.jinja")]
+        cmd += ["--chat-template", str(merged_tpl_p)]
 
-    if not lora_supplied_template and family_spec.inject_sovereign_chatml and not serving_merged:
-        if write_template_file and not chatml_template_path.is_file():
+    if not lora_supplied_template and uses_sovereign_tpl:
+        if write_template_file:
             try:
                 chatml_template_path.parent.mkdir(parents=True, exist_ok=True)
                 chatml_template_path.write_text(SOVEREIGN_CHATML_TEMPLATE, encoding="utf-8")
@@ -791,6 +906,7 @@ def build_vllm_chat_payload(
     top_k: int | None = None,
     presence_penalty: float | None = None,
     bad_words: list[str] | None = None,
+    stop_token_ids: list[int] | tuple[int, ...] | None = None,
     reasoning_effort: str = "low",
     chat_template_kwargs: dict[str, Any] | None = None,
     stream: bool = False,
@@ -799,7 +915,13 @@ def build_vllm_chat_payload(
     explicit_max_tokens: bool = True,
     ctx_len: int = 65536,
 ) -> dict[str, Any]:
-    """Construct `/v1/chat/completions` JSON body with unified bad-words, sampling, CoT + harness kwargs, and token floors."""
+    """Construct `/v1/chat/completions` JSON body with unified bad-words, atomic EOS token IDs, sampling, CoT + harness kwargs, and token floors.
+
+    IMPORTANT: NEVER pass string `payload["stop"] = ["<|im_end|>", ...]` on ChatML models!
+    vLLM's `stop` matches detokenized text substrings, so any subword mention of `` `<|im_end|>` ``
+    or `"<|im_end|>"` inside `<think>` reasoning or code blocks halts generation mid-thought with 0 visible text!
+    Always pass integer `stop_token_ids` resolved from atomic special tokens via `resolve_chatml_stop_token_ids()`.
+    """
     uses_sovereign_jinja = bool(
         family_spec.inject_sovereign_chatml or getattr(family_spec, "use_sovereign_template_on_lora", False)
     )
@@ -807,15 +929,28 @@ def build_vllm_chat_payload(
     eff_messages = messages if uses_sovereign_jinja else apply_harness_mode_to_messages(messages, norm_harness_kw)
 
     chat_tpl_kw: dict[str, Any] = {}
+    eff_re = str(reasoning_effort or "").strip().lower()
     if family_spec.supports_reasoning_effort_kwarg:
-        chat_tpl_kw["reasoning_effort"] = reasoning_effort or "low"
-    elif family_spec.supports_enable_thinking_kwarg and reasoning_effort == "minimal":
-        chat_tpl_kw["enable_thinking"] = False
+        chat_tpl_kw["reasoning_effort"] = eff_re or "low"
+    elif family_spec.supports_enable_thinking_kwarg:
+        if eff_re in ("minimal", "none"):
+            chat_tpl_kw["enable_thinking"] = False
+        elif eff_re in ("low", "medium", "high", "xhigh", "max") and "enable_thinking" not in norm_harness_kw:
+            chat_tpl_kw["enable_thinking"] = True
 
+    continue_final_msg = False
     if uses_sovereign_jinja and norm_harness_kw:
         chat_tpl_kw.update(norm_harness_kw)
-    elif family_spec.supports_enable_thinking_kwarg and "enable_thinking" in norm_harness_kw:
-        chat_tpl_kw["enable_thinking"] = norm_harness_kw["enable_thinking"]
+    else:
+        if family_spec.supports_enable_thinking_kwarg and "enable_thinking" in norm_harness_kw:
+            chat_tpl_kw["enable_thinking"] = norm_harness_kw["enable_thinking"]
+        pf_think = norm_harness_kw.get("prefill_thinking") or ""
+        pf_asst = norm_harness_kw.get("prefill_assistant") or ""
+        if pf_think or pf_asst:
+            asst_prefix = (f"<think>\n{pf_think}\n</think>\n" if pf_think else "") + pf_asst
+            eff_messages = [*eff_messages, {"role": "assistant", "content": asst_prefix}]
+            continue_final_msg = True
+            chat_tpl_kw.pop("enable_thinking", None)
 
     if max_tokens is None:
         eff_max_tokens = family_spec.default_max_tokens
@@ -843,8 +978,8 @@ def build_vllm_chat_payload(
         "max_tokens": eff_max_tokens,
         "bad_words": bad_words if bad_words is not None else [*DEFAULT_BAD_WORDS, *family_spec.extra_bad_words],
     }
-    if (family_spec.instruction_part or "").startswith("<|im_start|>"):
-        payload["stop"] = ["<|im_end|>", "<|im_start|>", "<|endoftext|>"]
+    if stop_token_ids:
+        payload["stop_token_ids"] = [int(tid) for tid in stop_token_ids]
     if stream:
         payload["stream"] = True
         payload["stream_options"] = {"include_usage": True}
@@ -854,6 +989,9 @@ def build_vllm_chat_payload(
         payload["top_k"] = eff_top_k
     if eff_pp is not None:
         payload["presence_penalty"] = eff_pp
+    if continue_final_msg:
+        payload["continue_final_message"] = True
+        payload["add_generation_prompt"] = False
     if chat_tpl_kw:
         payload["chat_template_kwargs"] = chat_tpl_kw
     if guided_protocol:

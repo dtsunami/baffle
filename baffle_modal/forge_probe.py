@@ -265,19 +265,34 @@ def run_probe(
 
     try:
         for item in pool:
-            rendered = render_chat(item["messages"], add_gen=True)
-            inputs = tokenizer(rendered, return_tensors="pt").to(model.device)
+            # Prefill `<think>\n\n</think>\n` (`enable_thinking=False`) when `render_chat` supports template kwargs
+            # so `--cot keep` reasoning models don't spend `max_new_tokens` inside `<think>` (`no_bf_ops_fence`).
+            try:
+                rendered = render_chat(item["messages"], add_gen=True, extra_tpl_kwargs={"enable_thinking": False})
+            except TypeError:
+                rendered = render_chat(item["messages"], add_gen=True)
+            inputs = tokenizer(rendered, return_tensors="pt", return_token_type_ids=False).to(model.device)
+            gen_kw = dict(
+                max_new_tokens=max_new_tokens,
+                use_cache=True,
+                do_sample=False,
+                temperature=None,
+                top_p=None,
+                top_k=None,
+                pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
+            )
             with torch.no_grad():
-                gen = model.generate(
-                    **inputs,
-                    max_new_tokens=max_new_tokens,
-                    use_cache=True,
-                    do_sample=False,
-                    temperature=None,
-                    top_p=None,
-                    top_k=None,
-                    pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
-                )
+                try:
+                    gen = model.generate(**inputs, **gen_kw)
+                except ValueError as ve:
+                    if "model_kwargs" not in str(ve):
+                        raise
+                    inner_m = getattr(getattr(model, "base_model", None), "model", None) or model
+                    gen = inner_m.generate(
+                        inputs["input_ids"],
+                        attention_mask=inputs.get("attention_mask"),
+                        **gen_kw,
+                    )
             completion = tokenizer.decode(gen[0][inputs["input_ids"].shape[1] :], skip_special_tokens=False)
             sc = score_protocol_structural(completion, item.get("expected_sentinels"))
             sc["id"] = item["id"]

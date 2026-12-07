@@ -52,6 +52,7 @@ from baffle_modal.vllm_runtime import (
     prepare_vllm_env,
     probe_gpu_cluster,
     resolve_cached_model_dir,
+    resolve_chatml_stop_token_ids,
     resolve_reasoning_parser,
     select_worker_variant,
     summarize_vllm_fatal_tail,
@@ -629,6 +630,7 @@ def _run_batch_vllm_impl(
     # KV concurrency at 16-64 parallel sequences while still giving Ergo/DeepSeek full 65536 headroom!
     ctx_len = min(ctx_len, 65536)
     chosen_reasoning_parser = resolve_reasoning_parser(family_spec)
+    stop_token_ids = resolve_chatml_stop_token_ids(local_model_dir, family_spec)
 
     cmd = build_vllm_serve_cmd(
         local_model_dir=local_model_dir,
@@ -707,6 +709,7 @@ def _run_batch_vllm_impl(
                             family_spec=family_spec,
                             max_tokens=max_tokens,
                             temperature=temp,
+                            stop_token_ids=stop_token_ids,
                             chat_template_kwargs=item.get("chat_template_kwargs"),
                             mode="batch",
                             explicit_max_tokens=explicit_max_tokens,

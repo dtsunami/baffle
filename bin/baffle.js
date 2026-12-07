@@ -214,8 +214,8 @@ export function parseBaffleArgs(argv) {
         const parsedCtx = /^\d+[km]$/i.test(rawCtx)
           ? Number(rawCtx.slice(0, -1)) * (rawCtx.toLowerCase().endsWith('m') ? 1048576 : 1024)
           : Number(rawCtx);
-        if (!Number.isInteger(parsedCtx) || parsedCtx < 4096 || parsedCtx > 1048576) {
-          throw new UsageError(`Invalid --ctx value: ${rawCtx} (expected 4096..1048576 or e.g. 256k / 1m)`);
+        if (!Number.isInteger(parsedCtx) || parsedCtx < 4096 || parsedCtx > 2097152) {
+          throw new UsageError(`Invalid --ctx value: ${rawCtx} (expected 4096..2097152 or e.g. 256k / 1m / 2m)`);
         }
         out.maxModelLen = parsedCtx;
         out.overrides.BAFFLE_MAX_MODEL_LEN = String(parsedCtx);
@@ -415,25 +415,39 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
   let port = 8090;
   let apiKey = process.env.BAFFLE_BRIDGE_API_KEY || undefined;
   let idleKillSec = 900;
+  let attachDavai = undefined; // default: auto-attach Ink davai REPL when interactive TTY & sibling ../davai exists!
+  let codeMode = true;
+  let yolo = false;
+  let resume = undefined;
+  let davaiCwd = process.cwd();
+  const promptWords = [];
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const next = () => argv[++i];
     if (a === '-h' || a === '--help') {
       stdout.write(
-        `Usage: baffle serve [options]\n\n` +
-          `Spawns an ephemeral E2EE open-weights model on Modal and exposes a local\n` +
-          `OpenAI-compatible endpoint (http://127.0.0.1:8090/v1) for \`davai --baffle\`.\n\n` +
+        `Usage: baffle serve [options] [initial davai prompt]\n\n` +
+          `Spawns an ephemeral E2EE open-weights model on Modal, binds a local OpenAI-compatible\n` +
+          `bridge (http://127.0.0.1:8090/v1), and launches the linked \`davai\` Ink TUI directly\n` +
+          `in the SAME terminal (with live E2EE GPU telemetry in StatusBar + \`/bridge\` / \`ctrl+b\`)!\n\n` +
           `Options:\n` +
           `  -m, --model <id>       model alias or HF repo (default: inkling-2-mini; e.g. ripple-65b-preview, arex-2, deepseek-v4.1-flash-1017)\n` +
-          `      --modal [gpu]      GPU preset (default: auto for model; e.g. 1xb200, rtx-pro-6000, 4xh100, 4xb200)\n` +
+          `      --modal [gpu]      GPU preset (default: auto for model; e.g. 1xb300, 1xb200, rtx-pro-6000, 4xh100, 4xb200)\n` +
           `      --gpu <gpu>        alias for --modal <gpu>\n` +
           `      --lora <name>      LoRA adapter on baffle-hf-cache (or "none" for base weights)\n` +
-          `      --ctx <tokens>     override vLLM --max-model-len (e.g. 65536, 256k, 1m)\n` +
-          `      --port <port>      local HTTP port (default: 8090)\n` +
+          `      --ctx <tokens>     override vLLM --max-model-len (e.g. 65536, 256k, 1m, 2m)\n` +
+          `      --port <port>      local HTTP bridge port (default: 8090)\n` +
           `      --host <addr>      bind address (default: 127.0.0.1)\n` +
           `      --api-key <token>  require Bearer token (required when --host is non-loopback)\n` +
-          `      --idle-kill <sec>  Modal worker dead-man idle timeout (default: 900)\n`,
+          `      --idle-kill <sec>  Modal worker dead-man idle timeout (default: 900)\n` +
+          `      --davai            explicitly launch combined single-terminal Ink davai TUI (default on TTY)\n` +
+          `      --headless         bridge-only server mode (do not mount Ink davai TUI; alias --no-davai / --bridge-only)\n` +
+          `      --code-mode        enable davai transactional JS \`tx\` mode (default: on)\n` +
+          `      --no-code-mode     disable davai \`tx\` mode\n` +
+          `      --yolo             auto-approve shell commands in linked davai session\n` +
+          `      --resume [id]      resume a prior davai session in the combined TUI\n` +
+          `  -C, --cwd <dir>        working directory for the linked davai session (default: cwd)\n`,
       );
       return 0;
     } else if (a === '-m' || a === '--model') {
@@ -449,8 +463,8 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
       const parsed = /^\d+[km]$/i.test(rawCtx)
         ? Number(rawCtx.slice(0, -1)) * (rawCtx.toLowerCase().endsWith('m') ? 1048576 : 1024)
         : Number(rawCtx);
-      if (!Number.isInteger(parsed) || parsed < 4096 || parsed > 1048576) {
-        throw new UsageError(`Invalid --ctx value: ${rawCtx}`);
+      if (!Number.isInteger(parsed) || parsed < 4096 || parsed > 2097152) {
+        throw new UsageError(`Invalid --ctx value: ${rawCtx} (expected 4096..2097152 or e.g. 256k / 1m / 2m)`);
       }
       maxModelLen = parsed;
     } else if (a === '--port') {
@@ -463,6 +477,26 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
       apiKey = next();
     } else if (a === '--idle-kill') {
       idleKillSec = Math.max(60, Number(next()) || 900);
+    } else if (a === '--davai' || a === '--tui') {
+      attachDavai = true;
+    } else if (a === '--no-davai' || a === '--headless' || a === '--bridge-only') {
+      attachDavai = false;
+    } else if (a === '--code-mode') {
+      codeMode = true;
+    } else if (a === '--no-code-mode') {
+      codeMode = false;
+    } else if (a === '--op-repeat-inject') {
+      process.env.BAFFLE_OP_REPEAT_INJECT = next() || '1';
+    } else if (a === '--no-op-repeat-inject') {
+      process.env.BAFFLE_OP_REPEAT_INJECT = '0';
+    } else if (a === '--yolo') {
+      yolo = true;
+    } else if (a === '--resume') {
+      resume = argv[i + 1] && !argv[i + 1].startsWith('-') ? next() : true;
+    } else if (a === '-C' || a === '--cwd') {
+      davaiCwd = path.resolve(next() || davaiCwd);
+    } else if (!a.startsWith('-')) {
+      promptWords.push(a);
     } else {
       throw new UsageError(`Unknown flag for \`baffle serve\`: ${a}`);
     }
@@ -502,18 +536,70 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
     stderr.write('  [baffle serve] ✓ Cleanly stopped.\n');
   };
 
+  const davaiStartPath = path.resolve(HERE, '..', '..', 'davai', 'src', 'ui', 'start.js');
+  const davaiBaffleCfgPath = path.resolve(HERE, '..', '..', 'davai', 'src', 'config', 'baffle.js');
+  const hasSiblingDavai = fs.existsSync(davaiStartPath) && fs.existsSync(davaiBaffleCfgPath);
+  const interactiveTty = Boolean(stdout === process.stdout && process.stdout.isTTY && process.stdin.isTTY);
+  const useCombinedInk = attachDavai !== undefined ? attachDavai : interactiveTty && hasSiblingDavai;
+
+  const ringLogs = [];
+  const bridgeListeners = new Set();
+  const bridgeLink = {
+    modelAlias: model,
+    baseURL: '',
+    logs: ringLogs,
+    lastHw: null,
+    status: () => manager.status(),
+    control: (payload) => manager.control(payload),
+    sampleTelemetry: () => manager.sampleHardwareTelemetry(),
+    subscribe(fn) {
+      bridgeListeners.add(fn);
+      return () => bridgeListeners.delete(fn);
+    },
+  };
+  const notifyBridgeUi = () => {
+    for (const fn of bridgeListeners) {
+      try {
+        fn();
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+  const recordWorkerLog = (line) => {
+    const clean = String(line || '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').trim();
+    if (clean) {
+      ringLogs.push(clean);
+      if (ringLogs.length > 80) ringLogs.splice(0, ringLogs.length - 80);
+      notifyBridgeUi();
+    }
+  };
+  manager.onTelemetry((ev) => {
+    if (ev.event === 'turn_complete' && ev.hw) {
+      bridgeLink.lastHw = ev.hw;
+      notifyBridgeUi();
+    } else if (ev.event === 'hw_telemetry') {
+      bridgeLink.lastHw = ev;
+      notifyBridgeUi();
+    }
+  });
+
   stderr.write(
     `\n  [baffle serve] Spawning E2EE Modal ${chosenGpu.toUpperCase()} worker for ${model} (${hfModel})` +
       `${lora ? ` [lora=${lora}]` : ''}…\n`,
   );
 
+  let inkMounted = false;
   try {
     const st = await manager.spawn({
       model: hfModel,
       gpu: chosenGpu,
       lora,
       maxModelLen,
-      onLog: (line) => stderr.write(`    ${line}\n`),
+      onLog: (line) => {
+        recordWorkerLog(line);
+        if (!inkMounted) stderr.write(`    ${line}\n`);
+      },
     });
 
     bridge = await startOpenAiBridge({
@@ -523,6 +609,7 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
       apiKey,
       modelAlias: model,
     });
+    bridgeLink.baseURL = bridge.baseURL;
 
     const bridgeMeta = {
       baseURL: bridge.baseURL,
@@ -538,6 +625,34 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
       startedAt: new Date().toISOString(),
     };
     const metaPath = writeActiveBridgeFile(baffleHome, bridgeMeta);
+
+    if (useCombinedInk && hasSiblingDavai) {
+      const { pathToFileURL } = await import('node:url');
+      const [{ startTui }, { resolveBaffleOverrides }] = await Promise.all([
+        import(pathToFileURL(davaiStartPath).href),
+        import(pathToFileURL(davaiBaffleCfgPath).href),
+      ]);
+      const existingOverrides = {
+        ...(codeMode ? { DAVAI_CODE_MODE: 'true' } : {}),
+        ...(yolo ? { DAVAI_YOLO: 'true' } : {}),
+      };
+      const overrides = await resolveBaffleOverrides({
+        baffleArg: bridge.baseURL,
+        existingOverrides,
+        baffleHome,
+      });
+      stdout.write(
+        `\n  ✓ Baffle E2EE Bridge READY in ${((st.timings.spinupTotalMs || 0) / 1000).toFixed(1)}s — attaching linked davai Ink REPL in this terminal…\n`,
+      );
+      inkMounted = true;
+      return await startTui({
+        input: promptWords.join(' ').trim(),
+        cwd: davaiCwd,
+        overrides,
+        resume,
+        bridgeLink,
+      });
+    }
 
     stdout.write(
       `\n  ✓ Baffle E2EE OpenAI Bridge READY (${((st.timings.spinupTotalMs || 0) / 1000).toFixed(1)}s GPU spin-up)\n` +
@@ -653,12 +768,16 @@ async function main() {
       const mbSft = (ds.sftBytes / (1024 * 1024)).toFixed(2);
       const mbDpo = (ds.dpoBytes / (1024 * 1024)).toFixed(2);
       const mbInst = ((ds.instructSftBytes || 0) / (1024 * 1024)).toFixed(2);
+      const mbTx64 = ((ds.tx64SftBytes || 0) / (1024 * 1024)).toFixed(2);
       process.stdout.write(
         `✓ Baffle Forge dataset written to ${outDir}\n` +
           `  Sessions scanned : ${ds.scannedSessions} (${ds.dedupedPrefixTurns} prefix sub-turns + ${ds.dedupedDuplicateRows} duplicate rows deduped; ${ds.skippedRawSecretTurns} raw-secret turns skipped)\n` +
           `  SFT trajectories : ${ds.sftCount} (${mbSft} MB) -> sft_trajectories.jsonl [${byH || 'seeds'}] (baffle-grounded chat=${ds.baffleGroundedChatCount || 0})\n` +
           (ds.instructSftCount > 0
             ? `  Instruct SFT mix : ${ds.instructSftCount} (${mbInst} MB) -> sft_instruct.jsonl [curated for Ripple-65B-Preview / AREX-2]\n`
+            : '') +
+          (ds.tx64SftCount > 0
+            ? `  Long-Ctx 64k SFT : ${ds.tx64SftCount} (${mbTx64} MB, ${ds.tx64LongCount || 0} >=16k tok) -> sft_tx_64ctx.jsonl [native davai da_ops + tx + 64k multi-turn]\n`
             : '') +
           `  Contrastive DPO  : ${ds.dpoCount} (${mbDpo} MB) -> dpo_pairs.jsonl\n`,
       );
@@ -673,7 +792,7 @@ async function main() {
       const files =
         targets.length > 0
           ? targets
-          : ['staged_seeds.jsonl', 'sft_trajectories.jsonl', 'sft_instruct.jsonl', 'dpo_pairs.jsonl']
+          : ['staged_seeds.jsonl', 'sft_trajectories.jsonl', 'sft_instruct.jsonl', 'sft_tx_64ctx.jsonl', 'dpo_pairs.jsonl']
               .map((fn) => path.join(dataDir, fn))
               .filter((fp) => fs.existsSync(fp));
       if (!files.length) {

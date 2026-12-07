@@ -78,10 +78,15 @@ SOVEREIGN_CHATML_TEMPLATE = """{%- set has_sys = (messages | length > 0) and (me
 {%- endfor %}
 {%- if add_generation_prompt %}
     {{- '<|im_start|>assistant\\n' }}
-    {%- if enable_thinking is defined and enable_thinking is true %}
+    {%- if prefill_thinking is defined and prefill_thinking %}
+        {{- '<think>\\n' + prefill_thinking + '\\n</think>\\n' }}
+    {%- elif enable_thinking is defined and enable_thinking is true %}
         {{- '<think>\\n' }}
     {%- elif enable_thinking is defined and enable_thinking is false %}
         {{- '<think>\\n\\n</think>\\n' }}
+    {%- endif %}
+    {%- if prefill_assistant is defined and prefill_assistant %}
+        {{- prefill_assistant }}
     {%- endif %}
 {%- endif %}"""
 
@@ -358,6 +363,7 @@ FAMILY_SPECS: dict[str, ModelFamilySpec] = {
         use_sovereign_template_on_lora=True,
         save_embed_and_lm_head=True,
         use_nightly_vllm=True,
+        omit_gpu_memory_utilization=True,
         # Base `Ripple-65B-Base-Preview` lacks `<think>`/`</think>` in `tokenizer_config.json` (crashing
         # vLLM's `deepseek_r1`/`qwen3` token-ID lookup on unmerged checkpoints), and `--cot strip` SFT
         # emits direct `bf_ops` without `<think>`, which `deepseek_r1` misroutes into `reasoning_content`.
@@ -366,8 +372,9 @@ FAMILY_SPECS: dict[str, ModelFamilySpec] = {
         reasoning_parser_candidates=(),
         default_temperature=0.2,
         default_top_p=0.95,
+        default_presence_penalty=0.15,
         supports_enable_thinking_kwarg=True,
-        default_max_tokens=16384,
+        default_max_tokens=32768,
         default_ctx_140g=65536,
         default_ctx_75g=32768,
         default_ctx_small=16384,
@@ -404,13 +411,15 @@ FAMILY_SPECS: dict[str, ModelFamilySpec] = {
         use_sovereign_template_on_lora=True,
         save_embed_and_lm_head=False,
         use_nightly_vllm=True,
+        omit_gpu_memory_utilization=True,
         direct_reasoning_parser=None,
         reasoning_parser_candidates=(),
         default_temperature=0.3,
         default_top_p=0.95,
+        default_presence_penalty=0.15,
         supports_enable_thinking_kwarg=True,
-        default_max_tokens=16384,
-        default_ctx_140g=131072,
+        default_max_tokens=65536,
+        default_ctx_140g=262144,
         default_ctx_75g=65536,
         default_ctx_small=32768,
     ),
@@ -520,6 +529,8 @@ def detect_response_delimiters(rendered_sample: str, spec: ModelFamilySpec) -> t
 
 HARNESS_TEMPLATE_KWARG_KEYS = (
     "enable_thinking",
+    "prefill_thinking",
+    "prefill_assistant",
     "enable_ops",
     "enable_tx",
     "enable_engineer",
@@ -534,7 +545,8 @@ HARNESS_TEMPLATE_KWARG_KEYS = (
 
 
 def normalize_harness_template_kwargs(raw_kwargs: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Canonicalize template-level boolean switches (`enable_thinking`, `enable_ops`, `enable_tx`, `enable_engineer`).
+    """Canonicalize template-level boolean switches (`enable_thinking`, `enable_ops`, `enable_tx`, `enable_engineer`)
+    plus autoregressive stream continuation prefills (`prefill_thinking`, `prefill_assistant`).
 
     `da_ops` and `bf_ops` are symmetric aliases in both `davai` and `baffle`, so `enable_da_ops`,
     `enable_bf_ops`, and `ops_mode` collapse cleanly into `enable_ops: bool`, `code_mode` into
@@ -545,6 +557,11 @@ def normalize_harness_template_kwargs(raw_kwargs: dict[str, Any] | None = None) 
     out: dict[str, Any] = {}
     if "enable_thinking" in raw_kwargs and raw_kwargs["enable_thinking"] is not None:
         out["enable_thinking"] = bool(raw_kwargs["enable_thinking"])
+    if isinstance(raw_kwargs.get("prefill_thinking"), str) and raw_kwargs["prefill_thinking"].strip():
+        out["prefill_thinking"] = raw_kwargs["prefill_thinking"].strip()[:32768]
+    if isinstance(raw_kwargs.get("prefill_assistant"), str) and len(raw_kwargs["prefill_assistant"]) > 0:
+        # Preserve exact trailing whitespace/newlines on `prefill_assistant` for KV prefix-cache alignment!
+        out["prefill_assistant"] = raw_kwargs["prefill_assistant"][:65536]
 
     if "enable_ops" in raw_kwargs and raw_kwargs["enable_ops"] is not None:
         out["enable_ops"] = bool(raw_kwargs["enable_ops"])

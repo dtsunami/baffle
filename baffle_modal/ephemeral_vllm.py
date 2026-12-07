@@ -49,6 +49,7 @@ from baffle_modal.vllm_runtime import (
     prepare_vllm_env,
     probe_gpu_cluster,
     resolve_cached_model_dir,
+    resolve_chatml_stop_token_ids,
     resolve_reasoning_parser,
     select_worker_variant,
     summarize_vllm_fatal_tail,
@@ -324,6 +325,11 @@ def _run_ephemeral_worker_impl(
         subprocess.run(["tar", "-xf", str(src_tar), "-C", "/"], stderr=subprocess.DEVNULL, check=False)
 
     chosen_reasoning_parser = resolve_reasoning_parser(family_spec)
+    stop_token_ids = resolve_chatml_stop_token_ids(
+        local_model_dir,
+        family_spec,
+        lora_dir=Path(f"/cache/loras/{lora_name}") if serving_lora and lora_name else None,
+    )
     effective_max_len, cpu_offload_gb = compute_effective_ctx_and_offload(
         model_repo,
         family_spec,
@@ -588,6 +594,7 @@ def _run_ephemeral_worker_impl(
             top_k=inner.get("top_k"),
             presence_penalty=inner.get("presence_penalty"),
             bad_words=inner.get("bad_words"),
+            stop_token_ids=stop_token_ids,
             reasoning_effort=inner.get("reasoning_effort", "low"),
             chat_template_kwargs=inner.get("chat_template_kwargs"),
             stream=True,
@@ -601,6 +608,7 @@ def _run_ephemeral_worker_impl(
             req_t0 = time.monotonic()
             prev_tok_t = req_t0
             first_tok_emitted = False
+            vllm_finish_reason: str | None = None
             async with httpx.AsyncClient(timeout=None) as client:
                 active_payload = dict(vllm_payload)
                 for _attempt in range(2):
@@ -648,7 +656,8 @@ def _run_ephemeral_worker_impl(
                                     seq,
                                 )
                                 seq += 1
-                                yield seal_stream_event({"t": "stop", "reason": "end_turn"}, reply_key, seq)
+                                stop_reason = "max_tokens" if vllm_finish_reason == "length" else "end_turn"
+                                yield seal_stream_event({"t": "stop", "reason": stop_reason}, reply_key, seq)
                                 seq += 1
                                 break
                             chunk = json.loads(data_str)
@@ -667,6 +676,8 @@ def _run_ephemeral_worker_impl(
                             choices = chunk.get("choices") or []
                             if not choices:
                                 continue
+                            if choices[0].get("finish_reason"):
+                                vllm_finish_reason = choices[0]["finish_reason"]
                             delta = choices[0].get("delta") or {}
                             reasoning = delta.get("reasoning_content") or delta.get("reasoning")
                             content = delta.get("content")

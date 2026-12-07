@@ -334,16 +334,39 @@ export function parseBfOps(body, recoveryNotes = null) {
     }
   }
 
-  return resolved;
+  // Deduplicate consecutive identical read-only ops inside the same block
+  const IDEMPOTENT_READ_OPS = new Set(['read', 'list', 'grep', 'glob']);
+  const dedupedResolved = [];
+  for (const opObj of resolved) {
+    const prev = dedupedResolved[dedupedResolved.length - 1];
+    if (
+      prev &&
+      opObj &&
+      IDEMPOTENT_READ_OPS.has(opObj.op) &&
+      JSON.stringify(prev) === JSON.stringify(opObj)
+    ) {
+      continue;
+    }
+    dedupedResolved.push(opObj);
+  }
+  return dedupedResolved;
 }
 
 export function extractBfOps(text) {
   const { blocks, prose } = scanBlocks(text);
-  const opBlocks = blocks.filter((b) => b.kind === 'bf_ops');
+  const allOpBlocks = blocks.filter((b) => b.kind === 'bf_ops');
+  const abortedCount = allOpBlocks.filter((b) => b.body.includes('// [aborted: repeated op]')).length;
+  const opBlocks = allOpBlocks.filter((b) => !b.body.includes('// [aborted: repeated op]'));
   const artifacts = blocks.filter((b) => b.kind === 'artifact');
 
   if (!opBlocks.length) {
-    return { ops: null, parseError: null, artifacts, prose, recovered: null };
+    return {
+      ops: null,
+      parseError: null,
+      artifacts,
+      prose,
+      recovered: abortedCount > 0 ? 'aborted repeated-op block' : null,
+    };
   }
 
   const reasons = [];
@@ -384,6 +407,7 @@ export function extractBfOps(text) {
     dedupedOps.push(...vb.ops);
   }
 
+  if (abortedCount > 0) reasons.push('restarted after aborted repeated-op block');
   if (opBlocks.some((b) => b.unfenced)) reasons.push('unfenced bf_ops marker');
   if (opBlocks.some((b) => b.inlineFence)) reasons.push('inline opening fence');
   if (opBlocks.some((b) => b.inlineCloseFence)) reasons.push('inline closing fence');

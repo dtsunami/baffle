@@ -161,6 +161,17 @@ function formatStructuredOpsResultEvent(payload, ev) {
   return lines.length ? `\`\`\`${fence}\n${lines.join('\n')}\n\`\`\`` : null;
 }
 
+function hasPeriodicHarvestCycle(text) {
+  if (!text || text.length < 2048) return false;
+  const tail = text.slice(-2048);
+  const probe = tail.slice(-64);
+  const at = tail.lastIndexOf(probe, tail.length - 65);
+  if (at < 0) return false;
+  const period = tail.length - 64 - at;
+  if (period < 2 || period > 512 || tail.length / period < 4) return false;
+  return tail.slice(period) === tail.slice(0, -period);
+}
+
 export function parseAnyHarnessTranscript(rawJsonl) {
   const turns = [];
   const lines = String(rawJsonl || '').split(/\r?\n/);
@@ -210,7 +221,27 @@ export function parseAnyHarnessTranscript(rawJsonl) {
         turns.push({ role: 'user', content: text, isOpResult: false });
       }
     } else if (type === 'assistant') {
-      turns.push({ role: 'assistant', content: text, isOpResult: false });
+      const rawThinking =
+        typeof payload.thinking === 'string'
+          ? payload.thinking
+          : typeof payload.reasoning_content === 'string'
+            ? payload.reasoning_content
+            : typeof ev.thinking === 'string'
+              ? ev.thinking
+              : '';
+      const stopReason = payload.stop || ev.stop || null;
+      const trimmedThinking = rawThinking.trim();
+      const keepThinking =
+        stopReason !== 'max_tokens' &&
+        trimmedThinking.length >= 16 &&
+        trimmedThinking.length <= 32_000 &&
+        !hasPeriodicHarvestCycle(trimmedThinking);
+      turns.push({
+        role: 'assistant',
+        content: text,
+        isOpResult: false,
+        ...(keepThinking ? { thinking: trimmedThinking } : {}),
+      });
     } else if (isResultType(type)) {
       turns.push({ role: 'user', content: text, isOpResult: true });
     }

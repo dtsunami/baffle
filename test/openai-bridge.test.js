@@ -13,7 +13,7 @@ import {
  * Spin up an in-process simulated E2EE Modal FastAPI worker speaking the exact
  * `SealedBox` + `XChaCha20-Poly1305` (`baffle-stream-seq:<n>`) wire protocol.
  */
-async function startSimulatedE2eeWorker() {
+async function startSimulatedE2eeWorker({ customEvents = null } = {}) {
   const kp = await generateX25519Keypair();
   let lastRequest = null;
 
@@ -35,7 +35,7 @@ async function startSimulatedE2eeWorker() {
       if (req.url === '/e2ee/chat/stream') {
         const replyKey = Buffer.from(inner.replyKey, 'base64');
         res.writeHead(200, { 'content-type': 'application/x-ndjson' });
-        const events = [
+        const events = customEvents || [
           { t: 'thinking', delta: 'Checking workspace files...', itlMs: 4.1 },
           { t: 'text', delta: 'Ready on Modal E2EE!', itlMs: 3.8 },
           { t: 'usage', in: 42, out: 12 },
@@ -109,7 +109,7 @@ describe('baffle OpenAI-compatible E2EE bridge', () => {
     const stream = await client.chat.completions.create({
       model: 'inkling-2-mini',
       messages: [
-        { role: 'system', content: 'You are davai.' },
+        { role: 'system', content: '# The da_ops protocol\n## Code Mode (`tx` op — enabled)' },
         { role: 'user', content: 'Say hi' },
       ],
       reasoning_effort: 'high',
@@ -154,5 +154,18 @@ describe('baffle OpenAI-compatible E2EE bridge', () => {
     await expect(
       startOpenAiBridge({ modalManager: mgr, host: '0.0.0.0', port: 0 }),
     ).rejects.toThrow(/non-loopback/);
+  });
+
+  it('runServeCli --help documents single-terminal Ink davai linking and --headless flag', async () => {
+    const { runServeCli } = await import('../bin/baffle.js');
+    let out = '';
+    const code = await runServeCli(['--help'], {
+      stdout: { write: (s) => (out += s) },
+      stderr: { write: () => {} },
+    });
+    expect(code).toBe(0);
+    expect(out).toContain('SAME terminal');
+    expect(out).toContain('--headless');
+    expect(out).toContain('--davai');
   });
 });

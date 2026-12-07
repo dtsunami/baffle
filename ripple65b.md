@@ -579,3 +579,77 @@ node ./bin/baffle.js forge distill `
  node ./bin/baffle.js --port 4596 --sovereign --modal 2xb200 -m ripple-65b-preview --lora ripple65b_instruct_bf_ops_v1
    · artifact #1 (powershell, 16 lines) — ctrl+a to save or copy
                                                                            
+ node ./bin/baffle.js forge distill `
+    --seeds C:\Users\lostboy\.baffle\forge_data\staged_agentic_xl.jsonl --code-mode-rate 0.50 --engineer-rate 0.40 `
+   --teachers deepseek-v4.1-flash-1017@4xb200 `
+   --count 6000 `
+   --concurrency 128 `
+   --max-tokens 16384
+
+
+
+node .\bin\baffle.js forge train -m ripple-65b-preview `
+    --from-adapter ripple65b_instruct_bf_ops_v2 --no-dpo `
+    --adapter ripple65b_instruct_tx_v1 --gpu 1xb300 --16bit --merge --ctx 16384
+
+node .\bin\baffle.js forge train -m ripple-65b-preview `
+>>    --from-adapter ripple65b_instruct_bf_ops_v1 `
+>>    --adapter ripple65b_instruct_tx_v1 `
+>>    --steps 120 --gpu 1xb300 --16bit --merge --ctx 16384
+
+ # Option B (broader mixed burst): branch from v1 for 120 SFT steps + 15-30 cDPO steps across full sft_instruct.jsonl
+ node .\bin\baffle.js forge train -m ripple-65b-preview `
+   --from-adapter ripple65b_instruct_bf_ops_v1 `
+   --adapter ripple65b_instruct_tx_v1 `
+   --steps 120 --gpu 1xb300 --16bit --merge --ctx 16384
+
+ # Evaluate all 10 tasks (7 core/stress + 3 Code-Mode & Engineer Next-Steps) on 1xB300 (288 GiB, TP=1, 131k ctx)
+ node .\bin\baffle.js forge eval A1 --extended --modal 1xb300 -m ripple-65b-preview --lora ripple65b_instruct_tx_v1
+
+ # Serve over E2EE OpenAI bridge on 1xB300 and connect davai with Code Mode unlocked
+ node .\bin\baffle.js serve --modal 1xb300 -m ripple-65b-preview --lora ripple65b_instruct_tx_v1 --port 8090
+ node ..\davai\bin\davai.js --baffle --code-mode
+   · artifact #5 (powershell, 19 lines) — ctrl+a to save or copy
+
+
+ node .\bin\baffle.js forge train -m ripple-65b-preview `
+   --from-adapter ripple65b_instruct_tx_v1 `
+   --adapter ripple65b_instruct_tx_v2 `
+   --include-tags code-mode,engineer-mode,template-switch,regex-grep,grounded-spec `
+   --steps 134 --dpo-steps 34 --gpu 1xb300 --16bit --merge --ctx 16384
+
+ ─── powershell ───
+ # 1. Overwrite ripple65b_instruct_tx_v1 with a clean 120-step pure-SFT fork from pre-DPO v1 (ZERO DPO!)
+ node .\bin\baffle.js forge train -m ripple-65b-preview `
+   --from-adapter ripple65b_instruct_bf_ops_v1 `
+   --adapter ripple65b_instruct_tx_v1 `
+   --include-tags code-mode,engineer-mode,template-switch,regex-grep,grounded-spec `
+   --replay-ratio 0.45 `
+   --steps 120 --lr 3e-5 --no-dpo --probe-every 40 `
+   --gpu 1xb300 --16bit --merge --ctx 16384
+
+ # 2. Serve the freshly merged pure-SFT checkpoint on 1xB300
+ node .\bin\baffle.js serve --modal 1xb300 -m ripple-65b-preview --lora ripple65b_instruct_tx_v1 --ctx 1m
+   · artifact #4 (powershell, 11 lines) — ctrl+a to save or copy
+
+node .\bin\baffle.js forge train -m ripple-65b-preview `
+   --from-adapter ripple65b_instruct_tx_v1 `
+   --adapter ripple65b_instruct_tx_64k_v1 `
+   --ctx 64k --steps 140 --lr 2e-5 --no-dpo `
+   --probe-every 35 --probe-max-tokens 1024 `
+   --gpu 1xb300 --16bit --merge
+
+   node .\bin\baffle.js forge eval A1 --extended --modal 1xb300 -m ripple-65b-preview --lora ripple65b_instruct_tx_64k_v1
+
+
+ Recommended Next Step
+ Keep ripple65b_instruct_tx_64k_v1 as your production Ripple-65B checkpoint (no DPO needed). If you want a permanent off-Volume backup of the merged 16-bit weights
+ (/cache/merged/ripple65b_instruct_tx_64k_v1) on a private HuggingFace repo:
+
+ ─── powershell ───
+ node .\bin\baffle.js forge merge -m ripple-65b-preview `
+    --adapter ripple65b_instruct_tx_64k_v1 `
+    --gpu 1xb300 `
+    --push-to-hub dfstar/ripple65b-instruct-tx-64k-v1
+   · artifact #123 (powershell, 4 lines) — ctrl+a to save or copy
+                                                                                   

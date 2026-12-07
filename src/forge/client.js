@@ -208,13 +208,22 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
   let fromAdapter = '';
   let mergedName = '';
   let dpoBeta = 0.35;
+  let dpoBetaExplicit = false;
   let dpoLr = 2e-6;
+  let dpoLrExplicit = false;
   let dpoMaxMargin = 1.5;
+  let dpoMaxMarginExplicit = false;
   let dpoLossType = 'robust';
   let dpoLabelSmoothing = 0.1;
+  let dpoLabelSmoothingExplicit = false;
   let dpoRpoAlpha = 0.1;
+  let dpoRpoAlphaExplicit = false;
   let dpoSteps = 0;
+  let dpoStepsExplicit = false;
+  let gentleDpo = false;
   let noHesitantDpo = false;
+  let replayRatio = 0;
+  let replayRatioExplicit = false;
   let resumeAdapter = sub === 'resume' || mergeOnly;
   let merge16bit = mergeOnly;
   let exportGguf = '';
@@ -232,20 +241,35 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
     if (a === '--model' || a === '-m') modelRaw = argv[++i] || modelRaw;
     else if (a === '--adapter') adapterExplicit = argv[++i] || adapterExplicit;
     else if (a === '--from' || a === '--from-adapter') fromAdapter = argv[++i] || '';
-    else if (a === '--beta' || a === '--dpo-beta') dpoBeta = Number(argv[++i] || dpoBeta);
-    else if (a === '--dpo-lr') dpoLr = Number(argv[++i] || dpoLr);
-    else if (a === '--lr' || a === '--learning-rate') {
+    else if (a === '--beta' || a === '--dpo-beta') {
+      dpoBeta = Number(argv[++i] || dpoBeta);
+      dpoBetaExplicit = true;
+    } else if (a === '--dpo-lr') {
+      dpoLr = Number(argv[++i] || dpoLr);
+      dpoLrExplicit = true;
+    } else if (a === '--lr' || a === '--learning-rate') {
       learningRate = Number(argv[++i] || learningRate);
       lrExplicit = true;
-    } else if (a === '--max-margin' || a === '--dpo-max-margin') dpoMaxMargin = Number(argv[++i] ?? dpoMaxMargin);
-    else if (a === '--dpo-loss' || a === '--dpo-loss-type' || a === '--loss-type')
+    } else if (a === '--max-margin' || a === '--dpo-max-margin') {
+      dpoMaxMargin = Number(argv[++i] ?? dpoMaxMargin);
+      dpoMaxMarginExplicit = true;
+    } else if (a === '--dpo-loss' || a === '--dpo-loss-type' || a === '--loss-type')
       dpoLossType = String(argv[++i] || dpoLossType).toLowerCase();
-    else if (a === '--label-smoothing' || a === '--dpo-label-smoothing')
+    else if (a === '--label-smoothing' || a === '--dpo-label-smoothing') {
       dpoLabelSmoothing = Number(argv[++i] ?? dpoLabelSmoothing);
-    else if (a === '--rpo-alpha' || a === '--dpo-rpo-alpha')
+      dpoLabelSmoothingExplicit = true;
+    } else if (a === '--rpo-alpha' || a === '--dpo-rpo-alpha') {
       dpoRpoAlpha = Number(argv[++i] ?? dpoRpoAlpha);
-    else if (a === '--dpo-steps') dpoSteps = Math.max(0, Number(argv[++i] || 0));
-    else if (a === '--no-hesitant-dpo' || a === '--syntax-dpo-only') noHesitantDpo = true;
+      dpoRpoAlphaExplicit = true;
+    } else if (a === '--dpo-steps') {
+      dpoSteps = Math.max(0, Number(argv[++i] || 0));
+      dpoStepsExplicit = true;
+    } else if (a === '--gentle-dpo' || a === '--nerf-dpo' || a === '--safe-dpo') {
+      gentleDpo = true;
+    } else if (a === '--replay-ratio') {
+      replayRatio = Math.min(0.85, Math.max(0, Number(argv[++i] ?? 0)));
+      replayRatioExplicit = true;
+    } else if (a === '--no-hesitant-dpo' || a === '--syntax-dpo-only') noHesitantDpo = true;
     else if (a === '--4bit' || a === '--qlora') loadIn4bitMode = 'true';
     else if (a === '--16bit' || a === '--bf16' || a === '--no-4bit') loadIn4bitMode = 'false';
     else if (a === '--load-in-4bit') loadIn4bitMode = String(argv[++i] || 'auto').toLowerCase();
@@ -263,7 +287,9 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
       rankExplicit = true;
     } else if (a === '--max-seq-length' || a === '--ctx') {
       const rawCtx = String(argv[++i] || maxSeqLength);
-      maxSeqLength = /^\d+k$/i.test(rawCtx) ? Number(rawCtx.slice(0, -1)) * 1024 : Number(rawCtx);
+      maxSeqLength = /^\d+[km]$/i.test(rawCtx)
+        ? Number(rawCtx.slice(0, -1)) * (rawCtx.toLowerCase().endsWith('m') ? 1048576 : 1024)
+        : Number(rawCtx);
       ctxExplicit = true;
     } else if (a === '--epochs') numEpochs = Number(argv[++i] || numEpochs);
     else if (a === '--add-steps') {
@@ -328,9 +354,14 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
     if (!lrExplicit) learningRate = 5e-5;
     if (!rankExplicit) loraRank = 32;
     if (!ctxExplicit) maxSeqLength = 16384;
+    const tx64Candidate = path.join(dataDir, 'sft_tx_64ctx.jsonl');
     const instructCandidate = path.join(dataDir, 'sft_instruct.jsonl');
-    if (!sftFileExplicit && fs.existsSync(instructCandidate)) {
-      sftFile = instructCandidate;
+    if (!sftFileExplicit) {
+      if (maxSeqLength >= 32768 && fs.existsSync(tx64Candidate)) {
+        sftFile = tx64Candidate;
+      } else if (fs.existsSync(instructCandidate)) {
+        sftFile = instructCandidate;
+      }
     }
   }
 
@@ -338,8 +369,22 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
     addSteps = smokeSteps;
     smokeSteps = 0;
   }
+  if (gentleDpo) {
+    if (!dpoLrExplicit) dpoLr = 4e-7;
+    if (!dpoBetaExplicit) dpoBeta = 0.5;
+    if (!dpoMaxMarginExplicit) dpoMaxMargin = 0.85;
+    if (!dpoRpoAlphaExplicit) dpoRpoAlpha = 0.35;
+    if (!dpoLabelSmoothingExplicit) dpoLabelSmoothing = 0.15;
+    if (!dpoStepsExplicit) dpoSteps = 8;
+    noHesitantDpo = true;
+  }
   if (fromAdapter) {
     resumeAdapter = true;
+    // Automatically blend 35% general/sovereign replay whenever branching `--from-adapter` with `--include-tags`
+    // so narrow tag bursts never overfit or erode general prose/reasoning fluency!
+    if (includeTags && !replayRatioExplicit && !dpoOnly && !mergeOnly && !inspectOnly && !cacheOnly) {
+      replayRatio = 0.35;
+    }
   }
 
   return {
@@ -372,7 +417,9 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
     dpoLabelSmoothing,
     dpoRpoAlpha,
     dpoSteps,
+    gentleDpo,
     noHesitantDpo,
+    replayRatio,
     resumeAdapter,
     merge16bit,
     exportGguf,
@@ -424,7 +471,7 @@ export function formatForgeDryRunSummary(ctl) {
     `  SFT Data   : ${sftDesc}\n` +
     `  DPO Data   : ${dpoDesc}\n` +
     (ctl.includeTags || ctl.excludeTags
-      ? `  Tag Filter : include=[${ctl.includeTags || '*'}] · exclude=[${ctl.excludeTags || 'none'}]\n`
+      ? `  Tag Filter : include=[${ctl.includeTags || '*'}] · exclude=[${ctl.excludeTags || 'none'}]${ctl.replayRatio > 0 ? ` · replayRatio=${ctl.replayRatio}` : ''}\n`
       : '') +
     `  CoT Policy : ${ctl.cotMode} (stored \`reasoning_content\` ${ctl.cotMode === 'keep' ? 'wrapped in <think>...</think>' : 'filtered out at train time'})\n` +
     `  In-Loop Probe : ${
@@ -478,6 +525,7 @@ export class ForgeTrainController extends EventEmitter {
     this.pushToHub = opts.pushToHub || '';
     this.includeTags = opts.includeTags || '';
     this.excludeTags = opts.excludeTags || '';
+    this.replayRatio = Number(opts.replayRatio || 0);
     this.cotMode = opts.cotMode === 'keep' ? 'keep' : 'strip';
     this.sftFile = opts.sftFile || path.join(dataDir, 'sft_trajectories.jsonl');
     this.dpoFile = opts.noDpo ? '' : opts.dpoFile !== undefined ? opts.dpoFile : path.join(dataDir, 'dpo_pairs.jsonl');
@@ -719,6 +767,7 @@ export class ForgeTrainController extends EventEmitter {
       ...(this.pushToHub ? ['--push-to-hub', this.pushToHub] : []),
       ...(this.includeTags ? ['--include-tags', this.includeTags] : []),
       ...(this.excludeTags ? ['--exclude-tags', this.excludeTags] : []),
+      ...(this.replayRatio > 0 ? ['--replay-ratio', String(this.replayRatio)] : []),
       ...(this.cotMode && this.cotMode !== 'strip' ? ['--cot-mode', this.cotMode] : []),
     ];
     return { cmd: runner.cmd, args, runner };

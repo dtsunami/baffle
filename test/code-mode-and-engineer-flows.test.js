@@ -225,6 +225,37 @@ describe('1. Jinja SOVEREIGN_CHATML_TEMPLATE & Universal Harness Switches (`enab
         enable_engineer: false,
         enable_thinking: false,
       });
+
+      // 3. Streaming SSE call (`stream: true` + `reasoning_effort: "high"` from `davai --baffle --code-mode`)
+      //    MUST forward `chatTemplateKwargs` AND derive `enable_thinking: true` for Ripple-65B-Preview!
+      const r3 = await fetch(`${bridge.baseURL}/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${bridge.apiKey}` },
+        body: JSON.stringify({
+          model: 'ripple-65b-preview',
+          stream: true,
+          reasoning_effort: 'high',
+          messages: [
+            { role: 'system', content: '# The da_ops protocol\n...\n## Code Mode (`tx` op — enabled)' },
+            { role: 'user', content: 'Check my baffle project' },
+          ],
+        }),
+      });
+      expect(r3.status).toBe(200);
+      await r3.text();
+      expect(received[2]).toEqual({
+        enable_ops: true,
+        enable_tx: true,
+        enable_engineer: true,
+        enable_thinking: true,
+      });
+
+      // 4. Verify 1M / 2M B300 context sizing & CLI `--ctx 2m` parsing
+      const { defaultMaxModelLenForConfig } = await import('../src/baffle/model_specs.js');
+      expect(defaultMaxModelLenForConfig('ripple-65b-preview', '1xb300')).toBe(1048576);
+      expect(defaultMaxModelLenForConfig('ripple-65b-preview', '2xb300')).toBe(2097152);
+      expect(defaultMaxModelLenForConfig('ripple-65b-preview', '4xb200')).toBe(2097152);
+      expect(parseBaffleArgs(['--ctx', '2m']).maxModelLen).toBe(2097152);
     } finally {
       await bridge.close();
     }

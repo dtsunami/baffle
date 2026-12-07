@@ -716,4 +716,652 @@ describe('Distill Staged-Seed Passthrough, Stratified Sampling & Rejection Telem
     expect(parsedB300.gpu).toBe('b300');
     expect(parsedB300.baseModel).toBe('ricursiveAI/Ripple-65B-Preview');
   });
+
+  it('hardens Ripple loop: atomic stop_token_ids (never string stop), finish_reason=length, quoted </think>, and empty-thinking recovery', async () => {
+    const pyBin = resolveTestPython();
+    const chk = spawnSync(
+      pyBin,
+      [
+        '-c',
+        [
+          'import json, pathlib, sys, tempfile',
+          'sys.path.insert(0, ".")',
+          'from baffle_modal.model_specs import get_model_family_spec',
+          'from baffle_modal.vllm_runtime import build_vllm_chat_payload, build_vllm_serve_cmd, resolve_chatml_stop_token_ids',
+          '',
+          'rip_inst = get_model_family_spec("ripple-65b-preview")',
+          'assert rip_inst.default_max_tokens == 65536',
+          '',
+          '# 1. ChatML payloads MUST NEVER set string `stop` (which false-stops on `<|im_end|>` inside <think>!)',
+          'with tempfile.TemporaryDirectory() as td:',
+          '    d = pathlib.Path(td)',
+          '    (d / "tokenizer_config.json").write_text(json.dumps({',
+          '        "added_tokens_decoder": {',
+          '            "100257": {"content": "<|endoftext|>", "special": True},',
+          '            "100264": {"content": "<|im_start|>", "special": True},',
+          '            "100265": {"content": "<|im_end|>", "special": True},',
+          '            "500": {"content": "<|im_end|>", "special": False},',
+          '        }',
+          '    }), encoding="utf-8")',
+          '    (d / "config.json").write_text(json.dumps({"eos_token_id": [100265, 100257]}), encoding="utf-8")',
+          '    stop_ids = resolve_chatml_stop_token_ids(d, rip_inst)',
+          '    assert stop_ids == [100265, 100264, 100257], stop_ids',
+          '    pl = build_vllm_chat_payload(',
+          '        model="ricursiveAI/Ripple-65B-Preview",',
+          '        messages=[{"role": "user", "content": "check ripple65b.md"}],',
+          '        family_spec=rip_inst,',
+          '        stop_token_ids=stop_ids,',
+          '    )',
+          '    assert "stop" not in pl, f"string stop must never be set: {pl}"',
+          '    assert pl["stop_token_ids"] == [100265, 100264, 100257]',
+          '',
+          '# 2. Base ripple-65b-preview (without --lora) also receives Sovereign ChatML template at serve time',
+          'cmd_inst = build_vllm_serve_cmd(',
+          '    local_model_dir="/cache/hf/ripple_preview",',
+          '    model_repo="ricursiveAI/Ripple-65B-Preview",',
+          '    family_spec=rip_inst,',
+          '    tp_size=1,',
+          '    ctx_len=1048576,',
+          '    mode="interactive",',
+          '    write_template_file=False,',
+          ')',
+          'assert "--chat-template" in cmd_inst',
+          '',
+          '# 3. ephemeral_vllm propagates vllm_finish_reason == "length" -> "max_tokens"',
+          'ephem_txt = pathlib.Path("baffle_modal/ephemeral_vllm.py").read_text(encoding="utf-8")',
+          'assert "vllm_finish_reason == \\"length\\"" in ephem_txt',
+          'assert "resolve_chatml_stop_token_ids(" in ephem_txt',
+          'print("RIPPLE_PY_HARDENING_OK")',
+        ].join('\n'),
+      ],
+      { cwd: REPO_ROOT, encoding: 'utf8', windowsHide: true },
+    );
+    expect(chk.status, chk.stderr || chk.stdout).toBe(0);
+    expect(chk.stdout).toContain('RIPPLE_PY_HARDENING_OK');
+
+    // 4. ThinkTagStreamSplitter ignores inline quoted `</think>` inside CoT AND preserves literal
+    //    `<think>` / `</think>` inside post-CoT visible `da_ops` payloads across chunk boundaries!
+    const { ThinkTagStreamSplitter } = await import('../src/baffle/modal_ephemeral.js');
+    const sp = new ThinkTagStreamSplitter({ startsInThink: true });
+    const chunks = [
+      'Let me check how `</th',
+      'ink>` and "</think>" behave with `<|im_end|>`.\n</th',
+      'ink>\n```da_ops\n{"ops":[{"op":"write","path":"a.js","text":"@1"}]}\n--davai:1--\nconst t = "<think>x</think>";\n--davai:end--\n```',
+    ];
+    const events = [];
+    for (const c of chunks) events.push(...sp.push(c));
+    events.push(...sp.flush());
+    const thinkOut = events.filter((e) => e.t === 'thinking').map((e) => e.delta).join('');
+    const textOut = events.filter((e) => e.t === 'text').map((e) => e.delta).join('');
+    expect(thinkOut).toBe('Let me check how `</think>` and "</think>" behave with `<|im_end|>`.\n');
+    expect(textOut).toBe(
+      '```da_ops\n{"ops":[{"op":"write","path":"a.js","text":"@1"}]}\n--davai:1--\nconst t = "<think>x</think>";\n--davai:end--\n```',
+    );
+
+    // 5. OpenAI bridge auto-disables `<think>` prefill (`enable_thinking: false`) on immediate empty-thinking recovery turns!
+    const { startOpenAiBridge, isEmptyThinkingRecovery } = await import('../src/server/openai_bridge.js');
+    expect(
+      isEmptyThinkingRecovery([
+        { role: 'user', content: [{ type: 'text', text: 'what are next steps?' }] },
+        { role: 'assistant', content: [{ type: 'text', text: '(no output)' }] },
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: 'Your previous turn ended (end_turn) after streaming internal thinking only, with zero visible text in the reply channel.',
+            },
+          ],
+        },
+      ]),
+    ).toBe(true);
+
+    const seenKwargs = [];
+    const bridge = await startOpenAiBridge({
+      port: 0,
+      modelAlias: 'ripple-65b-preview',
+      modalManager: {
+        startedAt: Date.now(),
+        model: 'ricursiveAI/Ripple-65B-Preview',
+        isReady: () => true,
+        status: () => ({
+          state: 'ready',
+          model: 'ricursiveAI/Ripple-65B-Preview',
+          lora: 'ripple65b_instruct_tx_v1',
+          gpu: '1xb300',
+          maxModelLen: 1048576,
+        }),
+        asProviderAdapter: () => ({
+          name: 'modal-e2ee(1xb300)',
+          model: 'ricursiveAI/Ripple-65B-Preview',
+          async *send(opts) {
+            seenKwargs.push(opts.chatTemplateKwargs);
+            yield { t: 'text', delta: 'Recovered cleanly.' };
+            yield { t: 'stop', reason: 'end_turn' };
+          },
+        }),
+      },
+    });
+    try {
+      const resp = await fetch(`${bridge.baseURL}/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${bridge.apiKey}` },
+        body: JSON.stringify({
+          model: 'ripple-65b-preview',
+          reasoning_effort: 'high',
+          messages: [
+            { role: 'system', content: '# The da_ops protocol' },
+            { role: 'user', content: 'what are next steps?' },
+            { role: 'assistant', content: '(no output)' },
+            {
+              role: 'user',
+              content:
+                'Your previous turn ended (end_turn) after streaming internal thinking only, with zero visible text in the reply channel.',
+            },
+          ],
+        }),
+      });
+      expect(resp.status).toBe(200);
+      expect(seenKwargs[0]).toEqual({
+        enable_ops: true,
+        enable_tx: false,
+        enable_engineer: true,
+        enable_thinking: false,
+      });
+    } finally {
+      await bridge.close();
+    }
+
+    // 6. BaffleAgent auto-recovers from thinking-only empty turns with `enable_thinking: false` and strips transient nudges
+    const { BaffleAgent } = await import('../src/harness/loop.js');
+    const { SentinelSanitizer } = await import('../src/baffle/sanitizer.js');
+    const { Sandbox } = await import('../src/harness/sandbox.js');
+    const { Journal } = await import('../src/harness/journal.js');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bf-ripple-loop-'));
+    try {
+      const routerCalls = [];
+      let callIdx = 0;
+      const fakeRouter = {
+        name: 'modal-e2ee(1xb300)',
+        model: 'ricursiveAI/Ripple-65B-Preview',
+        async *send({ messages, chatTemplateKwargs }) {
+          routerCalls.push({
+            messages: JSON.parse(JSON.stringify(messages)),
+            chatTemplateKwargs: { ...chatTemplateKwargs },
+          });
+          if (callIdx++ === 0) {
+            yield { t: 'thinking', delta: 'Long CoT hitting max_tokens without closing tag...' };
+            yield { t: 'stop', reason: 'max_tokens' };
+          } else {
+            yield { t: 'text', delta: 'Ripple path is viable with staged SFT.' };
+            yield { t: 'stop', reason: 'end_turn' };
+          }
+        },
+      };
+      const agent = new BaffleAgent({
+        cfg: { cwd: tmpDir, codeMode: true },
+        router: fakeRouter,
+        sanitizer: new SentinelSanitizer(),
+        sandbox: new Sandbox({ cwd: tmpDir }),
+        journal: new Journal({ dir: path.join(tmpDir, '.j') }),
+        systemPrompt: '# The bf_ops protocol',
+      });
+      await agent.run('is ripple viable?');
+      expect(routerCalls).toHaveLength(2);
+      expect(routerCalls[0].chatTemplateKwargs.enable_thinking).toBeUndefined();
+      expect(routerCalls[1].chatTemplateKwargs.enable_thinking).toBe(false);
+      // Transient `(no output)` + `[EMPTY_THINKING_TURN]` pair must be spliced out once recovery succeeds!
+      expect(agent.messages).toHaveLength(2);
+      expect(agent.messages[0].role).toBe('user');
+      expect(agent.messages[1]).toEqual({
+        role: 'assistant',
+        content: [{ type: 'text', text: 'Ripple path is viable with staged SFT.' }],
+      });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('chains transparent in-stream zero-CoT continuation on <think> cutoff, hints read().filter, unwraps v1 SFT ckpt, and nerfs DPO via --gentle-dpo', async () => {
+    // 1. ModalEphemeralManager.asProviderAdapter() seamlessly chains Pass 2 (`enable_thinking: false`)
+    //    inside the SAME turn when Pass 1 hits premature `<|im_end|>` (`100265`) inside `<think>`!
+    const workerKp = await generateX25519Keypair();
+    const seenPasses = [];
+    const srv = http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const plain = JSON.parse((await openSealed(body, workerKp.publicKey, workerKp.privateKey)).toString('utf8'));
+      seenPasses.push({
+        reasoning_effort: plain.reasoning_effort,
+        chat_template_kwargs: plain.chat_template_kwargs,
+      });
+      const rk = Buffer.from(plain.replyKey, 'base64');
+      res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+      const sendEv = async (seq, obj) => {
+        const box = await aeadEncrypt(JSON.stringify(obj), rk, `baffle-stream-seq:${seq}`);
+        res.write(JSON.stringify({ seq, ...box }) + '\n');
+      };
+      if (seenPasses.length === 1) {
+        // Simulate `[paste#3]` Turn 5: stream stops inside `<think>` before `</think>` (`end_turn`, 0 visible text)
+        await sendEv(0, { t: 'text', delta: 'Checking ephemeral_vllm.py `--stop "' });
+        await sendEv(1, { t: 'usage', in: 4000, out: 95 });
+        await sendEv(2, { t: 'stop', reason: 'end_turn' });
+      } else {
+        // Pass 2 runs with `enable_thinking: false` (`<think>\n\n</think>\n`) and emits `da_ops` directly!
+        await sendEv(0, { t: 'text', delta: '```da_ops\n{"ops":[{"op":"list","path":"src"}]}\n```' });
+        await sendEv(1, { t: 'usage', in: 4002, out: 28 });
+        await sendEv(2, { t: 'stop', reason: 'end_turn' });
+      }
+      res.end();
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    try {
+      const port = srv.address().port;
+      const mgr = new ModalEphemeralManager({ defaultModel: 'ripple-65b-preview', defaultGpu: '1xb300' });
+      mgr.attachEndpoint({
+        url: `http://127.0.0.1:${port}`,
+        pubkeyBase64: workerKp.publicKey.toString('base64'),
+        model: 'ricursiveAI/Ripple-65B-Preview',
+        gpu: '1xb300',
+      });
+      let combThink = '';
+      let combText = '';
+      let combUsage = null;
+      let stopCount = 0;
+      for await (const ev of mgr.asProviderAdapter().send({
+        system: '# The da_ops protocol',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'check progress' }] }],
+        reasoningEffort: 'high',
+        chatTemplateKwargs: { enable_ops: true, enable_tx: true, enable_engineer: true, enable_thinking: true },
+      })) {
+        if (ev.t === 'thinking') combThink += ev.delta;
+        else if (ev.t === 'text') combText += ev.delta;
+        else if (ev.t === 'usage') combUsage = ev;
+        else if (ev.t === 'stop') stopCount++;
+      }
+      expect(seenPasses).toHaveLength(2);
+      expect(seenPasses[0].chat_template_kwargs.enable_thinking).toBe(true);
+      expect(seenPasses[1].chat_template_kwargs.enable_thinking).toBe(false);
+      expect(seenPasses[1].chat_template_kwargs.prefill_thinking).toBe('Checking ephemeral_vllm.py `--stop "');
+      expect(combThink).toBe('Checking ephemeral_vllm.py `--stop "');
+      expect(combText).toBe('```da_ops\n{"ops":[{"op":"list","path":"src"}]}\n```');
+      expect(combUsage).toMatchObject({ in: 4002, out: 123 });
+      expect(stopCount).toBe(1);
+    } finally {
+      await new Promise((r) => srv.close(r));
+    }
+
+    // 2. `tx` `readLines()` + actionable hint when calling `read(f).filter(...)`
+    const { evaluateBfTx } = await import('../src/harness/tx.js');
+    const { Sandbox } = await import('../src/harness/sandbox.js');
+    const txDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bf-tx-hint-'));
+    try {
+      fs.writeFileSync(path.join(txDir, 'rows.jsonl'), '{"a":1}\n{"a":2}\n', 'utf8');
+      const sb = new Sandbox({ cwd: txDir });
+      expect(() =>
+        evaluateBfTx(
+          { op: 'tx', code: 'return read("rows.jsonl").filter(Boolean);' },
+          { sandbox: sb, txState: {} },
+        ),
+      ).toThrow(/hint: read\(path\) returns a single string/);
+
+      const okRes = evaluateBfTx(
+        { op: 'tx', code: 'return readLines("rows.jsonl").filter(Boolean).map(JSON.parse).length;' },
+        { sandbox: sb, txState: {} },
+      );
+      expect(okRes.rawReturn).toBe(2);
+    } finally {
+      fs.rmSync(txDir, { recursive: true, force: true });
+    }
+
+    // 3. `--gentle-dpo` / `--nerf-dpo` + auto `--replay-ratio 0.35` on `--from-adapter` + `--include-tags`
+    const gentleCfg = parseForgeTrainArgs([
+      '-m',
+      'ripple-65b-preview',
+      '--from-adapter',
+      'ripple65b_instruct_bf_ops_v1',
+      '--adapter',
+      'ripple65b_instruct_tx_v1_hardened',
+      '--include-tags',
+      'code-mode,engineer-mode,template-switch',
+      '--gentle-dpo',
+    ]);
+    expect(gentleCfg.dpoLr).toBe(4e-7);
+    expect(gentleCfg.dpoBeta).toBe(0.5);
+    expect(gentleCfg.dpoMaxMargin).toBe(0.85);
+    expect(gentleCfg.dpoRpoAlpha).toBe(0.35);
+    expect(gentleCfg.dpoLabelSmoothing).toBe(0.15);
+    expect(gentleCfg.dpoSteps).toBe(8);
+    expect(gentleCfg.noHesitantDpo).toBe(true);
+    expect(gentleCfg.replayRatio).toBe(0.35);
+
+    // 4. Verify Ripple omits `--gpu-memory-utilization` on nightly vLLM + new JSONL `tx` flows & DPO negative exist
+    const { buildCodeModeFlows } = await import('../src/forge/flows.js');
+    const cmFlows = buildCodeModeFlows();
+    expect(cmFlows.sftRows.some((r) => r.source === 'cm-tx-davai-jsonl-telemetry-rollup')).toBe(true);
+    expect(cmFlows.dpoPairs.some((p) => p.failureMode === 'code-mode-read-string-not-array')).toBe(true);
+
+    const pyBin = resolveTestPython();
+    const pyRes = spawnSync(
+      pyBin,
+      [
+        '-c',
+        [
+          'import sys',
+          'sys.path.insert(0, ".")',
+          'from baffle_modal.model_specs import get_model_family_spec',
+          'from baffle_modal.vllm_runtime import build_vllm_serve_cmd',
+          'rip_inst = get_model_family_spec("ripple-65b-preview")',
+          'assert rip_inst.omit_gpu_memory_utilization is True',
+          'cmd = build_vllm_serve_cmd(',
+          '    local_model_dir="/tmp/model_nvme",',
+          '    model_repo="ricursiveAI/Ripple-65B-Preview",',
+          '    family_spec=rip_inst,',
+          '    tp_size=1,',
+          '    ctx_len=1048576,',
+          '    mode="interactive",',
+          '    write_template_file=False,',
+          ')',
+          'assert "--gpu-memory-utilization" not in cmd',
+          'print("RIPPLE_NERF_OK")',
+        ].join('\n'),
+      ],
+      { cwd: REPO_ROOT, encoding: 'utf8', windowsHide: true },
+    );
+    expect(pyRes.status, pyRes.stderr || pyRes.stdout).toBe(0);
+    expect(pyRes.stdout).toContain('RIPPLE_NERF_OK');
+  });
+
+  it('guards 64k Ricursive SFT against MLP/SWA/CE OOM spikes and host torch deserialization failures', () => {
+    const parsed64k = parseForgeTrainArgs([
+      '-m',
+      'ripple-65b-preview',
+      '--from-adapter',
+      'ripple65b_instruct_tx_v1',
+      '--adapter',
+      'ripple65b_instruct_tx_64k_v1',
+      '--ctx',
+      '64k',
+      '--steps',
+      '140',
+      '--lr',
+      '2e-5',
+      '--no-dpo',
+      '--gpu',
+      '1xb300',
+      '--16bit',
+      '--merge',
+    ]);
+    expect(parsed64k.maxSeqLength).toBe(65536);
+    expect(parsed64k.loadIn4bitMode).toBe('false');
+    expect(parsed64k.merge16bit).toBe(true);
+    expect(parsed64k.noDpo).toBe(true);
+
+    const pyBin = resolveTestPython();
+    const chk = spawnSync(
+      pyBin,
+      [
+        '-c',
+        [
+          'import ast, pathlib, sys',
+          'sys.path.insert(0, ".")',
+          'src = pathlib.Path("baffle_modal/forge_trainer.py").read_text(encoding="utf-8")',
+          'ast.parse(src, filename="baffle_modal/forge_trainer.py")',
+          'from baffle_modal import forge_trainer',
+          'assert "_fast_mlp_rows_inner" in src and "mlpGradSubCkpt" in src',
+          'assert "_gated_o_proj_rows" in src',
+          'assert "_SDPBackend.EFFICIENT_ATTENTION" in src and "eff_bias_gqa" in src',
+          'assert "except torch.cuda.OutOfMemoryError:" in src',
+          'assert "emergency_oom_save" in src',
+          'assert "raise RuntimeError(f\\"CUDA OutOfMemoryError after step" in src',
+          'print("RICURSIVE_64K_GUARD_OK")',
+        ].join('\n'),
+      ],
+      { cwd: REPO_ROOT, encoding: 'utf8', windowsHide: true },
+    );
+    expect(chk.status, chk.stderr || chk.stdout).toBe(0);
+    expect(chk.stdout).toContain('RICURSIVE_64K_GUARD_OK');
+  });
+
+  it('injects configurable self-correction into the autoregressive stream on repeated ops inside da_ops/bf_ops', async () => {
+    const {
+      detectOpenOpsEnvelopeRepeat,
+      resolveOpRepeatInjectConfig,
+      stripAbortedOpRescueSpans,
+    } = await import('../src/baffle/modal_ephemeral.js');
+    const { extractBfOps } = await import('../src/harness/parser.js');
+    const { extract: extractDavaiOps } = await import('../../davai/src/agent/parser.js');
+
+    // 1. Env var parsing (`DAVAI_OP_REPEAT_INJECT` / `BAFFLE_OP_REPEAT_INJECT` custom string, on/off, threshold)
+    expect(resolveOpRepeatInjectConfig({}).enabled).toBe(true);
+    expect(resolveOpRepeatInjectConfig({ DAVAI_OP_REPEAT_INJECT: 'off' }).enabled).toBe(false);
+    const customCfg = resolveOpRepeatInjectConfig({
+      DAVAI_OP_REPEAT_INJECT: 'Wait I just repeated an op in {fence}! Restarting cleanly:',
+      DAVAI_OP_REPEAT_THRESHOLD: '1',
+    });
+    expect(customCfg).toMatchObject({
+      enabled: true,
+      promptTemplate: 'Wait I just repeated an op in {fence}! Restarting cleanly:',
+      threshold: 1,
+    });
+
+    // 2. Detector triggers inside open JSON envelope, NEVER inside `--davai:1--` code payloads
+    const repeatedEnv = [
+      '```da_ops',
+      '{"ops": [',
+      '  {"op": "read", "path": "src/a.js"},',
+      '  {"op": "read", "path": "src/stop.js"},',
+      '  {"op": "read", "path": "src/stop.js"},',
+      '  {"op": "read", "path": "src/stop.js"},',
+    ].join('\n');
+    const hit = detectOpenOpsEnvelopeRepeat(repeatedEnv, { threshold: 2 });
+    expect(hit).not.toBeNull();
+    expect(hit.fenceLang).toBe('da_ops');
+    expect(hit.repeats).toBe(2);
+
+    const payloadWithRepeats = [
+      '```da_ops',
+      '{"ops": [{"op": "write", "path": "src/x.js", "text": "@1"}]}',
+      '--davai:1--',
+      '{"op": "read", "path": "src/stop.js"}',
+      '{"op": "read", "path": "src/stop.js"}',
+      '{"op": "read", "path": "src/stop.js"}',
+      '{"op": "read", "path": "src/stop.js"}',
+    ].join('\n');
+    expect(detectOpenOpsEnvelopeRepeat(payloadWithRepeats, { threshold: 2 })).toBeNull();
+
+    // 3. End-to-end E2EE streaming rescue: aborts repeated `stop.js` loop, injects custom env prompt +
+    //    `prefill_assistant` + `prefill_thinking`, and cleanly extracts the restarted `da_ops` block!
+    const workerKp = await generateX25519Keypair();
+    const seenCalls = [];
+    const srv = http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const plain = JSON.parse((await openSealed(body, workerKp.publicKey, workerKp.privateKey)).toString('utf8'));
+      seenCalls.push(plain);
+      const rk = Buffer.from(plain.replyKey, 'base64');
+      res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+      const sendEv = async (seq, obj) => {
+        const box = await aeadEncrypt(JSON.stringify(obj), rk, `baffle-stream-seq:${seq}`);
+        res.write(JSON.stringify({ seq, ...box }) + '\n');
+      };
+      if (seenCalls.length === 1) {
+        await sendEv(0, { t: 'thinking', delta: 'Inspecting dataset.js and client.js first.' });
+        await sendEv(1, {
+          t: 'text',
+          delta:
+            '```da_ops\n{"ops": [\n  {"op": "read", "path": "src/forge/dataset.js"},\n' +
+            '  {"op": "read", "path": "src/harness/stop.js"},\n' +
+            '  {"op": "read", "path": "src/harness/stop.js"},\n' +
+            '  {"op": "read", "path": "src/harness/stop.js"},\n',
+        });
+        // Would continue repeating forever if not aborted:
+        await sendEv(2, { t: 'text', delta: '  {"op": "read", "path": "src/harness/stop.js"},\n' });
+        await sendEv(3, { t: 'stop', reason: 'end_turn' });
+      } else {
+        // Continuation pass receives `prefill_assistant` with closed fence + injected prompt and restarts cleanly!
+        await sendEv(0, {
+          t: 'text',
+          delta:
+            '```da_ops\n{"ops": [\n  {"op": "read", "path": "src/forge/dataset.js"},\n  {"op": "read", "path": "src/forge/client.js"}\n]}\n```',
+        });
+        await sendEv(1, { t: 'usage', in: 80800, out: 64 });
+        await sendEv(2, { t: 'stop', reason: 'end_turn' });
+      }
+      res.end();
+    });
+
+    const prevEnv = process.env.DAVAI_OP_REPEAT_INJECT;
+    process.env.DAVAI_OP_REPEAT_INJECT =
+      'Wait, I just repeated an op! I need to end properly and restart the {fence} block correctly:';
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    try {
+      const port = srv.address().port;
+      const mgr = new ModalEphemeralManager({ defaultModel: 'ripple-65b-preview', defaultGpu: '1xb300' });
+      mgr.attachEndpoint({
+        url: `http://127.0.0.1:${port}`,
+        pubkeyBase64: workerKp.publicKey.toString('base64'),
+        model: 'ricursiveAI/Ripple-65B-Preview',
+        gpu: '1xb300',
+      });
+
+      let fullText = '';
+      for await (const ev of mgr.asProviderAdapter().send({
+        system: '# The da_ops protocol',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'check SFT status' }] }],
+        reasoningEffort: 'high',
+        chatTemplateKwargs: { enable_ops: true, enable_tx: true, enable_engineer: true, enable_thinking: true },
+      })) {
+        if (ev.t === 'text') fullText += ev.delta;
+      }
+
+      expect(seenCalls).toHaveLength(2);
+      expect(seenCalls[1].chat_template_kwargs.prefill_thinking).toBe('Inspecting dataset.js and client.js first.');
+      expect(seenCalls[1].chat_template_kwargs.prefill_assistant).toContain('// [aborted: repeated op]\n```');
+      expect(seenCalls[1].chat_template_kwargs.prefill_assistant).toContain(
+        'Wait, I just repeated an op! I need to end properly and restart the da_ops block correctly:',
+      );
+
+      // Both davai and baffle parsers ignore the aborted first block and execute the clean restarted batch!
+      const davaiParsed = extractDavaiOps(fullText);
+      expect(davaiParsed.parseError).toBeNull();
+      expect(davaiParsed.ops).toEqual([
+        { op: 'read', path: 'src/forge/dataset.js' },
+        { op: 'read', path: 'src/forge/client.js' },
+      ]);
+      expect(davaiParsed.recovered).toContain('restarted after aborted repeated-op block');
+
+      const baffleParsed = extractBfOps(fullText);
+      expect(baffleParsed.parseError).toBeNull();
+      expect(baffleParsed.ops).toEqual(davaiParsed.ops);
+
+      // Direct-prose fallback (when model decides no ops are needed after injection) also parses with 0 error!
+      const proseOnlyAfterAbort =
+        fullText.split('correctly:\n')[0] + 'correctly:\nYes — run a targeted long-context SFT stage.';
+      const proseParsed = extractDavaiOps(proseOnlyAfterAbort);
+      expect(proseParsed.parseError).toBeNull();
+      expect(proseParsed.ops).toBeNull();
+      expect(proseParsed.prose).toContain('Yes — run a targeted long-context SFT stage.');
+
+      // Multi-turn history scrubber removes the aborted block + injection line cleanly
+      const scrubbedHistory = stripAbortedOpRescueSpans(fullText);
+      expect(scrubbedHistory).not.toContain('// [aborted: repeated op]');
+      expect(scrubbedHistory).toContain('"src/forge/client.js"');
+    } finally {
+      if (prevEnv === undefined) delete process.env.DAVAI_OP_REPEAT_INJECT;
+      else process.env.DAVAI_OP_REPEAT_INJECT = prevEnv;
+      await new Promise((r) => srv.close(r));
+    }
+  });
+
+  it('supports live mid-<think> Act Now + preemptive steer + dynamic wheel thinkBudget via /v1/control', async () => {
+    const workerKp = await generateX25519Keypair();
+    const seenCalls = [];
+    let releaseSlowThink;
+    const slowThinkHold = new Promise((r) => {
+      releaseSlowThink = r;
+    });
+
+    const srv = http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const plain = JSON.parse((await openSealed(body, workerKp.publicKey, workerKp.privateKey)).toString('utf8'));
+      seenCalls.push(plain);
+      const rk = Buffer.from(plain.replyKey, 'base64');
+      res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+      const sendEv = async (seq, obj) => {
+        const box = await aeadEncrypt(JSON.stringify(obj), rk, `baffle-stream-seq:${seq}`);
+        res.write(JSON.stringify({ seq, ...box }) + '\n');
+      };
+
+      if (seenCalls.length === 1) {
+        await sendEv(0, { t: 'thinking', delta: 'Deliberating over five possible refactor plans...' });
+        await slowThinkHold;
+        if (!res.writableEnded) {
+          await sendEv(1, { t: 'thinking', delta: 'More slow deliberation that got cut...' });
+          res.end();
+        }
+      } else {
+        await sendEv(0, {
+          t: 'text',
+          delta: '\x60\x60\x60da_ops\n{"ops":[{"op":"read","path":"src/ui/App.jsx"}]}\n\x60\x60\x60',
+        });
+        await sendEv(1, { t: 'usage', in: 12000, out: 35 });
+        await sendEv(2, { t: 'stop', reason: 'end_turn' });
+        res.end();
+      }
+    });
+
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    try {
+      const port = srv.address().port;
+      const mgr = new ModalEphemeralManager({ defaultModel: 'ripple-65b-preview', defaultGpu: '1xb300' });
+      mgr.attachEndpoint({
+        url: `http://127.0.0.1:${port}`,
+        pubkeyBase64: workerKp.publicKey.toString('base64'),
+        model: 'ricursiveAI/Ripple-65B-Preview',
+        gpu: '1xb300',
+      });
+
+      let gotFirstThink;
+      const firstThinkP = new Promise((r) => {
+        gotFirstThink = r;
+      });
+      let textOut = '';
+
+      const streamTask = (async () => {
+        for await (const ev of mgr.asProviderAdapter().send({
+          system: '# The da_ops protocol',
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'refactor UI' }] }],
+          reasoningEffort: 'high',
+          chatTemplateKwargs: { enable_ops: true, enable_thinking: true },
+        })) {
+          if (ev.t === 'thinking') gotFirstThink();
+          else if (ev.t === 'text') textOut += ev.delta;
+        }
+      })();
+
+      await firstThinkP;
+      const ctrlRes = mgr.control({ action: 'act_now', steerNote: 'just read src/ui/App.jsx first' });
+      expect(ctrlRes.handledInStream).toBe(true);
+      releaseSlowThink();
+      await streamTask;
+
+      expect(seenCalls).toHaveLength(2);
+      expect(seenCalls[1].chat_template_kwargs.enable_thinking).toBe(false);
+      expect(seenCalls[1].chat_template_kwargs.prefill_thinking).toContain(
+        'Deliberating over five possible refactor plans...',
+      );
+      expect(seenCalls[1].chat_template_kwargs.prefill_thinking).toContain(
+        '[Operator live steer — pivot immediately]: just read src/ui/App.jsx first',
+      );
+      expect(textOut).toContain('"src/ui/App.jsx"');
+    } finally {
+      releaseSlowThink?.();
+      await new Promise((r) => srv.close(r));
+    }
+  });
 });

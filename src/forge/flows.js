@@ -287,6 +287,31 @@ export function synthesizeCodeModeNegative(spec, mode) {
       };
     }
 
+    case 'code-mode-read-string-not-array':
+      return {
+        rejectedReasoning:
+          'Call read(f).filter(Boolean).map(JSON.parse) directly on each JSONL file.',
+        rejected: opsFence(
+          dialect,
+          [{ op: 'tx', description: 'broken read().filter() call on string', code: '@1' }],
+          [
+            {
+              id: '1',
+              body: [
+                `const files = glob(${JSON.stringify(globPattern)});`,
+                'const out = {};',
+                'for (const f of files) {',
+                '  // BUG: read(f) returns a single string, NOT an array of lines!',
+                '  const rows = read(f).filter(Boolean).map((l) => JSON.parse(l));',
+                '  out[f] = rows.length;',
+                '}',
+                'return out;',
+              ].join('\n'),
+            },
+          ],
+        ),
+      };
+
     default:
       throw new Error(`Unsupported code-mode negative mode: ${mode}`);
   }
@@ -954,9 +979,12 @@ export function buildOperatorNextStepsFlows() {
 
   for (const sc of scenarios) {
     const hasTxTag = sc.tags.includes('code-mode');
+    // CRITICAL: Single-turn prose-only Engineer prompts MUST stamp `enable_ops: false` so the LoRA NEVER
+    // associates `<harness_mode ops="enabled" tx="disabled" ... />` with suppressing Turn-1 `bf_ops`!
+    const isSingleTurnProse = sc.tags.includes('single-turn') && sc.dialect === 'prose';
     const tplKw = {
-      enable_ops: true,
-      enable_tx: hasTxTag || sc.harness === 'davai',
+      enable_ops: !isSingleTurnProse,
+      enable_tx: !isSingleTurnProse && (hasTxTag || sc.harness === 'davai'),
       enable_engineer: true,
     };
     const rowTags = sc.tags.includes('engineer-mode') ? sc.tags : [...sc.tags, 'engineer-mode'];
@@ -1117,7 +1145,8 @@ export function buildOperatorNextStepsFlows() {
     ].join('\n');
     const reasoning =
       `Engineer mode is enabled and no ops were requested. State how \`--lora ${cm.ckpt}\` resolves \`/cache/merged/${cm.ckpt}\`, then emit a \`### Next Steps\` \`${shLang}\` block with exact \`--modal ${cm.gpu} -m ${cm.model} --lora ${cm.ckpt}\`, \`--port ${cm.port} --sovereign\`, and \`serve --port ${cm.bridgePort}\` runargs.`;
-    const tplKw = { enable_ops: !bareMode, enable_tx: false, enable_engineer: true };
+    // Single-turn `"Do NOT emit ops"` checkpoint next-steps prompts ALWAYS run under `enable_ops: false`!
+    const tplKw = { enable_ops: false, enable_tx: false, enable_engineer: true };
     const tags = [
       'next-steps-runargs',
       'engineer-mode',
@@ -1588,6 +1617,72 @@ export function buildCodeModeFlows() {
         'return { candidateWorkers: workers.length, updatedCount: touched.length, touched };',
       ].join('\n'),
     },
+    {
+      id: 'cm-tx-davai-jsonl-telemetry-rollup',
+      harness: 'davai',
+      dialect: 'da_ops',
+      plat: 'win32',
+      cwd: 'G:\\dfstar\\baffle',
+      globPattern: 'jobs/*/telemetry.jsonl',
+      samplePaths: ['jobs/run_a/telemetry.jsonl', 'jobs/run_b/telemetry.jsonl', 'jobs/run_c/telemetry.jsonl'],
+      includeReadStringNegative: true,
+      prompt:
+        'Summarize every training run under `jobs/*/telemetry.jsonl` (`event: "done"`, final `loss`, and `protocol_ok_rate` from `event: "probe"`), sorted by job name.',
+      reasoning:
+        'Use `tx` to iterate `glob("jobs/*/telemetry.jsonl")` in memory. `read(path)` returns a single UTF-8 string, so split lines via `read(f).trim().split(/\\r?\\n/).filter(Boolean)` before `JSON.parse`, and return a compact per-job summary.',
+      prose: 'Summarizing all `jobs/*/telemetry.jsonl` run histories in a single `tx` query.',
+      description: 'aggregate done and probe telemetry across jobs/*/telemetry.jsonl',
+      codeBody: [
+        'const runs = [];',
+        'for (const f of glob("jobs/*/telemetry.jsonl").sort()) {',
+        '  const lines = read(f).trim().split(/\\r?\\n/).filter(Boolean);',
+        '  let done = null;',
+        '  let lastStep = null;',
+        '  let lastProbe = null;',
+        '  for (const ln of lines) {',
+        '    const ev = JSON.parse(ln);',
+        '    if (ev.event === "done") done = ev;',
+        '    if (ev.loss !== undefined) lastStep = { phase: ev.phase, step: ev.step, loss: ev.loss };',
+        '    if (ev.event === "probe") lastProbe = { step: ev.step, okRate: ev.protocol_ok_rate };',
+        '  }',
+        '  runs.push({ file: f, done: Boolean(done), mergedPath: done?.mergedPath || null, lastStep, lastProbe });',
+        '}',
+        'return { totalRuns: runs.length, runs };',
+      ].join('\n'),
+    },
+    {
+      id: 'cm-tx-baffle-jsonl-tag-counts',
+      harness: 'baffle',
+      dialect: 'bf_ops',
+      plat: 'win32',
+      cwd: 'G:\\dfstar\\baffle',
+      globPattern: 'forge_data/*.jsonl',
+      samplePaths: ['forge_data/sft_instruct.jsonl', 'forge_data/dpo_pairs.jsonl'],
+      includeReadStringNegative: true,
+      prompt:
+        'Count total rows, `multi-turn` rows (`messages.length >= 3`), and per-tag frequencies across `forge_data/sft_instruct.jsonl` and `forge_data/dpo_pairs.jsonl` without dumping raw rows into context.',
+      reasoning:
+        'Use `tx` to scan both JSONL files synchronously. Since `read(f)` returns a string (not an array), split on `/\\r?\\n/` first, parse each non-empty line, and return compact aggregate counts.',
+      prose: 'Computing row, turn-depth, and tag frequency summaries across `forge_data/*.jsonl` via `tx`.',
+      description: 'summarize row counts and tag distributions in forge_data jsonl files',
+      codeBody: [
+        'const targets = ["forge_data/sft_instruct.jsonl", "forge_data/dpo_pairs.jsonl"];',
+        'const summary = {};',
+        'for (const f of targets) {',
+        '  if (!exists(f)) { summary[f] = { exists: false }; continue; }',
+        '  const lines = read(f).split(/\\r?\\n/).filter((l) => l.trim().length > 0);',
+        '  const tags = {};',
+        '  let multiTurn3Plus = 0;',
+        '  for (const ln of lines) {',
+        '    const r = JSON.parse(ln);',
+        '    for (const t of r.tags || []) tags[t] = (tags[t] || 0) + 1;',
+        '    if (Array.isArray(r.messages) && r.messages.length >= 3) multiTurn3Plus++;',
+        '  }',
+        '  summary[f] = { rows: lines.length, multiTurn3Plus, tags };',
+        '}',
+        'return summary;',
+      ].join('\n'),
+    },
   ];
 
   for (const t of txTasks) {
@@ -1644,6 +1739,7 @@ export function buildCodeModeFlows() {
       'code-mode-async-or-ambient-api',
       'code-mode-context-bloat-dump',
       'code-mode-inline-json-code',
+      ...(t.includeReadStringNegative ? ['code-mode-read-string-not-array'] : []),
     ]) {
       const neg = synthesizeCodeModeNegative(t, mode);
       dpoPairs.push({
@@ -1942,7 +2038,7 @@ export function buildCodeModeFlows() {
       { role: 'user', content: g.prompt },
     ];
     const gateKw = { enable_ops: true, enable_tx: false, enable_engineer: true };
-    const tags = ['sovereign', 'single-turn', 'code', 'code-mode-gate-guard', 'has-cot', `dialect:${g.dialect}`];
+    const tags = ['code-mode', 'sovereign', 'single-turn', 'code', 'code-mode-gate-guard', 'has-cot', `dialect:${g.dialect}`];
     sftRows.push({
       source: g.id,
       harness: g.harness,
@@ -2207,7 +2303,7 @@ export function buildCodeModeFlows() {
       { role: 'system', content: sys },
       { role: 'user', content: promptText },
     ];
-    const rTags = ['sovereign', 'single-turn', 'code', 'has-cot', 'regex-grep'];
+    const rTags = ['code-mode', 'sovereign', 'single-turn', 'code', 'has-cot', 'regex-grep'];
     const kw = { enable_ops: true, enable_tx: false, enable_engineer: true };
     sftRows.push({
       source: `precision-${rg.id}`,

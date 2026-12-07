@@ -127,6 +127,25 @@ function splitOpenAiMessages(rawMessages = []) {
   };
 }
 
+const EMPTY_TURN_RECOVERY_RE =
+  /\[EMPTY_THINKING_TURN\]|streaming internal thinking only|spent its entire output budget .* on reasoning|previous turn produced no visible output/i;
+
+/**
+ * Detect when an OpenAI client (`davai --baffle` or `baffle`) is retrying immediately after an
+ * empty / thinking-only assistant turn so the bridge can prefill `<think>\n\n</think>\n`
+ * (`enable_thinking: false`) for that single recovery turn instead of looping in `<think>`.
+ */
+export function isEmptyThinkingRecovery(messages = []) {
+  if (!Array.isArray(messages) || messages.length < 2) return false;
+  const last = messages[messages.length - 1];
+  const prev = messages[messages.length - 2];
+  if (last?.role !== 'user' || prev?.role !== 'assistant') return false;
+  const prevText = String(prev.content?.[0]?.text ?? prev.content ?? '').trim();
+  const lastText = String(last.content?.[0]?.text ?? last.content ?? '').trim();
+  if (prevText !== '' && prevText !== '(no output)') return false;
+  return EMPTY_TURN_RECOVERY_RE.test(lastText);
+}
+
 /**
  * Start the OpenAI-compatible HTTP bridge backed by a `ModalEphemeralManager`.
  *
@@ -210,6 +229,17 @@ export async function startOpenAiBridge({
       return sendJson(res, 200, { object: 'list', data: buildModelEntries() });
     }
 
+    if (req.method === 'POST' && (pathname === '/v1/control' || pathname === '/control')) {
+      let body;
+      try {
+        body = await readJsonBody(req, 256 * 1024);
+      } catch (err) {
+        return sendJson(res, 400, { error: { message: err.message, type: 'invalid_request_error' } });
+      }
+      const resCtrl = typeof modalManager.control === 'function' ? modalManager.control(body) : { ok: false };
+      return sendJson(res, 200, resCtrl);
+    }
+
     if (req.method === 'POST' && (pathname === '/v1/chat/completions' || pathname === '/chat/completions')) {
       if (!modalManager.isReady()) {
         return sendJson(res, 503, {
@@ -268,6 +298,14 @@ export async function startOpenAiBridge({
       ]) {
         if (body[k] !== undefined && rawTplKw[k] === undefined) rawTplKw[k] = body[k];
       }
+      const lastUserMsg = split.messages[split.messages.length - 1];
+      const lastUserText =
+        lastUserMsg?.role === 'user'
+          ? String(lastUserMsg.content?.[0]?.text ?? lastUserMsg.content ?? '')
+          : '';
+      const forceDisableOpsOnConvergence =
+        /\[DUPLICATE_READS_SKIPPED\]|\[CONVERGENCE_REQUIRED\]/.test(lastUserText);
+
       if (
         rawTplKw.enable_ops === undefined &&
         rawTplKw.enable_da_ops === undefined &&
@@ -275,7 +313,10 @@ export async function startOpenAiBridge({
         rawTplKw.ops_mode === undefined &&
         /# The (?:da_ops|bf_ops) protocol|```(?:da_ops|bf_ops)\b/.test(split.system)
       ) {
-        rawTplKw.enable_ops = true;
+        rawTplKw.enable_ops = !forceDisableOpsOnConvergence;
+        if (forceDisableOpsOnConvergence && rawTplKw.enable_tx === undefined && rawTplKw.code_mode === undefined) {
+          rawTplKw.enable_tx = false;
+        }
       }
       const inferredOps = Boolean(
         rawTplKw.enable_ops ?? rawTplKw.enable_da_ops ?? rawTplKw.enable_bf_ops ?? (rawTplKw.ops_mode && rawTplKw.ops_mode !== 'none'),
@@ -290,6 +331,17 @@ export async function startOpenAiBridge({
         (inferredOps || Boolean(rawTplKw.enable_tx ?? rawTplKw.code_mode))
       ) {
         rawTplKw.enable_engineer = true;
+      }
+      if (rawTplKw.enable_thinking === undefined) {
+        const effSpec = getModelSpec(modalManager.model);
+        if (effSpec?.supportsEnableThinking) {
+          if (isEmptyThinkingRecovery(split.messages)) {
+            rawTplKw.enable_thinking = false;
+          } else if (reasoningEffort) {
+            const effLow = reasoningEffort.trim().toLowerCase();
+            rawTplKw.enable_thinking = effLow !== 'minimal' && effLow !== 'none';
+          }
+        }
       }
       const chatTemplateKwargs = Object.keys(rawTplKw).length > 0 ? rawTplKw : undefined;
 
@@ -388,6 +440,7 @@ export async function startOpenAiBridge({
           maxTokens,
           temperature,
           reasoningEffort,
+          chatTemplateKwargs,
         })) {
           if (ev.t === 'thinking' && ev.delta) {
             writeChunk({

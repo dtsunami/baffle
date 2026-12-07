@@ -144,7 +144,7 @@ export function hasOperatorNextStepsBlock(text) {
   if (blocks.some((b) => b.kind === 'bf_ops' || b.unterminated)) return false;
 
   const hasHeading = NEXT_STEPS_HEADING_RE.test(prose) || NEXT_STEPS_HEADING_RE.test(str);
-  if (!hasHeading) return false;
+  const hasProseSummary = prose.trim().length >= 16;
 
   for (const b of blocks) {
     if (b.kind !== 'artifact') continue;
@@ -158,8 +158,13 @@ export function hasOperatorNextStepsBlock(text) {
     if (nonCommentLines.length === 0) continue;
 
     const joined = nonCommentLines.join('\n');
-    const isShellFence = SHELL_ARTIFACT_LANGS.has(lang) || lang === 'text' || lang === '';
-    if (isShellFence && CLI_COMMAND_LINE_RE.test(joined) && CLI_RUNARGS_FLAG_RE.test(joined)) {
+    const isExplicitShell = SHELL_ARTIFACT_LANGS.has(lang);
+    const isShellFence = isExplicitShell || lang === 'text' || lang === '';
+    if (
+      ((hasHeading && isShellFence) || (hasProseSummary && isExplicitShell)) &&
+      CLI_COMMAND_LINE_RE.test(joined) &&
+      CLI_RUNARGS_FLAG_RE.test(joined)
+    ) {
       return true;
     }
   }

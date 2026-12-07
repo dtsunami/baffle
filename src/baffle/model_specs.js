@@ -142,6 +142,9 @@ export const SOVEREIGN_MODEL_PROFILES = {
     defaultServeGpu: '2xb200',
     defaultTemperature: 0.2,
     defaultTopP: 0.95,
+    defaultPresencePenalty: 0.15,
+    defaultMaxTokens: 32768,
+    promptPrefillsThink: true,
     supportsEnableThinking: true,
     supportsReasoningEffort: false,
     trustRemoteCode: true,
@@ -163,7 +166,10 @@ export const SOVEREIGN_MODEL_PROFILES = {
     defaultServeGpu: '2xb200',
     defaultTemperature: 0.3,
     defaultTopP: 0.95,
-    supportsEnableThinking: false,
+    defaultPresencePenalty: 0.15,
+    defaultMaxTokens: 65536,
+    promptPrefillsThink: true,
+    supportsEnableThinking: true,
     supportsReasoningEffort: false,
     trustRemoteCode: true,
     strengths: '80.52 Terminal-Bench 2.1 · 79.1 SWE-bench Pro v2.0 Hard · 98.3 AIME 2025 · 403B post-train tokens @ up to 2M ctx',
@@ -346,13 +352,30 @@ export function defaultMaxModelLenForConfig(modelId, gpuPreset) {
   const resolved = resolveHfModelId(modelId).toLowerCase();
   const g = String(gpuPreset || '').toLowerCase();
   if (resolved.includes('inkling') || resolved.includes('varloop')) {
-    if (g.includes('b300') || g.includes('b200') || g.includes('h200')) return 262144;
+    if (g.includes('b300')) return 1048576;
+    if (g.includes('b200') || g.includes('h200')) return 262144;
     if (g.includes('6000') || g.includes('h100') || g.includes('80gb')) return 131072;
     return 65536;
   }
   if (resolved.includes('ripple') || resolved.includes('ricursive')) {
-    // 1xB300 (288 GiB) fits full 125 GiB BF16 Ripple-65B on a single GPU (tp=1) with ~155 GiB KV headroom!
-    if (g.includes('b300') || g.includes('2xb200') || g.includes('4xb200') || g.includes('2xh200') || g.includes('4xh200')) {
+    // Ripple-65B KV physics: 64 SWA layers (1024w fixed ring buffer) + 16 Global NoPE layers (8 KV heads × 128d BF16
+    // = 64 KiB/token total!).
+    //   - 2xB300 (535 GiB) / 4xB200 (712 GiB) / 4xB300: 2,097,152 (2M) full native context (~128 GiB KV)
+    //   - 1xB300 (267.7 GiB, ~121 GiB weights -> ~122 GiB usable KV) / 2xB200 (356 GiB): 1,048,576 (1M) native BF16 context (~64 GiB KV)!
+    //   - Note: `ripple-65b` Base (`ricursiveAI/Ripple-65B-Base-Preview`) was pretrained at 8k, so keep its default modest
+    //     unless overridden with `--ctx`, whereas `Ripple-65B-Preview` Instruct was midtrained/SFT'd up to 2M!
+    const isBase = resolved.includes('base');
+    if (!isBase) {
+      if (g.includes('2xb300') || g.includes('4xb300') || g.includes('8xb300') || g.includes('4xb200') || g.includes('8xb200')) {
+        return 2097152;
+      }
+      if (g.includes('b300') || g.includes('2xb200') || g.includes('2xh200') || g.includes('4xh200')) {
+        return 1048576;
+      }
+      if (resolved.includes('nvfp4') && g.includes('b200')) {
+        return 1048576;
+      }
+    } else if (g.includes('b300') || g.includes('2xb200') || g.includes('4xb200') || g.includes('2xh200') || g.includes('4xh200')) {
       return 131072;
     }
     if (g.includes('b200')) return 65536;

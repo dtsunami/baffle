@@ -226,7 +226,11 @@ export class ThinkTagStreamSplitter {
   constructor(opts = {}) {
     this.inThink = Boolean(opts.startsInThink);
     this.sawNativeReasoning = false;
+    this.closedOnce = false;
+    this.sawVisibleText = false;
     this.buf = '';
+    /** Last character emitted while inside `inThink` (detects inline quoted `` `</think>` `` across chunks). */
+    this.lastThinkChar = '';
   }
 
   /**
@@ -240,6 +244,44 @@ export class ThinkTagStreamSplitter {
     }
   }
 
+  #emitThinking(out, delta) {
+    if (!delta) return;
+    this.lastThinkChar = delta[delta.length - 1];
+    out.push({ t: 'thinking', delta });
+  }
+
+  #emitText(out, delta) {
+    if (!delta) return;
+    if (/\S/.test(delta)) this.sawVisibleText = true;
+    out.push({ t: 'text', delta });
+  }
+
+  /**
+   * Locate the first structural `</think>` in `this.buf`, skipping symmetrically quoted
+   * inline mentions (`\`</think>\``, `"</think>"`, `'</think>'`) inside reasoning traces.
+   *
+   * @returns {{ index: number, waitMore: boolean }}
+   */
+  #findStructuralCloseThink() {
+    let searchFrom = 0;
+    for (;;) {
+      const idx = this.buf.indexOf('</think>', searchFrom);
+      if (idx === -1) return { index: -1, waitMore: false };
+      const prev = idx > 0 ? this.buf[idx - 1] : this.lastThinkChar;
+      if (prev === '`' || prev === '"' || prev === "'") {
+        if (idx + 8 >= this.buf.length) {
+          // Need 1 more char (or `flush()`) to know if trailing quote closes an inline literal
+          return { index: idx, waitMore: true };
+        }
+        if (this.buf[idx + 8] === prev) {
+          searchFrom = idx + 9;
+          continue;
+        }
+      }
+      return { index: idx, waitMore: false };
+    }
+  }
+
   /**
    * @param {string} chunk
    * @returns {{t: 'thinking'|'text', delta: string}[]}
@@ -250,49 +292,70 @@ export class ThinkTagStreamSplitter {
 
     for (;;) {
       if (!this.inThink) {
+        // Once non-whitespace visible reply text has started, pass ALL subsequent prose and
+        // `da_ops`/`bf_ops` payloads straight through verbatim so source files containing literal
+        // `<think>` / `</think>` are NEVER corrupted!
+        if (this.sawVisibleText) {
+          if (this.buf) {
+            this.#emitText(out, this.buf);
+            this.buf = '';
+          }
+          break;
+        }
         const openIdx = this.buf.indexOf('<think>');
-        const orphanCloseIdx = this.buf.indexOf('</think>');
+        const orphanCloseIdx = this.closedOnce ? -1 : this.buf.indexOf('</think>');
         // If an orphaned `</think>` appears BEFORE any `<think>` (prompt-prefilled `<think>\n`!),
         // treat the span before `</think>` as `thinking` and strip the `</think>` tag cleanly!
         if (orphanCloseIdx !== -1 && (openIdx === -1 || orphanCloseIdx < openIdx)) {
-          if (orphanCloseIdx > 0) out.push({ t: 'thinking', delta: this.buf.slice(0, orphanCloseIdx) });
+          if (orphanCloseIdx > 0) this.#emitThinking(out, this.buf.slice(0, orphanCloseIdx));
           this.buf = this.buf.slice(orphanCloseIdx + 8).replace(/^\r?\n/, '');
+          this.closedOnce = true;
+          this.lastThinkChar = '';
           continue;
         }
-        if (openIdx !== -1) {
-          if (openIdx > 0) out.push({ t: 'text', delta: this.buf.slice(0, openIdx) });
+        if (openIdx !== -1 && !/\S/.test(this.buf.slice(0, openIdx))) {
           this.buf = this.buf.slice(openIdx + 7);
           this.inThink = true;
+          this.lastThinkChar = '';
           continue;
         }
-        // Hold back partial `<think` or `</think>` prefix at the tail of `this.buf`
+        // Hold back partial `<think` or `</think>` prefix at the tail of `this.buf` only at turn start
         const hold = Math.max(
           partialSuffixMatch(this.buf, '<think>'),
           partialSuffixMatch(this.buf, '</think>'),
         );
         const safeLen = this.buf.length - hold;
         if (safeLen > 0) {
-          out.push({ t: 'text', delta: this.buf.slice(0, safeLen) });
+          this.#emitText(out, this.buf.slice(0, safeLen));
           this.buf = this.buf.slice(safeLen);
         }
         break;
       } else {
         // Strip redundant leading `<think>` if `startsInThink` was true AND model also emitted `<think>`
-        if (this.buf.startsWith('<think>')) {
+        if (this.buf.startsWith('<think>') && !this.lastThinkChar) {
           this.buf = this.buf.slice(7).replace(/^\r?\n/, '');
         }
-        const closeIdx = this.buf.indexOf('</think>');
+        const { index: closeIdx, waitMore } = this.#findStructuralCloseThink();
+        if (waitMore) {
+          if (closeIdx > 0) {
+            this.#emitThinking(out, this.buf.slice(0, closeIdx));
+            this.buf = this.buf.slice(closeIdx);
+          }
+          break;
+        }
         if (closeIdx !== -1) {
-          if (closeIdx > 0) out.push({ t: 'thinking', delta: this.buf.slice(0, closeIdx) });
+          if (closeIdx > 0) this.#emitThinking(out, this.buf.slice(0, closeIdx));
           // Strip single leading newline right after `</think>\n`
           this.buf = this.buf.slice(closeIdx + 8).replace(/^\r?\n/, '');
           this.inThink = false;
+          this.closedOnce = true;
+          this.lastThinkChar = '';
           continue;
         }
         const hold = partialSuffixMatch(this.buf, '</think>');
         const safeLen = this.buf.length - hold;
         if (safeLen > 0) {
-          out.push({ t: 'thinking', delta: this.buf.slice(0, safeLen) });
+          this.#emitThinking(out, this.buf.slice(0, safeLen));
           this.buf = this.buf.slice(safeLen);
         }
         break;
@@ -303,6 +366,12 @@ export class ThinkTagStreamSplitter {
 
   flush() {
     if (!this.buf) return [];
+    if (this.inThink && this.buf === '</think>') {
+      this.buf = '';
+      this.inThink = false;
+      this.lastThinkChar = '';
+      return [];
+    }
     const rest = this.buf;
     this.buf = '';
     return [{ t: this.inThink ? 'thinking' : 'text', delta: rest }];
@@ -317,6 +386,249 @@ function partialSuffixMatch(text, tag) {
   return 0;
 }
 
+const MODAL_REPEAT_WINDOW = 2048;
+const MODAL_REPEAT_PROBE = 64;
+const MODAL_REPEAT_MAX_PERIOD = 512;
+const MODAL_REPEAT_MIN_REPEATS = 4;
+
+function detectModalThinkCycle(buf) {
+  if (!buf || buf.length < MODAL_REPEAT_WINDOW) return null;
+  const tail = buf.slice(-MODAL_REPEAT_WINDOW);
+  const probe = tail.slice(-MODAL_REPEAT_PROBE);
+  const at = tail.lastIndexOf(probe, tail.length - MODAL_REPEAT_PROBE - 1);
+  if (at < 0) return null;
+  const period = tail.length - MODAL_REPEAT_PROBE - at;
+  if (period < 2 || period > MODAL_REPEAT_MAX_PERIOD) return null;
+  if (tail.length / period < MODAL_REPEAT_MIN_REPEATS) return null;
+  if (tail.slice(period) !== tail.slice(0, -period)) return null;
+  return { period, repeats: Math.floor(tail.length / period) };
+}
+
+export const ABORTED_OPS_SENTINEL = '// [aborted: repeated op]';
+
+export const DEFAULT_OP_REPEAT_INJECT_PROMPT =
+  'Wait — I just repeated an op! I need to end properly and restart the {fence} block correctly without duplicate ops (or answer directly if no more ops are needed).';
+
+function stableCanonicalJson(val) {
+  if (val === null || typeof val !== 'object') return JSON.stringify(val);
+  if (Array.isArray(val)) return `[${val.map(stableCanonicalJson).join(',')}]`;
+  const keys = Object.keys(val).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableCanonicalJson(val[k])}`).join(',')}}`;
+}
+
+/**
+ * Resolve mid-stream `da_ops`/`bf_ops` repeated-op autoregressive injection settings from env or override.
+ *
+ * Env vars (`BAFFLE_*` and `DAVAI_*` are symmetric aliases):
+ *   - `BAFFLE_OP_REPEAT_INJECT` / `DAVAI_OP_REPEAT_INJECT`:
+ *       * unset / `1` / `true` / `on` / `auto`: enabled with `DEFAULT_OP_REPEAT_INJECT_PROMPT`
+ *       * `0` / `false` / `off` / `none`: disabled
+ *       * any other string: enabled using that exact string as the injected continuation prompt (`{fence}` -> `da_ops`|`bf_ops`)
+ *   - `BAFFLE_OP_REPEAT_THRESHOLD` / `DAVAI_OP_REPEAT_THRESHOLD`: duplicate count before injecting (default `2` = 3 identical ops)
+ *   - `BAFFLE_OP_REPEAT_MAX_RESCUES` / `DAVAI_OP_REPEAT_MAX_RESCUES`: max injections per turn (default `2`)
+ */
+export function resolveOpRepeatInjectConfig(env = process.env, explicitOverride = undefined) {
+  const raw =
+    explicitOverride !== undefined
+      ? explicitOverride
+      : env?.BAFFLE_OP_REPEAT_INJECT !== undefined && env.BAFFLE_OP_REPEAT_INJECT !== ''
+        ? env.BAFFLE_OP_REPEAT_INJECT
+        : env?.DAVAI_OP_REPEAT_INJECT;
+  const thrRaw = Number(env?.BAFFLE_OP_REPEAT_THRESHOLD ?? env?.DAVAI_OP_REPEAT_THRESHOLD ?? 2);
+  const threshold = Number.isFinite(thrRaw) ? Math.min(10, Math.max(1, Math.trunc(thrRaw))) : 2;
+  const maxRaw = Number(env?.BAFFLE_OP_REPEAT_MAX_RESCUES ?? env?.DAVAI_OP_REPEAT_MAX_RESCUES ?? 2);
+  const maxRescues = Number.isFinite(maxRaw) ? Math.min(5, Math.max(1, Math.trunc(maxRaw))) : 2;
+
+  if (raw === false) {
+    return { enabled: false, promptTemplate: '', threshold, maxRescues };
+  }
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  const low = trimmed.toLowerCase();
+  if (low === '0' || low === 'false' || low === 'off' || low === 'no' || low === 'none') {
+    return { enabled: false, promptTemplate: '', threshold, maxRescues };
+  }
+  if (!trimmed || low === '1' || low === 'true' || low === 'on' || low === 'yes' || low === 'auto') {
+    return { enabled: true, promptTemplate: DEFAULT_OP_REPEAT_INJECT_PROMPT, threshold, maxRescues };
+  }
+  return { enabled: true, promptTemplate: trimmed, threshold, maxRescues };
+}
+
+/**
+ * Check if `visibleText` is currently inside an UNCLOSED `da_ops`/`bf_ops` JSON envelope (NOT inside a
+ * `--davai:NAME--` / `--baffle:NAME--` payload block!) and has repeated an identical op `>= threshold` times.
+ */
+export function detectOpenOpsEnvelopeRepeat(visibleText, { threshold = 2 } = {}) {
+  if (!visibleText || visibleText.length < 24) return null;
+  const lines = visibleText.split('\n');
+  let openFence = null;
+  let offset = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const nextOffset = offset + line.length + (i < lines.length - 1 ? 1 : 0);
+    if (!openFence) {
+      const m =
+        line.match(/^[ \t]*(`{3,}|~{3,})[ \t]*(da_ops|bf_ops)[ \t]*\r?$/i) ||
+        line.match(/^(?:.*\S)[ \t]*(`{3,}|~{3,})[ \t]*(da_ops|bf_ops)[ \t]*\r?$/i);
+      if (m) {
+        openFence = {
+          ticks: m[1],
+          lang: m[2].toLowerCase(),
+          bodyStart: nextOffset,
+          inPayload: false,
+          sawPayload: false,
+        };
+      }
+    } else {
+      if (!openFence.inPayload && /^[ \t]*--(?:davai|baffle):(?!end--)[A-Za-z0-9_.-]+--[ \t]*\r?$/i.test(line)) {
+        openFence.inPayload = true;
+        openFence.sawPayload = true;
+      } else if (openFence.inPayload && /^[ \t]*--(?:davai|baffle):end--[ \t]*\r?$/i.test(line)) {
+        openFence.inPayload = false;
+      } else if (!openFence.inPayload) {
+        const ch = openFence.ticks[0];
+        const minLen = openFence.ticks.length;
+        const closeRe = new RegExp(`^[ \\t]*${ch}{${minLen},}[ \\t]*\\r?$`);
+        if (closeRe.test(line)) {
+          openFence = null;
+        }
+      }
+    }
+    offset = nextOffset;
+  }
+
+  // Only inspect while actively inside the JSON envelope before any `--davai:NAME--` payload section!
+  if (!openFence || openFence.inPayload || openFence.sawPayload) return null;
+  const envBody = visibleText.slice(openFence.bodyStart);
+  if (!envBody || envBody.includes(ABORTED_OPS_SENTINEL)) return null;
+
+  // Scan balanced `{ ... }` objects inside the `"ops": [ ... ]` envelope
+  const opSigs = [];
+  let inStr = false;
+  let esc = false;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let opStart = -1;
+
+  for (let idx = 0; idx < envBody.length; idx++) {
+    const c = envBody[idx];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c === '\\') esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') {
+      inStr = true;
+      continue;
+    }
+    if (c === '[') {
+      bracketDepth++;
+    } else if (c === ']') {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+    } else if (c === '{') {
+      braceDepth++;
+      // Op objects sit at `braceDepth === 2` inside `{"ops": [ {...} ]}` or `braceDepth === 1` in bare `[ {...} ]`
+      if ((braceDepth === 2 && bracketDepth >= 1) || (braceDepth === 1 && bracketDepth >= 1 && opStart === -1)) {
+        opStart = idx;
+      }
+    } else if (c === '}') {
+      if (
+        opStart !== -1 &&
+        ((braceDepth === 2 && bracketDepth >= 1) || (braceDepth === 1 && bracketDepth >= 1))
+      ) {
+        const cand = envBody.slice(opStart, idx + 1);
+        opStart = -1;
+        try {
+          const obj = JSON.parse(cand);
+          if (obj && typeof obj === 'object' && typeof obj.op === 'string') {
+            opSigs.push(stableCanonicalJson(obj));
+          }
+        } catch {
+          /* ignore incomplete/nested object */
+        }
+      }
+      braceDepth = Math.max(0, braceDepth - 1);
+    }
+  }
+
+  const needed = threshold + 1;
+  if (opSigs.length >= needed) {
+    const last = opSigs[opSigs.length - 1];
+    let run = 1;
+    for (let j = opSigs.length - 2; j >= 0 && opSigs[j] === last; j--) run++;
+    if (run >= needed) {
+      return {
+        fenceTicks: openFence.ticks,
+        fenceLang: openFence.lang,
+        repeatedOp: last,
+        repeats: run - 1,
+      };
+    }
+  }
+
+  // Also catch 2-op alternating cycles `(A, B, A, B, A, B)` inside `"ops"`
+  if (opSigs.length >= needed * 2) {
+    const b = opSigs[opSigs.length - 1];
+    const a = opSigs[opSigs.length - 2];
+    let ok = true;
+    for (let k = 0; k < needed; k++) {
+      if (opSigs[opSigs.length - 1 - k * 2] !== b || opSigs[opSigs.length - 2 - k * 2] !== a) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      return {
+        fenceTicks: openFence.ticks,
+        fenceLang: openFence.lang,
+        repeatedOp: `${a},${b}`,
+        repeats: threshold,
+      };
+    }
+  }
+
+  // Fallback for mid-token/mid-object character loops inside an open ops envelope before `}` closes
+  if (envBody.length >= 384) {
+    const tail = envBody.slice(-384);
+    const probe = tail.slice(-24);
+    const prevIdx = tail.lastIndexOf(probe, tail.length - 25);
+    if (prevIdx >= 0) {
+      const period = tail.length - 24 - prevIdx;
+      const minReps = Math.max(4, threshold + 2);
+      if (period >= 6 && period <= 96 && tail.length >= period * minReps) {
+        const span = tail.slice(-period * minReps);
+        if (span.slice(period) === span.slice(0, -period)) {
+          return {
+            fenceTicks: openFence.ticks,
+            fenceLang: openFence.lang,
+            repeatedOp: tail.slice(-period).trim(),
+            repeats: minReps - 1,
+          };
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Strip aborted repeated-op fenced blocks (and the single injected self-correction prompt line right after)
+ * before persisting an assistant turn into multi-turn conversation history (`ledger` / `this.messages`),
+ * so future turns see only the clean restarted block or prose conclusion.
+ */
+export function stripAbortedOpRescueSpans(text) {
+  const src = String(text || '');
+  if (!src.includes(ABORTED_OPS_SENTINEL)) return src;
+  return src
+    .replace(
+      /(?:^|\n)[ \t]*(`{3,}|~{3,})[ \t]*(?:da_ops|bf_ops)[ \t]*\r?\n[\s\S]*?\/\/ \[aborted: repeated op\]\r?\n[ \t]*\1[ \t]*\r?\n(?:[^\n]*\r?\n)?/gi,
+      '\n',
+    )
+    .replace(/^\n+/, '');
+}
+
 export class ModalEphemeralManager {
   constructor({
     defaultModel = 'deepseek-v4.1-flash-1017',
@@ -325,6 +637,7 @@ export class ModalEphemeralManager {
     vault = null,
     modalCommand = null,
     modalArgsPrefix = null,
+    opRepeatInject = undefined,
   } = {}) {
     this.model = resolveHfModelId(defaultModel);
     this.gpuConfig = normalizeGpuPreset(defaultGpu);
@@ -332,6 +645,16 @@ export class ModalEphemeralManager {
     this.vault = vault;
     this.modalCommand = modalCommand;
     this.modalArgsPrefix = modalArgsPrefix; // Overrideable in lifecycle spinup/teardown unit tests!
+    this.opRepeatInject = opRepeatInject;
+    const rawTb = process.env.BAFFLE_THINK_BUDGET ?? process.env.DAVAI_THINK_BUDGET;
+    this.thinkBudgetTokens =
+      rawTb === undefined || rawTb === '' || /^(?:auto|max|inf)$/i.test(String(rawTb).trim())
+        ? null
+        : /^(?:0|off|none|false)$/i.test(String(rawTb).trim())
+          ? 0
+          : Math.max(64, Math.trunc(Number(rawTb) || 0)) || null;
+    this.maxTokensOverride = null;
+    this.activeStreamCtrl = null;
     this.proc = null;
     this.workerUrl = null;
     /** @type {Buffer|null} worker's RAM-only X25519 public key */
@@ -381,8 +704,60 @@ export class ModalEphemeralManager {
       uptimeSec: this.startedAt ? Math.round((Date.now() - this.startedAt) / 1000) : 0,
       idleKillSec: this.idleKillSec,
       timings: { ...this.timings },
+      thinkBudgetTokens: this.thinkBudgetTokens,
+      maxTokensOverride: this.maxTokensOverride,
       presets: Object.keys(MODAL_GPU_CONFIGS),
       lastError: this.lastError,
+    };
+  }
+
+  /**
+   * Live mid-stream operator control (`act_now` to cut `<think>` and act immediately from KV prefix cache,
+   * or `set_budgets` to dial `thinkBudgetTokens` / `maxTokensOverride` on the fly with mouse wheel!).
+   */
+  control({ action, steerNote = '', thinkBudget, maxTokens } = {}) {
+    if (thinkBudget !== undefined) {
+      if (thinkBudget === null || thinkBudget === 'auto') this.thinkBudgetTokens = null;
+      else if (thinkBudget === 0 || thinkBudget === 'off') this.thinkBudgetTokens = 0;
+      else if (Number.isFinite(Number(thinkBudget))) {
+        this.thinkBudgetTokens = Math.max(64, Math.trunc(Number(thinkBudget)));
+      }
+    }
+    if (maxTokens !== undefined && Number.isFinite(Number(maxTokens)) && Number(maxTokens) >= 256) {
+      this.maxTokensOverride = Math.trunc(Number(maxTokens));
+    }
+
+    const active = this.activeStreamCtrl;
+    if (action === 'act_now' && active && active.inThink()) {
+      active.actNow(String(steerNote || '').trim(), 'operator_act_now');
+      return {
+        ok: true,
+        handledInStream: true,
+        thinkBudgetTokens: this.thinkBudgetTokens,
+        maxTokensOverride: this.maxTokensOverride,
+      };
+    }
+    // If wheeling `thinkBudget` down below already-streamed `<think>` tokens, flush `<think>` immediately!
+    if (
+      active &&
+      active.inThink() &&
+      this.thinkBudgetTokens !== null &&
+      active.estThinkTokens() >= Math.max(1, this.thinkBudgetTokens)
+    ) {
+      active.actNow('', 'think_budget_cap');
+      return {
+        ok: true,
+        handledInStream: true,
+        thinkBudgetTokens: this.thinkBudgetTokens,
+        maxTokensOverride: this.maxTokensOverride,
+      };
+    }
+
+    return {
+      ok: true,
+      handledInStream: false,
+      thinkBudgetTokens: this.thinkBudgetTokens,
+      maxTokensOverride: this.maxTokensOverride,
     };
   }
 
@@ -904,150 +1279,429 @@ export class ModalEphemeralManager {
         const modelSpec = getModelSpec(self.model);
         const effReasoning =
           reasoningEffort || self.reasoningEffort || process.env.BAFFLE_REASONING_EFFORT || 'low';
-        const startsInThink = Boolean(
-          modelSpec.promptPrefillsThink && !(modelSpec.supportsEnableThinking && effReasoning === 'minimal'),
-        );
-        const replyKey = crypto.randomBytes(32);
-        const splitter = new ThinkTagStreamSplitter({ startsInThink });
+        const effReLow = String(effReasoning || '').trim().toLowerCase();
+        const forceSkipThinking = self.thinkBudgetTokens === 0;
+        const effChatTplKwargs = forceSkipThinking
+          ? { ...(chatTemplateKwargs && typeof chatTemplateKwargs === 'object' ? chatTemplateKwargs : {}), enable_thinking: false }
+          : chatTemplateKwargs;
+        const explicitEnableThinking =
+          effChatTplKwargs && typeof effChatTplKwargs.enable_thinking === 'boolean'
+            ? effChatTplKwargs.enable_thinking
+            : undefined;
+        const startsInThink =
+          explicitEnableThinking === false
+            ? false
+            : Boolean(
+                (modelSpec.promptPrefillsThink &&
+                  !(modelSpec.supportsEnableThinking && (effReLow === 'minimal' || effReLow === 'none'))) ||
+                  (modelSpec.supportsEnableThinking && explicitEnableThinking === true),
+              );
+        const isInkling = Boolean(modelSpec.supportsReasoningEffort);
+        const flatMessages = [
+          ...(typeof system === 'string' && system.length > 0 ? [{ role: 'system', content: system }] : []),
+          ...messages.map((m) => {
+            const text =
+              typeof m.content === 'string'
+                ? m.content
+                : Array.isArray(m.content)
+                  ? m.content.map((p) => (typeof p === 'string' ? p : p?.text || '')).join('\n')
+                  : '';
+            const extra =
+              m.role === 'assistant' && (m.reasoning_content || m.thinking)
+                ? { reasoning_content: m.reasoning_content || m.thinking }
+                : {};
+            return { role: m.role, content: text, ...extra };
+          }),
+        ];
+        // Dynamically clamp `max_tokens` against estimated input tokens so `prompt_tokens + max_tokens`
+        // NEVER exceeds vLLM's `--max-model-len` (`65536`) and triggers `400 Bad Request -> Error: terminated`!
+        const totalPromptChars = flatMessages.reduce((acc, m) => acc + (m.content?.length || 0) + 16, 0);
+        const estPromptTokens = Math.ceil(totalPromptChars / 3.2);
+        const ctxCeiling = self.maxModelLen || 262144;
+        const familyMax =
+          Number(modelSpec.defaultMaxTokens) > 0
+            ? Number(modelSpec.defaultMaxTokens)
+            : isInkling
+              ? ctxCeiling >= 524288
+                ? 65536
+                : ctxCeiling >= 131072
+                  ? 32768
+                  : 16384
+              : 16384;
+        // Honor live `maxTokensOverride` (wheel-adjusted) or caller `maxTokens` up to `familyMax`
+        const defaultOutBudget = modelSpec.alwaysReasoning
+          ? familyMax
+          : Math.min(familyMax, Math.max(16384, Math.floor(ctxCeiling / 2)));
+        const callerMax = self.maxTokensOverride ?? maxTokens;
+        const desiredMax = Number(callerMax) > 0 ? Math.min(Number(callerMax), familyMax) : defaultOutBudget;
+        const safeMaxTokens = Math.max(1, Math.min(desiredMax, ctxCeiling - estPromptTokens - 512));
 
-        try {
-          const isInkling = Boolean(modelSpec.supportsReasoningEffort);
-          const flatMessages = [
-            ...(typeof system === 'string' && system.length > 0 ? [{ role: 'system', content: system }] : []),
-            ...messages.map((m) => {
-              const text =
-                typeof m.content === 'string'
-                  ? m.content
-                  : Array.isArray(m.content)
-                    ? m.content.map((p) => (typeof p === 'string' ? p : p?.text || '')).join('\n')
-                    : '';
-              const extra =
-                m.role === 'assistant' && (m.reasoning_content || m.thinking)
-                  ? { reasoning_content: m.reasoning_content || m.thinking }
-                  : {};
-              return { role: m.role, content: text, ...extra };
-            }),
-          ];
-          // Dynamically clamp `max_tokens` against estimated input tokens so `prompt_tokens + max_tokens`
-          // NEVER exceeds vLLM's `--max-model-len` (`65536`) and triggers `400 Bad Request -> Error: terminated`!
-          const totalPromptChars = flatMessages.reduce((acc, m) => acc + (m.content?.length || 0) + 16, 0);
-          const estPromptTokens = Math.ceil(totalPromptChars / 3.2);
-          const ctxCeiling = self.maxModelLen || 262144;
-          const familyMax =
-            Number(modelSpec.defaultMaxTokens) > 0
-              ? Number(modelSpec.defaultMaxTokens)
-              : isInkling
-                ? ctxCeiling >= 524288
-                  ? 65536
-                  : ctxCeiling >= 131072
-                    ? 32768
-                    : 16384
-                : 16384;
-          // Honor a caller-supplied `maxTokens` (benchmarks, evals) instead of always using the
-          // family ceiling. Without this the bench printed "512 max tokens" while the adapter
-          // silently requested 16384, and Ergo — which always reasons — ran to 5720 tokens.
-          const desiredMax = Number(maxTokens) > 0 ? Math.min(Number(maxTokens), familyMax) : familyMax;
-          const safeMaxTokens = Math.max(1, Math.min(desiredMax, ctxCeiling - estPromptTokens - 512));
+        const effTemp =
+          typeof temperature === 'number' && Number.isFinite(temperature)
+            ? temperature
+            : (modelSpec.defaultTemperature ?? 0.2);
 
-          const effTemp =
-            typeof temperature === 'number' && Number.isFinite(temperature)
-              ? temperature
-              : (modelSpec.defaultTemperature ?? 0.2);
+        /**
+         * Stream one E2EE pass. Supports live mid-`<think>` `actNow(steerNote)` interruption + dynamic
+         * `thinkBudgetTokens` soft-cap, chaining Pass 2 directly from vLLM's prefix KV cache!
+         */
+        async function* runPass({
+          passStartsInThink,
+          passTplKwargs,
+          passReasonEffort,
+          abortOnThinkCycle = false,
+          passTemp = effTemp,
+          passPresencePenalty = modelSpec.defaultPresencePenalty,
+        }) {
+          const replyKey = crypto.randomBytes(32);
+          const splitter = new ThinkTagStreamSplitter({ startsInThink: passStartsInThink });
+          const passAc = new AbortController();
+          const onOuterAbort = () => passAc.abort();
+          signal?.addEventListener('abort', onOuterAbort, { once: true });
+          let passThinkChars = 0;
+          let passThinkChecked = 0;
+          let passThinkTail = '';
+          let passThinkBuf = '';
+          let cycledThink = false;
+          let forcedActNow = null;
+          let repeatedOpsHit = null;
+          let lastOpCheckLen = accumVisibleText.length;
+          let passTextChars = 0;
+          let passUsage = null;
+          let passStopReason = 'end_turn';
 
-          const inner = {
-            model: self.model,
-            ...(self.activeLora ? { lora: self.activeLora } : {}),
-            ...(self.guidedProtocol ? { guidedProtocol: true } : {}),
-            ...(isInkling || modelSpec.supportsEnableThinking ? { reasoning_effort: effReasoning } : {}),
-            ...(chatTemplateKwargs && typeof chatTemplateKwargs === 'object'
-              ? { chat_template_kwargs: chatTemplateKwargs }
-              : {}),
-            ...(modelSpec.defaultTopP !== undefined ? { top_p: modelSpec.defaultTopP } : {}),
-            ...(modelSpec.defaultTopK !== undefined ? { top_k: modelSpec.defaultTopK } : {}),
-            ...(modelSpec.defaultPresencePenalty !== undefined
-              ? { presence_penalty: modelSpec.defaultPresencePenalty }
-              : {}),
-            max_tokens: safeMaxTokens,
-            temperature: effTemp,
-            replyKey: replyKey.toString('base64'),
-            messages: flatMessages,
+          const ctrlHandle = {
+            inThink: () => passTextChars === 0 && !splitter.closedOnce && !splitter.sawVisibleText && !forcedActNow,
+            estThinkTokens: () => Math.ceil(passThinkChars / 3.8),
+            actNow: (steerNote = '', reason = 'operator_act_now') => {
+              if (forcedActNow) return;
+              forcedActNow = { steerNote: String(steerNote || '').trim(), reason };
+              passAc.abort();
+            },
           };
-          const sealed = await sealToPublicKey(JSON.stringify(inner), self.workerPubKey);
-          const res = await fetch(`${self.workerUrl}/e2ee/chat/stream`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(sealed),
-            signal,
-          });
-          if (!res.ok || !res.body) {
-            throw new Error(`Modal E2EE worker HTTP ${res.status}`);
-          }
+          if (passStartsInThink) self.activeStreamCtrl = ctrlHandle;
 
-          const decoder = new TextDecoder();
-          let lineBuf = '';
-          let expectedSeq = 0;
-          let sawStop = false;
-
-          for await (const chunkBytes of res.body) {
-            lineBuf += decoder.decode(chunkBytes, { stream: true });
-            let nl;
-            while ((nl = lineBuf.indexOf('\n')) !== -1) {
-              const line = lineBuf.slice(0, nl).trim();
-              lineBuf = lineBuf.slice(nl + 1);
-              if (!line) continue;
-
-              const env = JSON.parse(line);
-              if (env.seq !== expectedSeq) {
-                throw new Error(`Modal E2EE stream sequence mismatch (expected ${expectedSeq}, got ${env.seq})`);
-              }
-              expectedSeq++;
-
-              const aad = `baffle-stream-seq:${env.seq}`;
-              const ptBuf = await aeadDecrypt(env, replyKey, aad);
-              const ev = JSON.parse(ptBuf.toString('utf8'));
-              ptBuf.fill(0);
-
-              if (ev.t === 'thinking' && ev.delta) {
-                splitter.noteNativeReasoning();
-                self.#emitTelemetry({ event: 'token_tick', kind: 'thinking', itlMs: ev.itlMs || 0 });
-                yield { t: 'thinking', delta: ev.delta, itlMs: ev.itlMs || 0 };
-              } else if (ev.t === 'text' && ev.delta) {
-                self.#emitTelemetry({ event: 'token_tick', kind: 'text', itlMs: ev.itlMs || 0 });
-                for (const part of splitter.push(ev.delta)) {
-                  if (part.delta) yield { ...part, itlMs: ev.itlMs || 0 };
-                }
-              } else if (ev.t === 'telem') {
-                self.#emitTelemetry({ event: 'turn_complete', hw: ev });
-              } else if (ev.t === 'usage') {
-                yield {
-                  t: 'usage',
-                  in: ev.in || 0,
-                  out: ev.out || 0,
-                  cacheRead: 0,
-                  cacheWrite: 0,
-                  contextIn: ev.in || 0,
-                };
-              } else if (ev.t === 'error') {
-                throw new Error(ev.message || `Modal E2EE worker error (${ev.status || 'unknown'})`);
-              } else if (ev.t === 'stop') {
-                for (const tail of splitter.flush()) {
-                  if (tail.delta) yield tail;
-                }
-                sawStop = true;
-                yield { t: 'stop', reason: ev.reason || 'end_turn' };
+          const noteThinkDelta = (d) => {
+            passThinkChars += d.length;
+            if (passThinkBuf.length < 24576) {
+              passThinkBuf = (passThinkBuf + d).slice(0, 24576);
+            }
+            const tb = self.thinkBudgetTokens;
+            if (tb !== null && tb >= 0 && Math.ceil(passThinkChars / 3.8) >= Math.max(1, tb)) {
+              forcedActNow = { steerNote: '', reason: 'think_budget_cap' };
+              passAc.abort();
+              return true;
+            }
+            if (!abortOnThinkCycle) return false;
+            passThinkTail = (passThinkTail + d).slice(-4096);
+            if (passThinkChars - passThinkChecked >= 512) {
+              passThinkChecked = passThinkChars;
+              if (detectModalThinkCycle(passThinkTail)) {
+                cycledThink = true;
+                passAc.abort();
+                return true;
               }
             }
+            return false;
+          };
+
+          const noteVisibleDelta = (d) => {
+            accumVisibleText += d;
+            if (/\S/.test(d)) passTextChars += d.length;
+            if (
+              injectCfg.enabled &&
+              opRepeatRescues < injectCfg.maxRescues &&
+              (d.includes('}') || accumVisibleText.length - lastOpCheckLen >= 96)
+            ) {
+              lastOpCheckLen = accumVisibleText.length;
+              const hit = detectOpenOpsEnvelopeRepeat(accumVisibleText, { threshold: injectCfg.threshold });
+              if (hit) {
+                repeatedOpsHit = hit;
+                passAc.abort();
+                return true;
+              }
+            }
+            return false;
+          };
+
+          try {
+            const inner = {
+              model: self.model,
+              ...(self.activeLora ? { lora: self.activeLora } : {}),
+              ...(self.guidedProtocol ? { guidedProtocol: true } : {}),
+              ...(isInkling || modelSpec.supportsEnableThinking ? { reasoning_effort: passReasonEffort } : {}),
+              ...(passTplKwargs && typeof passTplKwargs === 'object'
+                ? { chat_template_kwargs: passTplKwargs }
+                : {}),
+              ...(modelSpec.defaultTopP !== undefined ? { top_p: modelSpec.defaultTopP } : {}),
+              ...(modelSpec.defaultTopK !== undefined ? { top_k: modelSpec.defaultTopK } : {}),
+              ...(passPresencePenalty !== undefined
+                ? { presence_penalty: passPresencePenalty }
+                : {}),
+              max_tokens: safeMaxTokens,
+              temperature: passTemp,
+              replyKey: replyKey.toString('base64'),
+              messages: flatMessages,
+            };
+            const sealed = await sealToPublicKey(JSON.stringify(inner), self.workerPubKey);
+            const res = await fetch(`${self.workerUrl}/e2ee/chat/stream`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(sealed),
+              signal: passAc.signal,
+            });
+            if (!res.ok || !res.body) {
+              throw new Error(`Modal E2EE worker HTTP ${res.status}`);
+            }
+
+            const decoder = new TextDecoder();
+            let lineBuf = '';
+            let expectedSeq = 0;
+            let sawStop = false;
+
+            outerStream: for await (const chunkBytes of res.body) {
+              lineBuf += decoder.decode(chunkBytes, { stream: true });
+              let nl;
+              while ((nl = lineBuf.indexOf('\n')) !== -1) {
+                const line = lineBuf.slice(0, nl).trim();
+                lineBuf = lineBuf.slice(nl + 1);
+                if (!line) continue;
+
+                const env = JSON.parse(line);
+                if (env.seq !== expectedSeq) {
+                  throw new Error(`Modal E2EE stream sequence mismatch (expected ${expectedSeq}, got ${env.seq})`);
+                }
+                expectedSeq++;
+
+                const aad = `baffle-stream-seq:${env.seq}`;
+                const ptBuf = await aeadDecrypt(env, replyKey, aad);
+                const ev = JSON.parse(ptBuf.toString('utf8'));
+                ptBuf.fill(0);
+
+                if (ev.t === 'thinking' && ev.delta) {
+                  splitter.noteNativeReasoning();
+                  self.#emitTelemetry({ event: 'token_tick', kind: 'thinking', itlMs: ev.itlMs || 0 });
+                  yield { t: 'thinking', delta: ev.delta, itlMs: ev.itlMs || 0 };
+                  if (noteThinkDelta(ev.delta)) break outerStream;
+                } else if (ev.t === 'text' && ev.delta) {
+                  self.#emitTelemetry({ event: 'token_tick', kind: 'text', itlMs: ev.itlMs || 0 });
+                  for (const part of splitter.push(ev.delta)) {
+                    if (part.delta) {
+                      if (part.t === 'thinking') {
+                        yield { ...part, itlMs: ev.itlMs || 0 };
+                        if (noteThinkDelta(part.delta)) break outerStream;
+                      } else {
+                        yield { ...part, itlMs: ev.itlMs || 0 };
+                        if (noteVisibleDelta(part.delta)) break outerStream;
+                      }
+                    }
+                  }
+                } else if (ev.t === 'telem') {
+                  self.#emitTelemetry({ event: 'turn_complete', hw: ev });
+                } else if (ev.t === 'usage') {
+                  passUsage = {
+                    t: 'usage',
+                    in: ev.in || 0,
+                    out: ev.out || 0,
+                    cacheRead: 0,
+                    cacheWrite: 0,
+                    contextIn: ev.in || 0,
+                  };
+                } else if (ev.t === 'error') {
+                  throw new Error(ev.message || `Modal E2EE worker error (${ev.status || 'unknown'})`);
+                } else if (ev.t === 'stop') {
+                  for (const tail of splitter.flush()) {
+                    if (tail.delta) {
+                      if (tail.t === 'thinking') {
+                        passThinkChars += tail.delta.length;
+                        if (passThinkBuf.length < 24576) passThinkBuf = (passThinkBuf + tail.delta).slice(0, 24576);
+                        yield tail;
+                      } else {
+                        yield tail;
+                        if (noteVisibleDelta(tail.delta)) break outerStream;
+                      }
+                    }
+                  }
+                  sawStop = true;
+                  passStopReason = ev.reason || 'end_turn';
+                }
+              }
+            }
+
+            if (!sawStop && !cycledThink && !forcedActNow && !repeatedOpsHit) {
+              for (const tail of splitter.flush()) {
+                if (tail.delta) {
+                  if (tail.t === 'thinking') {
+                    passThinkChars += tail.delta.length;
+                    if (passThinkBuf.length < 24576) passThinkBuf = (passThinkBuf + tail.delta).slice(0, 24576);
+                    yield tail;
+                  } else {
+                    yield tail;
+                    if (noteVisibleDelta(tail.delta)) break;
+                  }
+                }
+              }
+            }
+          } catch (err) {
+            if ((!cycledThink && !forcedActNow && !repeatedOpsHit) || signal?.aborted) throw err;
+          } finally {
+            if (self.activeStreamCtrl === ctrlHandle) self.activeStreamCtrl = null;
+            signal?.removeEventListener('abort', onOuterAbort);
+            replyKey.fill(0);
           }
 
-          if (!sawStop) {
-            for (const tail of splitter.flush()) {
-              if (tail.delta) yield tail;
-            }
-            yield { t: 'stop', reason: 'end_turn' };
-          }
-        } finally {
-          replyKey.fill(0);
+          return {
+            thinkChars: passThinkChars,
+            thinkBuf: passThinkBuf,
+            textChars: passTextChars,
+            closedThink: splitter.closedOnce || splitter.sawVisibleText,
+            cycledThink,
+            forcedActNow,
+            repeatedOpsHit,
+            usage: passUsage,
+            stopReason: passStopReason,
+          };
         }
+
+        const injectCfg = resolveOpRepeatInjectConfig(process.env, self.opRepeatInject);
+        let accumThink = '';
+        let accumVisibleText = '';
+        let opRepeatRescues = 0;
+        let latestInToks = 0;
+        let totalOutToks = 0;
+        let sawAnyUsage = false;
+
+        const recordPassUsage = (u) => {
+          if (!u) return;
+          sawAnyUsage = true;
+          if (u.in) latestInToks = u.in;
+          totalOutToks += u.out || 0;
+        };
+
+        let curRes;
+        const p1Gen = runPass({
+          passStartsInThink: startsInThink,
+          passTplKwargs: effChatTplKwargs,
+          passReasonEffort: forceSkipThinking ? 'none' : effReasoning,
+          abortOnThinkCycle: startsInThink && Boolean(modelSpec.supportsEnableThinking),
+        });
+        for (;;) {
+          const step = await p1Gen.next();
+          if (step.done) {
+            curRes = step.value;
+            break;
+          }
+          yield step.value;
+        }
+        recordPassUsage(curRes.usage);
+        if (!curRes.cycledThink && curRes.thinkBuf.trim()) {
+          accumThink = curRes.thinkBuf.trim();
+        }
+        if (curRes.forcedActNow) {
+          const note = curRes.forcedActNow.steerNote
+            ? `[Operator live steer — pivot immediately]: ${curRes.forcedActNow.steerNote}`
+            : '[Concluding analysis — acting directly now.]';
+          accumThink = accumThink ? `${accumThink}\n\n${note}` : note;
+          self.#emitTelemetry({
+            event: 'think_flushed',
+            reason: curRes.forcedActNow.reason,
+            steered: Boolean(curRes.forcedActNow.steerNote),
+          });
+        }
+
+        // 1. If Pass 1 stopped inside `<think>` with 0 visible text (operator `actNow`, `thinkBudget` cap,
+        //    `<think>` cycle, OR premature interior `<|im_end|>` token), chain Pass 2 — preserving Pass 1's
+        //    `<think>` via `prefill_thinking` so the model acts immediately from its KV prefix cache!
+        const shouldAutoContinueAfterThink =
+          startsInThink &&
+          !signal?.aborted &&
+          !curRes.repeatedOpsHit &&
+          curRes.textChars === 0 &&
+          (Boolean(curRes.forcedActNow) ||
+            (Boolean(modelSpec.supportsEnableThinking) &&
+              curRes.thinkChars > 0 &&
+              (curRes.cycledThink || (curRes.stopReason === 'end_turn' && !curRes.closedThink))));
+
+        if (shouldAutoContinueAfterThink) {
+          const wasCycled = curRes.cycledThink;
+          const p2Gen = runPass({
+            passStartsInThink: false,
+            passTplKwargs: {
+              ...(effChatTplKwargs && typeof effChatTplKwargs === 'object' ? effChatTplKwargs : {}),
+              enable_thinking: false,
+              ...(!wasCycled && accumThink ? { prefill_thinking: accumThink } : {}),
+            },
+            passReasonEffort: 'none',
+            ...(wasCycled
+              ? {
+                  passTemp: Math.max(effTemp, 0.4),
+                  passPresencePenalty: Math.max(modelSpec.defaultPresencePenalty ?? 0, 0.45),
+                }
+              : {}),
+          });
+          for (;;) {
+            const step = await p2Gen.next();
+            if (step.done) {
+              curRes = step.value;
+              break;
+            }
+            yield step.value;
+          }
+          recordPassUsage(curRes.usage);
+        }
+
+        // 2. Autoregressive mid-`da_ops`/`bf_ops` repeated-op rescue:
+        //    Close the broken block with `// [aborted: repeated op]`, inject the self-correction prompt
+        //    into BOTH the live stream and `prefill_assistant`, and resume directly from the prefix KV cache!
+        while (curRes.repeatedOpsHit && !signal?.aborted && opRepeatRescues < injectCfg.maxRescues) {
+          const hit = curRes.repeatedOpsHit;
+          opRepeatRescues++;
+          const resolvedPrompt = injectCfg.promptTemplate.replace(/\{fence\}/g, hit.fenceLang);
+          const nl = accumVisibleText.endsWith('\n') ? '' : '\n';
+          const injectDelta = `${nl}${ABORTED_OPS_SENTINEL}\n${hit.fenceTicks}\n${resolvedPrompt}\n`;
+          accumVisibleText += injectDelta;
+          yield { t: 'text', delta: injectDelta, itlMs: 0 };
+          self.#emitTelemetry({
+            event: 'op_repeat_injected',
+            rescue: opRepeatRescues,
+            fence: hit.fenceLang,
+            repeatedOp: hit.repeatedOp,
+          });
+
+          const rescueGen = runPass({
+            passStartsInThink: false,
+            passTplKwargs: {
+              ...(chatTemplateKwargs && typeof chatTemplateKwargs === 'object' ? chatTemplateKwargs : {}),
+              enable_thinking: false,
+              ...(accumThink ? { prefill_thinking: accumThink } : {}),
+              prefill_assistant: accumVisibleText,
+            },
+            passReasonEffort: 'none',
+            passTemp: Math.max(effTemp, 0.35 + 0.05 * opRepeatRescues),
+            passPresencePenalty: Math.max(modelSpec.defaultPresencePenalty ?? 0, 0.35 + 0.1 * opRepeatRescues),
+          });
+          for (;;) {
+            const step = await rescueGen.next();
+            if (step.done) {
+              curRes = step.value;
+              break;
+            }
+            yield step.value;
+          }
+          recordPassUsage(curRes.usage);
+        }
+
+        if (sawAnyUsage) {
+          yield {
+            t: 'usage',
+            in: latestInToks,
+            out: totalOutToks,
+            cacheRead: 0,
+            cacheWrite: 0,
+            contextIn: latestInToks,
+          };
+        }
+        yield { t: 'stop', reason: curRes.stopReason };
       },
       async countTokens() {
         return null;

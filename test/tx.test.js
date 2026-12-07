@@ -19,7 +19,7 @@ import { Journal } from '../src/harness/journal.js';
 import { normalizeBfBatch } from '../src/harness/planner.js';
 import { executeBfBatch, formatBfResults } from '../src/harness/executor.js';
 import { buildBaffleSystemPrompt } from '../src/harness/prompt.js';
-import { TX_STATE_FILE, restoreBaffleTxSession } from '../src/harness/tx.js';
+import { TX_STATE_FILE, evaluateBfTx, restoreBaffleTxSession } from '../src/harness/tx.js';
 import { SentinelSanitizer } from '../src/baffle/sanitizer.js';
 import { Vault } from '../src/vault/secretbox.js';
 import {
@@ -303,6 +303,23 @@ describe('tx Copy-on-Write execution, sandbox, verification, and rollback', () =
     expect(s.length).toBe(63_999);
     const last = s.charCodeAt(s.length - 1);
     expect(last < 0xd800 || last > 0xdbff).toBe(true);
+  });
+
+  it('supports .paths() on fileset().replaceAll() and .replace() return objects while keeping JSON output compact', () => {
+    const { staged, rawReturn } = evaluateBfTx(
+      {
+        op: 'tx',
+        code: `
+          const renamed = fileset('src/**/*.js').replaceAll('oldHelper', 'modernHelper');
+          return { stats: renamed, touched: renamed.paths() };
+        `,
+      },
+      { sandbox: new Sandbox({ cwd: root }), txState: {} },
+    );
+    expect(rawReturn.stats).toEqual({ files: 2, occurrences: 3 });
+    expect(JSON.stringify(rawReturn.stats)).toBe('{"files":2,"occurrences":3}');
+    expect(rawReturn.touched).toEqual(['src/one.js', 'src/two.js']);
+    expect(staged.mutations.size).toBe(2);
   });
 });
 

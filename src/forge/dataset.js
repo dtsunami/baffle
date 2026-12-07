@@ -229,10 +229,11 @@ export const DPO_FAILURE_MODE_WEIGHTS = Object.freeze({
   'code-mode-async-or-ambient-api': 0.95,
   'tx-when-code-mode-disabled': 0.95,
   'code-mode-inline-json-code': 0.92,
+  'code-mode-read-string-not-array': 0.92,
   'grep-missing-regex-flag': 0.9,
   'code-mode-context-bloat-dump': 0.8,
-  'missing-next-steps-runargs': 0.7,
-  'distill-missing-next-steps-runargs': 0.7,
+  'missing-next-steps-runargs': 0.35,
+  'distill-missing-next-steps-runargs': 0.35,
   'base-runon-user-turn': 0.65,
   'unnecessary-ops-on-chat': 0.3,
   'distill-ok': 0.3,
@@ -561,16 +562,23 @@ export function buildForgeDataset({
   let sftFd = null;
   let dpoFd = null;
   let instructFd = null;
+  let tx64Fd = null;
   let sftBytes = 0;
   let dpoBytes = 0;
   let instructSftCount = 0;
   let instructSftBytes = 0;
+  let tx64SftCount = 0;
+  let tx64SftBytes = 0;
+  let tx64LongCount = 0;
   let baffleGroundedChatCount = 0;
+  const seenTx64Hashes = new Set();
+  const tx64SessionRows = [];
 
   if (outDir) {
     fs.mkdirSync(outDir, { recursive: true });
     sftFd = fs.openSync(path.join(outDir, 'sft_trajectories.jsonl'), 'w');
     dpoFd = fs.openSync(path.join(outDir, 'dpo_pairs.jsonl'), 'w');
+    tx64Fd = fs.openSync(path.join(outDir, 'sft_tx_64ctx.jsonl'), 'w');
   }
 
   const computeRowTags = (rec, msgs) => {
@@ -592,12 +600,37 @@ export function buildForgeDataset({
     if (nonSys.length > 0 && !tags.includes('multi-turn') && !tags.includes('single-turn')) {
       add(uCount > 1 ? 'multi-turn' : 'single-turn');
     }
+    const lastAsst = [...nonSys].reverse().find((m) => m.role === 'assistant');
+    if (lastAsst && (lastAsst.reasoning_content || /<think>[\s\S]+<\/think>/i.test(String(lastAsst.content || '')))) {
+      add('has-cot');
+    }
+    const totalChars = (msgs || []).reduce(
+      (acc, m) => acc + String(m?.content || '').length + String(m?.reasoning_content || '').length,
+      0,
+    );
+    const estToks = Math.round(totalChars / 3.4);
+    if (estToks >= 16384) add('long-ctx');
+    if (estToks >= 32768) add('ctx-32k-64k');
     const blob = nonSys.map((m) => String(m.content || '')).join('\n');
     if (/@(?:sym|vault):/.test(blob)) add('sentinel');
     if (rec?.harness && ['baffle', 'davai', 'davag', 'blenderbot', 'seed'].includes(rec.harness)) {
       add('sovereign');
     }
     return tags;
+  };
+
+  const emitTx64Row = (row) => {
+    if (tx64Fd === null || !Array.isArray(row?.messages)) return false;
+    const sig = hashConversationMessages(row.messages);
+    if (seenTx64Hashes.has(sig)) return false;
+    seenTx64Hashes.add(sig);
+    const tagged = { ...row, tags: computeRowTags(row, row.messages) };
+    if (tagged.tags.includes('long-ctx')) tx64LongCount++;
+    const line = JSON.stringify(tagged) + '\n';
+    tx64SftBytes += Buffer.byteLength(line, 'utf8');
+    tx64SftCount++;
+    fs.writeSync(tx64Fd, line);
+    return true;
   };
 
   const emitSft = (row) => {
@@ -688,6 +721,22 @@ export function buildForgeDataset({
 
         const tf = path.join(rootDir, dirName, 'transcript.jsonl');
         if (!fs.existsSync(tf)) continue;
+        // Skip student loopback bridge smoke sessions (`baffle serve` on `:8090` / `ripple-65b*`)
+        // so experimental checkpoints never self-poison SFT with their own test runs!
+        const metaPath = path.join(rootDir, dirName, 'meta.json');
+        if (fs.existsSync(metaPath)) {
+          try {
+            const metaObj = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+            const mId = String(metaObj.model || '');
+            const bUrl = String(metaObj.baseURL || '');
+            if (/^ripple-65b/i.test(mId) || /(?:127\.0\.0\.1|localhost):809\d\b/.test(bUrl)) {
+              seenSessionIds.add(dedupeKey);
+              continue;
+            }
+          } catch {
+            /* ignore unreadable meta */
+          }
+        }
         let stat;
         try {
           stat = fs.statSync(tf);
@@ -718,32 +767,50 @@ export function buildForgeDataset({
           (t) => t.role === 'assistant' && /"op"\s*:\s*"tx"/.test(t.content || ''),
         );
         const history = [];
+        const history64 = [];
+        const maxPromptChars64 = Math.max(maxPromptChars, 195_000);
+        const maxSingleTurnChars64 = Math.max(maxSingleTurnChars, 96_000);
         let sessionCandidates = [];
+        let sessionCandidates64 = [];
         let sessionAdded = 0;
+
+        const pushToHistoryList = (list, role, content) => {
+          if (!content || !content.trim()) return;
+          const prev = list[list.length - 1];
+          if (prev && prev.role === role) {
+            prev.content = `${prev.content}\n\n${content}`;
+          } else {
+            list.push({ role, content });
+          }
+        };
+        const pushHistory = (role, c16, c64 = c16) => {
+          pushToHistoryList(history, role, c16);
+          pushToHistoryList(history64, role, c64);
+        };
 
         for (const turn of turns) {
           const clippedRaw =
             maxSingleTurnChars > 0 && turn.content.length > maxSingleTurnChars && turn.isOpResult
               ? turn.content.slice(0, maxSingleTurnChars) + '\n…[truncated op output]…\n```'
               : turn.content;
+          const clippedRaw64 =
+            maxSingleTurnChars64 > 0 && turn.content.length > maxSingleTurnChars64 && turn.isOpResult
+              ? turn.content.slice(0, maxSingleTurnChars64) + '\n…[truncated op output]…\n```'
+              : turn.content;
           const scrubbedContent = sanitizer.scrub(clippedRaw);
           if (!scanForRawSecrets(scrubbedContent).clean) {
             skippedRawSecretTurns++;
             continue;
           }
-
-          const pushHistory = (role, content) => {
-            if (!content || !content.trim()) return;
-            const prev = history[history.length - 1];
-            if (prev && prev.role === role) {
-              prev.content = `${prev.content}\n\n${content}`;
-            } else {
-              history.push({ role, content });
-            }
-          };
+          const scrubbedContent64 =
+            clippedRaw64 === clippedRaw ? scrubbedContent : sanitizer.scrub(clippedRaw64);
+          if (clippedRaw64 !== clippedRaw && !scanForRawSecrets(scrubbedContent64).clean) {
+            skippedRawSecretTurns++;
+            continue;
+          }
 
           if (turn.role === 'user') {
-            pushHistory('user', scrubbedContent);
+            pushHistory('user', scrubbedContent, scrubbedContent64);
             continue;
           }
 
@@ -782,7 +849,26 @@ export function buildForgeDataset({
 
           // Assistant turn: inspect across all 4 harness dialects (`bf_ops`, `da_ops`, `dr_ops`, `bl_ops`)
           const multiCheck = inspectMultiHarnessTurn(cleanAssistant);
-          if (!multiCheck.valid || history.length < 1 || history[history.length - 1].role !== 'user') {
+          // Reject pathological read floods (>10 reads on the exact same file path in one batch)
+          let hasPathologicalReadFlood = false;
+          if (multiCheck.valid && Array.isArray(multiCheck.ops) && multiCheck.ops.length > 10) {
+            const readCounts = {};
+            for (const opItem of multiCheck.ops) {
+              if (opItem?.op === 'read' && opItem.path) {
+                readCounts[opItem.path] = (readCounts[opItem.path] || 0) + 1;
+                if (readCounts[opItem.path] > 10) {
+                  hasPathologicalReadFlood = true;
+                  break;
+                }
+              }
+            }
+          }
+          if (
+            !multiCheck.valid ||
+            hasPathologicalReadFlood ||
+            history.length < 1 ||
+            history[history.length - 1].role !== 'user'
+          ) {
             pushHistory('assistant', cleanAssistant);
             continue;
           }
@@ -790,6 +876,14 @@ export function buildForgeDataset({
           if (maxTurnsPerSession > 0 && sessionAdded >= maxTurnsPerSession) {
             pushHistory('assistant', cleanAssistant);
             continue;
+          }
+
+          let scrubbedReasoning = '';
+          if (turn.thinking) {
+            const candThink = sanitizer.scrub(turn.thinking).trim();
+            if (candThink && scanForRawSecrets(candThink).clean) {
+              scrubbedReasoning = candThink;
+            }
           }
 
           const preserveDavaiCodeMode = sessionUsesTx && harness === 'davai';
@@ -856,6 +950,11 @@ export function buildForgeDataset({
                 }
               : undefined;
 
+          const asstMsgFinal = {
+            role: 'assistant',
+            content: finalAssistant,
+            ...(scrubbedReasoning ? { reasoning_content: scrubbedReasoning } : {}),
+          };
           if (!sessionCandidates) sessionCandidates = [];
           sessionCandidates.push({
             source: `${harness}:${dirName}`,
@@ -863,9 +962,50 @@ export function buildForgeDataset({
             dialect: targetDialect || 'prose',
             ...(harvestTags.length ? { tags: harvestTags } : {}),
             ...(harvestTplKw ? { chat_template_kwargs: harvestTplKw } : {}),
-            messages: [...normHistory, { role: 'assistant', content: finalAssistant }],
+            messages: [...normHistory, asstMsgFinal],
             userAnchor: normHistory[1]?.content || '',
           });
+
+          // Build the parallel `64k`-context trajectory (`sft_tx_64ctx.jsonl`), keeping native `da_ops` +
+          // `davai` system prompt on `davai` sessions so `davai --baffle` sees 100% native `64k` transcripts!
+          if (tx64Fd !== null && history64.length >= 1 && history64[history64.length - 1]?.role === 'user') {
+            const keepDavaiNative64 = harness === 'davai';
+            const dialect64 = keepDavaiNative64 ? 'da_ops' : targetDialect || 'prose';
+            const sys64 = keepDavaiNative64
+              ? buildDavaiForgeSystemPrompt({ codeMode: sessionUsesTx })
+              : sysPrompt;
+            const bounded64 = boundPromptHistory(history64, maxPromptChars64);
+            const normHistory64 = [
+              { role: 'system', content: sys64 },
+              ...bounded64.map((m) => ({
+                role: m.role,
+                content: keepDavaiNative64
+                  ? m.content
+                  : convertToBfOps
+                    ? translateOpsFenceDialect(m.content, 'bf_ops')
+                    : m.content,
+              })),
+            ];
+            let asst64Text = keepDavaiNative64 ? cleanAssistant : finalAssistant;
+            if (keepDavaiNative64 && rescuedFromInlineJson) {
+              asst64Text = canonicalizeMultilinePayloads(cleanAssistant, { dialect: 'da_ops' }) || finalAssistant;
+            }
+            sessionCandidates64.push({
+              source: `${harness}:${dirName}`,
+              harness,
+              dialect: dialect64,
+              ...(harvestTags.length ? { tags: harvestTags } : {}),
+              ...(harvestTplKw ? { chat_template_kwargs: harvestTplKw } : {}),
+              messages: [
+                ...normHistory64,
+                {
+                  role: 'assistant',
+                  content: asst64Text,
+                  ...(scrubbedReasoning ? { reasoning_content: scrubbedReasoning } : {}),
+                },
+              ],
+            });
+          }
           sessionAdded++;
 
           if (multiCheck.hasOps) {
@@ -921,6 +1061,22 @@ export function buildForgeDataset({
           }
           if (emittedInSession > 0) {
             byHarness[harness] = (byHarness[harness] || 0) + emittedInSession;
+          }
+        }
+        if (tx64Fd !== null && sessionCandidates64.length > 0) {
+          for (let ci = 0; ci < sessionCandidates64.length; ci++) {
+            const cur64 = sessionCandidates64[ci];
+            const next64 = sessionCandidates64[ci + 1];
+            const isStrictPrefix64 =
+              dedupePrefixes &&
+              next64 &&
+              cur64.dialect === next64.dialect &&
+              cur64.messages.length < next64.messages.length &&
+              cur64.messages.every(
+                (m, idx) => next64.messages[idx]?.role === m.role && next64.messages[idx]?.content === m.content,
+              );
+            if (isStrictPrefix64) continue;
+            tx64SessionRows.push(cur64);
           }
         }
       }
@@ -1017,8 +1173,9 @@ export function buildForgeDataset({
           chat_template_kwargs: seedTplKw,
           messages: [...seed.messages, { role: 'assistant', content: seed.chosen }],
         };
-        if (emitSft(seedRow) && instructFd) {
-          emitInstructRow(seedRow);
+        if (emitSft(seedRow)) {
+          if (instructFd) emitInstructRow(seedRow);
+          emitTx64Row(seedRow);
         }
         if (seed.requireOps === false && seed.rejectedUnnecessaryOps) {
           emitDpo({
@@ -1051,10 +1208,28 @@ export function buildForgeDataset({
         if (emitSft(flowRow)) {
           byHarness[flowRow.harness || 'seed'] = (byHarness[flowRow.harness || 'seed'] || 0) + 1;
           if (instructFd) emitInstructRow(flowRow);
+          emitTx64Row(flowRow);
         }
       }
       for (const flowPair of [...codeModeFlows.dpoPairs, ...nextStepsFlows.dpoPairs]) {
         emitDpo(flowPair);
+      }
+    }
+
+    // Emit all `64k`-bounded real multi-harness trajectories (`davai`, `baffle`, `davag`, `blenderbot`),
+    // prioritizing `>= 16k` long-context & `tx` / `code-mode` trajectories right after the flow seeds!
+    if (tx64Fd !== null && tx64SessionRows.length > 0) {
+      const scored64 = tx64SessionRows.map((r, idx) => {
+        const chars = (r.messages || []).reduce((s, m) => s + String(m?.content || '').length, 0);
+        const prio =
+          (chars >= 110_000 ? 30 : chars >= 55_000 ? 20 : 0) +
+          ((r.tags || []).includes('tx') ? 15 : 0) +
+          ((r.tags || []).includes('code-mode') ? 8 : 0);
+        return { r, prio, idx };
+      });
+      scored64.sort((a, b) => b.prio - a.prio || a.idx - b.idx);
+      for (const item of scored64) {
+        emitTx64Row(item.r);
       }
     }
 
@@ -1147,17 +1322,18 @@ export function buildForgeDataset({
 
           if (emitSft(rowToEmit)) {
             byHarness[hTag] = (byHarness[hTag] || 0) + 1;
-            if (instructFd) {
-              const outTags = rowToEmit.tags || [];
-              if (hasOps || outTags.includes('code-mode') || outTags.includes('next-steps-runargs') || outTags.includes('engineer-mode')) {
-                emitInstructRow(rowToEmit);
-              } else if (outTags.includes('baffle-chat-grounded') && instructGroundedAdded < 850) {
-                emitInstructRow(rowToEmit);
-                instructGroundedAdded++;
-              } else if (isCleanChatForBaffleSys && instructGeneralReplayAdded < 200) {
-                emitInstructRow(rowToEmit);
-                instructGeneralReplayAdded++;
-              }
+            const outTags = rowToEmit.tags || [];
+            if (hasOps || outTags.includes('code-mode') || outTags.includes('next-steps-runargs') || outTags.includes('engineer-mode')) {
+              if (instructFd) emitInstructRow(rowToEmit);
+              emitTx64Row(rowToEmit);
+            } else if (outTags.includes('baffle-chat-grounded') && instructGroundedAdded < 850) {
+              if (instructFd) emitInstructRow(rowToEmit);
+              if (instructGroundedAdded < 650) emitTx64Row(rowToEmit);
+              instructGroundedAdded++;
+            } else if (isCleanChatForBaffleSys && instructGeneralReplayAdded < 200) {
+              if (instructFd) emitInstructRow(rowToEmit);
+              emitTx64Row(rowToEmit);
+              instructGeneralReplayAdded++;
             }
           }
         } catch {
@@ -1183,6 +1359,7 @@ export function buildForgeDataset({
     if (sftFd !== null) fs.closeSync(sftFd);
     if (dpoFd !== null) fs.closeSync(dpoFd);
     if (instructFd !== null) fs.closeSync(instructFd);
+    if (tx64Fd !== null) fs.closeSync(tx64Fd);
   }
 
   return {
@@ -1200,6 +1377,9 @@ export function buildForgeDataset({
     dpoBytes,
     instructSftCount,
     instructSftBytes,
+    tx64SftCount,
+    tx64SftBytes,
+    tx64LongCount,
     baffleGroundedChatCount,
     sftRows,
     dpoPairs,

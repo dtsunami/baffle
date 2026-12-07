@@ -173,6 +173,29 @@ export function stripResidualThinkTags(rawText) {
   };
 }
 
+const REPEAT_WINDOW = 2048;
+const REPEAT_PROBE = 64;
+const REPEAT_MAX_PERIOD = 512;
+const REPEAT_MIN_REPEATS = 4;
+const REPEAT_CHECK_EVERY = 1024;
+
+/**
+ * Exact-periodicity tail check for runaway cyclic decoding (`text` or `thinking`).
+ * Requires >= 4 verbatim repeats of a `1..512`-char unit filling a `2048`-char window.
+ */
+export function detectStreamRepetition(text) {
+  if (!text || text.length < REPEAT_WINDOW) return null;
+  const tail = text.slice(-REPEAT_WINDOW);
+  const probe = tail.slice(-REPEAT_PROBE);
+  const at = tail.lastIndexOf(probe, tail.length - REPEAT_PROBE - 1);
+  if (at < 0) return null;
+  const period = tail.length - REPEAT_PROBE - at;
+  if (period < 1 || period > REPEAT_MAX_PERIOD) return null;
+  if (tail.length / period < REPEAT_MIN_REPEATS) return null;
+  if (tail.slice(period) !== tail.slice(0, -period)) return null;
+  return { period, repeats: Math.floor(tail.length / period), unit: tail.slice(-period) };
+}
+
 const STALL_INTENT_RE =
   /\b(?:i'?ll|i will|i'?m going to|i am going to|let me|let'?s|first,? i|next,? i|now i'?ll)\b/i;
 
@@ -486,6 +509,8 @@ export class BaffleAgent extends EventEmitter {
 
       let repairs = 0;
       let nudges = 0;
+      let emptyThinkingRetries = 0;
+      let forceDisableThinkingNext = false;
       let consecutiveReadOnlySteps = 0;
       let lastFailedOpsSignature = '';
       let duplicateBatchBreaks = 0;
@@ -528,35 +553,65 @@ export class BaffleAgent extends EventEmitter {
         let fullText = '';
         let fullThinking = '';
         let turnUsage = null;
+        let turnStopReason = 'end_turn';
+        let degenerateHit = null;
+        let checkedTextLen = 0;
+        let checkedThinkLen = 0;
+        const turnAbort = new AbortController();
+        const onOuterAbort = () => turnAbort.abort();
+        signal.addEventListener('abort', onOuterAbort, { once: true });
+        const disableThinkingThisTurn = forceDisableThinkingNext;
+        forceDisableThinkingNext = false;
 
         try {
           for await (const ev of this.router.send({
             system: this.systemPrompt,
             messages: this.messages,
-            signal,
+            signal: turnAbort.signal,
             isFollowUpStep: step > 0,
             chatTemplateKwargs: {
-              enable_ops: true,
-              enable_tx: Boolean(this.cfg?.codeMode),
+              enable_ops: !forcedSynthesisSent,
+              enable_tx: Boolean(this.cfg?.codeMode) && !forcedSynthesisSent,
               enable_engineer: true,
+              ...(disableThinkingThisTurn ? { enable_thinking: false } : {}),
             },
           })) {
             if (ev.t === 'thinking') {
               fullThinking += ev.delta;
               this.emit('thinking', ev.delta);
+              if (!degenerateHit && fullThinking.length - checkedThinkLen >= REPEAT_CHECK_EVERY) {
+                checkedThinkLen = fullThinking.length;
+                const rep = detectStreamRepetition(fullThinking);
+                if (rep) {
+                  degenerateHit = { channel: 'thinking', ...rep };
+                  turnAbort.abort();
+                  break;
+                }
+              }
             } else if (ev.t === 'text') {
               fullText += ev.delta;
               // Hydrate `@sym:*` (never `@vault:*`!) for live operator TUI display if desired
               this.emit('text', ev.delta);
+              if (!degenerateHit && fullText.length - checkedTextLen >= REPEAT_CHECK_EVERY) {
+                checkedTextLen = fullText.length;
+                const rep = detectStreamRepetition(fullText);
+                if (rep) {
+                  degenerateHit = { channel: 'text', ...rep };
+                  turnAbort.abort();
+                  break;
+                }
+              }
             } else if (ev.t === 'usage') {
               turnUsage = ev;
               this.stats.inTokens += ev.contextIn || ev.in || 0;
               this.stats.outTokens += ev.out || 0;
               this.emit('usage', ev);
+            } else if (ev.t === 'stop' && ev.reason) {
+              turnStopReason = ev.reason;
             }
           }
         } catch (err) {
-          if (signal.aborted || err?.cancelled || err?.name === 'AbortError') {
+          if (!degenerateHit && (signal.aborted || err?.cancelled || err?.name === 'AbortError')) {
             this.logEvent?.('cancelled', {
               step,
               thinkingChars: fullThinking.length,
@@ -565,9 +620,44 @@ export class BaffleAgent extends EventEmitter {
             this.emit('cancelled');
             return;
           }
-          const safeErr = this.sanitizer.scrub(err.message || String(err));
-          this.logEvent?.('error', { message: safeErr });
-          this.emit('error', { message: safeErr });
+          if (!degenerateHit) {
+            const safeErr = this.sanitizer.scrub(err.message || String(err));
+            this.logEvent?.('error', { message: safeErr });
+            this.emit('error', { message: safeErr });
+            return;
+          }
+        } finally {
+          signal.removeEventListener('abort', onOuterAbort);
+        }
+
+        if (degenerateHit) {
+          this.logEvent?.('repetition-stop', {
+            step,
+            channel: degenerateHit.channel,
+            period: degenerateHit.period,
+            repeats: degenerateHit.repeats,
+          });
+          if (degenerateHit.channel === 'thinking' && emptyThinkingRetries++ < MAX_NUDGES) {
+            forceDisableThinkingNext = true;
+            this.messages.push({ role: 'assistant', content: [{ type: 'text', text: '(no output)' }] });
+            this.messages.push({
+              role: 'user',
+              content: [
+                {
+                  type: 'text',
+                  text:
+                    '[EMPTY_THINKING_TURN] Your previous reasoning collapsed into a repeating cycle and produced no visible reply. ' +
+                    'Skip internal reasoning and emit your visible response or `bf_ops` block directly now.',
+                },
+              ],
+            });
+            this.emit('nudge', { attempt: emptyThinkingRetries, reason: 'degenerate thinking cycle' });
+            continue;
+          }
+          const cycMsg =
+            `Halted runaway ${degenerateHit.period}-char repetition cycle in ${degenerateHit.channel} ` +
+            `(~${degenerateHit.repeats} repeats).`;
+          this.emit('error', { message: cycMsg });
           return;
         }
 
@@ -575,11 +665,23 @@ export class BaffleAgent extends EventEmitter {
         if (stripped.extractedThink) {
           fullThinking = fullThinking ? `${fullThinking}\n${stripped.extractedThink}` : stripped.extractedThink;
         }
-        const safeAssistantText = this.sanitizer.scrub(stripped.cleanText);
+        const cleanedText = stripped.cleanText.includes('// [aborted: repeated op]')
+          ? stripped.cleanText
+              .replace(
+                /(?:^|\n)[ \t]*(`{3,}|~{3,})[ \t]*(?:da_ops|bf_ops)[ \t]*\r?\n[\s\S]*?\/\/ \[aborted: repeated op\]\r?\n[ \t]*\1[ \t]*\r?\n(?:[^\n]*\r?\n)?/gi,
+                '\n',
+              )
+              .replace(/^\n+/, '')
+          : stripped.cleanText;
+        const safeAssistantText = this.sanitizer.scrub(cleanedText);
         const safeThinking = fullThinking ? this.sanitizer.scrub(fullThinking) : '';
-        this.messages.push({ role: 'assistant', content: [{ type: 'text', text: safeAssistantText }] });
+        this.messages.push({
+          role: 'assistant',
+          content: [{ type: 'text', text: safeAssistantText.trim() ? safeAssistantText : '(no output)' }],
+        });
         this.logEvent?.('assistant', {
           text: safeAssistantText,
+          stop: turnStopReason,
           ...(safeThinking
             ? {
                 thinkingChars: safeThinking.length,
@@ -588,7 +690,31 @@ export class BaffleAgent extends EventEmitter {
             : {}),
           ...(turnUsage ? { usage: turnUsage } : {}),
         });
-        this.emit('turn-end', { text: safeAssistantText, thinking: safeThinking });
+        this.emit('turn-end', { text: safeAssistantText, thinking: safeThinking, stop: turnStopReason });
+
+        // Dedicated empty-thinking recovery: if the turn streamed internal `<think>` only (0 visible text),
+        // retry immediately with `enable_thinking: false` (`<think>\n\n</think>\n` prefill) so the model
+        // emits its visible `bf_ops` or prose answer on Token #1 instead of re-entering a `<think>` spiral!
+        if (!safeAssistantText.trim() && safeThinking.length > 0) {
+          if (emptyThinkingRetries++ < MAX_NUDGES) {
+            forceDisableThinkingNext = true;
+            const why =
+              turnStopReason === 'max_tokens'
+                ? 'spent its entire output token budget on internal reasoning'
+                : `ended (${turnStopReason}) after streaming internal thinking only`;
+            const recMsg =
+              `[EMPTY_THINKING_TURN] Your previous turn ${why} (${safeThinking.length.toLocaleString()} chars) with zero visible text. ` +
+              `Write your visible response or \`\`\`bf_ops block directly now.`;
+            this.messages.push({ role: 'user', content: [{ type: 'text', text: recMsg }] });
+            this.emit('nudge', { attempt: emptyThinkingRetries, reason: `empty thinking turn (${turnStopReason})` });
+            continue;
+          }
+          this.emit('error', {
+            message: `The model returned ${emptyThinkingRetries} thinking-only empty turns in a row (stop: ${turnStopReason}).`,
+          });
+          return;
+        }
+        emptyThinkingRetries = 0;
 
         const extracted = extractBfOps(safeAssistantText);
         for (const art of extracted.artifacts) {
@@ -611,8 +737,17 @@ export class BaffleAgent extends EventEmitter {
           return;
         }
 
-        // Remove any transient `[PROTOCOL_ERROR]` or `[STALL_NUDGE]` prompt once a clean turn succeeds
+        // Remove any transient `[EMPTY_THINKING_TURN]`, `[PROTOCOL_ERROR]`, or `[STALL_NUDGE]` prompt once a clean turn succeeds
         if (
+          this.messages.length >= 3 &&
+          this.messages[this.messages.length - 3]?.role === 'assistant' &&
+          this.messages[this.messages.length - 3]?.content?.[0]?.text === '(no output)' &&
+          this.messages[this.messages.length - 2]?.role === 'user' &&
+          (this.messages[this.messages.length - 2]?.content?.[0]?.text?.startsWith('[EMPTY_THINKING_TURN]') ||
+            this.messages[this.messages.length - 2]?.content?.[0]?.text?.startsWith('[STALL_NUDGE]'))
+        ) {
+          this.messages.splice(this.messages.length - 3, 2);
+        } else if (
           this.messages.length >= 2 &&
           this.messages[this.messages.length - 2]?.role === 'user' &&
           (this.messages[this.messages.length - 2]?.content?.[0]?.text?.startsWith('[PROTOCOL_ERROR]') ||

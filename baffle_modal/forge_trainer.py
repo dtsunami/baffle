@@ -284,7 +284,20 @@ def ensure_base_model_cached(
 def _unpack_jsonl_arg(val: str | bytes) -> list[dict]:
     if not val:
         return []
-    raw_str = gzip.decompress(val).decode("utf-8") if isinstance(val, (bytes, bytearray)) else val
+    if isinstance(val, str) and val.startswith("VOL_GZ:"):
+        vol_path = Path(val[len("VOL_GZ:") :])
+        try:
+            hf_vol.reload()
+        except Exception:
+            pass
+        gz_bytes = vol_path.read_bytes()
+        try:
+            vol_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raw_str = gzip.decompress(gz_bytes).decode("utf-8")
+    else:
+        raw_str = gzip.decompress(val).decode("utf-8") if isinstance(val, (bytes, bytearray)) else val
     # Split strictly on `\n` (NOT `.splitlines()`), since valid JSON strings may contain U+2028 / U+2029 / U+0085!
     return [json.loads(line) for line in raw_str.split("\n") if line.strip()]
 
@@ -343,13 +356,21 @@ def _split_inline_cot(text: str) -> tuple[str, str]:
     return cleaned, "\n".join(extracted).strip()
 
 
-def _apply_cot_mode_to_messages(messages: list[dict[str, Any]], cot_mode: str = "strip") -> list[dict[str, str]]:
+def _apply_cot_mode_to_messages(
+    messages: list[dict[str, Any]],
+    cot_mode: str = "strip",
+    *,
+    pad_missing_cot: bool = False,
+) -> list[dict[str, str]]:
     """Project stored `reasoning_content` / inline `<think>` according to train-time `cot_mode` (`strip` | `keep`).
 
     - `strip` (default): strips any `<think>...</think>` / `<ctrl1>...<ctrl2>` from assistant `content` and
       drops `reasoning_content` so training supervises 100% direct answers/ops with zero CoT token overhead.
     - `keep`: strips historical CoT on earlier turns (`clear_thinking` KV hygiene) and wraps the final
       assistant turn's `reasoning_content` (or inline `<think>`) as `<think>\\n...\\n</think>\\n<body>`.
+      When `pad_missing_cot=True` (used on `<think>`-aligned RL models like `Ripple-65B-Preview` for harvested
+      `davai` sessions lacking raw provider CoT), wraps CoT-less final turns with `<think>\\n\\n</think>\\n` so
+      the trainer can mask those prefix tokens (`-100`) and supervise ONLY the post-`</think>` body!
     """
     mode = str(cot_mode or "strip").strip().lower()
     last_asst_idx = -1
@@ -371,8 +392,13 @@ def _apply_cot_mode_to_messages(messages: list[dict[str, Any]], cot_mode: str = 
         stored_cot = str(m.get("reasoning_content") or m.get("reasoning") or "").strip()
         cot_text = stored_cot or inline_cot
 
-        if mode == "keep" and i == last_asst_idx and cot_text:
-            final_content = f"<think>\n{cot_text}\n</think>\n{clean_body}" if clean_body else f"<think>\n{cot_text}\n</think>"
+        if mode == "keep" and i == last_asst_idx:
+            if cot_text:
+                final_content = f"<think>\n{cot_text}\n</think>\n{clean_body}" if clean_body else f"<think>\n{cot_text}\n</think>"
+            elif pad_missing_cot and (clean_body or raw_content.strip()):
+                final_content = f"<think>\n\n</think>\n{clean_body or raw_content.strip()}"
+            else:
+                final_content = clean_body or raw_content.strip()
         else:
             final_content = clean_body or raw_content.strip()
         out.append({"role": "assistant", "content": final_content})
@@ -431,10 +457,11 @@ DPO_FAILURE_MODE_WEIGHTS: dict[str, float] = {
     "code-mode-async-or-ambient-api": 0.95,
     "tx-when-code-mode-disabled": 0.95,
     "code-mode-inline-json-code": 0.92,
+    "code-mode-read-string-not-array": 0.92,
     "grep-missing-regex-flag": 0.90,
     "code-mode-context-bloat-dump": 0.80,
-    "missing-next-steps-runargs": 0.70,
-    "distill-missing-next-steps-runargs": 0.70,
+    "missing-next-steps-runargs": 0.35,
+    "distill-missing-next-steps-runargs": 0.35,
     "base-runon-user-turn": 0.65,
     "unnecessary-ops-on-chat": 0.30,
     "distill-ok": 0.30,
@@ -894,12 +921,28 @@ def _patch_ricursive_for_fast_training(
     if ric_model is None or layers is None or len(layers) == 0:
         return {"patched": False, "reason": "missing_layers"}
 
-    mlp_chunk = "16384" if gpu_total_gib >= 240.0 else ("8192" if gpu_total_gib >= 160.0 else "4096")
+    import torch.utils.checkpoint as _torch_ckpt
+    try:
+        from torch.nn.attention import SDPBackend as _SDPBackend, sdpa_kernel as _sdpa_kernel
+    except ImportError:
+        _SDPBackend = None
+        _sdpa_kernel = None
+
+    # Keep `RIPPLE_MLP_CHUNK` at `4096` for `>=24k` long-context training (`[4096, 40960]` = 2,230 FLOPs/byte,
+    # 8x above B300's 281 ridge point!). During backward recomputation (`torch.is_grad_enabled()`),
+    # `modeling_ricursive.py`'s `[self._forward_rows(...) for start in range(...)]` otherwise retains ALL
+    # chunks' `[L, 40960]` BF16+FP32 intermediates simultaneously (`~60 GiB` at 64k -> OOM at 267.7 GiB!).
+    eff_seq_cap = int(max_seq_length or 16384)
+    if eff_seq_cap >= 24576 or gpu_total_gib < 160.0:
+        mlp_chunk = "4096"
+    else:
+        mlp_chunk = "8192"
     os.environ["RIPPLE_MLP_CHUNK"] = mlp_chunk
 
     report: dict[str, Any] = {
         "patched": True,
         "mlpChunk": int(mlp_chunk),
+        "mlpGradSubCkpt": True,
         "fusedAtenRmsNorm": False,
         "disabledCudnnSdp": False,
         "attnBackend": "orig",
@@ -956,7 +999,6 @@ def _patch_ricursive_for_fast_training(
             use_aten_rms = False
 
     _rope_fn = _rope_eager
-    _swiglu_fn = _swiglu_eager
     _gate_fn = _gate_eager
 
     rms_cls = ric_model.norm.__class__
@@ -969,9 +1011,11 @@ def _patch_ricursive_for_fast_training(
         rms_cls.forward = _fast_rms_forward
         rms_cls._baffle_fast_patched = True
 
+    # Sub-checkpointed `_fast_mlp_rows`: caps simultaneous `[chunk, 40960]` SwiGLU + PEFT FP32 LoRA
+    # intermediates at `<= 4096` rows (`~2.2 GiB` peak instead of `~60 GiB` at 64k!) during layer backward!
     mlp_cls = layers[0].mlp.__class__
     if not getattr(mlp_cls, "_baffle_fast_patched", False):
-        def _fast_mlp_rows(self, x: torch.Tensor) -> torch.Tensor:
+        def _fast_mlp_rows_inner(self, x: torch.Tensor) -> torch.Tensor:
             gate = self.gate_proj(x)
             up = self.up_proj(x)
             if self.clamp_threshold:
@@ -980,10 +1024,34 @@ def _patch_ricursive_for_fast_training(
                 act = F.silu(gate) * up
             return self.down_proj(act)
 
+        def _fast_mlp_rows(self, x: torch.Tensor) -> torch.Tensor:
+            if torch.is_grad_enabled() and x.requires_grad and x.shape[0] >= 1024:
+                sub_c = 4096
+                if x.shape[0] <= sub_c:
+                    return _torch_ckpt.checkpoint(
+                        lambda inp: _fast_mlp_rows_inner(self, inp),
+                        x,
+                        use_reentrant=True,
+                        preserve_rng_state=False,
+                    )
+                return torch.cat(
+                    [
+                        _torch_ckpt.checkpoint(
+                            lambda inp: _fast_mlp_rows_inner(self, inp),
+                            x[s : s + sub_c],
+                            use_reentrant=True,
+                            preserve_rng_state=False,
+                        )
+                        for s in range(0, x.shape[0], sub_c)
+                    ],
+                    dim=0,
+                )
+            return _fast_mlp_rows_inner(self, x)
+
         mlp_cls._forward_rows = _fast_mlp_rows
         mlp_cls._baffle_fast_patched = True
 
-    # Probe fastest exact attention backend (`flash_attn_swa` -> `chunked_sdpa_swa`)
+    # Probe fastest exact attention backend (`flash_attn_swa` -> 16-aligned Cutlass `eff_sdpa_swa` -> `ckpt_math_swa`)
     attn0 = layers[0].self_attn
     attn_cls = attn0.__class__
     ric_mod = sys.modules.get(attn_cls.__module__)
@@ -1001,6 +1069,7 @@ def _patch_ricursive_for_fast_training(
     num_kv_heads = int(getattr(causal_lm.config, "num_key_value_heads", 8))
     head_dim = int(getattr(causal_lm.config, "head_dim", 128))
     rope_theta = float(getattr(causal_lm.config, "rope_theta", 10000.0))
+    n_rep_cfg = max(1, num_heads // max(1, num_kv_heads))
 
     # On newer GPUs than `cu128`'s bundled cuDNN catalog (e.g. `NVIDIA B300` `sm_103`), cuDNN SDPA
     # raises `[cudnn_frontend] Error: No valid execution plans built.` instead of falling through to
@@ -1017,7 +1086,8 @@ def _patch_ricursive_for_fast_training(
 
     _fa_func = None
     full_gqa_ok = False
-    band_gqa_ok = False
+    # `swa_mode`: 'eff_bias_gqa' | 'eff_bias_repkv' | 'eff_bool_gqa' | 'eff_bool_repkv' | 'math_ckpt_gqa' | 'math_ckpt_repkv'
+    swa_mode = "math_ckpt_repkv"
 
     if dev.type == "cuda":
         try:
@@ -1028,7 +1098,8 @@ def _patch_ricursive_for_fast_training(
             vt = torch.randn(1, 128, num_kv_heads, head_dim, device=dev, dtype=probe_dtype, requires_grad=True)
             ot = _cand_fa(qt, kt, vt, dropout_p=0.0, causal=True, window_size=(63, 0))
             ot.sum().backward()
-            _fa_func = _cand_fa
+            if torch.isfinite(ot).all() and torch.isfinite(qt.grad).all():
+                _fa_func = _cand_fa
         except Exception:
             _fa_func = None
 
@@ -1037,26 +1108,77 @@ def _patch_ricursive_for_fast_training(
             qt = torch.randn(1, num_heads, 64, head_dim, device=dev, dtype=probe_dtype, requires_grad=True)
             kt = torch.randn(1, num_kv_heads, 64, head_dim, device=dev, dtype=probe_dtype, requires_grad=True)
             vt = torch.randn(1, num_kv_heads, 64, head_dim, device=dev, dtype=probe_dtype, requires_grad=True)
-            ot = F.scaled_dot_product_attention(qt, kt, vt, attn_mask=None, dropout_p=0.0, is_causal=True, enable_gqa=True)
-            ot.sum().backward()
-            full_gqa_ok = True
+            if _sdpa_kernel is not None and _SDPBackend is not None and dev.type == "cuda":
+                with _sdpa_kernel([_SDPBackend.FLASH_ATTENTION, _SDPBackend.EFFICIENT_ATTENTION]):
+                    ot = F.scaled_dot_product_attention(
+                        qt, kt, vt, attn_mask=None, dropout_p=0.0, is_causal=True, enable_gqa=True
+                    )
+                    ot.sum().backward()
+            else:
+                ot = F.scaled_dot_product_attention(
+                    qt, kt, vt, attn_mask=None, dropout_p=0.0, is_causal=True, enable_gqa=True
+                )
+                ot.sum().backward()
+            full_gqa_ok = bool(torch.isfinite(ot).all() and torch.isfinite(qt.grad).all())
         except Exception:
             full_gqa_ok = False
 
-        try:
-            qt = torch.randn(1, num_heads, 32, head_dim, device=dev, dtype=probe_dtype, requires_grad=True)
-            kt = torch.randn(1, num_kv_heads, 63, head_dim, device=dev, dtype=probe_dtype, requires_grad=True)
-            vt = torch.randn(1, num_kv_heads, 63, head_dim, device=dev, dtype=probe_dtype, requires_grad=True)
-            r_i = torch.arange(32, device=dev)[:, None]
-            c_i = torch.arange(63, device=dev)[None, :]
-            bm = ((c_i >= r_i) & (c_i <= r_i + 31))[None, None, :, :]
-            ot = F.scaled_dot_product_attention(qt, kt, vt, attn_mask=bm, dropout_p=0.0, is_causal=False, enable_gqa=True)
-            ot.sum().backward()
-            band_gqa_ok = True
-        except Exception:
-            band_gqa_ok = False
+        # Explicitly probe `SDPBackend.EFFICIENT_ATTENTION` with 16-element aligned (`kv_len = 64`) masks!
+        # Previously `kv_c = 2047` (odd, misaligned `stride(-2) = 2047`) silently forced PyTorch out of
+        # Cutlass FMHA into `SDPBackend.MATH`, materializing 64 chunks x `[1, 80, 1024, 2047]` (`~34 GiB`!) at 64k.
+        r_p = torch.arange(32, device=dev)[:, None]
+        c_p = torch.arange(64, device=dev)[None, :]
+        bool_p = ((c_p >= r_p + 1) & (c_p <= r_p + 32))[None, None, :, :].contiguous()
+        bias_p = torch.where(
+            bool_p,
+            torch.zeros((), device=dev, dtype=probe_dtype),
+            torch.full((), float("-inf"), device=dev, dtype=probe_dtype),
+        ).contiguous()
 
-    _band_mask_cache: dict[tuple[int, torch.device], torch.Tensor] = {}
+        if _sdpa_kernel is not None and _SDPBackend is not None and dev.type == "cuda":
+            for cand_name, use_bias, use_gqa in (
+                ("eff_bias_gqa", True, True),
+                ("eff_bias_repkv", True, False),
+                ("eff_bool_gqa", False, True),
+                ("eff_bool_repkv", False, False),
+            ):
+                try:
+                    qt = torch.randn(1, num_heads, 32, head_dim, device=dev, dtype=probe_dtype, requires_grad=True)
+                    kt = torch.randn(1, num_kv_heads, 64, head_dim, device=dev, dtype=probe_dtype, requires_grad=True)
+                    vt = torch.randn(1, num_kv_heads, 64, head_dim, device=dev, dtype=probe_dtype, requires_grad=True)
+                    m_arg = bias_p if use_bias else bool_p
+                    with _sdpa_kernel([_SDPBackend.EFFICIENT_ATTENTION]):
+                        if use_gqa or n_rep_cfg == 1:
+                            ot = F.scaled_dot_product_attention(
+                                qt, kt, vt, attn_mask=m_arg, dropout_p=0.0, is_causal=False, enable_gqa=True
+                            )
+                        else:
+                            ot = F.scaled_dot_product_attention(
+                                qt, _repeat_kv(kt, n_rep_cfg), _repeat_kv(vt, n_rep_cfg),
+                                attn_mask=m_arg, dropout_p=0.0, is_causal=False,
+                            )
+                        ot.sum().backward()
+                    if torch.isfinite(ot).all() and torch.isfinite(qt.grad).all():
+                        swa_mode = cand_name
+                        break
+                except Exception:
+                    continue
+
+        if swa_mode == "math_ckpt_repkv":
+            try:
+                qt = torch.randn(1, num_heads, 32, head_dim, device=dev, dtype=probe_dtype, requires_grad=True)
+                kt = torch.randn(1, num_kv_heads, 64, head_dim, device=dev, dtype=probe_dtype, requires_grad=True)
+                vt = torch.randn(1, num_kv_heads, 64, head_dim, device=dev, dtype=probe_dtype, requires_grad=True)
+                ot = F.scaled_dot_product_attention(
+                    qt, kt, vt, attn_mask=bool_p, dropout_p=0.0, is_causal=False, enable_gqa=True
+                )
+                ot.sum().backward()
+                if torch.isfinite(ot).all() and torch.isfinite(qt.grad).all():
+                    swa_mode = "math_ckpt_gqa"
+            except Exception:
+                swa_mode = "math_ckpt_repkv"
+
+    _band_mask_cache: dict[tuple[int, int, torch.dtype, bool, torch.device], torch.Tensor] = {}
     _rope_table_cache: dict[tuple[int, float, torch.dtype, torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
     rope_cap = max(16384, min(int(max_seq_length or 16384), 65536))
 
@@ -1080,42 +1202,124 @@ def _patch_ricursive_for_fast_training(
         n_rep = qc.shape[1] // kc.shape[1]
         return F.scaled_dot_product_attention(_repeat_kv(qc, 1), _repeat_kv(kc, n_rep), _repeat_kv(vc, n_rep), attn_mask=None, dropout_p=0.0, is_causal=True)
 
+    swa_use_bias = swa_mode.startswith("eff_bias")
+    swa_use_gqa = swa_mode.endswith("_gqa")
+    swa_use_ckpt = swa_mode.startswith("math_ckpt")
+
+    def _run_swa_chunk(
+        q_sub: torch.Tensor,
+        k_sub: torch.Tensor,
+        v_sub: torch.Tensor,
+        mask_c: torch.Tensor,
+        n_rep: int,
+    ) -> torch.Tensor:
+        if swa_use_gqa or n_rep == 1:
+            return F.scaled_dot_product_attention(
+                q_sub, k_sub, v_sub, attn_mask=mask_c, dropout_p=0.0, is_causal=False, enable_gqa=True
+            )
+        return F.scaled_dot_product_attention(
+            q_sub, _repeat_kv(k_sub, n_rep), _repeat_kv(v_sub, n_rep), attn_mask=mask_c, dropout_p=0.0, is_causal=False
+        )
+
     def _chunked_sdpa_swa(qc_all: torch.Tensor, kc_all: torch.Tensor, vc_all: torch.Tensor, window: int) -> torch.Tensor:
         seq_l = qc_all.shape[2]
         if window <= 0 or seq_l <= window:
             return _sdpa_causal(qc_all, kc_all, vc_all)
-        mkey = (window, qc_all.device)
+
+        # Use `swa_q_chunk = max(2048, window)` (rounded to 16) + `kv_start = start - window` so interior
+        # chunks have `q_c = 2048` and `kv_c = 3072` (both multiples of 16 -> 32-byte aligned in BF16!),
+        # keeping Cutlass `EFFICIENT_ATTENTION` fused with `O(1)` memory instead of `math_sdp` (`~34 GiB`).
+        swa_q_chunk = ((max(2048, window) + 15) // 16) * 16
+        w_aligned = ((window + 15) // 16) * 16
+        mkey = (window, swa_q_chunk, qc_all.dtype, swa_use_bias, qc_all.device)
         full_band = _band_mask_cache.get(mkey)
         if full_band is None:
-            r_idx = torch.arange(window, device=qc_all.device)[:, None]
-            c_idx = torch.arange(2 * window - 1, device=qc_all.device)[None, :]
-            full_band = ((c_idx >= r_idx) & (c_idx <= r_idx + (window - 1)))[None, None, :, :]
+            r_idx = torch.arange(swa_q_chunk, device=qc_all.device)[:, None]
+            c_idx = torch.arange(swa_q_chunk + w_aligned, device=qc_all.device)[None, :]
+            # `kv_start = start - w_aligned`, so `q_pos - k_pos = r_idx + w_aligned - c_idx`
+            valid_b = ((c_idx >= r_idx + (w_aligned - window + 1)) & (c_idx <= r_idx + w_aligned))[None, None, :, :]
+            if swa_use_bias:
+                full_band = torch.where(
+                    valid_b,
+                    torch.zeros((), device=qc_all.device, dtype=qc_all.dtype),
+                    torch.full((), float("-inf"), device=qc_all.device, dtype=qc_all.dtype),
+                ).contiguous()
+            else:
+                full_band = valid_b.contiguous()
             _band_mask_cache[mkey] = full_band
 
         pieces = [_sdpa_causal(qc_all[:, :, :window, :], kc_all[:, :, :window, :], vc_all[:, :, :window, :])]
         n_rep = qc_all.shape[1] // kc_all.shape[1]
-        for start in range(window, seq_l, window):
-            end = min(start + window, seq_l)
+        grad_on = torch.is_grad_enabled() and (qc_all.requires_grad or kc_all.requires_grad or vc_all.requires_grad)
+
+        for start in range(window, seq_l, swa_q_chunk):
+            end = min(start + swa_q_chunk, seq_l)
             q_c = end - start
-            kv_start = start - (window - 1)
-            kv_c = q_c + window - 1
-            q_sub = qc_all[:, :, start:end, :]
-            k_sub = kc_all[:, :, kv_start:end, :]
-            v_sub = vc_all[:, :, kv_start:end, :]
-            mask_c = full_band[:, :, :q_c, :kv_c]
-            if band_gqa_ok or n_rep == 1:
-                out_c = F.scaled_dot_product_attention(
-                    q_sub, k_sub, v_sub, attn_mask=mask_c, dropout_p=0.0, is_causal=False, enable_gqa=True
+            if q_c == swa_q_chunk and start >= w_aligned:
+                kv_start = start - w_aligned
+                q_sub = qc_all[:, :, start:end, :]
+                k_sub = kc_all[:, :, kv_start:end, :]
+                v_sub = vc_all[:, :, kv_start:end, :]
+                mask_c = full_band
+                q_pad = 0
+            else:
+                q_pad = (-q_c) % 16
+                q_sub = qc_all[:, :, start:end, :]
+                if q_pad > 0:
+                    q_sub = F.pad(q_sub, (0, 0, 0, q_pad))
+                raw_kv_len = q_c + window
+                aligned_kv_c = ((raw_kv_len + 15) // 16) * 16
+                if aligned_kv_c <= end:
+                    kv_start = end - aligned_kv_c
+                    k_sub = kc_all[:, :, kv_start:end, :]
+                    v_sub = vc_all[:, :, kv_start:end, :]
+                    kv_pad = 0
+                else:
+                    kv_start = 0
+                    kv_pad = aligned_kv_c - end
+                    k_sub = F.pad(kc_all[:, :, 0:end, :], (0, 0, 0, kv_pad))
+                    v_sub = F.pad(vc_all[:, :, 0:end, :], (0, 0, 0, kv_pad))
+                # Clamp padded dummy query positions to `end - 1` so no row is all `-inf` (`0 * NaN` safe in bwd!)
+                q_pos = torch.arange(start, start + q_c + q_pad, device=qc_all.device).clamp(max=end - 1)[:, None]
+                k_pos = torch.arange(kv_start, kv_start + aligned_kv_c, device=qc_all.device)[None, :]
+                valid_tail = ((k_pos < end) & (k_pos <= q_pos) & ((q_pos - k_pos) < window))[None, None, :, :]
+                if swa_use_bias:
+                    mask_c = torch.where(
+                        valid_tail,
+                        torch.zeros((), device=qc_all.device, dtype=qc_all.dtype),
+                        torch.full((), float("-inf"), device=qc_all.device, dtype=qc_all.dtype),
+                    ).contiguous()
+                else:
+                    mask_c = valid_tail.contiguous()
+
+            if swa_use_ckpt and grad_on and seq_l > 4096:
+                out_c = _torch_ckpt.checkpoint(
+                    lambda _q, _k, _v, _m=mask_c: _run_swa_chunk(_q, _k, _v, _m, n_rep),
+                    q_sub,
+                    k_sub,
+                    v_sub,
+                    use_reentrant=True,
+                    preserve_rng_state=False,
                 )
             else:
-                out_c = F.scaled_dot_product_attention(
-                    q_sub, _repeat_kv(k_sub, n_rep), _repeat_kv(v_sub, n_rep), attn_mask=mask_c, dropout_p=0.0, is_causal=False
-                )
+                out_c = _run_swa_chunk(q_sub, k_sub, v_sub, mask_c, n_rep)
+            if q_pad > 0:
+                out_c = out_c[:, :, :q_c, :]
             pieces.append(out_c)
         return torch.cat(pieces, dim=2)
 
     if not getattr(attn_cls, "_baffle_fast_patched", False):
         _orig_attn_fwd = attn_cls.forward
+
+        def _gated_o_proj_rows(self, h_rows: torch.Tensor, attn_rows: torch.Tensor) -> torch.Tensor:
+            if self.config.use_gated_attention:
+                gate = self.g_proj(h_rows)
+                full_p = bool(getattr(self.config, "gate_full_precision", True))
+                if attn_rows.is_cuda and attn_rows.numel() >= 65536:
+                    attn_rows = _gate_fn(attn_rows, gate, full_p)
+                else:
+                    attn_rows = _gate_eager(attn_rows, gate, full_p)
+            return self.o_proj(attn_rows)
 
         def _fast_attn_fwd(
             self,
@@ -1196,21 +1400,35 @@ def _patch_ricursive_for_fast_training(
                         .contiguous()
                     )
 
+            n_tok = bsz * q_len
+            gate_o_chunk = 4096
+            if n_tok > gate_o_chunk and torch.is_grad_enabled() and (
+                hidden_states.requires_grad or attn_output.requires_grad
+            ):
+                h_2d = hidden_states.reshape(n_tok, -1)
+                a_2d = attn_output.reshape(n_tok, -1)
+                o_out = torch.cat(
+                    [
+                        _torch_ckpt.checkpoint(
+                            lambda _h, _a: _gated_o_proj_rows(self, _h, _a),
+                            h_2d[gs : gs + gate_o_chunk],
+                            a_2d[gs : gs + gate_o_chunk],
+                            use_reentrant=True,
+                            preserve_rng_state=False,
+                        )
+                        for gs in range(0, n_tok, gate_o_chunk)
+                    ],
+                    dim=0,
+                ).reshape(bsz, q_len, -1)
+                return o_out, None, None
+
             attn_flat = attn_output.reshape(bsz, q_len, -1)
-            if self.config.use_gated_attention:
-                gate = self.g_proj(hidden_states)
-                full_p = bool(getattr(self.config, "gate_full_precision", True))
-                if attn_flat.is_cuda and attn_flat.numel() >= 65536:
-                    attn_flat = _gate_fn(attn_flat, gate, full_p)
-                else:
-                    attn_flat = _gate_eager(attn_flat, gate, full_p)
+            return _gated_o_proj_rows(self, hidden_states, attn_flat), None, None
 
-            return self.o_proj(attn_flat), None, None
-
-        # Verify numerical parity on live SWA + full-attention layers across a window boundary before committing!
+        # Verify numerical parity across initial causal + full interior 2048-chunk + odd-length tail chunk!
         try:
             win_cfg = int(getattr(causal_lm.config, "sliding_window", 1024) or 1024)
-            test_l = min(1536, win_cfg + max(8, min(128, win_cfg // 2)))
+            test_l = max(1536, win_cfg + 2181) if win_cfg <= 2048 else (win_cfg + 133)
             h_dim = int(getattr(causal_lm.config, "hidden_size", 5120))
             t_dt = first_param.dtype if first_param is not None else probe_dtype
             with torch.no_grad():
@@ -1233,18 +1451,32 @@ def _patch_ricursive_for_fast_training(
                     err = float((ref_o.float() - fast_o.float()).abs().max().item())
                     if err > max_err:
                         max_err = err
+            # Verify backward finiteness on patched SWA + MLP sub-checkpointing before committing
+            if swa_layer is not None:
+                xg = (torch.randn(1, test_l, h_dim, device=dev, dtype=t_dt) * 0.02).requires_grad_(True)
+                vrg = xg if getattr(causal_lm.config, "use_valres", False) else None
+                pos_g = torch.arange(test_l, device=dev, dtype=torch.long).unsqueeze(0)
+                go, _, _ = _fast_attn_fwd(
+                    swa_layer, xg, attention_mask=None, position_ids=pos_g, cache_position=pos_g.squeeze(0), value_residual=vrg
+                )
+                ym = layers[0].mlp(go)
+                ym.float().mean().backward()
+                if xg.grad is None or not torch.isfinite(xg.grad).all():
+                    raise RuntimeError("non-finite gradient in patched SWA/MLP backward probe")
+                causal_lm.zero_grad(set_to_none=True)
             tol = 2.5e-2 if t_dt == torch.bfloat16 else 1e-4
             if max_err <= tol:
                 attn_cls.forward = _fast_attn_fwd
                 attn_cls._baffle_fast_patched = True
                 report["attnPatched"] = True
                 report["attnBackend"] = "flash_attn_swa" if _fa_func is not None else (
-                    f"chunked_sdpa_swa(full_gqa={full_gqa_ok},band_gqa={band_gqa_ok})"
+                    f"chunked_sdpa_swa(full_gqa={full_gqa_ok},mode={swa_mode})"
                 )
                 report["attnMaxDiff"] = round(max_err, 6)
             else:
                 report["attnSkippedReason"] = f"parity_diff={max_err:.5f}>{tol}"
         except Exception as parity_err:
+            causal_lm.zero_grad(set_to_none=True)
             report["attnSkippedReason"] = str(parity_err)[:160]
     else:
         report["attnPatched"] = True
@@ -1268,7 +1500,7 @@ def _patch_ricursive_for_fast_training(
         ric_model_cls._update_causal_mask = _fast_update_mask
         ric_model_cls._baffle_fast_mask_patched = True
 
-    # Masked-token-only `lm_head` + 2048-chunked FP32 cross-entropy for SFT
+    # Masked-token-only `lm_head` + 2048-chunked checkpointed FP32 cross-entropy for SFT
     causal_cls = causal_lm.__class__
     if not getattr(causal_cls, "_baffle_masked_ce_patched", False):
         _orig_causal_fwd = causal_cls.forward
@@ -1341,14 +1573,23 @@ def _patch_ricursive_for_fast_training(
                         reduction="sum" if num_items_in_batch is not None else "mean",
                     )
                 else:
+                    # Sub-checkpoint each 2048-token CE chunk so long `--cot keep` completions (20k-48k tokens)
+                    # hold at most ONE `[2048, 100352]` FP32 `log_softmax` buffer (`0.77 GiB`) instead of `12-18 GiB`!
+                    use_ce_ckpt = torch.is_grad_enabled() and valid_hidden.requires_grad
                     loss_sum = torch.zeros((), dtype=torch.float32, device=valid_hidden.device)
                     for cs in range(0, n_valid, ce_chunk):
-                        c_logits = self.lm_head(valid_hidden[cs : cs + ce_chunk]).float()
-                        loss_sum = loss_sum + F.cross_entropy(
-                            c_logits,
-                            valid_labels[cs : cs + ce_chunk],
-                            reduction="sum",
-                        )
+                        vh_c = valid_hidden[cs : cs + ce_chunk]
+                        vl_c = valid_labels[cs : cs + ce_chunk]
+                        if use_ce_ckpt:
+                            c_loss = _torch_ckpt.checkpoint(
+                                lambda _vh, _vl=vl_c: F.cross_entropy(self.lm_head(_vh).float(), _vl, reduction="sum"),
+                                vh_c,
+                                use_reentrant=True,
+                                preserve_rng_state=False,
+                            )
+                        else:
+                            c_loss = F.cross_entropy(self.lm_head(vh_c).float(), vl_c, reduction="sum")
+                        loss_sum = loss_sum + c_loss
                     loss = loss_sum if num_items_in_batch is not None else (loss_sum / n_valid)
                 if num_items_in_batch is not None:
                     loss = loss / torch.as_tensor(num_items_in_batch, device=loss.device, dtype=loss.dtype)
@@ -1426,6 +1667,7 @@ def run_lora_training(
     probe_max_tokens: int = 256,
     include_tags: str = "",
     exclude_tags: str = "",
+    replay_ratio: float = 0.0,
     cot_mode: str = "strip",
 ) -> dict:
     # CRITICAL for Looped-MoE (`Inkling-2-Mini`) on large-VRAM GPUs (`B200` 180 GiB):
@@ -1498,19 +1740,34 @@ def run_lora_training(
 
         src_root = Path(f"/cache/loras/{from_adapter.strip()}")
         src_sft_bak = src_root / "sft_final_backup"
+        ckpts = (
+            sorted(
+                (
+                    p
+                    for p in (src_root / "sft_ckpt").glob("checkpoint-*")
+                    if (p / "adapter_config.json").is_file() and (p / "adapter_model.safetensors").is_file()
+                ),
+                key=lambda p: int(p.name.split("-")[-1]) if p.name.split("-")[-1].isdigit() else 0,
+            )
+            if (src_root / "sft_ckpt").is_dir()
+            else []
+        )
+        # Always prefer pure pre-DPO SFT weights (`sft_final_backup`, then latest `sft_ckpt/checkpoint-*`)
+        # BEFORE falling back to `src_root` so forking from an older combined SFT+DPO run (e.g. `bf_ops_v1`)
+        # never stacks new training on top of DPO-shifted weights!
         if (src_sft_bak / "adapter_config.json").is_file() and (src_sft_bak / "adapter_model.safetensors").is_file():
             seed_dir = src_sft_bak
+        elif ckpts:
+            seed_dir = ckpts[-1]
         elif (src_root / "adapter_config.json").is_file() and (src_root / "adapter_model.safetensors").is_file():
             seed_dir = src_root
         else:
-            ckpts = sorted(
-                (p for p in (src_root / "sft_ckpt").glob("checkpoint-*") if (p / "adapter_config.json").is_file()),
-                key=lambda p: int(p.name.split("-")[-1]) if p.name.split("-")[-1].isdigit() else 0,
-            )
-            seed_dir = ckpts[-1] if ckpts else src_root
+            seed_dir = src_root
         if not (seed_dir / "adapter_config.json").is_file():
             raise FileNotFoundError(f"--from-adapter source not found on Volume: {seed_dir}")
+        _sh_seed.rmtree(out_dir / "sft_ckpt", ignore_errors=True)
         _sh_seed.rmtree(out_dir / "dpo_ckpt", ignore_errors=True)
+        (out_dir / "rolling_ckpt_meta.json").unlink(missing_ok=True)
         for fn in ("adapter_config.json", "adapter_model.safetensors", "baffle_forge_meta.json"):
             if (seed_dir / fn).is_file():
                 _sh_seed.copy2(seed_dir / fn, out_dir / fn)
@@ -1543,18 +1800,62 @@ def run_lora_training(
         merge_16bit = True
     sft_rows = _unpack_jsonl_arg(sft_jsonl) if not (merge_only or dpo_only or inspect_only) else []
     if sft_rows and (include_tags or exclude_tags):
-        sft_rows, dropped_sft_tags = _filter_rows_by_tags(sft_rows, include_tags, exclude_tags)
-        _record_ev(
-            {
-                "event": "stage",
-                "stage": "filtered_sft_tags",
-                "job_id": job_id,
-                "kept": len(sft_rows),
-                "dropped": dropped_sft_tags,
-                "include_tags": include_tags,
-                "exclude_tags": exclude_tags,
-            }
-        )
+        eff_rep = min(0.85, max(0.0, float(replay_ratio or 0.0)))
+        if include_tags and eff_rep > 0.0:
+            inc_set = _parse_tag_csv(include_tags)
+            exc_set = _parse_tag_csv(exclude_tags)
+            matched_sft = [r for r in sft_rows if _row_matches_tag_filter(r, inc_set, exc_set)]
+            pool_replay = [
+                r
+                for r in sft_rows
+                if not _row_matches_tag_filter(r, inc_set, set()) and _row_matches_tag_filter(r, set(), exc_set)
+            ]
+            want_rep = min(len(pool_replay), max(1, int(round(len(matched_sft) * eff_rep / max(0.05, 1.0 - eff_rep))))) if matched_sft and pool_replay else 0
+            if want_rep > 0:
+                stride = len(pool_replay) / float(want_rep)
+                chosen_rep = [pool_replay[min(len(pool_replay) - 1, int(i * stride))] for i in range(want_rep)]
+                blended: list[dict[str, Any]] = []
+                ri = 0
+                ratio_step = len(matched_sft) / float(max(1, len(chosen_rep)))
+                for mi, m_row in enumerate(matched_sft):
+                    blended.append(m_row)
+                    while ri < len(chosen_rep) and (mi + 1) >= int((ri + 1) * ratio_step):
+                        blended.append(chosen_rep[ri])
+                        ri += 1
+                while ri < len(chosen_rep):
+                    blended.append(chosen_rep[ri])
+                    ri += 1
+                dropped_sft_tags = len(sft_rows) - len(blended)
+                sft_rows = blended
+            else:
+                sft_rows, dropped_sft_tags = matched_sft, len(sft_rows) - len(matched_sft)
+            _record_ev(
+                {
+                    "event": "stage",
+                    "stage": "filtered_sft_tags",
+                    "job_id": job_id,
+                    "kept": len(sft_rows),
+                    "matched_focus": len(matched_sft),
+                    "replay_blended": len(sft_rows) - len(matched_sft),
+                    "replay_ratio": eff_rep,
+                    "dropped": dropped_sft_tags,
+                    "include_tags": include_tags,
+                    "exclude_tags": exclude_tags,
+                }
+            )
+        else:
+            sft_rows, dropped_sft_tags = _filter_rows_by_tags(sft_rows, include_tags, exclude_tags)
+            _record_ev(
+                {
+                    "event": "stage",
+                    "stage": "filtered_sft_tags",
+                    "job_id": job_id,
+                    "kept": len(sft_rows),
+                    "dropped": dropped_sft_tags,
+                    "include_tags": include_tags,
+                    "exclude_tags": exclude_tags,
+                }
+            )
     if not sft_rows and not (merge_only or dpo_only or inspect_only):
         raise ValueError("No SFT rows survived tag filtering (or empty SFT input) in run_lora_training")
 
@@ -2114,7 +2415,13 @@ def run_lora_training(
         return inspect_meta
 
     # Shared mid-run control state + rolling auto-checkpointing so a container timeout NEVER loses weights!
-    ctl_state = {"last_seq": 0, "stopped_all": False, "lr_scale": 1.0}
+    ctl_state = {
+        "last_seq": 0,
+        "stopped_all": False,
+        "lr_scale": 1.0,
+        "last_completed_step": prev_sft_step,
+        "last_saved_step": prev_sft_step,
+    }
     auto_save_every = 50
 
     def _persist_chat_template_jinja(dest_dir: Path) -> None:
@@ -2129,6 +2436,7 @@ def run_lora_training(
         model.save_pretrained(str(out_dir))
         tokenizer.save_pretrained(str(out_dir))
         _persist_chat_template_jinja(out_dir)
+        ctl_state["last_saved_step"] = step_num
         rolling_meta = {
             "jobId": job_id,
             "adapterName": adapter_name,
@@ -2205,12 +2513,15 @@ def run_lora_training(
                 cur_gstep = int(state.global_step)
                 if self.phase == "dpo" and cur_gstep >= 2:
                     prev_m_ema = getattr(self, "margin_ema", None)
-                    self.margin_ema = margin_val if prev_m_ema is None else (0.75 * prev_m_ema + 0.25 * margin_val)
+                    self.margin_ema = margin_val if prev_m_ema is None else (0.60 * prev_m_ema + 0.40 * margin_val)
                     prev_c_ema = getattr(self, "chosen_reward_ema", None)
-                    self.chosen_reward_ema = chosen_r if prev_c_ema is None else (0.75 * prev_c_ema + 0.25 * chosen_r)
-                    min_guard_step = max(6, min(10, int(getattr(args, "warmup_steps", 3) or 3) + 3))
+                    self.chosen_reward_ema = chosen_r if prev_c_ema is None else (0.60 * prev_c_ema + 0.40 * chosen_r)
+                    over_cnt = int(getattr(self, "over_cap_streak", 0))
+                    self.over_cap_streak = (over_cnt + 1) if (dpo_max_margin > 0 and margin_val >= dpo_max_margin) else 0
+                    min_guard_step = max(4, min(7, int(getattr(args, "warmup_steps", 2) or 2) + 2))
                     if dpo_max_margin > 0 and cur_gstep >= min_guard_step:
-                        if self.margin_ema >= dpo_max_margin:
+                        spike_tripped = (margin_val >= dpo_max_margin * 1.35 and raw_loss < 0.26) or (self.over_cap_streak >= 2)
+                        if self.margin_ema >= dpo_max_margin or spike_tripped:
                             control.should_training_stop = True
                             _record_ev(
                                 {
@@ -2219,11 +2530,12 @@ def run_lora_training(
                                     "job_id": job_id,
                                     "step": cur_gstep,
                                     "margin_ema": round(self.margin_ema, 3),
+                                    "margin_step": margin_val,
                                     "chosen_reward_ema": round(self.chosen_reward_ema, 3),
                                     "cap": dpo_max_margin,
                                 }
                             )
-                        elif cur_gstep >= 8 and self.chosen_reward_ema < -0.30 and self.margin_ema >= (dpo_max_margin * 0.5):
+                        elif cur_gstep >= 5 and self.chosen_reward_ema < -0.20 and self.margin_ema >= (dpo_max_margin * 0.45):
                             control.should_training_stop = True
                             _record_ev(
                                 {
@@ -2240,6 +2552,8 @@ def run_lora_training(
 
         def on_step_end(self, args, state, control, optimizer=None, **kwargs):
             cur_step = int(state.global_step)
+            if self.phase == "sft":
+                ctl_state["last_completed_step"] = cur_step
 
             # 1. Rolling auto-save every 50 steps directly to `/cache/loras/<adapter>` + `hf_vol.commit()`
             #    so `--resume` ALWAYS picks up from at most 50 steps ago even on hard kill!
@@ -2266,6 +2580,7 @@ def run_lora_training(
                         _cache_holders.append((_cfg, bool(_cfg.use_cache)))
                         _cfg.use_cache = True
                 try:
+                    torch.cuda.empty_cache()
                     model.eval()
                     probe_ev = run_probe(
                         model=model,
@@ -2293,6 +2608,7 @@ def run_lora_training(
                         _cfg.use_cache = _prev_uc
                     if _was_training:
                         model.train()
+                    torch.cuda.empty_cache()
 
             # 2. Pre-timeout safety guard: if within 15 minutes of Modal's 24h ceiling, stop & export cleanly!
             if (time.monotonic() - t0) >= (TASK_TIMEOUT_SEC - 900):
@@ -2412,20 +2728,32 @@ def run_lora_training(
             tpl_kwargs["enable_thinking"] = norm_extra["enable_thinking"]
         return tokenizer.apply_chat_template(eff_msgs, **tpl_kwargs)
 
-    formatted_texts = (
-        [
-            {
-                "text": _render_chat(
-                    _apply_cot_mode_to_messages(r["messages"], cot_mode),
-                    add_gen=False,
-                    extra_tpl_kwargs=r.get("chat_template_kwargs"),
-                )
-            }
-            for r in sft_rows
-        ]
-        if sft_rows
-        else []
+    pad_cotless_sft = bool(
+        str(cot_mode or "strip").lower() == "keep" and family_spec.supports_enable_thinking_kwarg
     )
+    formatted_texts: list[dict[str, str]] = []
+    padded_empty_think_flags: list[bool] = []
+    if sft_rows:
+        for r in sft_rows:
+            r_kw = r.get("chat_template_kwargs") or {}
+            row_allow_pad = pad_cotless_sft and (r_kw.get("enable_thinking") is not False)
+            proj_msgs = _apply_cot_mode_to_messages(r["messages"], cot_mode, pad_missing_cot=row_allow_pad)
+            last_proj_asst = next((m for m in reversed(proj_msgs) if m.get("role") == "assistant"), None)
+            did_pad_empty_think = bool(
+                row_allow_pad
+                and last_proj_asst is not None
+                and str(last_proj_asst.get("content") or "").startswith("<think>\n\n</think>\n")
+            )
+            padded_empty_think_flags.append(did_pad_empty_think)
+            formatted_texts.append(
+                {
+                    "text": _render_chat(
+                        proj_msgs,
+                        add_gen=False,
+                        extra_tpl_kwargs=r.get("chat_template_kwargs"),
+                    )
+                }
+            )
     sft_ds = Dataset.from_list(formatted_texts) if formatted_texts else None
 
     # Compute target `max_steps` cleanly for `--add-steps N` bursts (`blenderbot` 3DGS burst style!):
@@ -2555,10 +2883,32 @@ def run_lora_training(
                         needs_final_only = (str(cot_mode or "strip").lower() == "keep" and len(asst_msgs) > 1) or has_stub
                         row_mask_meta.append((needs_final_only, len(asst_msgs)))
 
-                    if any(flag for flag, _ in row_mask_meta) and hasattr(tr, "train_dataset") and "labels" in tr.train_dataset.column_names:
-                        def _mask_prior_spans(example: dict[str, Any], idx: int) -> dict[str, Any]:
-                            if idx >= len(row_mask_meta) or not row_mask_meta[idx][0]:
-                                return example
+                    # Collect atomic ChatML boundary token IDs (`<|im_end|>`, `<|im_start|>`, `<|endoftext|>`) so
+                    # accidental `AddedToken` collisions inside prose/code (e.g. ``--stop "<|im_end|>"``) are masked
+                    # (`labels = -100`) everywhere EXCEPT the genuine turn-closing boundary at the end of a span!
+                    _unk_tid = getattr(tokenizer, "unk_token_id", None)
+                    _boundary_tids: set[int] = set()
+                    for _btok in ("<|im_end|>", "<|im_start|>", "<|endoftext|>"):
+                        try:
+                            _bid = tokenizer.convert_tokens_to_ids(_btok)
+                            if isinstance(_bid, int) and _bid >= 0 and _bid != _unk_tid:
+                                _boundary_tids.add(_bid)
+                        except Exception:
+                            pass
+
+                    _empty_think_prefix_len = 0
+                    if any(padded_empty_think_flags):
+                        try:
+                            _et_ids = tokenizer.encode("<think>\n\n</think>\n", add_special_tokens=False)
+                            if isinstance(_et_ids, list) and 1 <= len(_et_ids) <= 12:
+                                _empty_think_prefix_len = len(_et_ids)
+                        except Exception:
+                            _empty_think_prefix_len = 0
+
+                    if hasattr(tr, "train_dataset") and "labels" in tr.train_dataset.column_names and (
+                        any(flag for flag, _ in row_mask_meta) or _boundary_tids or _empty_think_prefix_len > 0
+                    ):
+                        def _mask_prior_and_interior_eos(example: dict[str, Any], idx: int) -> dict[str, Any]:
                             lbls = list(example["labels"])
                             spans: list[tuple[int, int]] = []
                             in_span = False
@@ -2572,13 +2922,33 @@ def run_lora_training(
                                     spans.append((s0, pos))
                             if in_span:
                                 spans.append((s0, len(lbls)))
-                            # Mask all spans before the final visible assistant span (never producing all -100 -> NaN!)
-                            if len(spans) >= 2:
+                            # 1. Mask accidental interior `<|im_end|>` / `<|im_start|>` tokens strictly inside a span
+                            #    (keep the final 2 tokens of each span untouched so real turn-ending `<|im_end|>\n` stays supervised!)
+                            if _boundary_tids:
+                                for sp_start, sp_end in spans:
+                                    for p_i in range(sp_start, max(sp_start, sp_end - 2)):
+                                        if lbls[p_i] in _boundary_tids:
+                                            lbls[p_i] = -100
+                            # 2. Mask earlier stripped assistant turns under `--cot keep` (never producing all -100 -> NaN!)
+                            if idx < len(row_mask_meta) and row_mask_meta[idx][0] and len(spans) >= 2:
                                 last_start = spans[-1][0]
-                                example["labels"] = [-100] * last_start + lbls[last_start:]
+                                lbls = [-100] * last_start + lbls[last_start:]
+                            # 3. On CoT-less harvested `davai` rows padded with `<think>\n\n</think>\n`, mask those
+                            #    tag tokens (`-100`) so only the post-`</think>` body (`da_ops` / prose) gets gradient!
+                            if (
+                                _empty_think_prefix_len > 0
+                                and idx < len(padded_empty_think_flags)
+                                and padded_empty_think_flags[idx]
+                                and spans
+                            ):
+                                f_start, f_end = spans[-1]
+                                if (f_end - f_start) >= (_empty_think_prefix_len + 2):
+                                    for p_j in range(f_start, f_start + _empty_think_prefix_len):
+                                        lbls[p_j] = -100
+                            example["labels"] = lbls
                             return example
 
-                        tr.train_dataset = tr.train_dataset.map(_mask_prior_spans, with_indices=True)
+                        tr.train_dataset = tr.train_dataset.map(_mask_prior_and_interior_eos, with_indices=True)
                 except Exception as mask_err:
                     _record_ev(
                         {
@@ -2630,6 +3000,10 @@ def run_lora_training(
                         _ric_causal._baffle_sft_masked_ce = False
                     try:
                         return _orig_cl(m, inputs, *args, **kwargs)
+                    except torch.cuda.OutOfMemoryError:
+                        # NEVER disable `_baffle_sft_masked_ce` on OOM (`OutOfMemoryError` subclasses `RuntimeError`,
+                        # and falling back to dense `[1, 65536, 100352]` logits would allocate +25 GiB!).
+                        raise
                     except (AttributeError, TypeError, RuntimeError, IndexError):
                         if getattr(_ric_causal, "_baffle_sft_masked_ce", False):
                             _ric_causal._baffle_sft_masked_ce = False
@@ -2660,17 +3034,37 @@ def run_lora_training(
                 try:
                     sft_res = trainer.train(resume_from_checkpoint=str(latest_sft_ckpt) if latest_sft_ckpt else None)
                     break
-                except torch.cuda.OutOfMemoryError:
-                    if sft_batch_size <= 1:
-                        raise
+                except torch.cuda.OutOfMemoryError as oom_exc:
                     import gc
 
-                    sft_batch_size = max(1, sft_batch_size // 2)
-                    sft_grad_accum = max(1, 4 // sft_batch_size)
+                    oom_msg = str(oom_exc)
                     del trainer
                     model.zero_grad(set_to_none=True)
                     gc.collect()
                     torch.cuda.empty_cache()
+                    if sft_batch_size <= 1:
+                        # Emergency-save any completed steps before raising built-in `RuntimeError` (so Modal host
+                        # environments without local `torch` never fail deserializing `torch.OutOfMemoryError`!).
+                        last_done = int(ctl_state.get("last_completed_step") or 0)
+                        last_saved = int(ctl_state.get("last_saved_step") or 0)
+                        if last_done > last_saved:
+                            try:
+                                _save_rolling_latest("sft", last_done, reason="emergency_oom_save")
+                            except Exception:
+                                pass
+                        _record_ev(
+                            {
+                                "event": "stage",
+                                "stage": "oom_error",
+                                "job_id": job_id,
+                                "step": last_done,
+                                "error": oom_msg[:400],
+                            }
+                        )
+                        raise RuntimeError(f"CUDA OutOfMemoryError after step {last_done}: {oom_msg}") from None
+
+                    sft_batch_size = max(1, sft_batch_size // 2)
+                    sft_grad_accum = max(1, 4 // sft_batch_size)
                     _record_ev(
                         {
                             "event": "stage",
@@ -2708,6 +3102,13 @@ def run_lora_training(
             import shutil as _sh_ts
 
             _sh_ts.copy2(root_ts, end_ckpt / "trainer_state.json")
+        # Release `SFTTrainer` + AdamW8bit buffers before DPO / 16-bit merge!
+        import gc as _gc_sft
+
+        del trainer
+        model.zero_grad(set_to_none=True)
+        _gc_sft.collect()
+        torch.cuda.empty_cache()
         _save_rolling_latest("sft_complete", sft_steps, reason="end_of_sft")
         # Always snapshot pre-DPO `sft_final_backup` right after SFT finishes so `--unwrap-dpo` /
         # `--from-adapter` works identically on combined SFT+DPO runs and standalone `--dpo-only` runs!
@@ -2782,8 +3183,12 @@ def run_lora_training(
             else:
                 eff_dpo_steps = 25
 
+        # Never over-iterate tiny tag-filtered DPO slices (e.g. `119` pairs in `tx_v2` hammered for 34 steps!)
+        if len(dpo_rows) < 240 and eff_dpo_steps > 0 and not dpo_only:
+            eff_dpo_steps = min(eff_dpo_steps, max(4, len(dpo_rows) // 12))
+
         eff_dpo_lr = dpo_lr if dpo_lr > 0 else (learning_rate * 0.04)
-        eff_dpo_warmup = min(5, max(1, eff_dpo_steps // 6))
+        eff_dpo_warmup = min(5, max(1, eff_dpo_steps // 5))
 
         _record_ev(
             {
@@ -2802,10 +3207,25 @@ def run_lora_training(
             }
         )
 
+        def _dpo_row_tpl_kwargs(r_orig: dict[str, Any], c_txt: str) -> dict[str, Any] | None:
+            raw_kw = dict(r_orig.get("chat_template_kwargs") or {})
+            # Under `--cot keep` on `<think>`-enabled RL models (`Ripple-65B-Preview`), ~91% of `dpo_pairs.jsonl`
+            # lack `<think>` in `chosen`. Prefilling `enable_thinking: False` (`<think>\n\n</think>\n`) on CoT-less
+            # pairs evaluates preference right after `</think>\n` instead of hammering `P("<think>") -> 0` at turn start!
+            if (
+                str(cot_mode or "strip").lower() == "keep"
+                and family_spec.supports_enable_thinking_kwarg
+                and "enable_thinking" not in raw_kw
+                and str(r_orig.get("failureMode") or "") != "leaked-cot-think-tag"
+                and not c_txt.lstrip().startswith("<think>")
+            ):
+                raw_kw["enable_thinking"] = False
+            return raw_kw or None
+
         dpo_ds = Dataset.from_list(
             [
                 {
-                    "prompt": _render_chat(p_msgs, add_gen=True, extra_tpl_kwargs=r_orig.get("chat_template_kwargs")),
+                    "prompt": _render_chat(p_msgs, add_gen=True, extra_tpl_kwargs=_dpo_row_tpl_kwargs(r_orig, c_txt)),
                     "chosen": c_txt,
                     "rejected": r_txt,
                     "dpo_weight": float(w_val),
@@ -2829,7 +3249,7 @@ def run_lora_training(
             gradient_accumulation_steps=4,
             warmup_steps=eff_dpo_warmup,
             learning_rate=eff_dpo_lr,
-            max_grad_norm=0.5,
+            max_grad_norm=0.25,
             lr_scheduler_type="cosine",
             optim="adamw_8bit",
             logging_steps=1,
@@ -2875,6 +3295,12 @@ def run_lora_training(
         dpo_out = dpo_trainer.train(resume_from_checkpoint=str(latest_dpo_ckpt) if latest_dpo_ckpt else None)
         dpo_sec = round(time.monotonic() - t_dpo0, 2)
         dpo_loss = float(getattr(dpo_out, "training_loss", 0.0))
+        import gc as _gc_dpo
+
+        del dpo_trainer
+        model.zero_grad(set_to_none=True)
+        _gc_dpo.collect()
+        torch.cuda.empty_cache()
     _jit_stop.set()
 
     if not merge_only:
@@ -3273,6 +3699,7 @@ def main(
     probe_max_tokens: int = 256,
     include_tags: str = "",
     exclude_tags: str = "",
+    replay_ratio: float = 0.0,
     cot_mode: str = "strip",
 ) -> None:
     # Fast RPC helper mode for pushing live mid-run control updates (`pause`, `stop_early`, `lr_scale`, `save_checkpoint`)!
@@ -3331,7 +3758,9 @@ def main(
         # gzipping so large Ergo-distilled corpora (~4.8 KB CoT/row) stay 3-4x smaller over Modal gRPC!
         if limit_lines <= 0 and not inc_tags and not exc_tags and not strip_host_cot:
             return Path(file_path).read_bytes()
+        eff_host_rep = min(0.85, max(0.0, float(replay_ratio or 0.0))) if inc_tags else 0.0
         kept: list[bytes] = []
+        replay_pool: list[bytes] = []
         with open(file_path, "rb") as f:
             for ln in f:
                 if not ln.strip():
@@ -3339,7 +3768,13 @@ def main(
                 if inc_tags or exc_tags or strip_host_cot:
                     try:
                         obj = json.loads(ln)
-                        if (inc_tags or exc_tags) and not _row_matches_tag_filter(obj, inc_tags, exc_tags):
+                        is_match = _row_matches_tag_filter(obj, inc_tags, exc_tags)
+                        is_replay_cand = (
+                            eff_host_rep > 0.0
+                            and not is_match
+                            and _row_matches_tag_filter(obj, set(), exc_tags)
+                        )
+                        if (inc_tags or exc_tags) and not is_match and not is_replay_cand:
                             continue
                         if strip_host_cot and isinstance(obj, dict):
                             mutated = False
@@ -3355,11 +3790,31 @@ def main(
                                         mutated = True
                             if mutated:
                                 ln = (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+                        norm_ln = ln if ln.endswith(b"\n") else ln + b"\n"
+                        if is_replay_cand:
+                            replay_pool.append(norm_ln)
+                            continue
                     except ValueError:
                         continue
                 kept.append(ln if ln.endswith(b"\n") else ln + b"\n")
-                if 0 < limit_lines <= len(kept) and not stride_across_file:
+                if 0 < limit_lines <= len(kept) and not stride_across_file and eff_host_rep <= 0.0:
                     break
+        if eff_host_rep > 0.0 and kept and replay_pool:
+            want_r = min(len(replay_pool), max(1, int(round(len(kept) * eff_host_rep / max(0.05, 1.0 - eff_host_rep)))))
+            r_stride = len(replay_pool) / float(want_r)
+            picked_r = [replay_pool[min(len(replay_pool) - 1, int(i * r_stride))] for i in range(want_r)]
+            blended_b: list[bytes] = []
+            ri = 0
+            r_step = len(kept) / float(max(1, len(picked_r)))
+            for mi, kb in enumerate(kept):
+                blended_b.append(kb)
+                while ri < len(picked_r) and (mi + 1) >= int((ri + 1) * r_step):
+                    blended_b.append(picked_r[ri])
+                    ri += 1
+            while ri < len(picked_r):
+                blended_b.append(picked_r[ri])
+                ri += 1
+            kept = blended_b
         if 0 < limit_lines < len(kept) and stride_across_file:
             # Stride across the entire DPO corpus instead of taking the first `limit_lines` rows
             # (which all originate from the first 1-2 harvested sessions!)
@@ -3367,11 +3822,13 @@ def main(
             kept = [kept[min(len(kept) - 1, int(i * step_f))] for i in range(limit_lines)]
         return b"".join(kept)
 
-    # Slice dataset cleanly when running fresh bounded bursts (`--steps 50` on a new `--from-adapter` v2 run:
-    # 50 steps * grad_accum 4 = 200 pairs; uploading 400 pairs is ~4 MB instead of uploading 26 MB over home uplink!).
+    # Slice dataset cleanly when running fresh bounded bursts (`--steps 140` on a new `--from-adapter` run:
+    # 140 steps * grad_accum 4 = 560 rows; striding 840-1120 rows across the file keeps uploads fast!).
     is_continuing_same_ckpt = bool((resume_adapter or (add_steps > 0)) and not from_adapter)
-    slice_n = (smoke_steps * 8) if (0 < smoke_steps <= 100 and not is_continuing_same_ckpt) else 0
-    dpo_slice_n = ((dpo_steps * 8) if (0 < dpo_steps <= 100) else slice_n)
+    slice_n = (smoke_steps * 6) if (0 < smoke_steps <= 400 and not is_continuing_same_ckpt) else 0
+    dpo_slice_n = ((dpo_steps * 8) if (0 < dpo_steps <= 150) else slice_n)
+    sft_arg: str | bytes = b""
+    dpo_arg: str | bytes = b""
     if merge_only or inspect_only:
         sft_gz = b""
         dpo_gz = b""
@@ -3395,6 +3852,22 @@ def main(
                 "exclude_tags": exclude_tags,
             }
         )
+        sft_arg = sft_gz
+        dpo_arg = dpo_gz
+        # Modal gRPC `.remote()` arguments cap around 64 MB; stream larger long-context corpora
+        # (`398 MB` `sft_tx_64ctx.jsonl`) via `hf_vol.batch_upload()` so full-epoch 64k runs never fail!
+        if (len(sft_gz) + len(dpo_gz)) > 28 * 1024 * 1024:
+            import io as _io
+
+            with hf_vol.batch_upload(force=True) as _up:
+                if len(sft_gz) > 16 * 1024 * 1024:
+                    _sft_rel = f"/forge_staging/{eff_job_id}_sft.jsonl.gz"
+                    _up.put_file(_io.BytesIO(sft_gz), _sft_rel)
+                    sft_arg = f"VOL_GZ:/cache{_sft_rel}"
+                if len(dpo_gz) > 16 * 1024 * 1024:
+                    _dpo_rel = f"/forge_staging/{eff_job_id}_dpo.jsonl.gz"
+                    _up.put_file(_io.BytesIO(dpo_gz), _dpo_rel)
+                    dpo_arg = f"VOL_GZ:/cache{_dpo_rel}"
 
     _emit_ev(
         {
@@ -3412,8 +3885,8 @@ def main(
     res = fn.remote(
         job_id=eff_job_id,
         base_model=base_model,
-        sft_jsonl=sft_gz,
-        dpo_jsonl=dpo_gz,
+        sft_jsonl=sft_arg,
+        dpo_jsonl=dpo_arg,
         adapter_name=adapter_name,
         lora_rank=lora_rank,
         max_seq_length=max_seq_length,
@@ -3448,6 +3921,7 @@ def main(
         probe_max_tokens=probe_max_tokens,
         include_tags=include_tags,
         exclude_tags=exclude_tags,
+        replay_ratio=replay_ratio,
         cot_mode=cot_mode,
     )
     print("BAFFLE_FORGE_DONE", json.dumps(res), flush=True)
