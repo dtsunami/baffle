@@ -728,29 +728,42 @@ export class ModalEphemeralManager {
     }
 
     const active = this.activeStreamCtrl;
-    if (action === 'act_now' && active && active.inThink()) {
-      active.actNow(String(steerNote || '').trim(), 'operator_act_now');
-      return {
-        ok: true,
-        handledInStream: true,
-        thinkBudgetTokens: this.thinkBudgetTokens,
-        maxTokensOverride: this.maxTokensOverride,
-      };
-    }
-    // If wheeling `thinkBudget` down below already-streamed `<think>` tokens, flush `<think>` immediately!
-    if (
-      active &&
-      active.inThink() &&
-      this.thinkBudgetTokens !== null &&
-      active.estThinkTokens() >= Math.max(1, this.thinkBudgetTokens)
-    ) {
-      active.actNow('', 'think_budget_cap');
-      return {
-        ok: true,
-        handledInStream: true,
-        thinkBudgetTokens: this.thinkBudgetTokens,
-        maxTokensOverride: this.maxTokensOverride,
-      };
+    if (active) {
+      if (action === 'act_now' && active.inThink()) {
+        active.actNow(String(steerNote || '').trim(), 'operator_act_now');
+        return {
+          ok: true,
+          handledInStream: true,
+          thinkBudgetTokens: this.thinkBudgetTokens,
+          maxTokensOverride: this.maxTokensOverride,
+        };
+      }
+      // If wheeling `thinkBudget` down below already-streamed `<think>` tokens, flush `<think>` immediately!
+      if (
+        active.inThink() &&
+        this.thinkBudgetTokens !== null &&
+        active.estThinkTokens() >= Math.max(1, this.thinkBudgetTokens)
+      ) {
+        active.actNow('', 'think_budget_cap');
+        return {
+          ok: true,
+          handledInStream: true,
+          thinkBudgetTokens: this.thinkBudgetTokens,
+          maxTokensOverride: this.maxTokensOverride,
+        };
+      }
+      // Idempotency across multi-tick mouse-wheel bursts: once Pass 1 has ALREADY been cut and Pass 2
+      // is transitioning on the KV cache (0 visible text yet), subsequent wheel ticks (`512 -> 256 -> 0`)
+      // or duplicate empty `act_now` presses MUST report `handledInStream: true` so the caller never
+      // mistakes the Pass 1 -> Pass 2 TTFT window for an unhandled cloud stream and aborts Pass 2!
+      if (active.isTransitioningToAct() && !(action === 'act_now' && String(steerNote || '').trim())) {
+        return {
+          ok: true,
+          handledInStream: true,
+          thinkBudgetTokens: this.thinkBudgetTokens,
+          maxTokensOverride: this.maxTokensOverride,
+        };
+      }
     }
 
     return {
@@ -1341,6 +1354,41 @@ export class ModalEphemeralManager {
             ? temperature
             : (modelSpec.defaultTemperature ?? 0.2);
 
+        const abortRemoteStream = (sid) => {
+          if (!sid || !self.workerUrl || !self.workerPubKey) return;
+          sealToPublicKey(
+            JSON.stringify({ op: 'abort', streamId: sid, ts: Date.now() }),
+            self.workerPubKey,
+          )
+            .then((sealedAbort) =>
+              fetch(`${self.workerUrl}/e2ee/abort`, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify(sealedAbort),
+                signal: AbortSignal.timeout(2000),
+              }),
+            )
+            .catch(() => {});
+        };
+
+        // Turn-scoped controller kept alive across Pass 1 -> Pass 2 so rapid mouse-wheel bursts
+        // (`auto -> 4k -> ... -> 0`) stay idempotent during Pass 2's KV-prefill TTFT window!
+        const turnCtrlState = {
+          activePassCtrl: null,
+          cutPendingOrDone: false,
+          sawAnyVisibleText: false,
+        };
+        const turnCtrl = {
+          inThink: () => Boolean(turnCtrlState.activePassCtrl?.inThink()),
+          estThinkTokens: () => turnCtrlState.activePassCtrl?.estThinkTokens() ?? 0,
+          isTransitioningToAct: () => turnCtrlState.cutPendingOrDone && !turnCtrlState.sawAnyVisibleText,
+          actNow: (steerNote = '', reason = 'operator_act_now') => {
+            turnCtrlState.cutPendingOrDone = true;
+            turnCtrlState.activePassCtrl?.actNow(steerNote, reason);
+          },
+        };
+        if (startsInThink) self.activeStreamCtrl = turnCtrl;
+
         /**
          * Stream one E2EE pass. Supports live mid-`<think>` `actNow(steerNote)` interruption + dynamic
          * `thinkBudgetTokens` soft-cap, chaining Pass 2 directly from vLLM's prefix KV cache!
@@ -1354,9 +1402,13 @@ export class ModalEphemeralManager {
           passPresencePenalty = modelSpec.defaultPresencePenalty,
         }) {
           const replyKey = crypto.randomBytes(32);
+          const streamId = `bf-${crypto.randomBytes(8).toString('hex')}`;
           const splitter = new ThinkTagStreamSplitter({ startsInThink: passStartsInThink });
           const passAc = new AbortController();
-          const onOuterAbort = () => passAc.abort();
+          const onOuterAbort = () => {
+            passAc.abort();
+            abortRemoteStream(streamId);
+          };
           signal?.addEventListener('abort', onOuterAbort, { once: true });
           let passThinkChars = 0;
           let passThinkChecked = 0;
@@ -1375,11 +1427,12 @@ export class ModalEphemeralManager {
             estThinkTokens: () => Math.ceil(passThinkChars / 3.8),
             actNow: (steerNote = '', reason = 'operator_act_now') => {
               if (forcedActNow) return;
+              turnCtrlState.cutPendingOrDone = true;
               forcedActNow = { steerNote: String(steerNote || '').trim(), reason };
               passAc.abort();
             },
           };
-          if (passStartsInThink) self.activeStreamCtrl = ctrlHandle;
+          if (passStartsInThink) turnCtrlState.activePassCtrl = ctrlHandle;
 
           const noteThinkDelta = (d) => {
             passThinkChars += d.length;
@@ -1407,7 +1460,10 @@ export class ModalEphemeralManager {
 
           const noteVisibleDelta = (d) => {
             accumVisibleText += d;
-            if (/\S/.test(d)) passTextChars += d.length;
+            if (/\S/.test(d)) {
+              passTextChars += d.length;
+              turnCtrlState.sawAnyVisibleText = true;
+            }
             if (
               injectCfg.enabled &&
               opRepeatRescues < injectCfg.maxRescues &&
@@ -1426,6 +1482,8 @@ export class ModalEphemeralManager {
 
           try {
             const inner = {
+              streamId,
+              cancelPrior: true,
               model: self.model,
               ...(self.activeLora ? { lora: self.activeLora } : {}),
               ...(self.guidedProtocol ? { guidedProtocol: true } : {}),
@@ -1545,7 +1603,7 @@ export class ModalEphemeralManager {
           } catch (err) {
             if ((!cycledThink && !forcedActNow && !repeatedOpsHit) || signal?.aborted) throw err;
           } finally {
-            if (self.activeStreamCtrl === ctrlHandle) self.activeStreamCtrl = null;
+            if (turnCtrlState.activePassCtrl === ctrlHandle) turnCtrlState.activePassCtrl = null;
             signal?.removeEventListener('abort', onOuterAbort);
             replyKey.fill(0);
           }
@@ -1578,6 +1636,7 @@ export class ModalEphemeralManager {
           totalOutToks += u.out || 0;
         };
 
+        try {
         let curRes;
         const p1Gen = runPass({
           passStartsInThink: startsInThink,
@@ -1702,6 +1761,9 @@ export class ModalEphemeralManager {
           };
         }
         yield { t: 'stop', reason: curRes.stopReason };
+        } finally {
+          if (self.activeStreamCtrl === turnCtrl) self.activeStreamCtrl = null;
+        }
       },
       async countTokens() {
         return null;

@@ -652,4 +652,6 @@ node .\bin\baffle.js forge train -m ripple-65b-preview `
     --gpu 1xb300 `
     --push-to-hub dfstar/ripple65b-instruct-tx-64k-v1
    · artifact #123 (powershell, 4 lines) — ctrl+a to save or copy
-                                                                                   
+
+
+node .\bin\baffle.js serve --modal 1xb300 -m ripple-65b-preview --lora ripple65b_instruct_tx_64k_v1 --ctx 1m

@@ -613,7 +613,7 @@ def build_vllm_serve_cmd(
         eff_max_seqs = str(min(max(8, concurrency), 16 if is_inkling else 128))
     else:
         eff_gpu_util = "0.96" if ctx_len >= 524288 else "0.92"
-        eff_max_seqs = "2" if ctx_len >= 524288 else ("4" if (is_inkling or ctx_len >= 262144) else "16")
+        eff_max_seqs = "8" if ctx_len >= 524288 else ("8" if (is_inkling or ctx_len >= 262144) else "16")
 
     cmd: list[str] = [
         "vllm",

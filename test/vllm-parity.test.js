@@ -1283,12 +1283,19 @@ describe('Distill Staged-Seed Passthrough, Stratified Sampling & Rejection Telem
     const slowThinkHold = new Promise((r) => {
       releaseSlowThink = r;
     });
+    const seenAborts = [];
 
     const srv = http.createServer(async (req, res) => {
       const chunks = [];
       for await (const c of req) chunks.push(c);
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       const plain = JSON.parse((await openSealed(body, workerKp.publicKey, workerKp.privateKey)).toString('utf8'));
+      if (req.url === '/e2ee/abort') {
+        seenAborts.push(plain);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, cancelled: 1 }));
+        return;
+      }
       seenCalls.push(plain);
       const rk = Buffer.from(plain.replyKey, 'base64');
       res.writeHead(200, { 'content-type': 'application/x-ndjson' });
@@ -1347,10 +1354,20 @@ describe('Distill Staged-Seed Passthrough, Stratified Sampling & Rejection Telem
       await firstThinkP;
       const ctrlRes = mgr.control({ action: 'act_now', steerNote: 'just read src/ui/App.jsx first' });
       expect(ctrlRes.handledInStream).toBe(true);
+      // Rapid multi-tick mouse-wheel shrink down to 0 (`512 -> 256 -> 0`) arriving during Pass 2's
+      // TTFT window MUST stay idempotent (`handledInStream: true`) so davai never aborts Pass 2!
+      for (const tb of [512, 256, 0]) {
+        const wheelRes = mgr.control({ action: 'set_budgets', thinkBudget: tb });
+        expect(wheelRes.handledInStream).toBe(true);
+        expect(wheelRes.thinkBudgetTokens).toBe(tb);
+      }
       releaseSlowThink();
       await streamTask;
 
       expect(seenCalls).toHaveLength(2);
+      expect(seenCalls[0].cancelPrior).toBe(true);
+      expect(seenCalls[1].cancelPrior).toBe(true);
+      expect(seenCalls[1].streamId).not.toBe(seenCalls[0].streamId);
       expect(seenCalls[1].chat_template_kwargs.enable_thinking).toBe(false);
       expect(seenCalls[1].chat_template_kwargs.prefill_thinking).toContain(
         'Deliberating over five possible refactor plans...',
@@ -1359,6 +1376,27 @@ describe('Distill Staged-Seed Passthrough, Stratified Sampling & Rejection Telem
         '[Operator live steer — pivot immediately]: just read src/ui/App.jsx first',
       );
       expect(textOut).toContain('"src/ui/App.jsx"');
+      expect(mgr.activeStreamCtrl).toBeNull();
+
+      // Verify outer AbortSignal (`Esc` cancel) dispatches `/e2ee/abort` to free vLLM sequence slots immediately:
+      const cancelAc = new AbortController();
+      seenCalls.length = 0;
+      const cancelTask = (async () => {
+        for await (const ev of mgr.asProviderAdapter().send({
+          system: 'sys',
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'long task' }] }],
+          signal: cancelAc.signal,
+        })) {
+          if (ev.t === 'thinking' || ev.t === 'text') {
+            cancelAc.abort();
+          }
+        }
+      })().catch(() => {});
+      await cancelTask;
+      await new Promise((r) => setTimeout(r, 40));
+      expect(seenAborts.length).toBeGreaterThanOrEqual(1);
+      expect(seenAborts[0].op).toBe('abort');
+      expect(seenAborts[0].streamId).toMatch(/^bf-/);
     } finally {
       releaseSlowThink?.();
       await new Promise((r) => srv.close(r));

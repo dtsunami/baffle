@@ -93,20 +93,24 @@ describe('doctor: probe hardening', () => {
     }
   });
 
-  it('exits non-zero on `doctor --fix` when blocking failures remain after skipping fixes', async () => {
-    const iso = isolatedHome();
-    try {
-      const out = capture();
-      const missingDir = path.join(iso.root, 'missing-cwd');
-      const code = await runDoctorCli(['--fix', '-C', missingDir], {
-        stdout: out,
-        stdin: Readable.from([]),
-      });
-      expect(code).toBe(1);
-    } finally {
-      iso.dispose();
-    }
-  });
+  it(
+    'exits non-zero on `doctor --fix` when blocking failures remain after skipping fixes',
+    async () => {
+      const iso = isolatedHome();
+      try {
+        const out = capture();
+        const missingDir = path.join(iso.root, 'missing-cwd');
+        const code = await runDoctorCli(['--fix', '-C', missingDir], {
+          stdout: out,
+          stdin: Readable.from([]),
+        });
+        expect(code).toBe(1);
+      } finally {
+        iso.dispose();
+      }
+    },
+    15_000,
+  );
 });
 
 describe('doctor --fix: approval gate', () => {

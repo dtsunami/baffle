@@ -572,9 +572,42 @@ def _run_ephemeral_worker_impl(
             "ciphertext": base64.b64encode(ct).decode("ascii"),
         }
 
+    active_stream_tasks: dict[str, asyncio.Task] = {}
+
+    async def _cancel_vllm_streams(exclude_id: str = "", target_id: str = "") -> int:
+        """Immediately tear down active container-local `127.0.0.1:8001` httpx streams so vLLM aborts
+        cancelled/preempted sequences in <1ms instead of letting zombie generations clog `max_num_seqs`!
+        """
+        targets: list[asyncio.Task] = []
+        if target_id:
+            t = active_stream_tasks.pop(target_id, None)
+            if t is not None:
+                targets.append(t)
+        else:
+            for sid in list(active_stream_tasks.keys()):
+                if sid != exclude_id:
+                    t = active_stream_tasks.pop(sid, None)
+                    if t is not None:
+                        targets.append(t)
+        for t in targets:
+            if not t.done():
+                t.cancel()
+        if targets:
+            await asyncio.gather(*targets, return_exceptions=True)
+        return len(targets)
+
+    @api.post("/e2ee/abort", response_model=None)
+    async def abort_stream(body: dict):
+        inner = unseal_json(body)
+        last_activity[0] = time.monotonic()
+        sid = str(inner.get("streamId") or "")
+        cancelled = await _cancel_vllm_streams(target_id=sid)
+        return {"ok": True, "cancelled": cancelled}
+
     @api.post("/e2ee/shutdown", response_model=None)
     async def shutdown(body: dict):
         _ = unseal_json(body)
+        await _cancel_vllm_streams()
         threading.Timer(0.1, kill_everything).start()
         return {"ok": True}
 
@@ -583,6 +616,9 @@ def _run_ephemeral_worker_impl(
         last_activity[0] = time.monotonic()
         inner = unseal_json(body)
         reply_key = base64.b64decode(inner["replyKey"])
+        stream_id = str(inner.get("streamId") or f"s-{time.monotonic_ns()}")
+        if inner.get("cancelPrior", True):
+            await _cancel_vllm_streams(exclude_id=stream_id)
 
         vllm_payload = build_vllm_chat_payload(
             model=model_repo if serving_merged else (inner.get("lora") or model_repo),
@@ -603,105 +639,156 @@ def _run_ephemeral_worker_impl(
             ctx_len=effective_max_len,
         )
 
-        async def event_generator():
+        q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=64)
+
+        async def _pump_vllm() -> None:
             seq = 0
             req_t0 = time.monotonic()
             prev_tok_t = req_t0
             first_tok_emitted = False
             vllm_finish_reason: str | None = None
-            async with httpx.AsyncClient(timeout=None) as client:
-                active_payload = dict(vllm_payload)
-                for _attempt in range(2):
-                    async with client.stream(
-                        "POST",
-                        "http://127.0.0.1:8001/v1/chat/completions",
-                        json=active_payload,
-                    ) as resp:
-                        if resp.status_code >= 400:
-                            err_body = (await resp.aread()).decode("utf-8", errors="replace")
-                            clamped = clamp_max_tokens_from_400(err_body) if (_attempt == 0 and resp.status_code == 400) else None
-                            if clamped is not None and clamped < int(active_payload.get("max_tokens", 8192)):
-                                active_payload["max_tokens"] = clamped
-                                continue
-                            yield seal_stream_event(
-                                {
-                                    "t": "error",
-                                    "status": resp.status_code,
-                                    "message": f"vLLM HTTP {resp.status_code}: {err_body[:600]}",
-                                },
-                                reply_key,
-                                seq,
-                            )
-                            return
-                        async for raw_line in resp.aiter_lines():
-                            now_t = time.monotonic()
-                            last_activity[0] = now_t
-                            if not raw_line.startswith("data: "):
-                                continue
-                            data_str = raw_line[6:].strip()
-                            if data_str == "[DONE]":
-                                # Archive the 7 first-request Triton MoE routing kernels (`_route_tokens_kernel`,
-                                # `_situ_quantize_kernel`, etc.) into `jit_cu132_sm100.tar` once after Turn 1!
-                                if not first_turn_jit_synced[0]:
-                                    first_turn_jit_synced[0] = True
-                                    threading.Thread(target=_sync_jit_to_volume, daemon=True).start()
-                                hw_end = await asyncio.to_thread(_sample_vllm_and_gpu_metrics)
-                                yield seal_stream_event(
-                                    {
-                                        "t": "telem",
-                                        "elapsedMs": round((now_t - req_t0) * 1000, 2),
-                                        **hw_end,
-                                    },
-                                    reply_key,
-                                    seq,
+            try:
+                async with httpx.AsyncClient(timeout=None) as client:
+                    active_payload = dict(vllm_payload)
+                    for _attempt in range(2):
+                        async with client.stream(
+                            "POST",
+                            "http://127.0.0.1:8001/v1/chat/completions",
+                            json=active_payload,
+                        ) as resp:
+                            if resp.status_code >= 400:
+                                err_body = (await resp.aread()).decode("utf-8", errors="replace")
+                                clamped = (
+                                    clamp_max_tokens_from_400(err_body)
+                                    if (_attempt == 0 and resp.status_code == 400)
+                                    else None
                                 )
-                                seq += 1
-                                stop_reason = "max_tokens" if vllm_finish_reason == "length" else "end_turn"
-                                yield seal_stream_event({"t": "stop", "reason": stop_reason}, reply_key, seq)
-                                seq += 1
-                                break
-                            chunk = json.loads(data_str)
-                            if chunk.get("usage"):
-                                u = chunk["usage"]
-                                yield seal_stream_event(
-                                    {
-                                        "t": "usage",
-                                        "in": u.get("prompt_tokens", 0),
-                                        "out": u.get("completion_tokens", 0),
-                                    },
-                                    reply_key,
-                                    seq,
+                                if clamped is not None and clamped < int(active_payload.get("max_tokens", 8192)):
+                                    active_payload["max_tokens"] = clamped
+                                    continue
+                                await q.put(
+                                    seal_stream_event(
+                                        {
+                                            "t": "error",
+                                            "status": resp.status_code,
+                                            "message": f"vLLM HTTP {resp.status_code}: {err_body[:600]}",
+                                        },
+                                        reply_key,
+                                        seq,
+                                    )
                                 )
-                                seq += 1
-                            choices = chunk.get("choices") or []
-                            if not choices:
-                                continue
-                            if choices[0].get("finish_reason"):
-                                vllm_finish_reason = choices[0]["finish_reason"]
-                            delta = choices[0].get("delta") or {}
-                            reasoning = delta.get("reasoning_content") or delta.get("reasoning")
-                            content = delta.get("content")
-                            if reasoning or content:
-                                itl_ms = round((now_t - (req_t0 if not first_tok_emitted else prev_tok_t)) * 1000, 3)
-                                first_tok_emitted = True
-                                prev_tok_t = now_t
-                            else:
-                                itl_ms = 0.0
-                            if reasoning:
-                                yield seal_stream_event(
-                                    {"t": "thinking", "delta": reasoning, "itlMs": itl_ms},
-                                    reply_key,
-                                    seq,
-                                )
-                                seq += 1
-                            if content:
-                                yield seal_stream_event(
-                                    {"t": "text", "delta": content, "itlMs": itl_ms},
-                                    reply_key,
-                                    seq,
-                                )
-                                seq += 1
+                                return
+                            async for raw_line in resp.aiter_lines():
+                                now_t = time.monotonic()
+                                last_activity[0] = now_t
+                                if not raw_line.startswith("data: "):
+                                    continue
+                                data_str = raw_line[6:].strip()
+                                if data_str == "[DONE]":
+                                    # Archive first-request Triton/FlashInfer JIT kernels once after Turn 1!
+                                    if not first_turn_jit_synced[0]:
+                                        first_turn_jit_synced[0] = True
+                                        threading.Thread(target=_sync_jit_to_volume, daemon=True).start()
+                                    hw_end = await asyncio.to_thread(_sample_vllm_and_gpu_metrics)
+                                    await q.put(
+                                        seal_stream_event(
+                                            {
+                                                "t": "telem",
+                                                "elapsedMs": round((now_t - req_t0) * 1000, 2),
+                                                **hw_end,
+                                            },
+                                            reply_key,
+                                            seq,
+                                        )
+                                    )
+                                    seq += 1
+                                    stop_reason = "max_tokens" if vllm_finish_reason == "length" else "end_turn"
+                                    await q.put(seal_stream_event({"t": "stop", "reason": stop_reason}, reply_key, seq))
+                                    seq += 1
+                                    break
+                                chunk = json.loads(data_str)
+                                if chunk.get("usage"):
+                                    u = chunk["usage"]
+                                    await q.put(
+                                        seal_stream_event(
+                                            {
+                                                "t": "usage",
+                                                "in": u.get("prompt_tokens", 0),
+                                                "out": u.get("completion_tokens", 0),
+                                            },
+                                            reply_key,
+                                            seq,
+                                        )
+                                    )
+                                    seq += 1
+                                choices = chunk.get("choices") or []
+                                if not choices:
+                                    continue
+                                if choices[0].get("finish_reason"):
+                                    vllm_finish_reason = choices[0]["finish_reason"]
+                                delta = choices[0].get("delta") or {}
+                                reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                                content = delta.get("content")
+                                if reasoning or content:
+                                    itl_ms = round((now_t - (req_t0 if not first_tok_emitted else prev_tok_t)) * 1000, 3)
+                                    first_tok_emitted = True
+                                    prev_tok_t = now_t
+                                else:
+                                    itl_ms = 0.0
+                                if reasoning:
+                                    await q.put(
+                                        seal_stream_event(
+                                            {"t": "thinking", "delta": reasoning, "itlMs": itl_ms},
+                                            reply_key,
+                                            seq,
+                                        )
+                                    )
+                                    seq += 1
+                                if content:
+                                    await q.put(
+                                        seal_stream_event(
+                                            {"t": "text", "delta": content, "itlMs": itl_ms},
+                                            reply_key,
+                                            seq,
+                                        )
+                                    )
+                                    seq += 1
+                            break
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                try:
+                    q.put_nowait(
+                        seal_stream_event(
+                            {"t": "error", "status": 502, "message": f"vLLM stream error: {exc}"},
+                            reply_key,
+                            seq,
+                        )
+                    )
+                except asyncio.QueueFull:
+                    pass
+            finally:
+                active_stream_tasks.pop(stream_id, None)
+                try:
+                    q.put_nowait(None)
+                except asyncio.QueueFull:
+                    pass
+
+        pump_task = asyncio.create_task(_pump_vllm())
+        active_stream_tasks[stream_id] = pump_task
+
+        async def event_generator():
+            try:
+                while True:
+                    item = await q.get()
+                    if item is None:
                         break
+                    yield item
+            finally:
+                active_stream_tasks.pop(stream_id, None)
+                if not pump_task.done():
+                    pump_task.cancel()
+                    await asyncio.gather(pump_task, return_exceptions=True)
 
         return StreamingResponse(event_generator(), media_type="application/x-ndjson")
 
