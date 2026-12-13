@@ -200,6 +200,7 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
   let probeMaxTokens = 256;
   let smokeSteps = 0;
   let addSteps = 0;
+  let gradAccum = 0;
   let dpoOnly = false;
   let mergeOnly = sub === 'merge';
   let inspectOnly = sub === 'inspect';
@@ -302,6 +303,7 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
     else if (a === '--probe-max-tokens') probeMaxTokens = Math.max(64, Number(argv[++i] || 256));
     else if (a === '--smoke-steps' || a === '--steps') smokeSteps = Number(argv[++i] || 5);
     else if (a === '--smoke') smokeSteps = 5;
+    else if (a === '--grad-accum' || a === '--gradient-accumulation-steps') gradAccum = Math.max(0, Number(argv[++i] || 0));
     else if (a === '--dpo-only') dpoOnly = true;
     else if (a === '--merge-only') {
       mergeOnly = true;
@@ -407,6 +409,7 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
     probeMaxTokens,
     smokeSteps,
     addSteps,
+    gradAccum,
     dpoOnly,
     mergeOnly,
     sftOnlyBackup,
@@ -465,7 +468,7 @@ export function formatForgeDryRunSummary(ctl) {
   return (
     `Baffle Forge LoRA SFT + DPO Trainer\n` +
     `  Base Model : ${ctl.baseModel} (family=${getModelSpec(ctl.baseModel).family || 'auto'}, 4bit=${ctl.loadIn4bitMode})\n` +
-    `  Adapter    : /cache/loras/${ctl.adapterName}${ctl.fromAdapter ? ` (branched from /cache/loras/${ctl.fromAdapter}/sft_final_backup!)` : ctl.sftOnlyBackup ? '/sft_final_backup [UNWRAP DPO -> SFT-ONLY]' : ''} (rank=${ctl.loraRank}, maxSeq=${ctl.maxSeqLength}, lr=${ctl.learningRate})\n` +
+    `  Adapter    : /cache/loras/${ctl.adapterName}${ctl.fromAdapter ? ` (branched from /cache/loras/${ctl.fromAdapter}/sft_final_backup!)` : ctl.sftOnlyBackup ? '/sft_final_backup [UNWRAP DPO -> SFT-ONLY]' : ''} (rank=${ctl.loraRank}, maxSeq=${ctl.maxSeqLength}, lr=${ctl.learningRate}${ctl.gradAccum > 0 ? `, gradAccum=${ctl.gradAccum}` : ''})\n` +
     `  GPU        : ${ctl.gpu}${modeTag}${ctl.resumeAdapter ? ' [RESUME]' : ''}${ctl.dpoOnly ? ` [DPO-ONLY · loss=${ctl.dpoLossType} · smooth=${ctl.dpoLabelSmoothing} · rpo=${ctl.dpoRpoAlpha} · beta=${ctl.dpoBeta} · lr=${ctl.dpoLr} · maxMargin=${ctl.dpoMaxMargin}${ctl.noHesitantDpo ? ' · syntax-only' : ''}]` : ''}\n` +
     `  Exports    : merge16bit=${ctl.merge16bit} (-> /cache/merged/${targetMergedLabel}) · gguf=${ctl.exportGguf || 'none'}${ctl.pushToHub ? ` · hub=${ctl.pushToHub} (private)` : ''}\n` +
     `  SFT Data   : ${sftDesc}\n` +
@@ -504,6 +507,7 @@ export class ForgeTrainController extends EventEmitter {
     this.probePrompts = Number(opts.probePrompts || 4);
     this.probeMaxTokens = Number(opts.probeMaxTokens || 256);
     this.addSteps = Number(opts.addSteps || 0);
+    this.gradAccum = Math.max(0, Number(opts.gradAccum || 0));
     this.dpoOnly = Boolean(opts.dpoOnly);
     this.mergeOnly = Boolean(opts.mergeOnly);
     this.sftOnlyBackup = Boolean(opts.sftOnlyBackup);
@@ -678,8 +682,12 @@ export class ForgeTrainController extends EventEmitter {
         this.#pushLog(`⚠ Probe failed at ${ev.phase} step ${ev.step}: ${ev.error}`);
       } else {
         const pct = (x) => (typeof x === 'number' ? `${Math.round(x * 100)}%` : '—');
+        const splitTag =
+          typeof ev.thinking_ok_rate === 'number' || typeof ev.non_thinking_ok_rate === 'number'
+            ? ` [think=${pct(ev.thinking_ok_rate)} zeroCoT=${pct(ev.non_thinking_ok_rate)}]`
+            : '';
         this.#pushLog(
-          `◆ Probe @${ev.phase} step ${ev.step}: protocol=${pct(ev.protocol_ok_rate)} ` +
+          `◆ Probe @${ev.phase} step ${ev.step}: protocol=${pct(ev.protocol_ok_rate)}${splitTag} ` +
             `payload=${pct(ev.payload_ok_rate)} sentinel=${pct(ev.sentinel_ok_rate)} (n=${ev.n}, ${ev.probe_ms}ms)`,
         );
       }
@@ -742,6 +750,7 @@ export class ForgeTrainController extends EventEmitter {
         : []),
       ...(this.smokeSteps > 0 ? ['--smoke-steps', String(this.smokeSteps)] : []),
       ...(this.addSteps > 0 ? ['--add-steps', String(this.addSteps)] : []),
+      ...(this.gradAccum > 0 ? ['--grad-accum', String(this.gradAccum)] : []),
       ...(this.dpoOnly ? ['--dpo-only'] : []),
       ...(this.mergeOnly ? ['--merge-only'] : []),
       ...(this.sftOnlyBackup ? ['--sft-only-backup'] : []),

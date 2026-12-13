@@ -330,7 +330,7 @@ export async function startOpenAiBridge({
         rawTplKw.enable_next_steps === undefined &&
         (inferredOps || Boolean(rawTplKw.enable_tx ?? rawTplKw.code_mode))
       ) {
-        rawTplKw.enable_engineer = true;
+        rawTplKw.enable_engineer = /Engineer mode:|Next Steps/.test(split.system);
       }
       if (rawTplKw.enable_thinking === undefined) {
         const effSpec = getModelSpec(modalManager.model);

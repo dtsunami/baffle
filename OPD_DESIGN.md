@@ -146,21 +146,21 @@ def opd_step(
     if T == 0:
         return 0.0
 
-    # 2. TEACHER GRADING PASS (1 parallel prefill pass, no_grad, cache ONLY top-64 logprobs -> ~3 KB VRAM!)
+    # 2. TEACHER GRADING PASS (1 parallel prefill pass, no_grad, `logits_to_keep=T+1` avoids +25-50 GiB dense prompt logits!)
     model.set_adapter("sft_teacher")
     with torch.no_grad():
         seq_t = torch.cat([x_teacher_ids, y_ids], dim=1)  # [1, L_t + T]
-        logits_t = model(input_ids=seq_t).logits[:, x_teacher_ids.shape[1] - 1 : -1, :]  # [1, T, V]
+        logits_t = model(input_ids=seq_t, logits_to_keep=T + 1).logits[:, :-1, :]  # [1, T, V]
         logp_t_full = F.log_softmax(logits_t.float(), dim=-1)
         t_topk_logp, t_topk_idx = torch.topk(logp_t_full, k=topk, dim=-1)  # [1, T, 64]
         # Renormalize top-k teacher distribution so KL is exact on the support
         t_probs = F.softmax(t_topk_logp, dim=-1)
         del logits_t, logp_t_full
 
-    # 3. STUDENT BACKWARD PASS (dense per-token Reverse KL on student's own rollout states!)
+    # 3. STUDENT BACKWARD PASS (dense per-token Reverse KL on student's own rollout states, `logits_to_keep=T+1`!)
     model.set_adapter("student")
     model.train()
-    logits_s = model(input_ids=seq_s).logits[:, x_student_ids.shape[1] - 1 : -1, :]  # [1, T, V]
+    logits_s = model(input_ids=seq_s, logits_to_keep=T + 1).logits[:, :-1, :]  # [1, T, V]
     logp_s_full = F.log_softmax(logits_s.float(), dim=-1)
     s_topk_logp = torch.gather(logp_s_full, dim=-1, index=t_topk_idx)  # [1, T, 64]
     s_probs = s_topk_logp.exp()

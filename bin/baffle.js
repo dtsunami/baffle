@@ -158,6 +158,9 @@ export function parseBaffleArgs(argv) {
       case '--all':
         out.extended = true;
         break;
+      case '--eval-both-cot':
+        out.evalBothCot = true;
+        break;
       case '--core':
         out.core = true;
         break;
@@ -1247,7 +1250,13 @@ async function main() {
             : rawTail.includes('--core')
               ? 'core'
               : 'full';
-        const rep = await runForgeEval({ adapter: s.router, arm, suite, padContext: rawTail.includes('--pad-context') });
+        const rep = await runForgeEval({
+          adapter: s.router,
+          arm,
+          suite,
+          padContext: rawTail.includes('--pad-context'),
+          evalBothCot: rawTail.includes('--eval-both-cot'),
+        });
         if (parsedEvalArgs.json) {
           process.stdout.write(JSON.stringify(rep, null, 2) + '\n');
         } else {

@@ -241,7 +241,13 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
             : rest.includes('--core')
               ? 'core'
               : 'full';
-        const rep = await runForgeEval({ adapter: session.router, arm, suite, padContext: rest.includes('--pad-context') });
+        const rep = await runForgeEval({
+          adapter: session.router,
+          arm,
+          suite,
+          padContext: rest.includes('--pad-context'),
+          evalBothCot: rest.includes('--eval-both-cot'),
+        });
         push({
           role: 'system',
           text: formatForgeEvalCard(rep, {

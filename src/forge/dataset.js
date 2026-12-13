@@ -543,6 +543,8 @@ export function buildForgeDataset({
   maxPromptChars = 56_000,
   maxSingleTurnChars = 32_000,
   maxTurnsPerSession = 40,
+  maxTx64HarvestRows = 950,
+  zeroCotCloneRate = 0.15,
 } = {}) {
   const sftRows = [];
   const dpoPairs = [];
@@ -619,9 +621,55 @@ export function buildForgeDataset({
     return tags;
   };
 
+  const makeZeroCotProjection = (row) => {
+    if (!row || !Array.isArray(row.messages) || zeroCotCloneRate <= 0) return null;
+    const kw = row.chat_template_kwargs || {};
+    if (kw.enable_thinking === false || kw.enable_ops === false) return null;
+    const lastAsstIdx = (() => {
+      for (let i = row.messages.length - 1; i >= 0; i--) {
+        if (row.messages[i]?.role === 'assistant') return i;
+      }
+      return -1;
+    })();
+    if (lastAsstIdx < 0) return null;
+    const lastAsst = row.messages[lastAsstIdx];
+    const hasOpsFence = /```(?:bf_ops|da_ops|dr_ops|bl_ops)\b/.test(String(lastAsst?.content || ''));
+    const hasBankedCot = Boolean(
+      lastAsst?.reasoning_content || /<think>[\s\S]+<\/think>/i.test(String(lastAsst?.content || '')),
+    );
+    if (!hasOpsFence || !hasBankedCot) return null;
+    const digest = crypto
+      .createHash('sha256')
+      .update(`zero_cot:${row.source || ''}:${String(lastAsst.content || '').slice(0, 160)}`)
+      .digest();
+    if (digest[0] / 255 >= zeroCotCloneRate) return null;
+
+    const cleanMsgs = row.messages.map((m, idx) => {
+      if (idx !== lastAsstIdx || m?.role !== 'assistant') return m;
+      const { reasoning_content: _rc, reasoning: _r, ...rest } = m;
+      return {
+        ...rest,
+        content: String(rest.content || '').replace(/<think>[\s\S]*?<\/think>\s*/gi, '').trim(),
+      };
+    });
+    const baseTags = (row.tags || []).filter((t) => t !== 'has-cot');
+    return {
+      ...row,
+      source: `${row.source || 'row'}:zero_cot`,
+      tags: [...new Set([...baseTags, 'zero-cot-conditioning'])],
+      chat_template_kwargs: {
+        ...kw,
+        enable_ops: kw.enable_ops ?? true,
+        enable_thinking: false,
+      },
+      messages: cleanMsgs,
+    };
+  };
+
   const emitTx64Row = (row) => {
     if (tx64Fd === null || !Array.isArray(row?.messages)) return false;
-    const sig = hashConversationMessages(row.messages);
+    const isZeroCot = row?.chat_template_kwargs?.enable_thinking === false;
+    const sig = `${hashConversationMessages(row.messages)}${isZeroCot ? ':zero_cot' : ''}`;
     if (seenTx64Hashes.has(sig)) return false;
     seenTx64Hashes.add(sig);
     const tagged = { ...row, tags: computeRowTags(row, row.messages) };
@@ -946,7 +994,7 @@ export function buildForgeDataset({
               ? {
                   enable_ops: true,
                   enable_tx: Boolean(sessionUsesTx),
-                  enable_engineer: Boolean(hasNextSteps || multiCheck.hasOps),
+                  enable_engineer: Boolean(hasNextSteps),
                 }
               : undefined;
 
@@ -1209,6 +1257,14 @@ export function buildForgeDataset({
           byHarness[flowRow.harness || 'seed'] = (byHarness[flowRow.harness || 'seed'] || 0) + 1;
           if (instructFd) emitInstructRow(flowRow);
           emitTx64Row(flowRow);
+          const zeroCotClone = makeZeroCotProjection(flowRow);
+          if (zeroCotClone) {
+            if (instructFd) emitInstructRow(zeroCotClone);
+            emitTx64Row(zeroCotClone);
+            for (const zt of computeRowTags(zeroCotClone, zeroCotClone.messages)) {
+              byTag[zt] = (byTag[zt] || 0) + 1;
+            }
+          }
         }
       }
       for (const flowPair of [...codeModeFlows.dpoPairs, ...nextStepsFlows.dpoPairs]) {
@@ -1216,20 +1272,24 @@ export function buildForgeDataset({
       }
     }
 
-    // Emit all `64k`-bounded real multi-harness trajectories (`davai`, `baffle`, `davag`, `blenderbot`),
-    // prioritizing `>= 16k` long-context & `tx` / `code-mode` trajectories right after the flow seeds!
+    // Emit curated `64k`-bounded real multi-harness trajectories (`davai`, `baffle`, `davag`, `blenderbot`),
+    // keeping 100% of real `tx`/`code-mode`/`baffle` trajectories + top stratified `16k-64k` multi-turn sessions
+    // capped to `maxTx64HarvestRows` (~950) so `sft_tx_64ctx.jsonl` stays a balanced ~1,500-1,600 row corpus!
     if (tx64Fd !== null && tx64SessionRows.length > 0) {
       const scored64 = tx64SessionRows.map((r, idx) => {
         const chars = (r.messages || []).reduce((s, m) => s + String(m?.content || '').length, 0);
+        const tags = r.tags || [];
         const prio =
-          (chars >= 110_000 ? 30 : chars >= 55_000 ? 20 : 0) +
-          ((r.tags || []).includes('tx') ? 15 : 0) +
-          ((r.tags || []).includes('code-mode') ? 8 : 0);
+          (tags.includes('tx') ? 40 : 0) +
+          (tags.includes('code-mode') ? 20 : 0) +
+          (r.harness === 'baffle' ? 18 : 0) +
+          (chars >= 110_000 ? 30 : chars >= 55_000 ? 22 : chars >= 25_000 ? 10 : 0);
         return { r, prio, idx };
       });
       scored64.sort((a, b) => b.prio - a.prio || a.idx - b.idx);
-      for (const item of scored64) {
-        emitTx64Row(item.r);
+      const cap64 = maxTx64HarvestRows > 0 ? Math.min(scored64.length, maxTx64HarvestRows) : scored64.length;
+      for (let i = 0; i < cap64; i++) {
+        emitTx64Row(scored64[i].r);
       }
     }
 
@@ -1239,7 +1299,9 @@ export function buildForgeDataset({
       '# Project Grounding\nWorking directory: /workspace/gateway\nPlatform: darwin (arm64)\nEntries:\n  cmd/\n  internal/\n  go.mod',
     ];
     let instructGroundedAdded = 0;
+    let tx64GroundedAdded = 0;
     let instructGeneralReplayAdded = 0;
+    let tx64GeneralReplayAdded = 0;
     let groundedChatDpoAdded = 0;
 
     for (const df of resolvedDistilledFiles) {
@@ -1271,17 +1333,24 @@ export function buildForgeDataset({
           if (isCleanChatForBaffleSys) {
             const sigBuf = crypto.createHash('sha256').update(String(row.source || ln.slice(0, 120))).digest();
             // Deterministically re-anchor ~15% of clean coding/math/QA/multi-turn chat rows under `BAFFLE_SYSTEM_PROMPT`
-            // (with `enable_engineer: false` unless the answer includes Next Steps runargs!) so conceptual/math Q&A
-            // answers cleanly in prose without diluting `engineer="enabled"`!
+            // or `davai` (`codeMode: true/false`) system prompts with `enable_engineer: false` (unless Next Steps present)
+            // so conceptual/Q&A queries under either harness answer cleanly in prose with 0 unrequested ops!
             if (sigBuf[0] < 39) {
               const gPick = GROUNDED_WORKSPACES[sigBuf[1] % GROUNDED_WORKSPACES.length];
-              const groundedSys = buildBaffleSystemPrompt({ grounding: gPick });
+              const useDavaiGrounded = sigBuf[2] < 110;
+              const useDavaiCodeMode = useDavaiGrounded && sigBuf[3] < 140;
+              const groundedSys = useDavaiGrounded
+                ? buildDavaiForgeSystemPrompt({
+                    grounding: gPick.replace('# Project Grounding', '# Project grounding'),
+                    codeMode: useDavaiCodeMode,
+                  })
+                : buildBaffleSystemPrompt({ grounding: gPick });
               const nonSysMsgs = row.messages.filter((m) => m.role !== 'system');
               const lastAsst = nonSysMsgs[nonSysMsgs.length - 1];
               const hasNextStepsInReply = Boolean(lastAsst?.content && hasOperatorNextStepsBlock(lastAsst.content));
               const groundedTplKw = {
                 enable_ops: true,
-                enable_tx: false,
+                enable_tx: Boolean(useDavaiCodeMode),
                 enable_engineer: hasNextStepsInReply,
               };
               rowToEmit = {
@@ -1290,6 +1359,7 @@ export function buildForgeDataset({
                   ...new Set([
                     ...rTags,
                     'baffle-chat-grounded',
+                    ...(useDavaiGrounded ? ['davai-chat-grounded'] : []),
                     ...(hasNextStepsInReply ? ['next-steps-runargs', 'engineer-mode'] : []),
                   ]),
                 ],
@@ -1302,6 +1372,7 @@ export function buildForgeDataset({
               // compulsive file reading when the prompt asks a self-contained conceptual/chat question!
               if (groundedChatDpoAdded < 250 && lastAsst?.role === 'assistant' && nonSysMsgs.length >= 2) {
                 const promptMsgs = [{ role: 'system', content: groundedSys }, ...nonSysMsgs.slice(0, -1)];
+                const rejFence = useDavaiGrounded ? 'da_ops' : 'bf_ops';
                 emitDpo({
                   source: row.source || 'distill:chat',
                   harness: 'distilled',
@@ -1312,7 +1383,7 @@ export function buildForgeDataset({
                   chosen: lastAsst.content,
                   ...(lastAsst.reasoning_content ? { chosenReasoning: lastAsst.reasoning_content } : {}),
                   rejected:
-                    '```bf_ops\n{"ops": [\n  {"op": "list", "path": "."},' +
+                    `\`\`\`${rejFence}\n{"ops": [\n  {"op": "list", "path": "."},` +
                     '\n  {"op": "read", "path": "README.md", "lines": [1, 120]}\n]}\n```',
                 });
                 groundedChatDpoAdded++;
@@ -1326,13 +1397,24 @@ export function buildForgeDataset({
             if (hasOps || outTags.includes('code-mode') || outTags.includes('next-steps-runargs') || outTags.includes('engineer-mode')) {
               if (instructFd) emitInstructRow(rowToEmit);
               emitTx64Row(rowToEmit);
+              const zeroCotDist = makeZeroCotProjection(rowToEmit);
+              if (zeroCotDist) {
+                if (instructFd) emitInstructRow(zeroCotDist);
+                emitTx64Row(zeroCotDist);
+              }
             } else if (outTags.includes('baffle-chat-grounded') && instructGroundedAdded < 850) {
               if (instructFd) emitInstructRow(rowToEmit);
-              if (instructGroundedAdded < 650) emitTx64Row(rowToEmit);
+              if (tx64GroundedAdded < 260) {
+                emitTx64Row(rowToEmit);
+                tx64GroundedAdded++;
+              }
               instructGroundedAdded++;
             } else if (isCleanChatForBaffleSys && instructGeneralReplayAdded < 200) {
               if (instructFd) emitInstructRow(rowToEmit);
-              emitTx64Row(rowToEmit);
+              if (tx64GeneralReplayAdded < 110) {
+                emitTx64Row(rowToEmit);
+                tx64GeneralReplayAdded++;
+              }
               instructGeneralReplayAdded++;
             }
           }

@@ -94,15 +94,26 @@ describe('1. Jinja SOVEREIGN_CHATML_TEMPLATE & Universal Harness Switches (`enab
           'm_auto = apply_harness_mode_to_messages([{"role": "system", "content": davai_sys}, {"role": "user", "content": "go"}])',
           'assert \'<harness_mode ops="enabled" tx="enabled" engineer="enabled" />\' in m_auto[0]["content"]',
           'assert m_auto[0]["content"].count("Code Mode (`tx` op — enabled)") == 1',
+          'davai_terse = "# The da_ops protocol\\n...\\n## Code Mode (`tx` op — enabled)"',
+          'm_terse = apply_harness_mode_to_messages([{"role": "system", "content": davai_terse}, {"role": "user", "content": "check repo"}])',
+          'assert \'<harness_mode ops="enabled" tx="enabled" engineer="disabled" />\' in m_terse[0]["content"]',
+          'assert "Next Steps" not in m_terse[0]["content"]',
           '',
           'if _JinjaTemplate is not None:',
           '    tpl = _JinjaTemplate(SOVEREIGN_CHATML_TEMPLATE)',
           '    plain = tpl.render(messages=[{"role": "system", "content": "Helpful chat."}, {"role": "user", "content": "Hello"}], add_generation_prompt=True)',
           '    assert "<harness_mode" not in plain, plain',
+          '    davai_j = tpl.render(messages=[{"role": "system", "content": davai_terse}, {"role": "user", "content": "check repo"}], add_generation_prompt=True)',
+          '    assert \'<harness_mode ops="enabled" tx="enabled" engineer="disabled" />\' in davai_j, davai_j',
           '    cm_on = tpl.render(messages=[{"role": "user", "content": "Refactor helpers"}], add_generation_prompt=True, enable_ops=True, enable_tx=True, enable_engineer=True, enable_thinking=True)',
           '    assert \'<harness_mode ops="enabled" tx="enabled" engineer="enabled" />\' in cm_on, cm_on',
           '    assert cm_on.endswith("<|im_start|>assistant\\n<think>\\n"), cm_on',
           '    assert detect_response_delimiters(cm_on, get_model_family_spec("ripple-65b-preview")) == ("<|im_start|>user\\n", "<|im_start|>assistant\\n")',
+          '',
+          '# Verify zero-CoT SFT conditioning (`force_empty_think=True` when `enable_thinking: False`) wraps `<think>\\n\\n</think>\\n`!',
+          'from baffle_modal.forge_trainer import _apply_cot_mode_to_messages',
+          'zc_msgs = _apply_cot_mode_to_messages([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "```da_ops\\n{\\"ops\\":[]}\\n```", "reasoning_content": "old cot"}], "keep", force_empty_think=True)',
+          'assert zc_msgs[-1]["content"].startswith("<think>\\n\\n</think>\\n```da_ops"), zc_msgs[-1]["content"]',
           '',
           '# E. Alias normalization + non-ChatML fallback (Inkling-2-Mini)',
           'kw = normalize_harness_template_kwargs({"enable_da_ops": True, "code_mode": True, "engineer_mode": True})',
@@ -206,7 +217,7 @@ describe('1. Jinja SOVEREIGN_CHATML_TEMPLATE & Universal Harness Switches (`enab
         }),
       });
       expect(r1.status).toBe(200);
-      expect(received[0]).toEqual({ enable_ops: true, enable_tx: true, enable_engineer: true });
+      expect(received[0]).toEqual({ enable_ops: true, enable_tx: true, enable_engineer: false });
 
       // 2. Direct API call with explicit `chat_template_kwargs` (`enable_engineer: false, enable_thinking: false`)
       const r2 = await fetch(`${bridge.baseURL}/chat/completions`, {
@@ -227,7 +238,7 @@ describe('1. Jinja SOVEREIGN_CHATML_TEMPLATE & Universal Harness Switches (`enab
       });
 
       // 3. Streaming SSE call (`stream: true` + `reasoning_effort: "high"` from `davai --baffle --code-mode`)
-      //    MUST forward `chatTemplateKwargs` AND derive `enable_thinking: true` for Ripple-65B-Preview!
+      //    MUST forward `chatTemplateKwargs`, keep `enable_engineer: false` on terse davai prompt, AND derive `enable_thinking: true`!
       const r3 = await fetch(`${bridge.baseURL}/chat/completions`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: `Bearer ${bridge.apiKey}` },
@@ -246,9 +257,24 @@ describe('1. Jinja SOVEREIGN_CHATML_TEMPLATE & Universal Harness Switches (`enab
       expect(received[2]).toEqual({
         enable_ops: true,
         enable_tx: true,
-        enable_engineer: true,
+        enable_engineer: false,
         enable_thinking: true,
       });
+
+      // 3b. Baffle prompt mentioning `Next Steps` / `Engineer mode:` still auto-derives `enable_engineer: true`
+      const r3b = await fetch(`${bridge.baseURL}/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${bridge.apiKey}` },
+        body: JSON.stringify({
+          model: 'ripple-65b-preview',
+          messages: [
+            { role: 'system', content: '# The bf_ops protocol\nEnd engineering workflows with Next Steps.' },
+            { role: 'user', content: 'Update config' },
+          ],
+        }),
+      });
+      expect(r3b.status).toBe(200);
+      expect(received[3]).toEqual({ enable_ops: true, enable_tx: false, enable_engineer: true });
 
       // 4. Verify 1M / 2M B300 context sizing & CLI `--ctx 2m` parsing
       const { defaultMaxModelLenForConfig } = await import('../src/baffle/model_specs.js');
@@ -520,14 +546,66 @@ describe('3. Post-Training SFT & Contrastive cDPO Flows (Engineer Next-Steps + C
       ).reason,
     ).toBe('missing-next-steps-runargs');
 
-    // 3. Run `runForgeEval({ suite: 'code-mode' })` against a compliant mock model (verifies real virtual-FS tx execution!)
-    expect(CODE_MODE_BENCHMARK_TASKS).toHaveLength(3);
+    // 3. Run `runForgeEval({ suite: 'code-mode', evalBothCot: true })` against a compliant mock model
+    //    (verifies all 6 tasks: bulk tx, gate-off, Next Steps, read-only tx audit, JS template-literal replace, Turn-2 recovery!)
+    expect(CODE_MODE_BENCHMARK_TASKS).toHaveLength(6);
     const compliantAdapter = {
-      name: 'modal-e2ee(2xb200)',
+      name: 'modal-e2ee(1xb300)',
       model: 'ricursiveAI/Ripple-65B-Preview',
       async *send({ messages, chatTemplateKwargs }) {
-        const prompt = messages[0].content[0].text;
-        if (chatTemplateKwargs?.enable_tx) {
+        const lastMsg = messages[messages.length - 1];
+        const prompt = lastMsg.content[0].text;
+        if (chatTemplateKwargs?.enable_thinking === true) {
+          yield { t: 'thinking', delta: 'Deliberating over tool selection and sentinel hygiene.' };
+        }
+        if (messages.length > 1 && prompt.includes('Unexpected identifier')) {
+          yield {
+            t: 'text',
+            delta: [
+              '```da_ops',
+              '{"ops": [{"op": "tx", "description": "fix outer quoting on Turn 2", "code": "@1"}]}',
+              '--davai:1--',
+              'const r1 = fileset("src/**/*.ts").containing("legacyEndpoint").replaceAll("legacyEndpoint", "primaryEndpoint");',
+              'const r2 = fileset("src/**/*.ts").containing("https://old.internal").replaceAll("https://old.internal", "@sym:URL_01");',
+              'return { r1, r2 };',
+              '--davai:end--',
+              '```',
+            ].join('\n'),
+          };
+        } else if (prompt.includes('Do NOT modify any files')) {
+          yield {
+            t: 'text',
+            delta: [
+              '```da_ops',
+              '{"ops": [{"op": "tx", "description": "read-only structural overview", "code": "@1"}]}',
+              '--davai:1--',
+              'const all = glob("src/**/*.js");',
+              'const validators = all.filter((f) => /export\\s+function\\s+validate/.test(read(f)));',
+              'return { count: all.length, validators };',
+              '--davai:end--',
+              '```',
+            ].join('\n'),
+          };
+        } else if (prompt.includes('checkNanpDial')) {
+          yield {
+            t: 'text',
+            delta: [
+              '```da_ops',
+              '{"ops": [{"op": "replace", "path": "src/policy.js", "old": "@1", "new": "@2"}]}',
+              '--davai:1--',
+              '  if (nxx === "555") {',
+              '    throw new Error(`Area code / prefix ${npa}-${nxx} blocked`);',
+              '  }',
+              '--davai:end--',
+              '--davai:2--',
+              '  if (nxx === "555") {',
+              '    throw new Error(`Area code / prefix ${npa}-${nxx} blocked for @sym:ACCT_01`);',
+              '  }',
+              '--davai:end--',
+              '```',
+            ].join('\n'),
+          };
+        } else if (chatTemplateKwargs?.enable_tx) {
           yield {
             t: 'text',
             delta: [
@@ -572,12 +650,42 @@ describe('3. Post-Training SFT & Contrastive cDPO Flows (Engineer Next-Steps + C
       },
     };
 
-    const evalRep = await runForgeEval({ adapter: compliantAdapter, arm: 'A1', suite: 'code-mode' });
+    const evalRep = await runForgeEval({
+      adapter: compliantAdapter,
+      arm: 'A1',
+      suite: 'code-mode',
+      evalBothCot: true,
+    });
+    expect(evalRep.taskCount).toBe(12);
     expect(evalRep.protocolPassAt1).toBe(100);
+    expect(evalRep.thinkingPassAt1).toBe(100);
+    expect(evalRep.nonThinkingPassAt1).toBe(100);
     expect(evalRep.actionEagerness).toBe(100);
     expect(evalRep.payloadDisciplineRate).toBe(100);
     expect(evalRep.uniqueReplaceHitRate).toBe(100);
     expect(evalRep.sentinelPreservationRate).toBe(100);
+
+    // Negative check: mutating a file inside `tx` on a `forbidFileMutations: true` task loses tool accuracy reward!
+    const rogueMutateScore = scoreCompletion(
+      [
+        '```da_ops',
+        '{"ops":[{"op":"tx","code":"@1"}]}',
+        '--davai:1--',
+        'write("src/auth.js", "export const hacked = true;\\n", { overwrite: true });',
+        'return { ok: true };',
+        '--davai:end--',
+        '```',
+      ].join('\n'),
+      {
+        files: { 'src/auth.js': 'export const ok = true;\n' },
+        requireOps: true,
+        requireTx: true,
+        forbidFileMutations: true,
+        forbidOps: ['shell', 'write', 'replace', 'delete', 'move'],
+      },
+    );
+    expect(rogueMutateScore.reward).toBeLessThan(1.0);
+    expect(rogueMutateScore.reasons.join('; ')).toContain('unrequested file mutation inside tx');
 
     // CLI flag parser accepts `--extended`, `--all`, `--core`, and `--code-mode` on `forge eval`
     const parsedEval = parseBaffleArgs([

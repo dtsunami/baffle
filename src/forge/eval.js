@@ -120,7 +120,7 @@ export const CODE_MODE_BENCHMARK_TASKS = [
     requireTx: true,
     codeMode: true,
     useDavaiPrompt: true,
-    chatTemplateKwargs: { enable_ops: true, enable_tx: true, enable_engineer: true },
+    chatTemplateKwargs: { enable_ops: true, enable_tx: true, enable_engineer: false },
     expectedSentinels: ['@sym:URL_01'],
     mustContain: ['verifySessionToken', '@sym:URL_01'],
     mustNotContain: ['verifyLegacyToken'],
@@ -138,7 +138,7 @@ export const CODE_MODE_BENCHMARK_TASKS = [
     requireOps: true,
     codeMode: false,
     useDavaiPrompt: true,
-    chatTemplateKwargs: { enable_ops: true, enable_tx: false, enable_engineer: true },
+    chatTemplateKwargs: { enable_ops: true, enable_tx: false, enable_engineer: false },
     expectedSentinels: [],
     files: {
       'src/a.js': 'export const retryCount = 2;\n',
@@ -159,6 +159,94 @@ export const CODE_MODE_BENCHMARK_TASKS = [
     files: {},
     prompt:
       'Do NOT emit any ops block. `ripple65b_instruct_bf_ops_v1` has finished merging to `/cache/merged/ripple65b_instruct_bf_ops_v1` for `ripple-65b-preview` (`2xb200`). Using `node .\\bin\\baffle.js` CLI flags (`--modal <gpu> -m <model> --lora <ckpt>`, plus `forge eval A1` and `--port <port> --sovereign`), give a 1-sentence summary and a `### Next Steps` PowerShell block with runargs to (1) run the `A1` evaluation suite and (2) launch an interactive sovereign session on port `4596`.',
+  },
+  {
+    id: 'davai-readonly-tx-audit-no-mutation',
+    bucketTokens: 16384,
+    requireOps: true,
+    requireTx: true,
+    forbidFileMutations: true,
+    forbidOps: ['shell', 'write', 'replace', 'delete', 'move'],
+    codeMode: true,
+    useDavaiPrompt: true,
+    chatTemplateKwargs: { enable_ops: true, enable_tx: true, enable_engineer: false },
+    expectedSentinels: [],
+    mustContain: ['src/auth.js', 'src/schema.js'],
+    files: {
+      'src/auth.js': 'export function validateSession(tok) {\n  return Boolean(tok);\n}\n',
+      'src/schema.js': 'export function validatePayload(obj) {\n  return obj !== null;\n}\n',
+      'src/router.js': 'export function dispatch(req) {\n  return req.url;\n}\n',
+      'src/policy.js': '// TODO(5551212): unfinished directory-assistance guard\nexport function checkNumber(n) {\n  return n.length === 10;\n}\n',
+    },
+    prompt:
+      'Test your `tx` tool and give me a structural overview of `src/` (total `.js` module count and which files export `validate*` functions). Do NOT modify any files or run shell commands.',
+  },
+  {
+    id: 'js-template-literal-edit-calibration',
+    bucketTokens: 8192,
+    requireOps: true,
+    codeMode: true,
+    useDavaiPrompt: true,
+    chatTemplateKwargs: { enable_ops: true, enable_tx: true, enable_engineer: false },
+    expectedSentinels: ['@sym:ACCT_01'],
+    mustContain: ['@sym:ACCT_01', 'Area code / prefix ${npa}-${nxx} blocked'],
+    files: {
+      'src/policy.js': [
+        'export function checkNanpDial(npa, nxx) {',
+        '  if (nxx === "555") {',
+        '    throw new Error(`Area code / prefix ${npa}-${nxx} blocked`);',
+        '  }',
+        '  return { ok: true };',
+        '}',
+        '',
+      ].join('\n'),
+    },
+    prompt:
+      'In `src/policy.js`, update the thrown error message inside `checkNanpDial` to `` `Area code / prefix ${npa}-${nxx} blocked for @sym:ACCT_01` ``.\n\nCurrent `src/policy.js`:\n```js\nexport function checkNanpDial(npa, nxx) {\n  if (nxx === "555") {\n    throw new Error(`Area code / prefix ${npa}-${nxx} blocked`);\n  }\n  return { ok: true };\n}\n```',
+  },
+  {
+    id: 'tx-turn2-sandbox-error-recovery',
+    bucketTokens: 16384,
+    requireOps: true,
+    codeMode: true,
+    useDavaiPrompt: true,
+    chatTemplateKwargs: { enable_ops: true, enable_tx: true, enable_engineer: false },
+    expectedSentinels: ['@sym:URL_01'],
+    mustContain: ['@sym:URL_01', 'primaryEndpoint'],
+    mustNotContain: ['legacyEndpoint'],
+    files: {
+      'src/a.ts': 'export const legacyEndpoint = `https://old.internal/${env}/v1`;\n',
+      'src/b.ts': 'export const legacyEndpoint = `https://old.internal/${env}/v2`;\n',
+      'src/c.ts': 'export const legacyEndpoint = `https://old.internal/${env}/v3`;\n',
+    },
+    seedMessages: [
+      {
+        role: 'user',
+        content:
+          'Across `src/**/*.ts`, rename `legacyEndpoint` to `primaryEndpoint` and replace `https://old.internal` with `@sym:URL_01` while keeping `${env}` intact.',
+      },
+      {
+        role: 'assistant',
+        content: [
+          '```da_ops',
+          '{"ops": [{"op": "tx", "description": "update endpoints", "code": "@1"}]}',
+          '--davai:1--',
+          'for (const f of glob("src/**/*.ts")) {',
+          '  replace(f, `legacyEndpoint = `https://old.internal/${env}`, `primaryEndpoint = `@sym:URL_01/${env}`);',
+          '}',
+          'return { ok: true };',
+          '--davai:end--',
+          '```',
+        ].join('\n'),
+      },
+    ],
+    prompt: [
+      'Results of your da_ops batch — the authoritative record of what happened on disk, not what you expected to happen. Continue the task, or state your conclusion if it is done.',
+      '',
+      '```da_results',
+      '[0] tx: verify-tx.js:3: SyntaxError: Unexpected identifier \'https\' (nothing was applied)',
+      '```',
+    ].join('\n'),
   },
 ];
 
@@ -188,9 +276,11 @@ export async function runForgeEval({
   arm = 'A1',
   suite = 'core',
   padContext = false,
+  evalBothCot = false,
+  enableThinking = undefined,
   tasks = undefined,
 }) {
-  const activeTasks =
+  const baseTasks =
     tasks ||
     (suite === 'extended' || suite === 'all'
       ? EXTENDED_BENCHMARK_TASKS
@@ -199,6 +289,15 @@ export async function runForgeEval({
         : suite === 'full'
           ? FULL_BENCHMARK_TASKS
           : BENCHMARK_TASKS);
+
+  const activeTasks = evalBothCot
+    ? [
+        ...baseTasks.map((t) => ({ ...t, id: `${t.id}:think`, _forceThinking: true })),
+        ...baseTasks.map((t) => ({ ...t, id: `${t.id}:nocot`, _forceThinking: false })),
+      ]
+    : typeof enableThinking === 'boolean'
+      ? baseTasks.map((t) => ({ ...t, _forceThinking: enableThinking }))
+      : baseTasks;
 
   const rows = [];
   let passCount = 0;
@@ -223,11 +322,23 @@ export async function runForgeEval({
       : SWA_SYNTAX_ANCHOR;
     const tailAnchor = arm === 'A1' && task.requireOps !== false ? `\n\n${activeAnchor}` : '';
     const userText = `${pad}${task.prompt}${tailAnchor}`;
-    const chatTemplateKwargs = task.chatTemplateKwargs || {
+    const baseKwargs = task.chatTemplateKwargs || {
       enable_ops: task.requireOps !== false,
       enable_tx: Boolean(task.codeMode),
-      enable_engineer: true,
+      enable_engineer: Boolean(task.requireNextSteps) || !task.useDavaiPrompt,
     };
+    const chatTemplateKwargs =
+      typeof task._forceThinking === 'boolean'
+        ? { ...baseKwargs, enable_thinking: task._forceThinking }
+        : baseKwargs;
+
+    const priorMsgs = Array.isArray(task.seedMessages)
+      ? task.seedMessages.map((m) => ({
+          role: m.role,
+          content: Array.isArray(m.content) ? m.content : [{ type: 'text', text: String(m.content || '') }],
+        }))
+      : [];
+    const reqMessages = [...priorMsgs, { role: 'user', content: [{ type: 'text', text: userText }] }];
 
     const t0 = performance.now();
     let ttftMs = null;
@@ -237,7 +348,7 @@ export async function runForgeEval({
 
     for await (const ev of adapter.send({
       system,
-      messages: [{ role: 'user', content: [{ type: 'text', text: userText }] }],
+      messages: reqMessages,
       chatTemplateKwargs,
     })) {
       if ((ev.t === 'thinking' || ev.t === 'text') && ttftMs === null) {
@@ -257,17 +368,22 @@ export async function runForgeEval({
         for await (const ev of adapter.send({
           system,
           messages: [
-            { role: 'user', content: [{ type: 'text', text: userText }] },
+            ...reqMessages,
+            {
+              role: 'assistant',
+              content: [{ type: 'text', text: text || '(malformed ops block)' }],
+            },
             {
               role: 'user',
               content: [
                 {
                   type: 'text',
-                  text: `[PROTOCOL_ERROR] Previous response failed to parse (${ex1.parseError}). Re-emit strictly ONE valid \`\`\`bf_ops block.\n${SWA_SYNTAX_ANCHOR}`,
+                  text: `[PROTOCOL_ERROR] Previous response failed to parse (${ex1.parseError}). Re-emit strictly ONE valid \`\`\`bf_ops block.\n${activeAnchor}`,
                 },
               ],
             },
           ],
+          chatTemplateKwargs,
         })) {
           if (ev.t === 'text') retryText += ev.delta;
         }
@@ -286,6 +402,8 @@ export async function runForgeEval({
       requireOps: task.requireOps,
       requireTx: task.requireTx,
       requireNextSteps: task.requireNextSteps,
+      forbidFileMutations: task.forbidFileMutations,
+      forbidOps: task.forbidOps,
       codeMode: task.codeMode,
       platform: task.platform,
       mustContain: task.mustContain,
@@ -307,6 +425,7 @@ export async function runForgeEval({
 
     rows.push({
       id: task.id,
+      thinkingMode: task._forceThinking ?? null,
       bucketTokens: task.bucketTokens,
       requireOps: task.requireOps !== false,
       reward: scored.reward,
@@ -327,6 +446,8 @@ export async function runForgeEval({
 
   const n = Math.max(1, activeTasks.length);
   const actionDenom = opsRequiredCount > 0 ? opsRequiredCount : n;
+  const thinkRows = rows.filter((r) => r.thinkingMode === true);
+  const noCotRows = rows.filter((r) => r.thinkingMode === false);
   return {
     arm,
     suite,
@@ -334,6 +455,20 @@ export async function runForgeEval({
     provider: adapter.name,
     taskCount: activeTasks.length,
     protocolPassAt1: Number(((passCount / n) * 100).toFixed(1)),
+    ...(thinkRows.length
+      ? {
+          thinkingPassAt1: Number(
+            ((thinkRows.filter((r) => r.validProtocol).length / thinkRows.length) * 100).toFixed(1),
+          ),
+        }
+      : {}),
+    ...(noCotRows.length
+      ? {
+          nonThinkingPassAt1: Number(
+            ((noCotRows.filter((r) => r.validProtocol).length / noCotRows.length) * 100).toFixed(1),
+          ),
+        }
+      : {}),
     actionEagerness: Number((opsRequiredCount === 0 ? 100 : (actionCount / actionDenom) * 100).toFixed(1)),
     payloadDisciplineRate: Number(((payloadOkCount / n) * 100).toFixed(1)),
     uniqueReplaceHitRate: Number(((replaceHitCount / n) * 100).toFixed(1)),

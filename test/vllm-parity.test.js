@@ -865,7 +865,7 @@ describe('Distill Staged-Seed Passthrough, Stratified Sampling & Rejection Telem
       expect(seenKwargs[0]).toEqual({
         enable_ops: true,
         enable_tx: false,
-        enable_engineer: true,
+        enable_engineer: false,
         enable_thinking: false,
       });
     } finally {

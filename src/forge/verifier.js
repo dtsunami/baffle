@@ -290,6 +290,11 @@ function verifyTxAgainstFiles(op, files) {
  *   files?: Record<string, string>,
  *   expectedSentinels?: string[],
  *   requireOps?: boolean,
+ *   requireTx?: boolean,
+ *   requireNextSteps?: boolean,
+ *   codeMode?: boolean,
+ *   forbidFileMutations?: boolean,
+ *   forbidOps?: string[],
  *   platform?: 'win32'|'linux'|'darwin',
  *   mustContain?: string[],
  *   mustNotContain?: string[],
@@ -432,7 +437,21 @@ export function scoreCompletion(completionText, ctx = {}) {
     reasons.push('missed Code Mode opportunity: expected "tx" op instead of static ops');
   }
 
+  const forbiddenOpsSet = Array.isArray(ctx.forbidOps) ? new Set(ctx.forbidOps) : null;
+  if (forbiddenOpsSet) {
+    for (const op of norm.ops) {
+      if (forbiddenOpsSet.has(op.op)) {
+        allToolSemanticsValid = false;
+        reasons.push(`emitted forbidden op "${op.op}" on restricted/read-only task`);
+      }
+    }
+  }
+
   for (const op of norm.ops) {
+    if (ctx.forbidFileMutations && (op.op === 'write' || op.op === 'replace' || op.op === 'delete' || op.op === 'move')) {
+      allToolSemanticsValid = false;
+      reasons.push(`unrequested file mutation via "${op.op}" on read-only prompt`);
+    }
     if (op.op === 'tx') {
       const txStatic = verifyTxCodePayload(op.code);
       if (!txStatic.ok) {
@@ -441,12 +460,29 @@ export function scoreCompletion(completionText, ctx = {}) {
         reasons.push(txStatic.reason);
         break;
       }
+      if (ctx.forbidFileMutations && fileKeys.length === 0) {
+        const txSkel = stripJsStringsAndComments(op.code);
+        if (/\b(?:write|replace|replaceAll|remove|move)\s*\(/.test(txSkel)) {
+          allToolSemanticsValid = false;
+          reasons.push('unrequested file mutation inside tx on read-only prompt');
+        }
+      }
       if (fileKeys.length > 0) {
         const txRun = verifyTxAgainstFiles(op, workingFiles);
         if (!txRun.ok) {
           allToolSemanticsValid = false;
           reasons.push(`tx execution failed: ${txRun.error}`);
         } else {
+          if (ctx.forbidFileMutations) {
+            const postKeys = Object.keys(txRun.postFiles);
+            const didMutate =
+              postKeys.length !== fileKeys.length ||
+              fileKeys.some((k) => !(k in txRun.postFiles) || txRun.postFiles[k] !== workingFiles[k]);
+            if (didMutate) {
+              allToolSemanticsValid = false;
+              reasons.push('unrequested file mutation inside tx on read-only prompt');
+            }
+          }
           workingFiles = txRun.postFiles;
           txExecOutputs += `\n${txRun.rawReturnStr}`;
         }

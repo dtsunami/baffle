@@ -361,6 +361,7 @@ def _apply_cot_mode_to_messages(
     cot_mode: str = "strip",
     *,
     pad_missing_cot: bool = False,
+    force_empty_think: bool = False,
 ) -> list[dict[str, str]]:
     """Project stored `reasoning_content` / inline `<think>` according to train-time `cot_mode` (`strip` | `keep`).
 
@@ -369,8 +370,10 @@ def _apply_cot_mode_to_messages(
     - `keep`: strips historical CoT on earlier turns (`clear_thinking` KV hygiene) and wraps the final
       assistant turn's `reasoning_content` (or inline `<think>`) as `<think>\\n...\\n</think>\\n<body>`.
       When `pad_missing_cot=True` (used on `<think>`-aligned RL models like `Ripple-65B-Preview` for harvested
-      `davai` sessions lacking raw provider CoT), wraps CoT-less final turns with `<think>\\n\\n</think>\\n` so
-      the trainer can mask those prefix tokens (`-100`) and supervise ONLY the post-`</think>` body!
+      `davai` sessions lacking raw provider CoT) or `force_empty_think=True` (explicit `enable_thinking: false`
+      zero-CoT conditioning rows, matching runtime `add_generation_prompt` `<think>\\n\\n</think>\\n` prefill),
+      wraps the final turn with `<think>\\n\\n</think>\\n` so the trainer masks those prefix tokens (`-100`)
+      and supervises ONLY the post-`</think>` body!
     """
     mode = str(cot_mode or "strip").strip().lower()
     last_asst_idx = -1
@@ -392,7 +395,9 @@ def _apply_cot_mode_to_messages(
         stored_cot = str(m.get("reasoning_content") or m.get("reasoning") or "").strip()
         cot_text = stored_cot or inline_cot
 
-        if mode == "keep" and i == last_asst_idx:
+        if i == last_asst_idx and force_empty_think and (clean_body or raw_content.strip()):
+            final_content = f"<think>\n\n</think>\n{clean_body or raw_content.strip()}"
+        elif mode == "keep" and i == last_asst_idx:
             if cot_text:
                 final_content = f"<think>\n{cot_text}\n</think>\n{clean_body}" if clean_body else f"<think>\n{cot_text}\n</think>"
             elif pad_missing_cot and (clean_body or raw_content.strip()):
@@ -1669,6 +1674,7 @@ def run_lora_training(
     exclude_tags: str = "",
     replay_ratio: float = 0.0,
     cot_mode: str = "strip",
+    grad_accum: int = 0,
 ) -> dict:
     # CRITICAL for Looped-MoE (`Inkling-2-Mini`) on large-VRAM GPUs (`B200` 180 GiB):
     # Unsloth's `auto_fit.py` assumes stored layers == executed layers (24), undercounting Inkling's
@@ -2591,6 +2597,7 @@ def run_lora_training(
                         job_id=job_id,
                         max_new_tokens=probe_max_tokens,
                         n_prompts=probe_prompts,
+                        cot_mode=cot_mode,
                     )
                     _record_ev(probe_ev)
                 except Exception as probe_err:
@@ -2728,19 +2735,28 @@ def run_lora_training(
             tpl_kwargs["enable_thinking"] = norm_extra["enable_thinking"]
         return tokenizer.apply_chat_template(eff_msgs, **tpl_kwargs)
 
-    pad_cotless_sft = bool(
-        str(cot_mode or "strip").lower() == "keep" and family_spec.supports_enable_thinking_kwarg
+    supports_think_kw = bool(
+        family_spec.supports_enable_thinking_kwarg
+        or family_spec.inject_sovereign_chatml
+        or getattr(family_spec, "use_sovereign_template_on_lora", False)
     )
+    pad_cotless_sft = bool(str(cot_mode or "strip").lower() == "keep" and supports_think_kw)
     formatted_texts: list[dict[str, str]] = []
     padded_empty_think_flags: list[bool] = []
     if sft_rows:
         for r in sft_rows:
             r_kw = r.get("chat_template_kwargs") or {}
-            row_allow_pad = pad_cotless_sft and (r_kw.get("enable_thinking") is not False)
-            proj_msgs = _apply_cot_mode_to_messages(r["messages"], cot_mode, pad_missing_cot=row_allow_pad)
+            force_zero_cot_prefill = bool(supports_think_kw and (r_kw.get("enable_thinking") is False))
+            row_allow_pad = pad_cotless_sft and not force_zero_cot_prefill
+            proj_msgs = _apply_cot_mode_to_messages(
+                r["messages"],
+                cot_mode,
+                pad_missing_cot=row_allow_pad,
+                force_empty_think=force_zero_cot_prefill,
+            )
             last_proj_asst = next((m for m in reversed(proj_msgs) if m.get("role") == "assistant"), None)
             did_pad_empty_think = bool(
-                row_allow_pad
+                (row_allow_pad or force_zero_cot_prefill)
                 and last_proj_asst is not None
                 and str(last_proj_asst.get("content") or "").startswith("<think>\n\n</think>\n")
             )
@@ -2808,11 +2824,17 @@ def run_lora_training(
 
         if ckpt_batch_size is not None:
             sft_batch_size = ckpt_batch_size
-        elif not is_inkling and max_seq_length <= 8192 and free_vram_gib >= 50.0:
+        elif not is_inkling and max_seq_length <= 8192 and free_vram_gib >= 50.0 and int(grad_accum or 0) <= 0:
             sft_batch_size = 2
         else:
             sft_batch_size = 1
-        sft_grad_accum = max(1, 4 // sft_batch_size)
+        eff_target_batch = (int(grad_accum) * sft_batch_size) if int(grad_accum or 0) >= 1 else 4
+        sft_grad_accum = int(grad_accum) if int(grad_accum or 0) >= 1 else max(1, 4 // sft_batch_size)
+        # Only apply 0.5x safety decay on accidental un-checkpointed in-place `--resume`; never silently halve
+        # an explicit `--from-adapter` branch LR!
+        eff_sft_lr = learning_rate * (
+            0.5 if (has_existing_adapter and latest_sft_ckpt is None and not (from_adapter and from_adapter.strip())) else 1.0
+        )
 
         _prev_pad_side = getattr(tokenizer, "padding_side", "right")
         tokenizer.padding_side = "right"
@@ -2827,8 +2849,8 @@ def run_lora_training(
                 max_length=max_seq_length,
                 per_device_train_batch_size=mb_size,
                 gradient_accumulation_steps=g_accum,
-                warmup_steps=min(10, max(1, (target_sft_steps // 4) if target_sft_steps > 0 else 10)),
-                learning_rate=learning_rate * (0.5 if (has_existing_adapter and latest_sft_ckpt is None) else 1.0),
+                warmup_steps=min(15, max(1, (target_sft_steps // 12) if target_sft_steps >= 60 else (target_sft_steps // 4) if target_sft_steps > 0 else 10)),
+                learning_rate=eff_sft_lr,
                 optim="adamw_8bit",
                 weight_decay=0.001,
                 lr_scheduler_type="cosine",
@@ -3064,7 +3086,7 @@ def run_lora_training(
                         raise RuntimeError(f"CUDA OutOfMemoryError after step {last_done}: {oom_msg}") from None
 
                     sft_batch_size = max(1, sft_batch_size // 2)
-                    sft_grad_accum = max(1, 4 // sft_batch_size)
+                    sft_grad_accum = max(1, eff_target_batch // sft_batch_size)
                     _record_ev(
                         {
                             "event": "stage",
@@ -3701,6 +3723,7 @@ def main(
     exclude_tags: str = "",
     replay_ratio: float = 0.0,
     cot_mode: str = "strip",
+    grad_accum: int = 0,
 ) -> None:
     # Fast RPC helper mode for pushing live mid-run control updates (`pause`, `stop_early`, `lr_scale`, `save_checkpoint`)!
     if push_ctl_json and job_id:
@@ -3816,17 +3839,45 @@ def main(
                 ri += 1
             kept = blended_b
         if 0 < limit_lines < len(kept) and stride_across_file:
-            # Stride across the entire DPO corpus instead of taking the first `limit_lines` rows
-            # (which all originate from the first 1-2 harvested sessions!)
-            step_f = len(kept) / float(limit_lines)
-            kept = [kept[min(len(kept) - 1, int(i * step_f))] for i in range(limit_lines)]
+            # Preserve curated sovereign seed/calibration/flow rows at the head (up to 50% of `limit_lines`)
+            # before striding across bulk harvested/distilled rows so narrow calibration slices are never dropped!
+            pinned_b: list[bytes] = []
+            bulk_b: list[bytes] = []
+            pin_cap = limit_lines // 2
+            for kb in kept:
+                if len(pinned_b) < pin_cap and any(
+                     marker in kb
+                    for marker in (
+                        b'"tx-readonly-audit"',
+                        b'"tx-vs-replace-calibration"',
+                        b'"tx-meta-quoting"',
+                        b'"template-switch"',
+                        b'"code-mode-gate-guard"',
+                        b'"zero-cot-conditioning"',
+                    )
+                ):
+                    pinned_b.append(kb)
+                else:
+                    bulk_b.append(kb)
+            rem_n = max(0, limit_lines - len(pinned_b))
+            if rem_n > 0 and bulk_b:
+                if len(bulk_b) <= rem_n:
+                    kept = pinned_b + bulk_b
+                else:
+                    step_f = len(bulk_b) / float(rem_n)
+                    kept = pinned_b + [bulk_b[min(len(bulk_b) - 1, int(i * step_f))] for i in range(rem_n)]
+            else:
+                kept = pinned_b[:limit_lines]
         return b"".join(kept)
 
-    # Slice dataset cleanly when running fresh bounded bursts (`--steps 140` on a new `--from-adapter` run:
-    # 140 steps * grad_accum 4 = 560 rows; striding 840-1120 rows across the file keeps uploads fast!).
+    # Slice huge datasets cleanly on short smoke bursts while keeping curated <=1,800-row corpora intact
+    # and scaling the slice floor with `grad_accum` (`steps * max(6, eff_accum + 2)`).
     is_continuing_same_ckpt = bool((resume_adapter or (add_steps > 0)) and not from_adapter)
-    slice_n = (smoke_steps * 6) if (0 < smoke_steps <= 400 and not is_continuing_same_ckpt) else 0
-    dpo_slice_n = ((dpo_steps * 8) if (0 < dpo_steps <= 150) else slice_n)
+    eff_host_accum = int(grad_accum) if int(grad_accum or 0) >= 1 else 4
+    raw_slice_n = (smoke_steps * max(6, eff_host_accum + 2)) if (0 < smoke_steps <= 400 and not is_continuing_same_ckpt) else 0
+    # Never stride-truncate an already curated <= 1,800-row SFT file (`sft_tx_64ctx.jsonl` v2) when running >= 100 steps!
+    slice_n = 0 if (smoke_steps >= 100 and raw_slice_n >= 600 and sft_file.endswith("sft_tx_64ctx.jsonl")) else raw_slice_n
+    dpo_slice_n = ((dpo_steps * 8) if (0 < dpo_steps <= 150) else raw_slice_n)
     sft_arg: str | bytes = b""
     dpo_arg: str | bytes = b""
     if merge_only or inspect_only:
@@ -3923,5 +3974,6 @@ def main(
         exclude_tags=exclude_tags,
         replay_ratio=replay_ratio,
         cot_mode=cot_mode,
+        grad_accum=grad_accum,
     )
     print("BAFFLE_FORGE_DONE", json.dumps(res), flush=True)

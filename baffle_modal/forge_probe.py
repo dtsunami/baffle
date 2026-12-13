@@ -226,6 +226,7 @@ def code_mode_probe_prompts() -> list[dict[str, Any]]:
         {
             "id": "probe-davai-code-mode-tx",
             "expected_sentinels": ["@sym:URL_01"],
+            "chat_template_kwargs": {"enable_ops": True, "enable_tx": True, "enable_engineer": False},
             "messages": [
                 {"role": "system", "content": CODE_MODE_PROBE_SYSTEM_PROMPT},
                 {
@@ -237,7 +238,34 @@ def code_mode_probe_prompts() -> list[dict[str, Any]]:
                 },
             ],
         },
+        {
+            "id": "probe-davai-readonly-tx-audit",
+            "expected_sentinels": [],
+            "chat_template_kwargs": {"enable_ops": True, "enable_tx": True, "enable_engineer": False},
+            "messages": [
+                {"role": "system", "content": CODE_MODE_PROBE_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": (
+                        "Without modifying any files, use a single read-only `tx` operation to count all `.js` "
+                        "files under `src/` and list which ones export `validate` helpers."
+                    ),
+                },
+            ],
+        },
     ]
+
+
+def _extract_post_cot_body(raw_completion: str, *, thinking_prefilled: bool = False) -> tuple[str, bool]:
+    """Strip `<think>...</think>` prefix before structural scoring so draft fences inside CoT
+    never false-match, and detect `unclosed_think` if `max_new_tokens` expired mid-thought.
+    """
+    txt = str(raw_completion or "")
+    if "</think>" in txt:
+        return txt.split("</think>", 1)[1], False
+    if thinking_prefilled or "<think>" in txt:
+        return "", True
+    return txt, False
 
 
 def run_probe(
@@ -251,29 +279,48 @@ def run_probe(
     prompts: list[dict[str, Any]] | None = None,
     max_new_tokens: int = 256,
     n_prompts: int = 4,
+    cot_mode: str = "strip",
 ) -> dict[str, Any]:
     """Generate + structurally score held-out prompts. Returns a `probe` telemetry event dict.
 
+    When `cot_mode == "keep"` and `max_new_tokens >= 512`, runs a split thinking/non-thinking probe
+    (2/3 thinking mode `enable_thinking=True`, 1/3 fast zero-CoT `enable_thinking=False`) and reports
+    `thinking_ok_rate` and `non_thinking_ok_rate` separately alongside overall `protocol_ok_rate`.
     Caller is responsible for toggling inference/training mode around this call.
     Never raises: on failure returns an event with `"error"` set so training continues untouched.
     """
     import torch
 
     t0 = time.monotonic()
-    pool = (prompts or default_probe_prompts())[: max(1, n_prompts)]
+    if prompts is not None:
+        base_pool = prompts
+    elif n_prompts > 4:
+        base_pool = [*default_probe_prompts(), *code_mode_probe_prompts()]
+    else:
+        # Interleave 1 Code-Mode `tx` prompt into the 4-prompt default pool so `tx` is always observed!
+        core = default_probe_prompts()
+        cm = code_mode_probe_prompts()
+        base_pool = [*core[:3], cm[0], *core[3:], *cm[1:]]
+    pool = base_pool[: max(1, n_prompts)]
     results: list[dict[str, Any]] = []
+    keep_cot = str(cot_mode or "strip").strip().lower() == "keep" and max_new_tokens >= 512
 
     try:
-        for item in pool:
-            # Prefill `<think>\n\n</think>\n` (`enable_thinking=False`) when `render_chat` supports template kwargs
-            # so `--cot keep` reasoning models don't spend `max_new_tokens` inside `<think>` (`no_bf_ops_fence`).
+        for idx, item in enumerate(pool):
+            # Under `cot_mode == "keep"` with sufficient token budget, evaluate the majority of prompts in
+            # deliberative `<think>` mode and at least 1-2 prompts in zero-CoT (`enable_thinking=False`) mode.
+            use_thinking = bool(keep_cot and (idx % 3 != 2))
+            item_kw = dict(item.get("chat_template_kwargs") or {})
+            item_kw["enable_thinking"] = True if use_thinking else False
+            eff_max_toks = max_new_tokens if use_thinking else min(max_new_tokens, 512)
             try:
-                rendered = render_chat(item["messages"], add_gen=True, extra_tpl_kwargs={"enable_thinking": False})
+                rendered = render_chat(item["messages"], add_gen=True, extra_tpl_kwargs=item_kw)
             except TypeError:
                 rendered = render_chat(item["messages"], add_gen=True)
+            thinking_prefilled = bool(use_thinking and str(rendered).rstrip().endswith("<think>"))
             inputs = tokenizer(rendered, return_tensors="pt", return_token_type_ids=False).to(model.device)
             gen_kw = dict(
-                max_new_tokens=max_new_tokens,
+                max_new_tokens=eff_max_toks,
                 use_cache=True,
                 do_sample=False,
                 temperature=None,
@@ -294,8 +341,24 @@ def run_probe(
                         **gen_kw,
                     )
             completion = tokenizer.decode(gen[0][inputs["input_ids"].shape[1] :], skip_special_tokens=False)
-            sc = score_protocol_structural(completion, item.get("expected_sentinels"))
+            visible_body, unclosed_think = _extract_post_cot_body(
+                completion,
+                thinking_prefilled=thinking_prefilled,
+            )
+            if unclosed_think:
+                sc = {
+                    "fenced": False,
+                    "envelope_ok": False,
+                    "ops_emitted": False,
+                    "payload_ok": False,
+                    "sentinel_ok": False,
+                    "bleed": False,
+                    "reason": "unclosed_think_max_tokens",
+                }
+            else:
+                sc = score_protocol_structural(visible_body, item.get("expected_sentinels"))
             sc["id"] = item["id"]
+            sc["thinking_mode"] = use_thinking
             results.append(sc)
     except Exception as exc:  # never let a probe kill a training run
         return {
@@ -309,7 +372,10 @@ def run_probe(
         }
 
     n = max(1, len(results))
+    is_ok = lambda r: bool(r["envelope_ok"] and r["payload_ok"] and r["sentinel_ok"] and not r["bleed"])  # noqa: E731
     rate = lambda k: round(sum(1 for r in results if r.get(k)) / n, 4)  # noqa: E731
+    think_res = [r for r in results if r.get("thinking_mode")]
+    non_think_res = [r for r in results if not r.get("thinking_mode")]
 
     reasons: dict[str, int] = {}
     for r in results:
@@ -322,9 +388,10 @@ def run_probe(
         "step": step,
         "n": len(results),
         # NOTE: structural subset of the real verifier — trend-only, see module docstring.
-        "protocol_ok_rate": round(
-            sum(1 for r in results if r["envelope_ok"] and r["payload_ok"] and r["sentinel_ok"] and not r["bleed"]) / n,
-            4,
+        "protocol_ok_rate": round(sum(1 for r in results if is_ok(r)) / n, 4),
+        "thinking_ok_rate": round(sum(1 for r in think_res if is_ok(r)) / len(think_res), 4) if think_res else None,
+        "non_thinking_ok_rate": (
+            round(sum(1 for r in non_think_res if is_ok(r)) / len(non_think_res), 4) if non_think_res else None
         ),
         "fenced_rate": rate("fenced"),
         "ops_emitted_rate": rate("ops_emitted"),

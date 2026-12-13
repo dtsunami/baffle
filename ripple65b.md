@@ -654,4 +654,39 @@ node .\bin\baffle.js forge train -m ripple-65b-preview `
    · artifact #123 (powershell, 4 lines) — ctrl+a to save or copy
 
 
+
+
+
+
+
+
+
+
+ cd G:\dfstar\baffle
+
+ # 1. REQUIRED ($0, ~10s local): Regenerate & validate the v2 64k dataset with the new flows/kwargs
+ node .\bin\baffle.js forge dataset
+ node .\bin\baffle.js forge validate C:\Users\lostboy\.baffle\forge_data\sft_tx_64ctx.jsonl
+
+ # 2. Quick $0 dry-run sanity check (confirms ~1,550-row file, lr=1.5e-5, gradAccum=4)
+ node .\bin\baffle.js forge train -m ripple-65b-preview `
+   --from-adapter ripple65b_instruct_bf_ops_v1 `
+   --adapter ripple65b_instruct_tx_64k_v2 `
+   --ctx 64k --steps 240 --grad-accum 4 --lr 1.5e-5 --no-dpo `
+   --probe-every 40 --probe-prompts 6 --probe-max-tokens 1536 `
+   --gpu 1xb300 --16bit --merge --dry-run
+
+ # 3. Launch 64k pure-SFT + 16-bit merge on 1xB300 (~$79-$86)
+ node .\bin\baffle.js forge train -m ripple-65b-preview `
+   --from-adapter ripple65b_instruct_bf_ops_v1 `
+   --adapter ripple65b_instruct_tx_64k_v2 `
+   --ctx 64k --steps 240 --grad-accum 4 --lr 1.5e-5 --no-dpo `
+   --probe-every 40 --probe-prompts 6 --probe-max-tokens 1536 `
+   --gpu 1xb300 --16bit --merge
+
+
+
+
+
+
 node .\bin\baffle.js serve --modal 1xb300 -m ripple-65b-preview --lora ripple65b_instruct_tx_64k_v1 --ctx 1m

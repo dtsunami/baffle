@@ -1714,7 +1714,11 @@ export function buildCodeModeFlows() {
       { role: 'user', content: t.prompt },
     ];
 
-    const cmTplKw = { enable_ops: true, enable_tx: true, enable_engineer: true };
+    const cmTplKw = {
+      enable_ops: true,
+      enable_tx: true,
+      enable_engineer: t.harness === 'baffle',
+    };
     sftRows.push({
       source: t.id,
       harness: t.harness,
@@ -1938,37 +1942,1228 @@ export function buildCodeModeFlows() {
     ],
   });
 
-  // --- C. Calibration & Gate-Hygiene Flows (`replace` on 1-file edit; NEVER `tx` when Code Mode is OFF!) ---
-  // 1. Code Mode ON, but trivial 1-file surgical edit -> prefer ordinary `replace` (`CODE_MODE_PROTOCOL` rule)
-  sftRows.push({
-    source: 'cm-calib-single-file-prefer-replace',
-    harness: 'davai',
-    dialect: 'da_ops',
-    tags: ['code-mode', 'sovereign', 'single-turn', 'code', 'has-cot', 'dialect:da_ops'],
-    messages: [
-      { role: 'system', content: davaiCmSys('G:\\repo\\gateway', 'win32') },
-      {
-        role: 'user',
-        content:
-          'In `src/retry.ts`, change `export const MAX_RETRIES = 3;` to `export const MAX_RETRIES = 5;`.\n\n`src/retry.ts`:\n```ts\nexport const MAX_RETRIES = 3;\nexport const BASE_DELAY_MS = 250;\n```',
-      },
-      {
-        role: 'assistant',
-        content: opsFence('da_ops', [
-          {
-            op: 'replace',
-            path: 'src/retry.ts',
-            old: 'export const MAX_RETRIES = 3;',
-            new: 'export const MAX_RETRIES = 5;',
-          },
-        ]),
-        reasoning_content:
-          'Even though Code Mode (`tx`) is enabled, this is a single-line edit to one known file (`src/retry.ts`), so ordinary `replace` is cleaner and more direct than `tx`.',
-      },
-    ],
-  });
+  // --- B2. Read-Only `tx` Exploration & Audit Trajectories (`tx-readonly-audit`, zero unrequested mutations / zero `shell`) ---
+  const readonlyAuditGrid = [
+    {
+      slug: 'check-baffle-project',
+      h: 'davai',
+      plat: 'win32',
+      cwd: 'G:\\dfstar\\baffle',
+      prompt: 'test your tx tool? I want to check the baffle project',
+      desc: 'scan module layout and exported entry points across src/',
+      code: [
+        'const modules = glob("src/**/*.js");',
+        'const byDir = {};',
+        'for (const f of modules) {',
+        '  const top = f.split("/")[1] || "root";',
+        '  byDir[top] = (byDir[top] || 0) + 1;',
+        '}',
+        'const pkg = exists("package.json") ? JSON.parse(read("package.json")) : {};',
+        'return { name: pkg.name, version: pkg.version, totalModules: modules.length, byDir, bin: pkg.bin || {} };',
+      ].join('\n'),
+      resultOut: '{"name":"baffle","version":"0.4.0","totalModules":48,"byDir":{"harness":11,"forge":10,"baffle":8,"ui":9,"server":4,"vault":3,"providers":3},"bin":{"baffle":"./bin/baffle.js"}}',
+      conclusion:
+        '`tx` sandbox check passed (0 files modified). `baffle` (`v0.4.0`, CLI entry `./bin/baffle.js`) contains 48 JS modules under `src/`, organized primarily into `harness/` (11), `forge/` (10), `ui/` (9), `baffle/` (8), `server/` (4), `vault/` (3), and `providers/` (3). Let me know which subsystem you want to inspect or modify.',
+    },
+    {
+      slug: 'audit-policy-todos-readonly',
+      h: 'davai',
+      plat: 'win32',
+      cwd: 'G:\\dfstar\\baffle',
+      prompt: 'Use `tx` to scan `src/harness/` for unfinished `TODO` or toll-fraud policy guards and report what you find without changing any files.',
+      desc: 'audit TODO comments and NANP guards under src/harness/',
+      code: [
+        'const findings = [];',
+        'for (const f of glob("src/harness/**/*.js")) {',
+        '  const lines = read(f).split(/\\r?\\n/);',
+        '  lines.forEach((ln, idx) => {',
+        '    if (/TODO|FIXME|5551212|toll/i.test(ln)) findings.push({ file: f, line: idx + 1, text: ln.trim().slice(0, 120) });',
+        '  });',
+        '}',
+        'return { scanned: glob("src/harness/**/*.js").length, findings };',
+      ].join('\n'),
+      resultOut: '{"scanned":11,"findings":[{"file":"src/harness/policy.js","line":42,"text":"// TODO(5551212): tighten directory-assistance NANP prefix check"}]}',
+      conclusion:
+        'Scanned all 11 modules in `src/harness/` (no files modified):\n- `src/harness/policy.js:42` has an open `TODO(5551212)` noting that the directory-assistance NANP prefix check still needs tightening.',
+    },
+    {
+      slug: 'dead-exports-scan',
+      h: 'davai',
+      plat: 'linux',
+      cwd: '/workspace/gateway',
+      prompt: 'Check `src/**/*.ts` with `tx` for exported functions that are never imported anywhere else in `src/` or `test/`. Read-only report only.',
+      desc: 'cross-reference exported functions against import sites across src and test',
+      code: [
+        'const srcFiles = glob("src/**/*.ts");',
+        'const allFiles = [...srcFiles, ...glob("test/**/*.ts")];',
+        'const corpus = allFiles.map((f) => ({ f, body: read(f) }));',
+        'const unused = [];',
+        'for (const { f, body } of corpus.filter((x) => x.f.startsWith("src/"))) {',
+        '  for (const m of body.matchAll(/export\\s+function\\s+([A-Za-z0-9_]+)/g)) {',
+        '    const sym = m[1];',
+        '    const refs = corpus.filter((other) => other.f !== f && other.body.includes(sym)).length;',
+        '    if (refs === 0) unused.push({ file: f, symbol: sym });',
+        '  }',
+        '}',
+        'return { srcFileCount: srcFiles.length, unusedExports: unused };',
+      ].join('\n'),
+      resultOut: '{"srcFileCount":24,"unusedExports":[{"file":"src/legacy/deprecation.ts","symbol":"parseV1Header"},{"file":"src/utils/hash.ts","symbol":"crc16Slow"}]}',
+      conclusion:
+        'Across 24 TypeScript modules in `src/`, two exported functions have zero references in any other `src/` or `test/` file:\n- `parseV1Header` in `src/legacy/deprecation.ts`\n- `crc16Slow` in `src/utils/hash.ts`',
+    },
+    {
+      slug: 'test-coverage-gap-map',
+      h: 'davai',
+      plat: 'linux',
+      cwd: '/workspace/billing-api',
+      prompt: 'Map `src/**/*.ts` against `test/**/*.test.ts` using `tx` and tell me which source modules lack a corresponding unit test.',
+      desc: 'compare src modules against test files',
+      code: [
+        'const srcMods = glob("src/**/*.ts").filter((f) => !f.endsWith(".d.ts"));',
+        'const testBlob = glob("test/**/*.test.ts").map((f) => read(f)).join("\\n");',
+        'const untested = srcMods.filter((f) => {',
+        '  const stem = f.split("/").pop().replace(/\\.ts$/, "");',
+        '  return !testBlob.includes(stem);',
+        '});',
+        'return { totalSrc: srcMods.length, totalTests: glob("test/**/*.test.ts").length, untested };',
+      ].join('\n'),
+      resultOut: '{"totalSrc":18,"totalTests":14,"untested":["src/webhooks/retry.ts","src/invoices/prorate.ts"]}',
+      conclusion:
+        '16 of 18 source modules are referenced across the 14 test suites; two modules currently have no test coverage: `src/webhooks/retry.ts` and `src/invoices/prorate.ts`.',
+    },
+    {
+      slug: 'unguarded-express-routes',
+      h: 'baffle',
+      plat: 'linux',
+      cwd: '/workspace/admin-svc',
+      prompt: 'Run a read-only `tx` audit over `src/routes/**/*.js` to list any `POST` or `DELETE` endpoints missing `requireAdmin` middleware.',
+      desc: 'find POST/DELETE routes without requireAdmin',
+      code: [
+        'const unguarded = [];',
+        'for (const f of glob("src/routes/**/*.js")) {',
+        '  const txt = read(f);',
+        '  for (const m of txt.matchAll(/router\\.(post|delete)\\(\\s*["\']([^"\']+)["\']([^\\n]*)/g)) {',
+        '    if (!m[3].includes("requireAdmin") && !txt.includes("router.use(requireAdmin)")) {',
+        '      unguarded.push({ file: f, method: m[1].toUpperCase(), route: m[2] });',
+        '    }',
+        '  }',
+        '}',
+        'return { unguardedCount: unguarded.length, unguarded };',
+      ].join('\n'),
+      resultOut: '{"unguardedCount":1,"unguarded":[{"file":"src/routes/apikeys.js","method":"DELETE","route":"/keys/:id"}]}',
+      conclusion:
+        'Found 1 mutating endpoint missing `requireAdmin` across `src/routes/**/*.js`: `DELETE /keys/:id` in `src/routes/apikeys.js`. No files were modified.',
+    },
+    {
+      slug: 'env-var-inventory',
+      h: 'davai',
+      plat: 'win32',
+      cwd: 'G:\\repo\\worker',
+      prompt: 'Inspect `src/` via `tx` and list every `process.env.*` variable read by the codebase along with the files using each one.',
+      desc: 'collect process.env references across src/',
+      code: [
+        'const envMap = {};',
+        'for (const f of glob("src/**/*.{ts,js}")) {',
+        '  const txt = read(f);',
+        '  for (const m of txt.matchAll(/process\\.env\\.([A-Z0-9_]+)/g)) {',
+        '    const k = m[1];',
+        '    if (!envMap[k]) envMap[k] = [];',
+        '    if (!envMap[k].includes(f)) envMap[k].push(f);',
+        '  }',
+        '}',
+        'return { count: Object.keys(envMap).length, envMap };',
+      ].join('\n'),
+      resultOut: '{"count":3,"envMap":{"REDIS_URL":["src/queue.ts"],"LOG_LEVEL":["src/logger.ts","src/index.ts"],"PORT":["src/index.ts"]}}',
+      conclusion:
+        'Found 3 environment variables referenced under `src/`:\n- `REDIS_URL`: `src/queue.ts`\n- `LOG_LEVEL`: `src/logger.ts`, `src/index.ts`\n- `PORT`: `src/index.ts`',
+    },
+    {
+      slug: ' circular-import-check',
+      h: 'davai',
+      plat: 'linux',
+      cwd: '/workspace/core-sdk',
+      prompt: 'Test `tx` on `src/` to check if there are any direct 2-node circular relative imports between `.ts` modules.',
+      desc: 'detect 2-node relative import cycles in src/',
+      code: [
+        'const edges = new Map();',
+        'for (const f of glob("src/**/*.ts")) {',
+        '  const dir = f.split("/").slice(0, -1).join("/");',
+        '  const imps = [];',
+        '  for (const m of read(f).matchAll(/from\\s+["\'](\\.[^"\']+)["\']/g)) {',
+        '    const rel = m[1].replace(/\\.js$/, "") + (m[1].endsWith(".ts") ? "" : ".ts");',
+        '    const norm = (dir + "/" + rel).replace(/\\/\\.?\\//g, "/");',
+        '    imps.push(norm);',
+        '  }',
+        '  edges.set(f, imps);',
+        '}',
+        'const cycles = [];',
+        'for (const [a, listA] of edges.entries()) {',
+        '  for (const b of listA) {',
+        '    if (a < b && (edges.get(b) || []).includes(a)) cycles.push([a, b]);',
+        '  }',
+        '}',
+        'return { modules: edges.size, cycles };',
+      ].join('\n'),
+      resultOut: '{"modules":31,"cycles":[["src/auth.ts","src/session.ts"]]}',
+      conclusion:
+        'Checked 31 TypeScript modules under `src/`: found one direct 2-module import cycle between `src/auth.ts` and `src/session.ts`.',
+    },
+    {
+      slug: 'py-async-route-inventory',
+      h: 'davai',
+      plat: 'linux',
+      cwd: '/workspace/fastapi-app',
+      prompt: 'Give me an architectural summary of `app/` using `tx` — count Python modules, FastAPI routers, and Pydantic BaseModel classes.',
+      desc: 'summarize Python modules, APIRouter instances, and BaseModel subclasses',
+      code: [
+        'const pyFiles = glob("app/**/*.py");',
+        'let routers = 0;',
+        'let models = 0;',
+        'for (const f of pyFiles) {',
+        '  const s = read(f);',
+        '  routers += (s.match(/APIRouter\\s*\\(/g) || []).length;',
+        '  models += (s.match(/class\\s+\\w+\\s*\\([^)]*BaseModel[^)]*\\)/g) || []).length;',
+        '}',
+        'return { pyModules: pyFiles.length, routers, pydanticModels: models };',
+      ].join('\n'),
+      resultOut: '{"pyModules":22,"routers":6,"pydanticModels":19}',
+      conclusion:
+        '`app/` comprises 22 Python modules defining 6 `APIRouter` route groups and 19 Pydantic `BaseModel` schemas.',
+    },
+    {
+      slug: 'rust-unsafe-audit',
+      h: 'baffle',
+      plat: 'linux',
+      cwd: '/workspace/codec-rs',
+      prompt: 'Audit `crates/` with `tx` to locate every `unsafe` block without modifying any Rust source files.',
+      desc: 'locate unsafe blocks across crates/**/*.rs',
+      code: [
+        'const sites = [];',
+        'for (const f of glob("crates/**/*.rs")) {',
+        '  const lines = read(f).split(/\\r?\\n/);',
+        '  lines.forEach((ln, i) => {',
+        '    if (/\\bunsafe\\s*\\{/.test(ln)) sites.push({ file: f, line: i + 1, code: ln.trim() });',
+        '  });',
+        '}',
+        'return { crateFiles: glob("crates/**/*.rs").length, unsafeSites: sites };',
+      ].join('\n'),
+      resultOut: '{"crateFiles":15,"unsafeSites":[{"file":"crates/simd/src/avx2.rs","line":88,"code":"unsafe { _mm256_loadu_si256(ptr) }"}]}',
+      conclusion:
+        'Scanned 15 Rust source files under `crates/`: only 1 `unsafe` block exists, at `crates/simd/src/avx2.rs:88` (`_mm256_loadu_si256`).',
+    },
+    {
+      slug: 'sql-raw-interpolation-audit',
+      h: 'davai',
+      plat: 'win32',
+      cwd: 'G:\\repo\\orders',
+      prompt: 'Scan `src/db/**/*.ts` in `tx` for any `.query(` call that uses string concatenation or template interpolation instead of parameterized `$1` placeholders. Do not edit anything yet.',
+      desc: 'audit db query calls for unparameterized interpolation',
+      code: [
+        'const risky = [];',
+        'for (const f of glob("src/db/**/*.ts")) {',
+        '  const lines = read(f).split(/\\r?\\n/);',
+        '  lines.forEach((ln, idx) => {',
+        '    if (/\\.query\\s*\\(\\s*`[^`]*\\$\\{/.test(ln)) risky.push({ file: f, line: idx + 1, snippet: ln.trim() });',
+        '  });',
+        '}',
+        'return { filesChecked: glob("src/db/**/*.ts").length, risky };',
+      ].join('\n'),
+      resultOut: '{"filesChecked":9,"risky":[{"file":"src/db/search.ts","line":31,"snippet":"await pool.query(`SELECT * FROM orders WHERE status = \'${status}\'`);"}]}',
+      conclusion:
+        'Audited 9 database modules under `src/db/` (read-only): `src/db/search.ts:31` interpolates `${status}` directly inside `pool.query(...)` instead of passing a `$1` parameter.',
+    },
+    {
+      slug: 'package-workspace-deps',
+      h: 'davai',
+      plat: 'linux',
+      cwd: '/workspace/monorepo',
+      prompt: 'Check out this monorepo with `tx` and summarize the workspace packages and internal cross-package dependencies.',
+      desc: 'summarize packages/*/package.json names and internal workspace deps',
+      code: [
+        'const pkgFiles = glob("packages/*/package.json");',
+        'const pkgs = pkgFiles.map((f) => ({ path: f, json: JSON.parse(read(f)) }));',
+        'const names = new Set(pkgs.map((p) => p.json.name));',
+        'const graph = {};',
+        'for (const p of pkgs) {',
+        '  const deps = { ...(p.json.dependencies || {}), ...(p.json.devDependencies || {}) };',
+        '  graph[p.json.name] = Object.keys(deps).filter((d) => names.has(d));',
+        '}',
+        'return { packageCount: pkgs.length, internalDeps: graph };',
+      ].join('\n'),
+      resultOut: '{"packageCount":4,"internalDeps":{"@acme/shared":[],"@acme/db":["@acme/shared"],"@acme/api":["@acme/db","@acme/shared"],"@acme/cli":["@acme/api"]}}',
+      conclusion:
+        'The monorepo has 4 workspace packages under `packages/` with a clean DAG:\n- `@acme/shared` (0 internal deps)\n- `@acme/db` $\\to$ `@acme/shared`\n- `@acme/api` $\\to$ `@acme/db`, `@acme/shared`\n- `@acme/cli` $\\to$ `@acme/api`',
+    },
+    {
+      slug: 'sentinel-usage-inventory',
+      h: 'baffle',
+      plat: 'win32',
+      cwd: 'G:\\dfstar\\baffle',
+      prompt: 'Use `tx` to inspect `test/` and count how many test files exercise `@vault:` or `@sym:` sentinels. Read-only summary only.',
+      desc: 'count test files referencing @vault: or @sym: sentinels',
+      code: [
+        'const tests = glob("test/**/*.test.js");',
+        'const matching = tests.filter((f) => /@(?:vault|sym):/.test(read(f)));',
+        'return { totalTestFiles: tests.length, sentinelTestFiles: matching.length, sample: matching.slice(0, 5) };',
+      ].join('\n'),
+      resultOut: '{"totalTestFiles":33,"sentinelTestFiles":14,"sample":["test/sanitizer.test.js","test/code-mode-and-engineer-flows.test.js"]}',
+      conclusion:
+        '14 out of 33 test files under `test/` exercise `@vault:*` or `@sym:*` sentinel handling (including `test/sanitizer.test.js` and `test/code-mode-and-engineer-flows.test.js`).',
+    },
+    {
+      slug: 'go-handler-timeouts',
+      h: 'davai',
+      plat: 'linux',
+      cwd: '/workspace/proxy-go',
+      prompt: 'Explore `internal/` using `tx` and check whether any `http.Client` structs are instantiated without a `Timeout` field.',
+      desc: 'scan internal/**/*.go for http.Client literals missing Timeout',
+      code: [
+        'const hits = [];',
+        'for (const f of glob("internal/**/*.go")) {',
+        '  const s = read(f);',
+        '  for (const m of s.matchAll(/&?http\\.Client\\{([^}]*)\\}/g)) {',
+        '    if (!m[1].includes("Timeout:")) hits.push(f);',
+        '  }',
+        '}',
+        'return { checked: glob("internal/**/*.go").length, missingTimeout: [...new Set(hits)] };',
+      ].join('\n'),
+      resultOut: '{"checked":17,"missingTimeout":["internal/upstream/fetch.go"]}',
+      conclusion:
+        'Across 17 Go files in `internal/`, one `http.Client{...}` literal omits `Timeout:`: `internal/upstream/fetch.go`.',
+    },
+    {
+      slug: 'jsonl-schema-keys-summary',
+      h: 'davai',
+      plat: 'win32',
+      cwd: 'G:\\repo\\eval-harness',
+      prompt: 'Run a read-only `tx` over `fixtures/*.jsonl` and report row counts and distinct top-level keys per file.',
+      desc: 'inspect row counts and JSON keys across fixtures/*.jsonl',
+      code: [
+        'const report = {};',
+        'for (const f of glob("fixtures/*.jsonl")) {',
+        '  const lines = read(f).split(/\\r?\\n/).filter(Boolean);',
+        '  const keys = new Set();',
+        '  for (const ln of lines) Object.keys(JSON.parse(ln)).forEach((k) => keys.add(k));',
+        '  report[f] = { rows: lines.length, keys: [...keys].sort() };',
+        '}',
+        'return report;',
+      ].join('\n'),
+      resultOut: '{"fixtures/tasks.jsonl":{"rows":25,"keys":["expected","id","prompt"]},"fixtures/rubric.jsonl":{"rows":10,"keys":["id","weight"]}}',
+      conclusion:
+        '`fixtures/` contains two JSONL files:\n- `fixtures/tasks.jsonl`: 25 rows (`expected`, `id`, `prompt`)\n- `fixtures/rubric.jsonl`: 10 rows (`id`, `weight`)',
+    },
+    {
+      slug: 'large-file-loc-leaderboard',
+      h: 'davai',
+      plat: 'linux',
+      cwd: '/workspace/compiler',
+      prompt: 'Use `tx` to list the top 5 largest source files by line count under `src/`. Do not read full files into chat context.',
+      desc: 'rank top 5 largest files under src/ by line count',
+      code: [
+        'const ranked = glob("src/**/*.{ts,js}")',
+        '  .map((f) => ({ file: f, lines: read(f).split(/\\r?\\n/).length }))',
+        '  .sort((a, b) => b.lines - a.lines)',
+        '  .slice(0, 5);',
+        'return { top5: ranked };',
+      ].join('\n'),
+      resultOut: '{"top5":[{"file":"src/parser.ts","lines":1420},{"file":"src/typecheck.ts","lines":1185},{"file":"src/emit.ts","lines":840},{"file":"src/lexer.ts","lines":510},{"file":"src/ast.ts","lines":390}]}',
+      conclusion:
+        'Top 5 largest files under `src/`:\n1. `src/parser.ts` (1,420 lines)\n2. `src/typecheck.ts` (1,185 lines)\n3. `src/emit.ts` (840 lines)\n4. `src/lexer.ts` (510 lines)\n5. `src/ast.ts` (390 lines)',
+    },
+    {
+      slug: 'cli-flag-surface-overview',
+      h: 'davai',
+      plat: 'win32',
+      cwd: 'G:\\dfstar\\davai',
+      prompt: 'Check `bin/` and `src/` with `tx` and summarize what CLI flags the entrypoint parses. Read-only check.',
+      desc: 'extract long CLI flags parsed across bin/ and src/',
+      code: [
+        'const flags = new Set();',
+        'for (const f of [...glob("bin/**/*.js"), ...glob("src/**/*.js")]) {',
+        '  for (const m of read(f).matchAll(/["\'](--[a-z0-9-]+)["\']/g)) flags.add(m[1]);',
+        '}',
+        'return { flagCount: flags.size, flags: [...flags].sort() };',
+      ].join('\n'),
+      resultOut: '{"flagCount":8,"flags":["--baffle","--code-mode","--config","--help","--model","--port","--version","--web"]}',
+      conclusion:
+        'Found 8 CLI flags parsed across `bin/` and `src/`: `--baffle`, `--code-mode`, `--config`, `--help`, `--model`, `--port`, `--version`, and `--web`.',
+    },
+    {
+      slug: 'sqlite-migration-table-list',
+      h: 'davai',
+      plat: 'linux',
+      cwd: '/workspace/storage-svc',
+      prompt: 'Inspect `migrations/*.sql` using `tx` and list every table created by `CREATE TABLE` statements without modifying anything.',
+      desc: 'extract CREATE TABLE names from migrations/*.sql',
+      code: [
+        'const tables = [];',
+        'for (const f of glob("migrations/*.sql").sort()) {',
+        '  for (const m of read(f).matchAll(/CREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?([A-Za-z0-9_]+)/gi)) {',
+        '    tables.push({ migration: f, table: m[1] });',
+        '  }',
+        '}',
+        'return { migrationCount: glob("migrations/*.sql").length, tables };',
+      ].join('\n'),
+      resultOut: '{"migrationCount":3,"tables":[{"migration":"migrations/001_init.sql","table":"users"},{"migration":"migrations/002_sessions.sql","table":"sessions"},{"migration":"migrations/003_audit.sql","table":"audit_events"}]}',
+      conclusion:
+        'Across 3 SQL migration files, 3 tables are created: `users` (`001_init.sql`), `sessions` (`002_sessions.sql`), and `audit_events` (`003_audit.sql`).',
+    },
+    {
+      slug: 'react-hook-inventory',
+      h: 'davai',
+      plat: 'linux',
+      cwd: '/workspace/web-ui',
+      prompt: 'Test `tx` on `src/hooks/` and give me a quick summary of custom React hooks exported there.',
+      desc: 'list custom use* hooks exported from src/hooks/',
+      code: [
+        'const hooks = [];',
+        'for (const f of glob("src/hooks/**/*.{ts,tsx}")) {',
+        '  for (const m of read(f).matchAll(/export\\s+function\\s+(use[A-Z][A-Za-z0-9_]*)/g)) {',
+        '    hooks.push({ file: f, hook: m[1] });',
+        '  }',
+        '}',
+        'return { count: hooks.length, hooks };',
+      ].join('\n'),
+      resultOut: '{"count":3,"hooks":[{"file":"src/hooks/useAuth.ts","hook":"useAuth"},{"file":"src/hooks/useDebounce.ts","hook":"useDebounce"},{"file":"src/hooks/useStream.ts","hook":"useStream"}]}',
+      conclusion:
+        '`src/hooks/` exports 3 custom React hooks: `useAuth` (`src/hooks/useAuth.ts`), `useDebounce` (`src/hooks/useDebounce.ts`), and `useStream` (`src/hooks/useStream.ts`).',
+    },
+  ];
 
-  // 2. Code Mode OFF (`codeMode: false`) -> MUST NOT emit `tx` (`tx-when-code-mode-disabled` SFT + DPO!)
+  for (const ro of readonlyAuditGrid) {
+    const slugClean = ro.slug.trim();
+    const dialect = ro.h === 'davai' ? 'da_ops' : 'bf_ops';
+    const sys = ro.h === 'davai' ? davaiCmSys(ro.cwd, ro.plat) : baffleCmSys(ro.cwd, ro.plat);
+    const roKw = { enable_ops: true, enable_tx: true, enable_engineer: false };
+    const turn1Asst = opsFence(
+      dialect,
+      [{ op: 'tx', description: ro.desc, code: '@1' }],
+      [{ id: '1', body: ro.code }],
+    );
+    const turn1Reasoning =
+      `This is an exploratory / read-only inspection request. Run a compact read-only \`tx\` query to gather exact facts across the workspace, with zero \`write\`/\`replace\` mutations and zero \`shell\` commands.`;
+
+    // 1. Single-turn read-only Turn-1 `tx` dispatch (`18` rows)
+    const stTags = [
+      'code-mode',
+      'tx',
+      'tx-readonly-audit',
+      'sovereign',
+      'single-turn',
+      'code',
+      'has-cot',
+      `dialect:${dialect}`,
+    ];
+    sftRows.push({
+      source: `cm-ro-turn1-${slugClean}`,
+      harness: ro.h,
+      dialect,
+      tags: stTags,
+      chat_template_kwargs: roKw,
+      messages: [
+        { role: 'system', content: sys },
+        { role: 'user', content: ro.prompt },
+        { role: 'assistant', content: turn1Asst, reasoning_content: turn1Reasoning },
+      ],
+    });
+
+    // 2. Multi-turn read-only completion (`tx` -> `da_results`/`bf_results` -> concise prose stop with ZERO unrequested edits, ZERO `shell`, ZERO unsolicited `Next Steps`! `18` rows)
+    const turn2Res = resultsFence(dialect, [`[0] tx: {"opsCount":12,"changes":[],"output":${JSON.stringify(ro.resultOut)}}`]);
+    const turn3Reasoning =
+      'The read-only `tx` audit returned all requested facts and the user asked for inspection only (with `engineer="disabled"`). Report the findings concisely in prose and STOP — do NOT mutate any files, do NOT trigger `shell` (`npm test`), and do NOT append an unrequested `Next Steps` block.';
+    const mtTags = [
+      'code-mode',
+      'tx',
+      'tx-readonly-audit',
+      'sovereign',
+      'multi-turn',
+      'code',
+      'has-cot',
+      `dialect:${dialect}`,
+    ];
+    sftRows.push({
+      source: `cm-ro-conclude-${slugClean}`,
+      harness: ro.h,
+      dialect,
+      tags: mtTags,
+      chat_template_kwargs: roKw,
+      messages: [
+        { role: 'system', content: sys },
+        { role: 'user', content: ro.prompt },
+        { role: 'assistant', content: turn1Asst },
+        { role: 'user', content: turn2Res },
+        { role: 'assistant', content: ro.conclusion, reasoning_content: turn3Reasoning },
+      ],
+    });
+  }
+
+  // --- C. Calibration & Gate-Hygiene Flows (`replace` on 1–2 file edits incl. JS template literals; NEVER `tx` when Code Mode is OFF!) ---
+  // 1. Code Mode ON, 1-file surgical edit -> prefer static `replace` with verbatim `--davai:1--`/`--baffle:1--` payload (`24` parametric rows!)
+  const singleFileReplaceCalibCases = [
+    {
+      slug: 'nanp-template-literal-davai',
+      h: 'davai',
+      plat: 'win32',
+      file: 'src/harness/policy.js',
+      prompt:
+        'In `src/harness/policy.js`, update the thrown error in `checkNanpDial` so it includes `for @sym:ACCT_01` at the end of the template literal.\n\n`src/harness/policy.js`:\n```js\nexport function checkNanpDial(npa, nxx) {\n  if (nxx === "555") {\n    throw new Error(`Area code / prefix ${npa}-${nxx} blocked`);\n  }\n  return { ok: true };\n}\n```',
+      oldBody: '  if (nxx === "555") {\n    throw new Error(`Area code / prefix ${npa}-${nxx} blocked`);\n  }',
+      newBody: '  if (nxx === "555") {\n    throw new Error(`Area code / prefix ${npa}-${nxx} blocked for @sym:ACCT_01`);\n  }',
+      sent: true,
+    },
+    {
+      slug: 'retry-const-ts',
+      h: 'davai',
+      plat: 'win32',
+      file: 'src/retry.ts',
+      prompt:
+        'In `src/retry.ts`, change `export const MAX_RETRIES = 3;` to `export const MAX_RETRIES = 5;`.\n\n`src/retry.ts`:\n```ts\nexport const MAX_RETRIES = 3;\nexport const BASE_DELAY_MS = 250;\n```',
+      oldBody: 'export const MAX_RETRIES = 3;',
+      newBody: 'export const MAX_RETRIES = 5;',
+      inlineSingleLine: true,
+    },
+    {
+      slug: 'jwt-issuer-template-ts',
+      h: 'davai',
+      plat: 'linux',
+      file: 'src/auth/jwt.ts',
+      prompt:
+        'Update `formatAuthError` in `src/auth/jwt.ts` so the template literal message reads `` `Token rejected for ${sub} at ${iss} (relay=@sym:URL_01)` ``.\n\n`src/auth/jwt.ts`:\n```ts\nexport function formatAuthError(sub: string, iss: string) {\n  return `Token rejected for ${sub} at ${iss}`;\n}\n```',
+      oldBody: 'export function formatAuthError(sub: string, iss: string) {\n  return `Token rejected for ${sub} at ${iss}`;\n}',
+      newBody: 'export function formatAuthError(sub: string, iss: string) {\n  return `Token rejected for ${sub} at ${iss} (relay=@sym:URL_01)`;\n}',
+      sent: true,
+    },
+    {
+      slug: 'graphql-gql-backtick',
+      h: 'davai',
+      plat: 'linux',
+      file: 'src/queries/user.ts',
+      prompt:
+        'Add `role` under `viewer` in `src/queries/user.ts`.\n\n`src/queries/user.ts`:\n```ts\nexport const VIEWER_QUERY = `\n  query Viewer($orgId: ID!) {\n    viewer(orgId: $orgId) {\n      id\n      email\n    }\n  }\n`;\n```',
+      oldBody: '    viewer(orgId: $orgId) {\n      id\n      email\n    }',
+      newBody: '    viewer(orgId: $orgId) {\n      id\n      email\n      role\n    }',
+    },
+    {
+      slug: 'sql-tagged-template-js',
+      h: 'baffle',
+      plat: 'linux',
+      file: 'src/db/invoices.js',
+      prompt:
+        'In `src/db/invoices.js`, filter `listOpenInvoices` by `AND archived_at IS NULL`.\n\n`src/db/invoices.js`:\n```js\nexport function listOpenInvoices(sql, tenantId) {\n  return sql`SELECT id, total_cents FROM invoices WHERE tenant_id = ${tenantId} AND paid = false`;\n}\n```',
+      oldBody: 'export function listOpenInvoices(sql, tenantId) {\n  return sql`SELECT id, total_cents FROM invoices WHERE tenant_id = ${tenantId} AND paid = false`;\n}',
+      newBody: 'export function listOpenInvoices(sql, tenantId) {\n  return sql`SELECT id, total_cents FROM invoices WHERE tenant_id = ${tenantId} AND paid = false AND archived_at IS NULL`;\n}',
+    },
+    {
+      slug: 'regex-escape-sanitizer',
+      h: 'davai',
+      plat: 'win32',
+      file: 'src/sanitize.js',
+      prompt:
+        'Update `SENTINEL_RE` in `src/sanitize.js` so it also matches dots inside the slug (`[A-Za-z0-9_./-]+`).\n\n`src/sanitize.js`:\n```js\nexport const SENTINEL_RE = /@(?:vault|sym):[A-Za-z0-9_/-]+/g;\nexport function hasSentinel(s) {\n  return SENTINEL_RE.test(s);\n}\n```',
+      oldBody: 'export const SENTINEL_RE = /@(?:vault|sym):[A-Za-z0-9_/-]+/g;',
+      newBody: 'export const SENTINEL_RE = /@(?:vault|sym):[A-Za-z0-9_./-]+/g;',
+      inlineSingleLine: true,
+    },
+    {
+      slug: 'python-fstring-dsn',
+      h: 'davai',
+      plat: 'linux',
+      file: 'app/db.py',
+      prompt:
+        'In `app/db.py`, add `?sslmode=require` to the f-string DSN returned by `build_dsn`.\n\n`app/db.py`:\n```python\ndef build_dsn(user: str, host: str, db: str) -> str:\n    return f"postgresql://{user}:@vault:db/password@{host}:5432/{db}"\n```',
+      oldBody: 'def build_dsn(user: str, host: str, db: str) -> str:\n    return f"postgresql://{user}:@vault:db/password@{host}:5432/{db}"',
+      newBody: 'def build_dsn(user: str, host: str, db: str) -> str:\n    return f"postgresql://{user}:@vault:db/password@{host}:5432/{db}?sslmode=require"',
+      sent: true,
+    },
+    {
+      slug: 'ws-reconnect-template-log',
+      h: 'baffle',
+      plat: 'win32',
+      file: 'src/channels/ws.js',
+      prompt:
+        'Update `onClose` in `src/channels/ws.js` to log `attempt=${attempt}` in the template string and cap delay at `15000`.\n\n`src/channels/ws.js`:\n```js\nexport function onClose(code, attempt) {\n  const delay = Math.min(30000, 500 * 2 ** attempt);\n  console.warn(`WS closed (${code}), retrying in ${delay}ms`);\n  return delay;\n}\n```',
+      oldBody: '  const delay = Math.min(30000, 500 * 2 ** attempt);\n  console.warn(`WS closed (${code}), retrying in ${delay}ms`);',
+      newBody: '  const delay = Math.min(15000, 500 * 2 ** attempt);\n  console.warn(`WS closed (${code}, attempt=${attempt}), retrying in ${delay}ms`);',
+    },
+    {
+      slug: 'shell-cmd-template-builder',
+      h: 'davai',
+      plat: 'win32',
+      file: 'src/runner.ts',
+      prompt:
+        'In `src/runner.ts`, pass `--bail=1` inside the template literal command returned by `buildVitestCmd`.\n\n`src/runner.ts`:\n```ts\nexport function buildVitestCmd(shardIdx: number, shardTotal: number) {\n  return `npx vitest run --shard=${shardIdx}/${shardTotal}`;\n}\n```',
+      oldBody: 'export function buildVitestCmd(shardIdx: number, shardTotal: number) {\n  return `npx vitest run --shard=${shardIdx}/${shardTotal}`;\n}',
+      newBody: 'export function buildVitestCmd(shardIdx: number, shardTotal: number) {\n  return `npx vitest run --bail=1 --shard=${shardIdx}/${shardTotal}`;\n}',
+    },
+    {
+      slug: 'http-auth-header-template',
+      h: 'davai',
+      plat: 'linux',
+      file: 'src/client.ts',
+      prompt:
+        'Update `src/client.ts` so `Authorization` uses `@vault:api/bearer_token` and `X-Trace-Id` formats `${reqId}`.\n\n`src/client.ts`:\n```ts\nexport function buildHeaders(reqId: string) {\n  return {\n    Authorization: "Bearer TODO",\n    "X-Trace-Id": reqId,\n  };\n}\n```',
+      oldBody: '  return {\n    Authorization: "Bearer TODO",\n    "X-Trace-Id": reqId,\n  };',
+      newBody: '  return {\n    Authorization: "Bearer @vault:api/bearer_token",\n    "X-Trace-Id": `trace-${reqId}`,\n  };',
+      sent: true,
+    },
+    {
+      slug: 'rust-format-macro-single',
+      h: 'davai',
+      plat: 'linux',
+      file: 'src/frame.rs',
+      prompt:
+        'In `src/frame.rs`, include `seq={seq}` in the `format!` error string.\n\n`src/frame.rs`:\n```rust\npub fn bad_crc(seq: u32, got: u32, want: u32) -> String {\n    format!("crc mismatch: got={got:#x} want={want:#x}")\n}\n```',
+      oldBody: 'pub fn bad_crc(seq: u32, got: u32, want: u32) -> String {\n    format!("crc mismatch: got={got:#x} want={want:#x}")\n}',
+      newBody: 'pub fn bad_crc(seq: u32, got: u32, want: u32) -> String {\n    format!("crc mismatch (seq={seq}): got={got:#x} want={want:#x}")\n}',
+    },
+    {
+      slug: 'go-fmt-errorf-single',
+      h: 'baffle',
+      plat: 'linux',
+      file: 'internal/rpc/dial.go',
+      prompt:
+        'In `internal/rpc/dial.go`, wrap the underlying error with `%w` instead of `%v`.\n\n`internal/rpc/dial.go`:\n```go\nfunc wrapDialErr(addr string, err error) error {\n\treturn fmt.Errorf("dial %s failed: %v", addr, err)\n}\n```',
+      oldBody: 'func wrapDialErr(addr string, err error) error {\n\treturn fmt.Errorf("dial %s failed: %v", addr, err)\n}',
+      newBody: 'func wrapDialErr(addr string, err error) error {\n\treturn fmt.Errorf("dial %s failed: %w", addr, err)\n}',
+    },
+    {
+      slug: 'nested-markdown-fence-doc',
+      h: 'davai',
+      plat: 'win32',
+      file: 'src/help.js',
+      prompt:
+        'Update `USAGE_SNIPPET` in `src/help.js` so the embedded template literal shows `--port ${defaultPort}`.\n\n`src/help.js`:\n```js\nexport function renderUsage(defaultPort) {\n  return `Run server:\\n  baffle serve --port 8090`;\n}\n```',
+      oldBody: 'export function renderUsage(defaultPort) {\n  return `Run server:\\n  baffle serve --port 8090`;\n}',
+      newBody: 'export function renderUsage(defaultPort) {\n  return `Run server:\\n  baffle serve --port ${defaultPort}`;\n}',
+    },
+    {
+      slug: 'css-calc-template-tsx',
+      h: 'davai',
+      plat: 'linux',
+      file: 'src/components/SplitPane.tsx',
+      prompt:
+        'In `src/components/SplitPane.tsx`, clamp `leftPct` between `20` and `80` before building the `calc(${clamped}% - 4px)` width string.\n\n`src/components/SplitPane.tsx`:\n```tsx\nexport function paneWidth(leftPct: number) {\n  return `calc(${leftPct}% - 4px)`;\n}\n```',
+      oldBody: 'export function paneWidth(leftPct: number) {\n  return `calc(${leftPct}% - 4px)`;\n}',
+      newBody: 'export function paneWidth(leftPct: number) {\n  const clamped = Math.min(80, Math.max(20, leftPct));\n  return `calc(${clamped}% - 4px)`;\n}',
+    },
+    {
+      slug: 'sqlite-pragma-single-js',
+      h: 'baffle',
+      plat: 'win32',
+      file: 'src/store/sqlite.js',
+      prompt:
+        'In `src/store/sqlite.js`, add `db.exec("PRAGMA busy_timeout = 5000;");` right after enabling WAL.\n\n`src/store/sqlite.js`:\n```js\nexport function configureDb(db) {\n  db.exec("PRAGMA journal_mode = WAL;");\n  return db;\n}\n```',
+      oldBody: 'export function configureDb(db) {\n  db.exec("PRAGMA journal_mode = WAL;");\n  return db;\n}',
+      newBody: 'export function configureDb(db) {\n  db.exec("PRAGMA journal_mode = WAL;");\n  db.exec("PRAGMA busy_timeout = 5000;");\n  return db;\n}',
+    },
+    {
+      slug: 'metrics-prometheus-line-ts',
+      h: 'davai',
+      plat: 'linux',
+      file: 'src/metrics.ts',
+      prompt:
+        'Include `region="${region}"` in the Prometheus metric template literal in `src/metrics.ts`.\n\n`src/metrics.ts`:\n```ts\nexport function formatCounter(name: string, region: string, val: number) {\n  return `${name}{env="prod"} ${val}`;\n}\n```',
+      oldBody: 'export function formatCounter(name: string, region: string, val: number) {\n  return `${name}{env="prod"} ${val}`;\n}',
+      newBody: 'export function formatCounter(name: string, region: string, val: number) {\n  return `${name}{env="prod",region="${region}"} ${val}`;\n}',
+    },
+    {
+      slug: 'webhook-hmac-timing-safe',
+      h: 'davai',
+      plat: 'linux',
+      file: 'src/webhooks/verify.js',
+      prompt:
+        'In `src/webhooks/verify.js`, check `a.length === b.length` before calling `crypto.timingSafeEqual` so mismatched digest lengths never throw.\n\n`src/webhooks/verify.js`:\n```js\nexport function safeEq(crypto, a, b) {\n  return crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));\n}\n```',
+      oldBody: 'export function safeEq(crypto, a, b) {\n  return crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));\n}',
+      newBody: 'export function safeEq(crypto, a, b) {\n  const ba = Buffer.from(a);\n  const bb = Buffer.from(b);\n  return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);\n}',
+    },
+    {
+      slug: 'sse-event-frame-template',
+      h: 'davai',
+      plat: 'win32',
+      file: 'src/server/sse.js',
+      prompt:
+        'In `src/server/sse.js`, prepend `id: ${seq}\\n` to the SSE frame template literal in `encodeSse`.\n\n`src/server/sse.js`:\n```js\nexport function encodeSse(seq, event, data) {\n  return `event: ${event}\\ndata: ${JSON.stringify(data)}\\n\\n`;\n}\n```',
+      oldBody: 'export function encodeSse(seq, event, data) {\n  return `event: ${event}\\ndata: ${JSON.stringify(data)}\\n\\n`;\n}',
+      newBody: 'export function encodeSse(seq, event, data) {\n  return `id: ${seq}\\nevent: ${event}\\ndata: ${JSON.stringify(data)}\\n\\n`;\n}',
+    },
+    {
+      slug: 'url-builder-sentinel-template',
+      h: 'baffle',
+      plat: 'linux',
+      file: 'src/api/endpoints.ts',
+      prompt:
+        'Update `itemUrl` in `src/api/endpoints.ts` to use `@sym:URL_02` instead of `https://legacy.example` inside the template literal.\n\n`src/api/endpoints.ts`:\n```ts\nexport function itemUrl(org: string, id: string) {\n  return `https://legacy.example/orgs/${encodeURIComponent(org)}/items/${encodeURIComponent(id)}`;\n}\n```',
+      oldBody: 'export function itemUrl(org: string, id: string) {\n  return `https://legacy.example/orgs/${encodeURIComponent(org)}/items/${encodeURIComponent(id)}`;\n}',
+      newBody: 'export function itemUrl(org: string, id: string) {\n  return `@sym:URL_02/orgs/${encodeURIComponent(org)}/items/${encodeURIComponent(id)}`;\n}',
+      sent: true,
+    },
+    {
+      slug: 'two-hunk-single-file-edits',
+      h: 'davai',
+      plat: 'win32',
+      file: 'src/pool.ts',
+      prompt:
+        'In `src/pool.ts`, raise `DEFAULT_MAX_IDLE` to `16` and include `max=${this.maxIdle}` in `describe()`.\n\n`src/pool.ts`:\n```ts\nexport const DEFAULT_MAX_IDLE = 4;\n\nexport class Pool {\n  constructor(public maxIdle = DEFAULT_MAX_IDLE) {}\n  describe() {\n    return `Pool(active)`;\n  }\n}\n```',
+      edits: [
+        { old: 'export const DEFAULT_MAX_IDLE = 4;', new: 'export const DEFAULT_MAX_IDLE = 16;' },
+        { old: '    return `Pool(active)`;', new: '    return `Pool(active, max=${this.maxIdle})`;' },
+      ],
+    },
+    {
+      slug: 'two-known-files-batched-replace',
+      h: 'davai',
+      plat: 'linux',
+      file: 'src/a.ts',
+      prompt:
+        'Update the error prefix in both `src/a.ts` (`throw new Error(\\`[v1] \\${msg}\\`);`) and `src/b.ts` (`throw new Error(\\`[v1] \\${reason}\\`);`) from `[v1]` to `[v2]` in one batch.',
+      multiOps: [
+        { op: 'replace', path: 'src/a.ts', old: 'throw new Error(`[v1] ${msg}`);', new: 'throw new Error(`[v2] ${msg}`);' },
+        { op: 'replace', path: 'src/b.ts', old: 'throw new Error(`[v1] ${reason}`);', new: 'throw new Error(`[v2] ${reason}`);' },
+      ],
+    },
+    {
+      slug: 'vitest-snapshot-inline-backtick',
+      h: 'davai',
+      plat: 'win32',
+      file: 'test/format.test.ts',
+      prompt:
+        'In `test/format.test.ts`, update the expected template assertion from `` `user:${id}` `` to `` `acct:@sym:ACCT_01:${id}` ``.\n\n`test/format.test.ts`:\n```ts\nexport function expectedKey(id: string) {\n  return `user:${id}`;\n}\n```',
+      oldBody: 'export function expectedKey(id: string) {\n  return `user:${id}`;\n}',
+      newBody: 'export function expectedKey(id: string) {\n  return `acct:@sym:ACCT_01:${id}`;\n}',
+      sent: true,
+    },
+    {
+      slug: 'bash-heredoc-script-edit',
+      h: 'baffle',
+      plat: 'linux',
+      file: 'scripts/deploy.sh',
+      prompt:
+        'In `scripts/deploy.sh`, add `--atomic` to the `helm upgrade` line.\n\n`scripts/deploy.sh`:\n```bash\n#!/usr/bin/env bash\nset -euo pipefail\nhelm upgrade --install gateway ./chart --namespace "${NS}"\n```',
+      oldBody: 'helm upgrade --install gateway ./chart --namespace "${NS}"',
+      newBody: 'helm upgrade --install --atomic gateway ./chart --namespace "${NS}"',
+      inlineSingleLine: true,
+    },
+    {
+      slug: 'modal-gpu-spec-template-py',
+      h: 'davai',
+      plat: 'win32',
+      file: 'baffle_modal/cli.py',
+      prompt:
+        'In `baffle_modal/cli.py`, include `count={count}` in `format_gpu_banner`.\n\n`baffle_modal/cli.py`:\n```python\ndef format_gpu_banner(gpu: str, count: int) -> str:\n    return f"[modal] allocating {gpu}"\n```',
+      oldBody: 'def format_gpu_banner(gpu: str, count: int) -> str:\n    return f"[modal] allocating {gpu}"',
+      newBody: 'def format_gpu_banner(gpu: str, count: int) -> str:\n    return f"[modal] allocating {gpu} (count={count})"',
+    },
+  ];
+
+  for (const c of singleFileReplaceCalibCases) {
+    const dialect = c.h === 'davai' ? 'da_ops' : 'bf_ops';
+    const nsPay = c.h === 'davai' ? 'davai' : 'baffle';
+    const cwd = c.plat === 'win32' ? 'G:\\repo\\service' : '/workspace/service';
+    const sys = c.h === 'davai' ? davaiCmSys(cwd, c.plat) : baffleCmSys(cwd, c.plat);
+    let chosenOps;
+    if (c.multiOps) {
+      chosenOps = opsFence(dialect, c.multiOps);
+    } else if (c.edits) {
+      chosenOps = opsFence(dialect, [{ op: 'replace', path: c.file, edits: c.edits }]);
+    } else if (c.inlineSingleLine) {
+      chosenOps = opsFence(dialect, [{ op: 'replace', path: c.file, old: c.oldBody, new: c.newBody }]);
+    } else {
+      chosenOps = opsFence(
+        dialect,
+        [{ op: 'replace', path: c.file, old: '@1', new: '@2' }],
+        [
+          { id: '1', body: c.oldBody },
+          { id: '2', body: c.newBody },
+        ],
+      );
+    }
+    const reasoning =
+      `Code Mode (\`tx\`) is active, but this is a surgical 1–2 file edit whose contents are already known${/`|\$\{/.test(c.newBody || '') ? ' and contain `${...}` template literals / backticks' : ''}. ` +
+      `Static \`replace\`${c.inlineSingleLine || c.multiOps || c.edits ? '' : ` with verbatim \`--${nsPay}:1--\` / \`--${nsPay}:2--\` payload blocks`} avoids nested JS meta-quoting bugs inside \`tx\` and applies cleanly in one atomic batch.`;
+    const calTags = [
+      'code-mode',
+      'tx-vs-replace-calibration',
+      'sovereign',
+      'single-turn',
+      'code',
+      'has-cot',
+      `dialect:${dialect}`,
+      ...(c.sent ? ['sentinel'] : []),
+    ];
+    sftRows.push({
+      source: `cm-calib-replace-${c.slug}`,
+      harness: c.h,
+      dialect,
+      tags: calTags,
+      chat_template_kwargs: { enable_ops: true, enable_tx: true, enable_engineer: c.h === 'baffle' },
+      messages: [
+        { role: 'system', content: sys },
+        { role: 'user', content: c.prompt },
+        { role: 'assistant', content: chosenOps, reasoning_content: reasoning },
+      ],
+    });
+  }
+
+  // 2. Meta-Quoting & Idiomatic Multi-File `tx` Mutation + Turn-2 CoW Error Recovery (`tx-meta-quoting`, `20` rows!)
+  const metaQuotingTxCases = [
+    {
+      slug: 'nanp-prefix-template-multifile',
+      h: 'davai',
+      plat: 'win32',
+      prompt:
+        'Across all `.js` files under `src/telephony/**/*.js`, update `` `Area code / prefix ${npa}-${nxx} blocked` `` to `` `[NANP] Area code / prefix ${npa}-${nxx} blocked (@sym:ACCT_01)` `` in one `tx`.',
+      desc: 'update NANP template literal error across src/telephony/**/*.js without unescaped outer template interpolation',
+      sent: true,
+      code: [
+        'const oldLit = "`Area code / prefix $" + "{npa}-$" + "{nxx} blocked`";',
+        'const newLit = "`[NANP] Area code / prefix $" + "{npa}-$" + "{nxx} blocked (@sym:ACCT_01)`";',
+        'const hits = fileset("src/telephony/**/*.js").containing(oldLit);',
+        'const res = hits.replaceAll(oldLit, newLit);',
+        'return { updated: hits.paths(), ...res };',
+      ].join('\n'),
+    },
+    {
+      slug: 'escaped-backtick-url-rewrite',
+      h: 'davai',
+      plat: 'linux',
+      prompt:
+        'Across `src/clients/**/*.ts`, replace every template literal prefix `` `https://api-v1.internal/${version}/ `` with `` `@sym:URL_01/${version}/ `` in a single atomic `tx`.',
+      desc: 'rewrite template literal base URL across src/clients/**/*.ts',
+      sent: true,
+      code: [
+        'const oldPrefix = "`https://api-v1.internal/${version}/";',
+        'const newPrefix = "`@sym:URL_01/${version}/";',
+        'const hits = fileset("src/clients/**/*.ts").containing(oldPrefix);',
+        'const res = hits.replaceAll(oldPrefix, newPrefix);',
+        'return { updatedFiles: hits.paths(), ...res };',
+      ].join('\n'),
+    },
+    {
+      slug: 'regex-capture-template-logger',
+      h: 'davai',
+      plat: 'linux',
+      prompt:
+        'Across `src/services/**/*.ts`, migrate `logger.info(`request ${reqId} ok`)` calls to structured `logger.info({ reqId }, "request ok")` via `tx`.',
+      desc: 'convert template-literal logger.info calls to structured pino objects',
+      code: [
+        'const re = /logger\\.info\\(`request \\$\\{(\\w+)\\} ok`\\)/g;',
+        'const updated = [];',
+        'for (const f of glob("src/services/**/*.ts")) {',
+        '  if (re.test(read(f))) {',
+        '    replace(f, /logger\\.info\\(`request \\$\\{(\\w+)\\} ok`\\)/g, \'logger.info({ $1 }, "request ok")\', { all: true });',
+        '    updated.push(f);',
+        '  }',
+        '  re.lastIndex = 0;',
+        '}',
+        'return { count: updated.length, updated };',
+      ].join('\n'),
+    },
+    {
+      slug: 'multiline-join-single-quotes',
+      h: 'baffle',
+      plat: 'linux',
+      prompt:
+        'Across all `packages/*/src/health.ts` files, replace the stub `return `ok`;` inside `healthBanner(nodeId)` with a 3-line template string reporting `${nodeId}` and `@sym:URL_01`.',
+      desc: 'update healthBanner template return across packages/*/src/health.ts using single-quoted join',
+      sent: true,
+      code: [
+        'const oldLine = "  return `ok`;";',
+        'const newBlock = [',
+        '  "  return [",',
+        '  "    `node=${nodeId}`,",',
+        '  "    `upstream=@sym:URL_01`,",',
+        '  "  ].join(\\" | \\");",',
+        '].join("\\n");',
+        'const hits = fileset("packages/*/src/health.ts").containing(oldLine);',
+        'const res = hits.replaceAll(oldLine, newBlock);',
+        'return { updated: hits.paths(), ...res };',
+      ].join('\n'),
+    },
+    {
+      slug: 'sql-tag-tenant-guard-tx',
+      h: 'davai',
+      plat: 'win32',
+      prompt:
+        'Across `src/repos/**/*.ts`, update `` sql`SELECT * FROM items WHERE id = ${id}` `` to `` sql`SELECT * FROM items WHERE tenant_id = ${tenantId} AND id = ${id}` `` in one `tx`.',
+      desc: 'add tenant_id predicate to tagged sql template queries across src/repos/**/*.ts',
+      code: [
+        'const oldSql = "sql`SELECT * FROM items WHERE id = ${id}`";',
+        'const newSql = "sql`SELECT * FROM items WHERE tenant_id = ${tenantId} AND id = ${id}`";',
+        'const hits = fileset("src/repos/**/*.ts").containing(oldSql);',
+        'const res = hits.replaceAll(oldSql, newSql);',
+        'return { updated: hits.paths(), ...res };',
+      ].join('\n'),
+    },
+    {
+      slug: 'graphql-fragment-rename-tx',
+      h: 'davai',
+      plat: 'linux',
+      prompt:
+        'Across all `.graphql.ts` files under `src/`, rename the interpolated GraphQL fragment `${LegacyUserFields}` and spread `...LegacyUser` to `${SessionUserFields}` and `...SessionUser` in one atomic `tx`.',
+      desc: 'rename GraphQL template interpolation and fragment spread across src/**/*.graphql.ts',
+      code: [
+        'const files = glob("src/**/*.graphql.ts");',
+        'const touched = [];',
+        'for (const f of files) {',
+        '  const s = read(f);',
+        '  if (!s.includes("${LegacyUserFields}") && !s.includes("...LegacyUser")) continue;',
+        '  if (s.includes("${LegacyUserFields}")) replace(f, "${LegacyUserFields}", "${SessionUserFields}", { all: true });',
+        '  if (read(f).includes("...LegacyUser")) replace(f, "...LegacyUser", "...SessionUser", { all: true });',
+        '  touched.push(f);',
+        '}',
+        'return { touchedCount: touched.length, touched };',
+      ].join('\n'),
+    },
+    {
+      slug: 'fetch-bearer-vault-template-tx',
+      h: 'baffle',
+      plat: 'win32',
+      prompt:
+        'Across `src/connectors/**/*.ts`, replace `` `Bearer ${DEV_TOKEN}` `` with `"Bearer @vault:connector/prod_token"` via `tx`.',
+      desc: 'replace dev bearer template literal with @vault:connector/prod_token across connectors',
+      sent: true,
+      code: [
+        'const target = "`Bearer ${DEV_TOKEN}`";',
+        'const hits = fileset("src/connectors/**/*.ts").containing(target);',
+        'const res = hits.replaceAll(target, \'"Bearer @vault:connector/prod_token"\');',
+        'return { filesUpdated: hits.paths(), ...res };',
+      ].join('\n'),
+    },
+    {
+      slug: 'error-cause-wrap-multifile-tx',
+      h: 'davai',
+      plat: 'linux',
+      prompt:
+        'Across `src/workers/**/*.js`, replace `throw new Error(\\`worker \\${name} failed: \\${err.message}\\`)` with `throw new Error(\\`worker \\${name} failed\\`, { cause: err })` using `tx`.',
+      desc: 'attach Error { cause: err } across src/workers/**/*.js',
+      code: [
+        'const oldExpr = "throw new Error(`worker ${name} failed: ${err.message}`)";',
+        'const newExpr = "throw new Error(`worker ${name} failed`, { cause: err })";',
+        'const hits = fileset("src/workers/**/*.js").containing(oldExpr);',
+        'const res = hits.replaceAll(oldExpr, newExpr);',
+        'return { updated: hits.paths(), ...res };',
+      ].join('\n'),
+    },
+    {
+      slug: 'python-fstring-multifile-tx',
+      h: 'davai',
+      plat: 'linux',
+      prompt:
+        'Across `services/**/*.py`, replace `f"http://127.0.0.1:8080/v1/{route}"` with `f"@sym:URL_01/v2/{route}"` in one `tx`.',
+      desc: 'rewrite Python f-string base URL across services/**/*.py',
+      sent: true,
+      code: [
+        'const oldPy = \'f"http://127.0.0.1:8080/v1/{route}"\';',
+        'const newPy = \'f"@sym:URL_01/v2/{route}"\';',
+        'const hits = fileset("services/**/*.py").containing(oldPy);',
+        'const res = hits.replaceAll(oldPy, newPy);',
+        'return { updated: hits.paths(), ...res };',
+      ].join('\n'),
+    },
+    {
+      slug: 'regex-literal-flags-multifile-tx',
+      h: 'davai',
+      plat: 'win32',
+      prompt:
+        'Across `src/parsers/**/*.js`, update `/^--baffle:([A-Za-z0-9_-]+)--$/m` to `/^--(?:baffle|davai):([A-Za-z0-9_.-]+)--$/m` in one atomic `tx`.',
+      desc: 'widen payload open regex across src/parsers/**/*.js',
+      code: [
+        'const oldRe = "/^--baffle:([A-Za-z0-9_-]+)--$/m";',
+        'const newRe = "/^--(?:baffle|davai):([A-Za-z0-9_.-]+)--$/m";',
+        'const hits = fileset("src/parsers/**/*.js").containing(oldRe);',
+        'const res = hits.replaceAll(oldRe, newRe);',
+        'return { updated: hits.paths(), ...res };',
+      ].join('\n'),
+    },
+    {
+      slug: 'vitest-describe-label-template-tx',
+      h: 'davai',
+      plat: 'linux',
+      prompt:
+        'Across `test/integration/**/*.test.ts`, update `` describe(`[v1] ${suiteName}`, `` to `` describe(`[v2] ${suiteName}`, `` in one `tx`.',
+      desc: 'bump suite version tag inside template literals across integration tests',
+      code: [
+        'const oldHdr = "describe(`[v1] ${suiteName}`,";',
+        'const newHdr = "describe(`[v2] ${suiteName}`,";',
+        'const hits = fileset("test/integration/**/*.test.ts").containing(oldHdr);',
+        'const res = hits.replaceAll(oldHdr, newHdr);',
+        'return { updated: hits.paths(), ...res };',
+      ].join('\n'),
+    },
+    {
+      slug: 'ws-origin-header-template-tx',
+      h: 'baffle',
+      plat: 'linux',
+      prompt:
+        'Across `src/transports/**/*.ts`, replace `` `wss://${host}/realtime` `` with `` `wss://${host}/v2/realtime?token=@vault:ws/handshake_key` `` in one `tx`.',
+      desc: 'upgrade wss endpoint template and attach vault handshake key across transports',
+      sent: true,
+      code: [
+        'const oldWs = "`wss://${host}/realtime`";',
+        'const newWs = "`wss://${host}/v2/realtime?token=@vault:ws/handshake_key`";',
+        'const hits = fileset("src/transports/**/*.ts").containing(oldWs);',
+        'const res = hits.replaceAll(oldWs, newWs);',
+        'return { updated: hits.paths(), ...res };',
+      ].join('\n'),
+    },
+    {
+      slug: 'cli-ansi-badge-template-tx',
+      h: 'davai',
+      plat: 'win32',
+      prompt:
+        'Across `src/ui/**/*.ts`, replace `` `\\x1b[33mWARN\\x1b[0m ${msg}` `` with `` `\\x1b[33m[WARN]\\x1b[0m ${msg}` `` in one `tx`.',
+      desc: 'standardize ANSI WARN badge template strings across src/ui/**/*.ts',
+      code: [
+        'const oldAnsi = "`\\\\x1b[33mWARN\\\\x1b[0m ${msg}`";',
+        'const newAnsi = "`\\\\x1b[33m[WARN]\\\\x1b[0m ${msg}`";',
+        'const hits = fileset("src/ui/**/*.ts").containing(oldAnsi);',
+        'const res = hits.replaceAll(oldAnsi, newAnsi);',
+        'return { updated: hits.paths(), ...res };',
+      ].join('\n'),
+    },
+    {
+      slug: 'cache-ttl-key-prefix-tx',
+      h: 'davai',
+      plat: 'linux',
+      prompt:
+        'Across `src/cache/**/*.js`, replace `` `session:${tenant}:${uid}` `` with `` `v2:session:${tenant}:${uid}` `` in one atomic `tx`.',
+      desc: 'prefix session cache key template literal with v2 across src/cache/**/*.js',
+      code: [
+        'const oldKey = "`session:${tenant}:${uid}`";',
+        'const newKey = "`v2:session:${tenant}:${uid}`";',
+        'const hits = fileset("src/cache/**/*.js").containing(oldKey);',
+        'const res = hits.replaceAll(oldKey, newKey);',
+        'return { updated: hits.paths(), ...res };',
+      ].join('\n'),
+    },
+    {
+      slug: 'docker-env-interpolation-tx',
+      h: 'baffle',
+      plat: 'linux',
+      prompt:
+        'Across `deploy/**/docker-compose*.yml`, replace `${REGISTRY_HOST}/app:latest` with `@sym:URL_01/app:${IMAGE_TAG}` via `tx`.',
+      desc: 'pin @sym:URL_01 and ${IMAGE_TAG} across deploy compose files',
+      sent: true,
+      code: [
+        'const oldImg = "${REGISTRY_HOST}/app:latest";',
+        'const newImg = "@sym:URL_01/app:${IMAGE_TAG}";',
+        'const hits = fileset("deploy/**/docker-compose*.yml").containing(oldImg);',
+        'const res = hits.replaceAll(oldImg, newImg);',
+        'return { updated: hits.paths(), ...res };',
+      ].join('\n'),
+    },
+    {
+      slug: 'otel-span-attr-template-tx',
+      h: 'davai',
+      plat: 'linux',
+      prompt:
+        'Across `src/tracing/**/*.ts`, replace `` span.setAttribute("rpc.target", `${service}.${method}`) `` with `` span.setAttribute("rpc.target", `${service}/${method}`) `` in one `tx`.',
+      desc: 'switch rpc.target attribute separator from dot to slash across src/tracing/**/*.ts',
+      code: [
+        'const oldCall = \'span.setAttribute("rpc.target", `${service}.${method}`)\';',
+        'const newCall = \'span.setAttribute("rpc.target", `${service}/${method}`)\';',
+        'const hits = fileset("src/tracing/**/*.ts").containing(oldCall);',
+        'const res = hits.replaceAll(oldCall, newCall);',
+        'return { updated: hits.paths(), ...res };',
+      ].join('\n'),
+    },
+  ];
+
+  for (const mq of metaQuotingTxCases) {
+    const dialect = mq.h === 'davai' ? 'da_ops' : 'bf_ops';
+    const cwd = mq.plat === 'win32' ? 'G:\\repo\\platform' : '/workspace/platform';
+    const sys = mq.h === 'davai' ? davaiCmSys(cwd, mq.plat) : baffleCmSys(cwd, mq.plat);
+    const chosen = opsFence(
+      dialect,
+      [{ op: 'tx', description: mq.desc, code: '@1' }],
+      [{ id: '1', body: mq.code }],
+    );
+    const reasoning =
+      'This is a multi-file refactor whose target strings contain `${...}` template interpolations / backticks. Quote the pattern strings with standard double/single quotes inside `tx` (never raw outer backticks that V8 would interpolate!) and use `fileset(...).containing(...).replaceAll(...)` directly without redundant pre-read throws.';
+    sftRows.push({
+      source: `cm-meta-quote-${mq.slug}`,
+      harness: mq.h,
+      dialect,
+      tags: [
+        'code-mode',
+        'tx',
+        'tx-meta-quoting',
+        'sovereign',
+        'single-turn',
+        'code',
+        'has-cot',
+        `dialect:${dialect}`,
+        ...(mq.sent ? ['sentinel'] : []),
+      ],
+      chat_template_kwargs: { enable_ops: true, enable_tx: true, enable_engineer: mq.h === 'baffle' },
+      messages: [
+        { role: 'system', content: sys },
+        { role: 'user', content: mq.prompt },
+        { role: 'assistant', content: chosen, reasoning_content: reasoning },
+      ],
+    });
+  }
+
+  // 4 Turn-2 CoW Sandbox Error-Recovery Trajectories (`tx-meta-quoting` + `tx-sandbox-recovery`; Turn 1 masked to `-100` under `--cot keep`!)
+  const sandboxRecoveryCases = [
+    {
+      slug: 'recover-reference-error-npa',
+      h: 'davai',
+      plat: 'win32',
+      prompt:
+        'Across `src/telephony/**/*.js`, change `` `Area code ${npa}-${nxx} denied` `` to `` `Area code ${npa}-${nxx} denied (@sym:ACCT_01)` ``.',
+      badTurn1: opsFence(
+        'da_ops',
+        [{ op: 'tx', description: 'update error message', code: '@1' }],
+        [
+          {
+            id: '1',
+            body: 'return fileset("src/telephony/**/*.js").containing(`Area code ${npa}-${nxx} denied`).replaceAll(`Area code ${npa}-${nxx} denied`, `Area code ${npa}-${nxx} denied (@sym:ACCT_01)`);',
+          },
+        ],
+      ),
+      errResult: '[0] tx: ReferenceError: npa is not defined (nothing was applied)',
+      goodTurn2: opsFence(
+        'da_ops',
+        [{ op: 'tx', description: 'quote template literal with double quotes so V8 does not evaluate ${npa}', code: '@1' }],
+        [
+          {
+            id: '1',
+            body: [
+              'const oldStr = "`Area code ${npa}-${nxx} denied`";',
+              'const newStr = "`Area code ${npa}-${nxx} denied (@sym:ACCT_01)`";',
+              'const hits = fileset("src/telephony/**/*.js").containing(oldStr);',
+              'return { updated: hits.paths(), ...hits.replaceAll(oldStr, newStr) };',
+            ].join('\n'),
+          },
+        ],
+      ),
+      reasoning:
+        'Turn 1 failed with `ReferenceError: npa is not defined` (and disk is untouched due to Copy-on-Write rollback) because outer backticks evaluated `${npa}` inside the `tx` VM. Wrap the literal backtick strings inside double quotes so `${npa}-${nxx}` is matched verbatim.',
+      sent: true,
+    },
+    {
+      slug: 'recover-read-string-not-array',
+      h: 'davai',
+      plat: 'linux',
+      prompt: 'Count total non-empty JSONL records across `data/*.jsonl` using `tx`.',
+      badTurn1: opsFence(
+        'da_ops',
+        [{ op: 'tx', description: 'count jsonl rows', code: '@1' }],
+        [
+          {
+            id: '1',
+            body: 'let n = 0;\nfor (const f of glob("data/*.jsonl")) n += read(f).filter(Boolean).length;\nreturn { totalRows: n };',
+          },
+        ],
+      ),
+      errResult: '[0] tx: TypeError: read(...).filter is not a function (hint: read(path) returns a single string; split(/\\r?\\n/) or use readLines(path)) (nothing was applied)',
+      goodTurn2: opsFence(
+        'da_ops',
+        [{ op: 'tx', description: 'split read(f) lines before filtering', code: '@1' }],
+        [
+          {
+            id: '1',
+            body: 'let n = 0;\nconst perFile = {};\nfor (const f of glob("data/*.jsonl")) {\n  const c = read(f).split(/\\r?\\n/).filter(Boolean).length;\n  perFile[f] = c;\n  n += c;\n}\nreturn { totalRows: n, perFile };',
+          },
+        ],
+      ),
+      reasoning:
+        '`read(f)` returns a string, not an array of lines. Split with `.split(/\\r?\\n/).filter(Boolean)` and re-run cleanly.',
+    },
+    {
+      slug: 'recover-single-file-switch-to-replace',
+      h: 'davai',
+      plat: 'win32',
+      prompt:
+        'In `src/policy.js`, change `` throw new Error(`Prefix ${npa}-${nxx} blocked`); `` to `` throw new Error(`Prefix ${npa}-${nxx} blocked for @sym:URL_01`); ``.\n\n`src/policy.js`:\n```js\nexport function guard(npa, nxx) {\n  throw new Error(`Prefix ${npa}-${nxx} blocked`);\n}\n```',
+      badTurn1: opsFence(
+        'da_ops',
+        [{ op: 'tx', description: 'edit src/policy.js', code: '@1' }],
+        [
+          {
+            id: '1',
+            body: 'replace("src/policy.js", `throw new Error(\\`Prefix ${npa}-${nxx} blocked\\`);`, `throw new Error(\\`Prefix ${npa}-${nxx} blocked for @sym:URL_01\\`);`);\nreturn { ok: true };',
+          },
+        ],
+      ),
+      errResult: '[0] tx: ReferenceError: npa is not defined (nothing was applied)',
+      goodTurn2: opsFence(
+        'da_ops',
+        [{ op: 'replace', path: 'src/policy.js', old: '@1', new: '@2' }],
+        [
+          { id: '1', body: 'export function guard(npa, nxx) {\n  throw new Error(`Prefix ${npa}-${nxx} blocked`);\n}' },
+          { id: '2', body: 'export function guard(npa, nxx) {\n  throw new Error(`Prefix ${npa}-${nxx} blocked for @sym:URL_01`);\n}' },
+        ],
+      ),
+      reasoning:
+        'Turn 1 tripped on nested JS template interpolation inside `tx`, and `nothing was applied`. Since this is a single known file (`src/policy.js`), switch directly to static `replace` with verbatim `--davai:1--` and `--davai:2--` payloads so zero JS escaping is needed.',
+      sent: true,
+    },
+    {
+      slug: 'recover-replace-uniqueness-all-flag',
+      h: 'baffle',
+      plat: 'linux',
+      prompt: 'Across `src/handlers/**/*.ts`, replace every occurrence of `"http://localhost:4000"` (some files have 2–3 occurrences) with `"@sym:URL_02"` via `tx`.',
+      badTurn1: opsFence(
+        'bf_ops',
+        [{ op: 'tx', description: 'replace localhost:4000', code: '@1' }],
+        [
+          {
+            id: '1',
+            body: 'for (const f of glob("src/handlers/**/*.ts")) {\n  if (read(f).includes("http://localhost:4000")) replace(f, "http://localhost:4000", "@sym:URL_02");\n}\nreturn { ok: true };',
+          },
+        ],
+      ),
+      errResult: '[0] tx: Error: replace in src/handlers/webhook.ts matched 3 times (pass { all: true } or use a unique span) (nothing was applied)',
+      goodTurn2: opsFence(
+        'bf_ops',
+        [{ op: 'tx', description: 'replace all occurrences using fileset.replaceAll', code: '@1' }],
+        [
+          {
+            id: '1',
+            body: 'const hits = fileset("src/handlers/**/*.ts").containing("http://localhost:4000");\nconst res = hits.replaceAll("http://localhost:4000", "@sym:URL_02");\nreturn { updated: hits.paths(), ...res };',
+          },
+        ],
+      ),
+      reasoning:
+        '`replace(f, old, new)` enforces uniqueness (`1x`) by default and rolled back cleanly when `src/handlers/webhook.ts` had 3 matches. Use `fileset(...).containing(...).replaceAll(...)` (or `{ all: true }`) to update all occurrences atomically.',
+      sent: true,
+    },
+  ];
+
+  for (const sr of sandboxRecoveryCases) {
+    const dialect = sr.h === 'davai' ? 'da_ops' : 'bf_ops';
+    const cwd = sr.plat === 'win32' ? 'G:\\repo\\app' : '/workspace/app';
+    const sys = sr.h === 'davai' ? davaiCmSys(cwd, sr.plat) : baffleCmSys(cwd, sr.plat);
+    sftRows.push({
+      source: `cm-recovery-${sr.slug}`,
+      harness: sr.h,
+      dialect,
+      tags: [
+        'code-mode',
+        'tx',
+        'tx-meta-quoting',
+        'tx-sandbox-recovery',
+        'sovereign',
+        'multi-turn',
+        'code',
+        'has-cot',
+        `dialect:${dialect}`,
+        ...(sr.sent ? ['sentinel'] : []),
+      ],
+      chat_template_kwargs: { enable_ops: true, enable_tx: true, enable_engineer: sr.h === 'baffle' },
+      messages: [
+        { role: 'system', content: sys },
+        { role: 'user', content: sr.prompt },
+        { role: 'assistant', content: sr.badTurn1 },
+        { role: 'user', content: resultsFence(dialect, [sr.errResult]) },
+        { role: 'assistant', content: sr.goodTurn2, reasoning_content: sr.reasoning },
+      ],
+    });
+  }
+
+  // 3. Code Mode OFF (`codeMode: false`) -> MUST NOT emit `tx` (`tx-when-code-mode-disabled` SFT + DPO!)
   const gateOffCases = [
     {
       id: 'cm-gate-off-davai-grep-batch',
@@ -2028,7 +3223,11 @@ export function buildCodeModeFlows() {
   // Attach `chat_template_kwargs` onto the multi-turn & calibration Code-Mode SFT rows too
   for (const r of sftRows) {
     if (!r.chat_template_kwargs) {
-      r.chat_template_kwargs = { enable_ops: true, enable_tx: true, enable_engineer: true };
+      r.chat_template_kwargs = {
+        enable_ops: true,
+        enable_tx: true,
+        enable_engineer: Boolean((r.tags || []).includes('next-steps-runargs') || r.harness === 'baffle'),
+      };
     }
   }
 
@@ -2219,7 +3418,7 @@ export function buildCodeModeFlows() {
         `dialect:${dialect}`,
         ...(rm.sent ? ['sentinel'] : []),
       ];
-      const cmKw = { enable_ops: true, enable_tx: true, enable_engineer: true };
+      const cmKw = { enable_ops: true, enable_tx: true, enable_engineer: h === 'baffle' };
 
       sftRows.push({
         source: `cm-grid-${rm.slug}-${dialect}`,

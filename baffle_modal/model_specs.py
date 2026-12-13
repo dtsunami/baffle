@@ -42,7 +42,7 @@ SOVEREIGN_CHATML_TEMPLATE = """{%- set has_sys = (messages | length > 0) and (me
 {%- elif enable_next_steps is defined -%}
     {%- set eff_eng = true if enable_next_steps else false -%}
 {%- else -%}
-    {%- set eff_eng = true if (eff_ops or eff_tx) else false -%}
+    {%- set eff_eng = true if ('Engineer mode:' in raw_sys or 'Next Steps' in raw_sys) else false -%}
 {%- endif -%}
 {%- set any_kwarg_set = (enable_ops is defined) or (enable_da_ops is defined) or (enable_bf_ops is defined) or (ops_mode is defined) or (enable_tx is defined) or (code_mode is defined) or (enable_engineer is defined) or (engineer_mode is defined) or (enable_next_steps is defined) -%}
 {%- set emit_mode_tag = any_kwarg_set or eff_ops or eff_tx or eff_eng -%}
@@ -620,7 +620,7 @@ def apply_harness_mode_to_messages(
     if "enable_engineer" in kw:
         eff_eng = bool(kw["enable_engineer"])
     else:
-        eff_eng = bool(eff_ops or eff_tx)
+        eff_eng = ("Engineer mode:" in raw_sys) or ("Next Steps" in raw_sys)
 
     any_kwarg = any(k in kw for k in ("enable_ops", "enable_tx", "enable_engineer"))
     if not (any_kwarg or eff_ops or eff_tx or eff_eng):

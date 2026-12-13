@@ -82,13 +82,11 @@ export function validateDialDestination(dest, opts = {}) {
 
   const npa = ten.slice(0, 3);
   const nxx = ten.slice(3, 6);
-  if (PREMIUM_NPA.has(npa) || nxx === '976' || ten.slice(3) === '5551212') {
-    if (PREMIUM_NPA.has(npa) || nxx === '976') {
-      return {
-        ok: false,
-        reason: `Area code / prefix ${npa}-${nxx} blocked by premium-rate / toll-fraud guard`,
-      };
-    }
+  if (PREMIUM_NPA.has(npa) || nxx === '976') {
+    return {
+      ok: false,
+      reason: `Area code / prefix ${npa}-${nxx} blocked by premium-rate / toll-fraud guard`,
+    };
   }
 
   return { ok: true, normalized: `1${ten}` };
