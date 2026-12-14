@@ -45,11 +45,21 @@ Note: \`@vault:<slug>\` and \`@sym:<ID>\` are live security sentinels, NOT paylo
 | \`move\` | \`from\`, \`to\`, \`overwrite\`? | atomic journaled |
 | \`shell\` | \`cmd\`, \`cwd\`? | irreversible (requires human approval) |
 | \`voice.status\` | — | read-only |
-| \`voice.call\` | \`to\`, \`skipDisclosure\`? | irreversible (NANP toll-fraud gated) |
-| \`voice.say\` | \`text\` | irreversible |
-| \`voice.dtmf\` | \`digits\` | write |
-| \`voice.listen\` | \`durationMs\`? | write (classify speech/IVR/hold) |
+| \`voice.call\` | \`to\`, \`intent\`?, \`skipDisclosure\`? | irreversible (NANP toll-fraud gated) |
+| \`voice.say\` | \`text\` | irreversible (mandate-veto gated) |
+| \`voice.dtmf\` | \`digits\`, \`cacheForIntent\`? | write |
+| \`voice.listen\` | \`durationMs\`? | write (classify speech/IVR/hold + STT) |
+| \`voice.forward\` | \`to\`? | write (forward call to operator cell) |
 | \`voice.hangup\` | — | write |
+| \`browse.goto\` | \`url\` | write (a11y snapshot, injection-screened) |
+| \`browse.snapshot\` | — | read-only |
+| \`browse.find\` | \`target\`/\`role\`/\`ref\` | read-only |
+| \`browse.fill\` | \`target\`/\`ref\`, \`value\` | write (hydrates \`@vault:*\` in RAM) |
+| \`browse.click\` | \`target\`/\`role\`/\`ref\` | irreversible on commit labels |
+| \`mail.send\` | \`to\`, \`statute\`?, \`vendorName\`?, \`proofOfRelationship\`, \`customParagraph\`? | irreversible (3-part statutory mail) |
+| \`mail.poll\` | — | write (correlates catch-all replies) |
+| \`maneuver.list\` | — | read-only |
+| \`maneuver.run\` | \`maneuver\`, \`target\`, \`proofOfRelationship\`, \`inputs\`? | irreversible |
 | \`modem.devices\` | — | read-only |
 | \`modem.send\` | \`payload\`, \`profile\`? (\`dsss\`\|\`css\`\|\`acoustic-fsk\`\|\`pstn-qpsk\`\|\`bt-bpsk\`), \`dest\`?, \`wavPath\`? | irreversible |
 | \`modem.decode\` | \`wavPath\`, \`profile\`? | write |

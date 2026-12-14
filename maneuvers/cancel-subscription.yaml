@@ -1,0 +1,33 @@
+# Apache-2.0 Maneuver Definition — Cancel Subscription (`baffle.md` §8 Phase 4)
+maneuver: cancel-subscription
+title: Cancel Recurring Subscription & Capture Confirmation Artifact
+description: Walks self-serve web, statutory ROSCA cancellation email, and voice retention queue under a zero-spend decline-all mandate.
+
+outcome:
+  billing_stops: true
+  confirmation_artifact: required
+
+inputs:
+  - vendor
+  - account_identity
+  - billing_proof
+
+strategies:
+  - web.self_serve
+  - email.statutory_rosca
+  - voice.retention_queue
+
+mandate:
+  retention_offers: decline_all
+  downgrade_instead: false
+  pause_instead: false
+  spend_authority: 0.00
+
+escalate_when:
+  - identity_verification_otp_required
+  - offer_outside_mandate
+  - early_termination_fee_asserted
+
+success_criteria:
+  - confirmation_id_captured
+  - statutory_revocation_delivered

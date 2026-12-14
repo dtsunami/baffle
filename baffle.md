@@ -538,3 +538,152 @@ node ./bin/baffle.js model teardown
 ```
 
 Inside the REPL: `/doctor` · `/status` · `/audit` · `/model pair <architect> <executor>` · `/forge eval A1` · `/modal spawn 1xb200 inkling-2-mini <lora>`.
+
+
+## 12/12 harden loop
+
+ 1. Adversarial VoIP / SIP / Asterisk Switchboard, Cell Forwarding & Agent Thread GUIs
+
+ · Adversarial Perimeter & Cell-Phone Forwarder (src/channels/voice/switchboard.js, sip_direct.js, transport.js):
+   · 4-Layer Inbound Shield:
+     1. Pre-Answer Blocklist: Drops blocklisted numbers with SIP 603 Decline (or Asterisk Hangup(21)) *before* Answer() so robocallers get zero live-line confirmation and zero mobile push noise.
+     2. Caller Books (VIP, Allowlist, Blocklist): VIP & Allowlist callers bypass challenges and forward straight to your cell phone.
+     3. Unknown Caller Gate / AI Screener: Supports gate-then-forward (1-digit Press-1 DTMF human verification + auto-allowlist), ai-screen-then-forward (Baffle AI voice screener transcribes name & purpose first),
+ strict-allowlist, and forward-all.
+     4. Cell-Phone Forwarding & Push Delivery: Forwards cleared calls to your cell via SIP 302 Moved Temporarily (pre-answer), RFC 3515 REFER (post-screening), Asterisk Dial(PJSIP/${BAFFLE_CELL_FORWARD}@voipms_baffle), or
+ voip.ms carrier failover — paired with ntfy mobile push and webhook alerts carrying the thread ID. Cell numbers are stored encrypted in @vault:sip/cell_forward and scrubbed from disk thread logs.
+   · Persistent Threads & Live Baffle Agent Attachment: Every inbound call, outbound hold-queue human transition, statutory email reply, and maneuver run opens a sentinel-scrubbed thread (~/.baffle/sip/threads/<id>.json).
+ Attaching BaffleAgent (attachAgentToThread) streams its turns, <think> summaries, and bf_ops actions directly into the thread timeline.
+ · Web GUI (/sip.html + src/server/monitor_server.js) & Ink TUI Pane (src/ui/SipSwitchboardPane.js):
+   · /sip.html (served by baffle --port 45960, cross-linked across serve.html, lab.html, and forge.html) provides live SSE thread streaming, filterable thread timelines, 1-click Attach Baffle Agent with mandate presets, caller
+ book editing, live SIP/Asterisk line controls, and an interactive install wizard.
+   · /sip pane opens the keyboard-driven TUI Switchboard inside the terminal (↑/↓ select thread, a attach Baffle Agent, f forward active call to cell, b block, w allowlist, s cycle screening policy, t simulate test call).
+ · Super-Clean Install Flows (src/channels/voice/install_wizard.js):
+   · /sip check: 6-step readiness check (Vault, SIP trunk, Cell forward, ntfy/webhook push, Audio/TTS/STT, and 5-point carrier toll-fraud checklist).
+   · 1-Step voip.ms + Cell Failover (/sip setup api): Auto-provisions <acct>_baffle, locks international dialing off, probes UDP :5060 RTT across 12 POPs, configures voip.ms addForwarding cell failover on your DID, and stores
+ credentials in vault.enc.
+   · Non-Clobbering Asterisk 22 / orata Bundle (/sip setup asterisk): Synthesizes pjsip.baffle.conf (POP set across all 4 PJSIP stanzas), extensions.baffle.conf (pre-answer blocklist $\to$ gate/AudioSocket :9092 $\to$ cell
+ forward), baffle-sip-notify.sh (non-blocking exit 0 GUI + ntfy bridge), and install-baffle-asterisk.sh (uses #tryinclude so live /etc/asterisk/*.conf secrets are never overwritten).
+
+ ---
+
+ 2. Remaining Track 2 Core `baffle.md` Items Completed
+
+ · Voice STT, Fiduciary Mandate Veto, Full-Duplex Takeover & SRTP P2P (tts_stt.js, sip_srtp_p2p.js, transport.js):
+   · vetoAgentUtterance() enforces $0.00 spend authority, retentionOffers: 'decline_all', and secret-leak prevention in code before TTS synthesis.
+   · transcribePcm8k() skips STT at $0 during silence/hold-music, supports local offline whisper-cli/whisper.cpp (plus opt-in cloud Whisper when --sovereign is off), and screens transcripts through SentinelSanitizer +
+ screenUntrustedInput.
+   · Automatic cell-phone push/forward alert when an outbound call transitions from hold-music $\to$ speech, cached DTMF IVR tree replay (~/.baffle/ivr_cache.json), full-duplex mic uplink (/sip takeover --mic), and
+ SrtpP2pVoiceChannel with a 64-packet sliding anti-replay window + 2-word SAS confirmation (/rendezvous verify-sas).
+ · **Phase 4 Web (browse.*), Statutory Email (mail.*) & YAML Maneuvers (maneuver.*):**
+   · src/channels/web/browser.js: Ephemeral Playwright accessibility-tree channel (browse.goto/snapshot/find/fill/click/select/press/wait) with pre-click commit-label approval gating (COMMIT_CLICK_RE) and DOM prompt-injection
+ defanging.
+   · src/channels/email/statutory.js: Per-run catch-all correlation addressing (erasure.<tag>@domain), harness-locked 3-part statutory body assembly (GDPR Art. 15/17, CCPA §1798.105, ROSCA, FCBA §1666), live DNS
+ MX/SPF/DMARC/DKIM verifier (/mail dns), zero-dep SMTPS sender, deadline tracker, and SHA-256 regulator complaint bundler (/mail complaint <tag>).
+   · src/maneuvers/engine.js + maneuvers/{cancel-subscription,gdpr-ccpa-erasure,dispute-junk-fee,operator-phone-errand}.yaml: Proof-of-relationship anti-abuse gate, per-target 24h rate cap, SHA-256 audit receipts, and
+ Switchboard thread integration.
+ · Modal Cold-Boot Banking & Cross-Platform CI (ephemeral_vllm.py, vllm_runtime.py, .github/workflows/ci.yml):
+   · Added SnapshotE2eeWorker (enable_gpu_snapshot=True + vLLM --enable-sleep-mode, minting fresh RAM-only X25519 keys strictly *post-restore* in @modal.enter(snap=False)) and export_sharded_checkpoint /
+ resolve_sharded_state_dir (--load-format sharded_state).
+   · Added .github/workflows/ci.yml testing Node 22 + Python parity across windows-latest, macos-latest, ubuntu-latest, and ubuntu-24.04-arm.
+
+ ---
+
+ 3. Track 3 Davai REPL UX Parity (`src/session/perf_context.js`, `vault_posture.js`, `App.js`)
+
+ Ported all High- and Medium-value commands with tab completion:
+ · /context (segment token breakdown + /context drop-pastes), /compact [targetTokens], /tps (live per-turn TTFT + tok/s table & cross-session disk rollup), /sessions, /stream [turn] (reads hydrated <think> streams from
+ streams/turn-N.txt), /keys [provider] [key], /env [profile], /config, and /yolo [on|off].
+
+ ---
+
+ Quick Start Commands
+
+ ─── powershell ───
+ # 1. Launch Baffle with the Web Studio & Adversarial SIP Switchboard GUI (/sip.html)
+ node .\bin\baffle.js --port 45960
+
+ # 2. Inside the Baffle REPL — 1-step setup, cell forwarding, push alerts & TUI Switchboard
+ /vault unlock <passphrase>
+ /sip check
+ /sip setup api <voipms_email> <api_password> +14155550199
+ /sip notify ntfy baffle-private-<random-topic>
+ /sip pane
+
+ # 3. Generate non-clobbering Asterisk 22 / orata Pi configs + installer script
+ /sip setup asterisk --out ./asterisk-baffle --cell +14155550199 --ntfy baffle-private-<topic>
+
+ # 4. Inspect threads, attach Baffle Agent, or launch an audited maneuver
+ /sip simulate +13125550144 "Billing Rep" --press1
+ /sip threads
+ /sip attach <threadId> Decline any retention offer and record confirmation ID
+ /maneuver list
+   · artifact #1 (powershell, 18 lines) — ctrl+a to save or copy
+
+
+# Baffle Home Appliance
+
+
+ Shipped the persistent 24/7 Baffle Home Appliance stack (baffle appliance), the VS Code + Jupyter + Pi-hole consumer web interface (app.html), pure-JS 2-leg call-whisper cell
+ bridging, and both Raspberry Pi 4 and Raspberry Pi 5 1-command & golden-image deployment paths (25/25 test suites, 258 tests passing; tx_64k_v2 SFT is at step 108/240 with its
+ step-100 checkpoint saved).
+
+ ---
+
+ 1. Consumer Web Interface (`app.html` — Default `/` in Appliance Mode)
+
+ Combines Pi-hole simplicity at the top with a VS Code + Jupyter layout that works on desktop and collapses to a bottom tab bar on mobile:
+
+ · 1-Screen First-Boot Onboarding Card (1 Click to Activate):
+   · Zero dropdowns: User enters one passphrase (authenticates LAN UI + unlocks Argon2id vault.enc in RAM), pastes any AI API key (detectProviderFromApiKey auto-detects sk-ant-
+ Anthropic, sk-or- OpenRouter w/ ZDR lock, sk- OpenAI, AIza Gemini, xai- Grok, or ollama), and enters their cell phone number (plus optional voip.ms email + API password for 1-click
+ hardened sub-account & DID failover).
+   · Automatically mints a private ntfy push topic and displays two scannable SVG QR codes (/api/appliance/qr) to pin the Home-Screen app and subscribe to push alerts on their phone.
+ · Pi-hole Top KPI Strip: Live counters for *Calls & Alerts Handled*, *Robocalls Dropped Pre-Answer (SIP 603)*, *Calls Forwarded to Cell*, and *Authorized Agent Spend ($0.00 locked
+ mandate)*.
+ · VS Code Shell + Ctrl+K Command Palette:
+   · Left Activity Bar (📥 Inbox & Approvals, ⚡ 1-Click Errands, 🛡️ Shield & Contacts, 🍓 Pi 4/Pi 5 & Encrypted Backup, plus 🔧 tucked at the bottom linking to the engineer
+ workbenches sip.html, serve.html, lab.html, forge.html).
+   · Sidebar thread explorer with quick filter chips (All, 📲 Cell, 🤖 Agent, ✗ Blocked) and bottom Status Bar (Vault, SIP, Cell Forward, Pi Hardware Tier, Active Model).
+ · Jupyter Notebook Thread Stream (In [n]: / Out[n]:):
+   · Every call, screening transcript, cell forward, Baffle Agent thought/action, and 1-Tap Approval Cell (✓ Approve / ✗ Decline, with safe-deny timeout per decisions.md) renders as an
+  executable notebook cell, with an In [*]: prompt bar at the bottom to steer or attach Baffle Agent in place.
+
+ ---
+
+ 2. Both Raspberry Pi 4 & Raspberry Pi 5 Deploy Options (Zero 30-Min Asterisk C Build)
+
+ src/channels/voice/transport.js now includes a pure-JS 2-Leg SIP RTP Hairpin & Call-Whisper Bridge (bridgeToCellWithWhisper: answers unknown caller on Leg A, dials your cell on Leg B,
+  whispers caller identity, and bridges audio on Press 1 or hands to Baffle Agent on Press 2 at < 0.2% Pi 4 CPU). Asterisk compilation is completely optional.
+
+ | Hardware Option | Auto-Tuned Profile (src/appliance/hardware.js & scripts/install-pi-appliance.sh) | Recommended Storage |
+ |---|---|---|
+ | Raspberry Pi 4 (4GB / 8GB) | Lean ~95 MB idle footprint (MemoryMax=1280M, NODE_OPTIONS=--max-old-space-size=512): 24/7 Pure-JS SIP Call Shield, 2-Leg Cell Whisper Forwarding, ntfy
+ Push & Catch-All Statutory Email (skips heavy local Chromium by default). | USB 3.0 SSD (warns if mmcblk microSD detected) |
+ | Raspberry Pi 5 (8GB / 16GB) | Full local stack (MemoryMax=2560M, --max-old-space-size=1024): hardware AES/SHA + auto-installs system /usr/bin/chromium for local Playwright
+ Accessibility-Tree Web Cancellations + local Whisper screening. | PCIe M.2 NVMe HAT or USB 3.0 SSD |
+
+ Both boards support two deploy flows:
+ 1. 1-Command Stock Raspberry Pi OS (Lite 64-bit) Install (~90s):
+    Installs Node 22, ffmpeg, espeak-ng, avahi-daemon (http://baffle.local:8080), logrotate, and hardened systemd units (NoNewPrivileges=yes, ProtectSystem=strict).
+ 2. 0-SSH Golden Image for Raspberry Pi Imager (scripts/build-pi-image.sh + scripts/baffle-firstboot.sh):
+    Wipes personal state/keys so flashed .img.xz drives regenerate unique SSH host keys & machine-id on first boot and open straight into the 1-click browser welcome card.
+
+ ---
+
+ Quick Launch & Pi Deploy Commands
+
+ ─── bash ───
+ # Try the Home Appliance UI locally right now (opens http://127.0.0.1:8080/ -> 1-click setup card):
+ node ./bin/baffle.js appliance --host 127.0.0.1 --port 8080
+
+ # 1-Command Deploy on Raspberry Pi 4 (USB SSD, lean SIP + Cell Whisper + Statutory Email):
+ sudo bash ./scripts/install-pi-appliance.sh --port 8080
+
+ # 1-Command Deploy on Raspberry Pi 5 (NVMe SSD, includes local headless Chromium web agent):
+ sudo bash ./scripts/install-pi-appliance.sh --port 8080 --with-chromium
+
+ # Optional: Seal a configured Pi SSD into a clean, 0-SSH Raspberry Pi Imager .img.xz:
+ sudo bash ./scripts/build-pi-image.sh --confirm-seal-golden-image
+   · artifact #2 (bash, 11 lines) — ctrl+a to save or copy
+

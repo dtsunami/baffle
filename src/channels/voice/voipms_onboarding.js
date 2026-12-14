@@ -150,16 +150,24 @@ export async function callVoipmsApi({ apiUser, apiPassword, method, params = {},
   }
   const data = await res.json();
   if (data.status !== 'success') {
-    throw new Error(`voip.ms API (${method}) returned "${data.status}": ${ VOIPMS_ERROR_HINTS[data.status] || 'check portal Main Menu -> SOAP and REST/JSON API' }`);
+    let hint = VOIPMS_ERROR_HINTS[data.status] || 'check portal Main Menu -> SOAP and REST/JSON API';
+    if (data.status === 'ip_not_enabled') {
+      const { detectPublicIpv4 } = await import('../../appliance/ddns.js');
+      const pubIp = await detectPublicIpv4({ fetchImpl, timeoutMs: 1800 }).catch(() => null);
+      const ipLabel = pubIp ? `this machine's public IPv4 (${pubIp})` : 'your current public IPv4';
+      hint =
+        `Whitelist ${ipLabel} — or 0.0.0.0 temporarily for 1-time setup — in voip.ms Portal -> Main Menu -> SOAP and REST/JSON API -> Enable IP Address (note: voip.ms only accepts IPv4 or 0.0.0.0 there, not DDNS hostnames; you can disable the REST API right after provisioning because 24/7 SIP calls use sub-account digest auth, not the REST API!). Or skip the REST API completely with Direct Sub-Account mode.`;
+    }
+    throw new Error(`voip.ms API (${method}) returned "${data.status}": ${hint}`);
   }
   return data;
 }
 
 const VOIPMS_ERROR_HINTS = {
   invalid_credentials:
-    'Enable REST/JSON API & whitelist your IP in voip.ms Portal -> Main Menu -> SOAP and REST/JSON API (takes 10 seconds), or use `/sip setup direct <subaccount> <password>` with an existing sub-account.',
+    'Enable REST/JSON API & check your API password in voip.ms Portal -> Main Menu -> SOAP and REST/JSON API, or skip the REST API using Direct Sub-Account mode (`/sip setup direct <subaccount> <password>`).',
   ip_not_enabled:
-    'Your current IP is not whitelisted in voip.ms Portal -> Main Menu -> SOAP and REST/JSON API.',
+    'Your current IPv4 is not whitelisted in voip.ms Portal -> Main Menu -> SOAP and REST/JSON API.',
   missing_credentials: 'Missing api_username or api_password.',
 };
 

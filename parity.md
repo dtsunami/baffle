@@ -56,24 +56,22 @@ Full port of davai's `useLineEditor` hook + `tokenizeRawInput` + `applyEditorEve
 - Tokenization (bracketed paste, arrows, ctrl chords, text runs)
 - Event reducer (insert/undo, history nav, Ctrl+R search, kill ring, multiline, word nav, surrogate pairs, line bounds)
 
-## Not Yet Ported ❌
+## Newly Ported (High & Medium Value Complete) ✅
 
-### High Value (natural next steps)
-| Feature | Davai Source | Notes |
+| Feature | Baffle Implementation | Notes |
 |---|---|---|
-| `/context` breakdown pane | `src/context/manage.js` | Token usage by segment, droppable pastes |
-| `/compact` command | `src/context/manage.js` | Manual compaction trigger (baffle auto-compacts but no manual command) |
-| `/tps` throughput pane | `src/ui/theme.js` | Per-turn TTFT + tok/s (baffle shows it in status bar but no dedicated pane) |
+| `/context` breakdown | `src/session/perf_context.js` | Token usage by segment (`system`, `user`, `assistant`, `bf_results`, `operator_tx`) + `/context drop-pastes` |
+| `/compact` command | `src/session/perf_context.js` | Immediate manual context compaction trigger (`/compact [targetTokens]`) |
+| `/tps` throughput table | `src/session/perf_context.js` + `src/harness/loop.js` | Live per-turn TTFT + `tok/s` table & cross-session historical rollup |
+| `/sessions` | `src/ui/commands/vault_posture.js` | Formatted recent sentinel-redacted sessions table |
+| `/stream [n]` | `src/session/perf_context.js` + `src/harness/loop.js` | Persists & hydrates Turn-N `<think>` reasoning from `streams/turn-N.txt` |
+| `/keys [provider] [key]` | `src/session/perf_context.js` | Presence-only listing & `0600` `~/.baffle/.env` credential writer |
+| `/env [name]` | `src/session/perf_context.js` | Live `~/.baffle/.env.<profile>` provider/model profile switcher |
+| `/config` | `src/ui/commands/vault_posture.js` | Sentinel-safe resolved configuration, mandate & SIP shield posture dump |
+| `/yolo [on\|off]` | `src/ui/commands/vault_posture.js` | Audited runtime auto-approve toggle for irreversible ops |
+| Code Mode `tx` REPL (`Ctrl+X` / `/tx`) | `src/ui/TxPane.js` + `src/harness/tx.js` | Sentinel-safe Copy-on-Write JS sandbox + interactive TUI REPL |
 
-### Medium Value
-| Feature | Davai Source | Notes |
-|---|---|---|
-| `/sessions` | `src/session/log.js` | List recent sessions |
-| `/stream [n]` | `src/session/stream.js` | Read back streamed reasoning from disk |
-| `/keys [provider]` | `src/ui/commands.js` | Interactive API key entry |
-| `/env [name]` | `src/ui/commands.js` | Provider env block switching |
-| `/config` | `src/ui/commands.js` | Resolved configuration display |
-| `/yolo [on|off]` | `src/ui/commands.js` | Auto-approve toggle |
+## Remaining Intentional Baffle Divergences
 
 ### Lower Value / Baffle-Specific Divergence
 | Feature | Davai Source | Notes |

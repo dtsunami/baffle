@@ -37,6 +37,10 @@ import {
   validateForgeJsonlFile,
   runForgeEval,
   CODE_MODE_BENCHMARK_TASKS,
+  buildRolloutTasks,
+  selectBestRolloutForTask,
+  blendOnPolicyWithReplay,
+  parseForgeRolloutArgs,
 } from '../src/forge/index.js';
 import { isolatedHome } from './helpers/tmp.js';
 
@@ -715,5 +719,209 @@ describe('3. Post-Training SFT & Contrastive cDPO Flows (Engineer Next-Steps + C
     expect(relaxedTx.parseError).toBeNull();
     expect(relaxedTx.ops[0].code).toBe('return 99;');
     expect(relaxedTx.recovered).toContain('non-standard payload delimiter');
+  });
+
+  it('builds Phase 3 rollout tasks, executes best-of-K V8 selection, synthesizes Turn-2 recovery, and blends 64k replay', async () => {
+    const tasks = buildRolloutTasks({ count: 60 });
+    expect(tasks).toHaveLength(60);
+    const refactorTask = tasks.find((t) => t.category === 'tx-refactor' && t.id.includes('auth-session'));
+    expect(refactorTask).toBeTruthy();
+
+    const candidates = [
+      // Broken Turn-1 rollout (throws in V8 -> triggers live Turn-2 recovery task + on-policy DPO rejected!)
+      {
+        model: 'ripple-65b-preview#s1',
+        thinking: 'Try undefined helper.',
+        text: '```da_ops\n{"ops":[{"op":"tx","description":"bad","code":"@1"}]}\n--davai:1--\nreturn nonExistentHelper();\n--davai:end--\n```',
+        finishReason: 'stop',
+      },
+      // Verbose passing rollout
+      {
+        model: 'ripple-65b-preview#s2',
+        thinking: 'A'.repeat(400),
+        text: [
+          'Updating all files.',
+          '```da_ops',
+          '{"ops":[{"op":"tx","description":"refactor auth","code":"@1"}]}',
+          '--davai:1--',
+          'const res = fileset("**/*.ts").replaceAll("verifyLegacyToken", "verifySessionToken").replaceAll("https://old-auth.internal/v1", "@sym:URL_01");',
+          'return { updated: res.paths(), ...res };',
+          '--davai:end--',
+          '```',
+        ].join('\n'),
+        finishReason: 'stop',
+      },
+      // Concise passing rollout (should win Best-of-K!)
+      {
+        model: 'ripple-65b-preview#s3',
+        thinking: 'Chain replaceAll across ts files.',
+        text: [
+          '```da_ops',
+          '{"ops":[{"op":"tx","description":"refactor","code":"@1"}]}',
+          '--davai:1--',
+          'return fileset("**/*.ts").replaceAll("verifyLegacyToken", "verifySessionToken").replaceAll("https://old-auth.internal/v1", "@sym:URL_01");',
+          '--davai:end--',
+          '```',
+        ].join('\n'),
+        finishReason: 'stop',
+      },
+    ];
+
+    const sel = selectBestRolloutForTask(refactorTask, candidates);
+    expect(sel.accepted).toBe(true);
+    expect(sel.passCount).toBe(2);
+    expect(sel.sftRow.messages[sel.sftRow.messages.length - 1].reasoning_content).toBe(
+      'Chain replaceAll across ts files.',
+    );
+    expect(validateDatasetRecord(sel.sftRow, { kind: 'sft' }).ok).toBe(true);
+    expect(sel.dpoPair).toBeTruthy();
+    expect(validateDatasetRecord(sel.dpoPair, { kind: 'dpo' }).ok).toBe(true);
+    expect(sel.recoveryTask).toBeTruthy();
+    expect(sel.recoveryTask.messages).toHaveLength(4);
+    expect(sel.recoveryTask.messages[3].content).toContain('nonExistentHelper is not defined (nothing was applied)');
+
+    // Verify `readAll("src")` passes `davai-readonly-tx-audit-no-mutation`!
+    const roAuditTask = buildRolloutTasks({ count: 0 }).find((t) => t.id.startsWith('ro-audit-validate-exports-da_ops'));
+    expect(roAuditTask).toBeTruthy();
+    const roSel = selectBestRolloutForTask(roAuditTask, [
+      {
+        model: 'ripple',
+        thinking: 'Use top-level readAll on src.',
+        text: [
+          '```da_ops',
+          '{"ops":[{"op":"tx","description":"overview","code":"@1"}]}',
+          '--davai:1--',
+          'const all = readAll("src");',
+          'const validators = all.filter((e) => /export\\s+function\\s+validate/.test(e.content)).map((e) => e.path);',
+          'return { totalJs: all.length, validators };',
+          '--davai:end--',
+          '```',
+        ].join('\n'),
+        finishReason: 'stop',
+      },
+    ]);
+    expect(roSel.accepted).toBe(true);
+
+    // Blend with replay file
+    const tmpReplay = path.join(os.tmpdir(), `bf-replay-test-${process.pid}.jsonl`);
+    try {
+      fs.writeFileSync(
+        tmpReplay,
+        [1, 2, 3]
+          .map((n) =>
+            JSON.stringify({
+              source: `replay_${n}`,
+              harness: 'davai',
+              dialect: 'da_ops',
+              tags: ['long-ctx'],
+              messages: [
+                { role: 'user', content: `Prompt ${n}` },
+                { role: 'assistant', content: `Answer ${n}` },
+              ],
+            }),
+          )
+          .join('\n') + '\n',
+      );
+      const blended = blendOnPolicyWithReplay([sel.sftRow, roSel.sftRow], tmpReplay, 0.35);
+      expect(blended.replayAdded).toBe(1);
+      expect(blended.rows).toHaveLength(3);
+    } finally {
+      fs.rmSync(tmpReplay, { force: true });
+    }
+
+    const parsedRo = parseForgeRolloutArgs(['--lora', 'ripple65b_instruct_tx_64k_v2', '--count', '180', '-k', '6']);
+    expect(parsedRo.lora).toBe('ripple65b_instruct_tx_64k_v2');
+    expect(parsedRo.count).toBe(180);
+    expect(parsedRo.samples).toBe(6);
+    expect(parsedRo.gpu).toBe('1xb300');
+
+    // v3 promotion + v4 rollout & replay sanitization + zero-GPU HF Hub push checks
+    const { DEFAULT_RIPPLE_INSTRUCT_ADAPTER, getModelSpec } = await import('../src/baffle/model_specs.js');
+    const { evaluateRolloutCandidate, sanitizeReplayAssistantTurn, parseForgeTrainArgs, ForgeTrainController } =
+      await import('../src/forge/index.js');
+
+    expect(DEFAULT_RIPPLE_INSTRUCT_ADAPTER).toBe('ripple65b_instruct_tx_64k_v4');
+    expect(getModelSpec('ripple-65b-preview').defaultAdapter).toBe('ripple65b_instruct_tx_64k_v4');
+    expect(getModelSpec('ripple-65b-preview').defaultServeGpu).toBe('1xb300');
+
+    const defaultRoV4 = parseForgeRolloutArgs([]);
+    expect(defaultRoV4.lora).toBe('ripple65b_instruct_tx_64k_v4');
+    expect(defaultRoV4.outBlended).toContain('sft_onpolicy_rft_v4.jsonl');
+
+    // 2-line inline `\n` on `replace` is rejected as an RFT winner (`perfect === false`), while `@NAME` passes!
+    const allTasks = buildRolloutTasks({ count: 0 });
+    expect(allTasks.some((t) => t.id.includes('nested-backtick-syntax-error-da'))).toBe(true);
+    expect(allTasks.some((t) => t.id.includes('ro-multiline-payload-billing-receipt-fn'))).toBe(true);
+
+    const mhTask = allTasks.find((t) => t.id === 'ro-multihunk-app-relay-live-da_ops');
+    const inline2LineCand = evaluateRolloutCandidate(mhTask, {
+      finishReason: 'stop',
+      thinking: 'edit inline',
+      text: [
+        '```da_ops',
+        '{"ops":[{"op":"replace","path":"src/app.js","edits":[',
+        '  {"old":"import { oldHelper } from \\"./legacy.js\\";","new":"import { newHelper } from \\"./legacy.js\\";"},',
+        '  {"old":"  const mode = \\"draft\\";\\n  const relay = \\"http://localhost:9000\\";","new":"  const mode = \\"live\\";\\n  const relay = \\"@sym:URL_02\\";"},',
+        '  {"old":"  return { mode, relay, helper: oldHelper };","new":"  return { mode, relay, helper: newHelper };"}',
+        ']}]}',
+        '```',
+      ].join('\n'),
+    });
+    expect(inline2LineCand.perfect).toBe(false);
+    expect(inline2LineCand.reason).toContain('inline escaped multi-line JSON string');
+
+    const payloadMhCand = evaluateRolloutCandidate(mhTask, {
+      finishReason: 'stop',
+      thinking: 'use @NAME payloads',
+      text: [
+        '```da_ops',
+        '{"ops":[{"op":"replace","path":"src/app.js","edits":[',
+        '  {"old":"import { oldHelper } from \\"./legacy.js\\";","new":"import { newHelper } from \\"./legacy.js\\";"},',
+        '  {"old":"@1","new":"@2"}',
+        ']}]}',
+        '--davai:1--',
+        '  const mode = "draft";',
+        '  const relay = "http://localhost:9000";',
+        '  return { mode, relay, helper: oldHelper };',
+        '--davai:end--',
+        '--davai:2--',
+        '  const mode = "live";',
+        '  const relay = "@sym:URL_02";',
+        '  return { mode, relay, helper: newHelper };',
+        '--davai:end--',
+        '```',
+      ].join('\n'),
+    });
+    expect(payloadMhCand.perfect).toBe(true);
+
+    // Replay scrubber fixes missing `"regex": true` on `|` grep and lifts inline `\n` to `@p1` payloads!
+    const dirtyHistoricalTurn =
+      '```bf_ops\n{"ops":[{"op":"grep","path":"src","pattern":"Pastes|PromptHistory|looksLikePaste"},{"op":"replace","path":"src/a.js","old":"const a = 1;\\nconst b = 2;","new":"const a = 9;\\nconst b = 9;"}]}\n```';
+    const scrubbedTurn = sanitizeReplayAssistantTurn(dirtyHistoricalTurn, 'bf_ops');
+    expect(scrubbedTurn).toContain('"regex": true');
+    expect(scrubbedTurn).toContain('--baffle:p1--');
+
+    // `baffle forge push` parses `--push-only`, `--lora-only`, and `--push-to-hub` cleanly without requiring local SFT data
+    const pushCfg = parseForgeTrainArgs(
+      ['-m', 'ripple-65b-preview', '--adapter', 'ripple65b_instruct_tx_64k_v3', '--push-to-hub', 'lostboy/Ripple-65B-Baffle-v3', '--lora-only'],
+      { sub: 'push' },
+    );
+    expect(pushCfg.pushOnly).toBe(true);
+    expect(pushCfg.pushArtifact).toBe('lora');
+    expect(pushCfg.pushToHub).toBe('lostboy/Ripple-65B-Baffle-v3');
+    const pushCtl = new ForgeTrainController(pushCfg);
+    const pushSpec = pushCtl.buildModalSpawnSpec({ includeJobId: false });
+    expect(pushSpec.args).toContain('--push-only');
+    expect(pushSpec.args).toContain('--push-artifact');
+    expect(pushSpec.args).toContain('lora');
+    expect(pushSpec.args).not.toContain('--sft-file');
+
+    // Regression guard: `replace` with `edits: [{ old: "", new: "x" }]` or missing `old` NEVER infinite-loops V8!
+    const badEmptyHunkScore = scoreCompletion(
+      '```da_ops\n{"ops":[{"op":"replace","path":"src/app.js","edits":[{"old":"","new":"x"},{"old":"a","new":"b"}]}]}\n```',
+      { files: { 'src/app.js': 'const a = 1;\n' }, requireOps: true },
+    );
+    expect(badEmptyHunkScore.validProtocol).toBe(false);
+    expect(badEmptyHunkScore.reasons[0]).toContain('edits[0] requires a non-empty "old"');
   });
 });

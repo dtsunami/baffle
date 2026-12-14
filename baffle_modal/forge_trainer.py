@@ -281,6 +281,480 @@ def ensure_base_model_cached(
     }
 
 
+HUB_UPLOAD_IGNORE_DIRS = {"sft_ckpt", "dpo_ckpt", "sft_final_backup", "__pycache__"}
+HUB_UPLOAD_IGNORE_PATTERNS = [
+    "sft_ckpt/**",
+    "sft_ckpt/*",
+    "dpo_ckpt/**",
+    "dpo_ckpt/*",
+    "sft_final_backup/**",
+    "sft_final_backup/*",
+    "__pycache__/**",
+    "*.tmp*",
+]
+
+
+def _build_clean_hf_model_card(
+    *,
+    repo_label: str,
+    slug: str,
+    chosen_kind: str,
+    resolved_base: str,
+    include_base_in_yaml: bool = True,
+) -> str:
+    lib_name = "peft" if chosen_kind == "lora" else "transformers"
+    valid_hub_base = (
+        bool(resolved_base)
+        and not resolved_base.startswith("/")
+        and resolved_base.count("/") == 1
+    )
+    base_yaml = f"base_model: {resolved_base}\n" if (include_base_in_yaml and valid_hub_base) else ""
+    extra_tag = "  - lora\n" if chosen_kind == "lora" else ""
+    if chosen_kind == "lora":
+        serve_snippet = (
+            f"# Important: pass --tokenizer {repo_label} (or --chat-template chat_template.jinja from this repo)\n"
+            f"# so vLLM uses the 4-way Sovereign ChatML template instead of the base model's default <tool_call> template!\n"
+            f"vllm serve {resolved_base} \\\n"
+            f"  --tokenizer {repo_label} \\\n"
+            f"  --enable-lora --max-lora-rank 64 \\\n"
+            f"  --lora-modules {slug}={repo_label} \\\n"
+            f"  --trust-remote-code --max-model-len 131072"
+        )
+        py_snippet = (
+            "from peft import PeftModel\n"
+            "from transformers import AutoModelForCausalLM, AutoTokenizer\n\n"
+            f'adapter_id = "{repo_label}"\n'
+            f'base_id = "{resolved_base}"\n\n'
+            "# Load tokenizer directly from the adapter repo so `chat_template` is wired automatically:\n"
+            "tokenizer = AutoTokenizer.from_pretrained(adapter_id, trust_remote_code=True)\n"
+            'base = AutoModelForCausalLM.from_pretrained(base_id, dtype="auto", device_map="auto", trust_remote_code=True)\n'
+            "model = PeftModel.from_pretrained(base, adapter_id)\n\n"
+            "prompt = tokenizer.apply_chat_template(\n"
+            '    [{"role": "user", "content": "Inspect src/ and summarize the module layout."}],\n'
+            "    tokenize=False,\n"
+            "    add_generation_prompt=True,\n"
+            "    enable_ops=True,\n"
+            "    enable_tx=True,\n"
+            "    enable_engineer=False,\n"
+            "    enable_thinking=True,\n"
+            ")"
+        )
+    else:
+        serve_snippet = f"vllm serve {repo_label} --trust-remote-code --max-model-len 131072"
+        py_snippet = (
+            "from transformers import AutoModelForCausalLM, AutoTokenizer\n\n"
+            f'model_id = "{repo_label}"\n'
+            "tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)\n"
+            'model = AutoModelForCausalLM.from_pretrained(model_id, dtype="auto", device_map="auto", trust_remote_code=True)\n\n'
+            "prompt = tokenizer.apply_chat_template(\n"
+            '    [{"role": "user", "content": "Inspect src/ and summarize the module layout."}],\n'
+            "    tokenize=False,\n"
+            "    add_generation_prompt=True,\n"
+            "    enable_ops=True,\n"
+            "    enable_tx=True,\n"
+            "    enable_engineer=False,\n"
+            "    enable_thinking=True,\n"
+            ")"
+        )
+    return (
+        "---\n"
+        f"library_name: {lib_name}\n"
+        f"{base_yaml}"
+        "pipeline_tag: text-generation\n"
+        "tags:\n"
+        "  - baffle\n"
+        "  - davai\n"
+        "  - code-mode\n"
+        f"{extra_tag}"
+        "  - sovereign-chatml\n"
+        "---\n\n"
+        f"# {repo_label} (`{slug}` — {chosen_kind})\n\n"
+        f"Post-trained from `{resolved_base}` with **Baffle Forge** (`da_ops` / `bf_ops`, `@NAME` payloads, "
+        "transactional JS Code Mode `tx`, `@sym:*` / `@vault:*` sentinel preservation, and 4-way "
+        "`SOVEREIGN_CHATML_TEMPLATE` switches).\n\n"
+        "This repository ships both **`chat_template.jinja`** and **`tokenizer_config.json`** (with `chat_template` "
+        "embedded directly inside `tokenizer_config.json` so Hugging Face Hub UI, `AutoTokenizer.from_pretrained(...)`, "
+        "and `vllm serve` pick it up out of the box).\n\n"
+        "## Chat Template Switches (`chat_template_kwargs`)\n\n"
+        "| Switch | Type | Description |\n"
+        "|---|---|---|\n"
+        "| `enable_ops` | `bool` | Enables fenced `da_ops` / `bf_ops` JSON envelopes + `--davai:NAME--` / `--baffle:NAME--` payloads (auto-enabled if system prompt documents the protocol; `false` for pure Q&A/prose). |\n"
+        "| `enable_tx` | `bool` | Enables synchronous Copy-on-Write JavaScript Code Mode (`tx` op). |\n"
+        "| `enable_engineer` | `bool` | Appends concise copy-pasteable `Next Steps` CLI runargs when concluding engineering workflows. |\n"
+        "| `enable_thinking` | `bool` | `true` prefills `<think>\\n` reasoning; `false` prefills empty `<think>\\n\\n</think>\\n` for zero-CoT low-latency turns. |\n\n"
+        "## Serving with vLLM\n\n"
+        "```bash\n"
+        f"{serve_snippet}\n"
+        "```\n\n"
+        "## Usage with `transformers`" + (" + `peft`" if chosen_kind == "lora" else "") + "\n\n"
+        "```python\n"
+        f"{py_snippet}\n"
+        "```\n"
+    )
+
+
+def _sanitize_checkpoint_hub_metadata(
+    src_dir: Path,
+    *,
+    canonical_base_repo: str,
+    chosen_kind: str,
+    adapter_slug: str,
+    repo_target: str = "",
+    lora_meta_dir: Path | None = None,
+    include_base_in_yaml: bool = True,
+) -> dict[str, Any]:
+    """Scrub container-local `/tmp/local_model_nvme` or `/cache/...` paths out of TRL/PEFT-generated
+    `README.md`, `adapter_config.json`, `config.json`, and `tokenizer_config.json` before Hugging Face
+    Hub `/api/validate-yaml` validation!
+    """
+    resolved_base = ""
+    # Prefer the authoritative `baseModel` recorded in `baffle_forge_meta.json` / `rolling_ckpt_meta.json`
+    # when available so omitting `-m` on `baffle forge push` still stamps the true base repo!
+    meta_roots = [p for p in (src_dir, lora_meta_dir) if p is not None and p.is_dir()]
+    for m_root in meta_roots:
+        for m_name in ("baffle_forge_meta.json", "rolling_ckpt_meta.json"):
+            mp = m_root / m_name
+            if mp.is_file():
+                try:
+                    m_obj = json.loads(mp.read_text(encoding="utf-8"))
+                    cand_b = str(m_obj.get("baseModel") or "").strip()
+                    if cand_b and not cand_b.startswith("/") and "/" in cand_b:
+                        resolved_base = resolve_model_repo(cand_b)
+                        break
+                except (OSError, ValueError):
+                    pass
+        if resolved_base:
+            break
+
+    if not resolved_base:
+        raw_b = (canonical_base_repo or "").strip()
+        resolved_base = (
+            resolve_model_repo(raw_b)
+            if (raw_b and not raw_b.startswith("/"))
+            else "ricursiveAI/Ripple-65B-Preview"
+        )
+
+    patched_files: list[str] = []
+
+    def _is_local_fs_path(val: Any) -> bool:
+        s = str(val or "").strip()
+        return s.startswith(("/", "./", "../")) or "/tmp/" in s or "/cache/" in s or "__modal" in s or "local_model_nvme" in s
+
+    for cfg_dir in [src_dir, src_dir / "sft_final_backup"]:
+        if not cfg_dir.is_dir():
+            continue
+        acfg_p = cfg_dir / "adapter_config.json"
+        if acfg_p.is_file():
+            try:
+                acfg = json.loads(acfg_p.read_text(encoding="utf-8"))
+                cur_bm = acfg.get("base_model_name_or_path")
+                if not cur_bm or _is_local_fs_path(cur_bm):
+                    acfg["base_model_name_or_path"] = resolved_base
+                    acfg_p.write_text(json.dumps(acfg, indent=2) + "\n", encoding="utf-8")
+                    patched_files.append(str(acfg_p.relative_to(src_dir)))
+            except (OSError, ValueError):
+                pass
+
+    for j_name, keys in (("config.json", ("_name_or_path",)), ("tokenizer_config.json", ("_name_or_path", "name_or_path"))):
+        jp = src_dir / j_name
+        if jp.is_file():
+            try:
+                j_obj = json.loads(jp.read_text(encoding="utf-8"))
+                changed = False
+                for k in keys:
+                    if k in j_obj and _is_local_fs_path(j_obj.get(k)):
+                        j_obj[k] = resolved_base
+                        changed = True
+                if changed:
+                    jp.write_text(json.dumps(j_obj, indent=2) + "\n", encoding="utf-8")
+                    patched_files.append(j_name)
+            except (OSError, ValueError):
+                pass
+
+    # Guarantee shareable standalone usability on Hugging Face Hub (`AutoTokenizer`, HF Web UI "Chat Template" badge,
+    # and `vllm serve`):
+    #   1. Ensure `chat_template.jinja` is written (in `transformers >= 4.46`, `tokenizer.save_pretrained()` moves
+    #      `tokenizer.chat_template` out of `tokenizer_config.json` into `chat_template.jinja`, OR if a checkpoint
+    #      dir lacked tokenizer files, copy them from `/cache/loras/<slug>` or the cached base snapshot).
+    #   2. ALSO embed `"chat_template"` inline inside `tokenizer_config.json` so Hugging Face's Hub UI inspector
+    #      and older `transformers` / `vllm` / `llama.cpp` loaders immediately recognize and display the chat template!
+    f_spec = get_model_family_spec(resolved_base)
+    use_sovereign_tpl = bool(
+        f_spec.inject_sovereign_chatml or getattr(f_spec, "use_sovereign_template_on_lora", False)
+    )
+    jinja_p = src_dir / "chat_template.jinja"
+    tcfg_p = src_dir / "tokenizer_config.json"
+
+    # Backfill missing tokenizer artifacts from `lora_meta_dir` or `/cache/hf` base snapshot if needed
+    import hashlib as _hl_tok
+
+    donor_dirs: list[Path] = []
+    if lora_meta_dir is not None and lora_meta_dir.is_dir() and lora_meta_dir != src_dir:
+        donor_dirs.append(lora_meta_dir)
+    base_slug_hash = _hl_tok.sha256(resolved_base.encode("utf-8")).hexdigest()[:16]
+    base_marker = Path(f"/cache/hf/.baffle_cached_{base_slug_hash}")
+    if base_marker.is_file():
+        try:
+            b_snap = Path(base_marker.read_text(encoding="utf-8").strip())
+            if b_snap.is_dir():
+                donor_dirs.append(b_snap)
+        except OSError:
+            pass
+    for tok_art in ("tokenizer_config.json", "tokenizer.json", "tokenizer.model", "special_tokens_map.json", "added_tokens.json"):
+        dst_art = src_dir / tok_art
+        if not dst_art.is_file():
+            for d_dir in donor_dirs:
+                if (d_dir / tok_art).is_file():
+                    import shutil as _sh_tok
+
+                    _sh_tok.copy2(d_dir / tok_art, dst_art)
+                    patched_files.append(tok_art)
+                    break
+
+    desired_tpl = ""
+    if use_sovereign_tpl:
+        desired_tpl = SOVEREIGN_CHATML_TEMPLATE
+    elif jinja_p.is_file():
+        try:
+            desired_tpl = jinja_p.read_text(encoding="utf-8")
+        except OSError:
+            desired_tpl = ""
+
+    if desired_tpl:
+        cur_jinja = jinja_p.read_text(encoding="utf-8") if jinja_p.is_file() else ""
+        if cur_jinja != desired_tpl:
+            jinja_p.write_text(desired_tpl, encoding="utf-8")
+            if "chat_template.jinja" not in patched_files:
+                patched_files.append("chat_template.jinja")
+
+        if tcfg_p.is_file():
+            try:
+                tcfg_obj = json.loads(tcfg_p.read_text(encoding="utf-8"))
+                tcfg_changed = False
+                if tcfg_obj.get("chat_template") != desired_tpl:
+                    tcfg_obj["chat_template"] = desired_tpl
+                    tcfg_changed = True
+                for k in ("_name_or_path", "name_or_path"):
+                    if k in tcfg_obj and _is_local_fs_path(tcfg_obj.get(k)):
+                        tcfg_obj[k] = resolved_base
+                        tcfg_changed = True
+                if tcfg_changed:
+                    tcfg_p.write_text(json.dumps(tcfg_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                    if "tokenizer_config.json" not in patched_files:
+                        patched_files.append("tokenizer_config.json")
+            except (OSError, ValueError):
+                pass
+
+    readme_p = src_dir / "README.md"
+    need_clean_readme = not readme_p.is_file() or not include_base_in_yaml
+    if readme_p.is_file() and not need_clean_readme:
+        try:
+            existing_md = readme_p.read_text(encoding="utf-8", errors="replace")
+            # TRL / PEFT `create_model_card()` embeds `/tmp/local_model_nvme` & `/cache/loras/...` in
+            # `base_model:`, `model_name:`, and `- base_model:adapter:/tmp/local_model_nvme` YAML tags,
+            # which Hugging Face's `/api/validate-yaml` rejects with HTTP 400!
+            # Also upgrade our earlier minimal card if it lacks the `chat_template_kwargs` + `--tokenizer` guide.
+            if any(
+                bad in existing_md
+                for bad in ("/tmp/", "/cache/", "/__modal/", "local_model_nvme", "base_model: []")
+            ) or (
+                "Post-trained from `" in existing_md and "## Chat Template Switches" not in existing_md
+            ):
+                need_clean_readme = True
+        except OSError:
+            need_clean_readme = True
+
+    if need_clean_readme:
+        readme_p.write_text(
+            _build_clean_hf_model_card(
+                repo_label=repo_target or adapter_slug,
+                slug=adapter_slug,
+                chosen_kind=chosen_kind,
+                resolved_base=resolved_base,
+                include_base_in_yaml=include_base_in_yaml,
+            ),
+            encoding="utf-8",
+        )
+        patched_files.append("README.md")
+
+    return {"resolvedBase": resolved_base, "patchedFiles": patched_files}
+
+
+def _upload_sanitized_dir_to_hub(
+    *,
+    api: Any,
+    src_dir: Path,
+    repo_target: str,
+    chosen_kind: str,
+    slug: str,
+    resolved_base: str,
+    private: bool,
+    total_gib: float,
+    lora_meta_dir: Path | None = None,
+) -> None:
+    import inspect as _insp_hub
+
+    def _do_upload() -> None:
+        if chosen_kind == "merged" and hasattr(api, "upload_large_folder") and total_gib >= 15.0:
+            ulf_params = set(_insp_hub.signature(api.upload_large_folder).parameters.keys())
+            ulf_kw: dict[str, Any] = {
+                "repo_id": repo_target,
+                "repo_type": "model",
+                "folder_path": str(src_dir),
+            }
+            if "private" in ulf_params:
+                ulf_kw["private"] = bool(private)
+            if "ignore_patterns" in ulf_params:
+                ulf_kw["ignore_patterns"] = HUB_UPLOAD_IGNORE_PATTERNS
+            api.upload_large_folder(**ulf_kw)
+        else:
+            api.upload_folder(
+                repo_id=repo_target,
+                repo_type="model",
+                folder_path=str(src_dir),
+                commit_message=f"baffle forge upload {slug} ({chosen_kind})",
+                ignore_patterns=HUB_UPLOAD_IGNORE_PATTERNS,
+            )
+
+    try:
+        _do_upload()
+    except ValueError as val_err:
+        # Defensive fallback: if `base_model` itself was a private/unlisted Hub ID rejected by `/api/validate-yaml`,
+        # rewrite `README.md` keeping `base_model` in Markdown body only (omitting YAML key) and retry immediately!
+        if "Invalid metadata in README.md" in str(val_err) and "base_model" in str(val_err):
+            _sanitize_checkpoint_hub_metadata(
+                src_dir,
+                canonical_base_repo=resolved_base,
+                chosen_kind=chosen_kind,
+                adapter_slug=slug,
+                repo_target=repo_target,
+                lora_meta_dir=lora_meta_dir,
+                include_base_in_yaml=False,
+            )
+            _do_upload()
+        else:
+            raise
+
+
+@app.function(
+    image=cache_image,
+    cpu=8.0,
+    memory=32768,
+    volumes={"/cache": hf_vol},
+    timeout=14400,
+)
+def push_existing_checkpoint_to_hub(
+    adapter_name: str,
+    repo_id: str,
+    base_model: str = "",
+    hf_token: str = "",
+    artifact: str = "auto",
+    private: bool = True,
+) -> dict:
+    """Zero-GPU datacenter-to-HuggingFace Hub uploader (`HF_XET_HIGH_PERFORMANCE=1`, 5-10 Gbps).
+
+    Uploads an already-merged `/cache/merged/<adapter_name>` checkpoint (or `/cache/loras/<adapter_name>`
+    when `artifact == "lora"`) directly from the Modal `baffle-hf-cache` Volume on an 8-core CPU node
+    without allocating or paying for a B200/B300 GPU!
+    """
+    from huggingface_hub import HfApi
+
+    t0 = time.monotonic()
+    hf_vol.reload()
+
+    eff_tok = (hf_token or os.environ.get("BAFFLE_HF_TOKEN", "") or os.environ.get("HF_TOKEN", "")).strip()
+    if not eff_tok:
+        raise ValueError("Hugging Face upload requires HF_TOKEN / BAFFLE_HF_TOKEN (in ~/.baffle/.env or environment)")
+
+    slug = adapter_name.strip()
+    repo_target = repo_id.strip()
+    if not repo_target or "/" not in repo_target:
+        raise ValueError(f"Expected Hugging Face repo_id in '<namespace>/<repo>' format, got '{repo_target}'")
+
+    merged_dir = Path(f"/cache/merged/{slug}")
+    lora_dir = Path(f"/cache/loras/{slug}")
+    art = (artifact or "auto").strip().lower()
+
+    if art == "lora":
+        src_dir = lora_dir
+        chosen_kind = "lora"
+    elif art == "merged":
+        src_dir = merged_dir
+        chosen_kind = "merged"
+    else:
+        if merged_dir.is_dir() and any(merged_dir.glob("*.safetensors")):
+            src_dir = merged_dir
+            chosen_kind = "merged"
+        else:
+            src_dir = lora_dir
+            chosen_kind = "lora"
+
+    if not src_dir.is_dir():
+        avail_merged = sorted(p.name for p in Path("/cache/merged").iterdir() if p.is_dir()) if Path("/cache/merged").is_dir() else []
+        avail_loras = sorted(p.name for p in Path("/cache/loras").iterdir() if p.is_dir()) if Path("/cache/loras").is_dir() else []
+        raise FileNotFoundError(
+            f"Checkpoint '{slug}' ({chosen_kind}) not found at {src_dir}. "
+            f"Available merged={avail_merged}, loras={avail_loras}"
+        )
+
+    san = _sanitize_checkpoint_hub_metadata(
+        src_dir,
+        canonical_base_repo=base_model,
+        chosen_kind=chosen_kind,
+        adapter_slug=slug,
+        repo_target=repo_target,
+        lora_meta_dir=lora_dir,
+    )
+    if san["patchedFiles"]:
+        print(
+            f"[baffle-forge] Sanitized local NVMe paths -> '{san['resolvedBase']}' in {san['patchedFiles']}",
+            flush=True,
+        )
+        hf_vol.commit()
+
+    total_bytes = sum(
+        f.stat().st_size
+        for f in src_dir.rglob("*")
+        if f.is_file()
+        and not any(part in HUB_UPLOAD_IGNORE_DIRS for part in f.relative_to(src_dir).parts)
+        and ".tmp" not in f.name
+    )
+    total_gib = round(total_bytes / (1024**3), 2)
+
+    api = HfApi(token=eff_tok)
+    api.create_repo(repo_id=repo_target, repo_type="model", private=bool(private), exist_ok=True)
+    print(
+        f"[baffle-forge] Uploading {chosen_kind} '{src_dir}' ({total_gib} GiB, private={bool(private)}) -> https://huggingface.co/{repo_target} ...",
+        flush=True,
+    )
+
+    _upload_sanitized_dir_to_hub(
+        api=api,
+        src_dir=src_dir,
+        repo_target=repo_target,
+        chosen_kind=chosen_kind,
+        slug=slug,
+        resolved_base=san["resolvedBase"],
+        private=bool(private),
+        total_gib=total_gib,
+        lora_meta_dir=lora_dir,
+    )
+
+    elapsed = round(time.monotonic() - t0, 1)
+    return {
+        "mode": "push_only",
+        "adapterName": slug,
+        "artifact": chosen_kind,
+        "sourceDir": str(src_dir),
+        "totalGiB": total_gib,
+        "hubRepo": repo_target,
+        "private": bool(private),
+        "url": f"https://huggingface.co/{repo_target}",
+        "elapsedSec": elapsed,
+        "costUsd": 0.0,
+    }
+
+
 def _unpack_jsonl_arg(val: str | bytes) -> list[dict]:
     if not val:
         return []
@@ -2073,6 +2547,8 @@ def run_lora_training(
                 device_map="auto",
                 trust_remote_code=True,
             )
+            if hasattr(base_m, "config"):
+                base_m.config._name_or_path = target_repo
             if len(tokenizer) != base_m.get_input_embeddings().weight.shape[0]:
                 base_m.resize_token_embeddings(len(tokenizer))
             if not merge_only:
@@ -2154,6 +2630,8 @@ def run_lora_training(
                 device_map="auto",
                 trust_remote_code=True,
             )
+            if hasattr(model, "config"):
+                model.config._name_or_path = target_repo
             if use_4bit:
                 from peft import prepare_model_for_kbit_training
 
@@ -2437,6 +2915,18 @@ def run_lora_training(
         tpl_str = SOVEREIGN_CHATML_TEMPLATE if use_sovereign_tpl else getattr(tokenizer, "chat_template", None)
         if tpl_str and isinstance(tpl_str, str):
             (dest_dir / "chat_template.jinja").write_text(tpl_str, encoding="utf-8")
+            # `transformers >= 4.46` strips `"chat_template"` out of `tokenizer_config.json` into `chat_template.jinja`
+            # on `tokenizer.save_pretrained()`, which causes Hugging Face Hub's UI badge and older loaders to think
+            # no chat template exists! Stamp it into BOTH files so every consumer works out of the box.
+            tcfg_p = dest_dir / "tokenizer_config.json"
+            if tcfg_p.is_file():
+                try:
+                    tcfg_obj = json.loads(tcfg_p.read_text(encoding="utf-8"))
+                    if tcfg_obj.get("chat_template") != tpl_str:
+                        tcfg_obj["chat_template"] = tpl_str
+                        tcfg_p.write_text(json.dumps(tcfg_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                except (OSError, ValueError):
+                    pass
 
     def _save_rolling_latest(phase: str, step_num: int, reason: str = "periodic") -> None:
         model.save_pretrained(str(out_dir))
@@ -3614,7 +4104,25 @@ def run_lora_training(
         os.environ.pop("HF_HUB_OFFLINE", None)
         os.environ.pop("TRANSFORMERS_OFFLINE", None)
         repo_target = push_to_hub.strip()
-        upload_folder_src = Path(merged_path) if (merged_path and Path(merged_path).is_dir()) else out_dir
+        is_merged_upload = bool(merged_path and Path(merged_path).is_dir())
+        upload_folder_src = Path(merged_path) if is_merged_upload else out_dir
+        chosen_kind = "merged" if is_merged_upload else "lora"
+        san = _sanitize_checkpoint_hub_metadata(
+            upload_folder_src,
+            canonical_base_repo=target_repo,
+            chosen_kind=chosen_kind,
+            adapter_slug=adapter_name,
+            repo_target=repo_target,
+            lora_meta_dir=out_dir,
+        )
+        tot_b_up = sum(
+            f.stat().st_size
+            for f in upload_folder_src.rglob("*")
+            if f.is_file()
+            and not any(part in HUB_UPLOAD_IGNORE_DIRS for part in f.relative_to(upload_folder_src).parts)
+            and ".tmp" not in f.name
+        )
+        tot_gib_up = round(tot_b_up / (1024**3), 2)
         _record_ev(
             {
                 "event": "stage",
@@ -3622,25 +4130,23 @@ def run_lora_training(
                 "job_id": job_id,
                 "repo_id": repo_target,
                 "source_dir": str(upload_folder_src),
+                "total_gib": tot_gib_up,
                 "private": True,
             }
         )
         api = HfApi(token=eff_tok)
         api.create_repo(repo_id=repo_target, repo_type="model", private=True, exist_ok=True)
-        if hasattr(api, "upload_large_folder") and upload_folder_src == Path(merged_path or ""):
-            api.upload_large_folder(
-                repo_id=repo_target,
-                repo_type="model",
-                folder_path=str(upload_folder_src),
-                private=True,
-            )
-        else:
-            api.upload_folder(
-                repo_id=repo_target,
-                repo_type="model",
-                folder_path=str(upload_folder_src),
-                commit_message=f"baffle forge {adapter_name} ({'merged' if merged_path else 'lora'})",
-            )
+        _upload_sanitized_dir_to_hub(
+            api=api,
+            src_dir=upload_folder_src,
+            repo_target=repo_target,
+            chosen_kind=chosen_kind,
+            slug=adapter_name,
+            resolved_base=san["resolvedBase"],
+            private=True,
+            total_gib=tot_gib_up,
+            lora_meta_dir=out_dir,
+        )
         hub_pushed_repo = repo_target
 
     peak_vram_gib = round(torch.cuda.max_memory_reserved(0) / (1024**3), 2)
@@ -3715,6 +4221,9 @@ def main(
     merge_16bit: bool = False,
     export_gguf: str = "",
     push_to_hub: str = "",
+    push_only: bool = False,
+    push_artifact: str = "auto",
+    push_public: bool = False,
     push_ctl_json: str = "",
     probe_every: int = 0,
     probe_prompts: int = 4,
@@ -3738,6 +4247,34 @@ def main(
         return
 
     base_model = resolve_model_repo(base_model)
+
+    # Zero-GPU Hub push (`baffle forge push --adapter ripple65b_instruct_tx_64k_v3 --push-to-hub <user>/<repo>`)
+    if push_only:
+        if not push_to_hub or not push_to_hub.strip():
+            raise SystemExit("Pass --push-to-hub <hf-user>/<repo-name> with `baffle forge push` / `--push-only`")
+        eff_job_id = job_id or f"push_{adapter_name}_{int(time.time())}"
+        hf_token = os.environ.get("BAFFLE_HF_TOKEN", "") or os.environ.get("HF_TOKEN", "")
+        _emit_ev({
+            "event": "stage",
+            "stage": "pushing_to_hub_cpu",
+            "job_id": eff_job_id,
+            "adapter": adapter_name,
+            "repo_id": push_to_hub.strip(),
+            "artifact": push_artifact,
+            "private": not push_public,
+        })
+        pushed = push_existing_checkpoint_to_hub.remote(
+            adapter_name=adapter_name,
+            repo_id=push_to_hub.strip(),
+            base_model=base_model,
+            hf_token=hf_token,
+            artifact=push_artifact,
+            private=not push_public,
+        )
+        done_push = {"jobId": eff_job_id, **pushed}
+        _emit_ev({"event": "done", **done_push})
+        print("BAFFLE_FORGE_DONE", json.dumps(done_push), flush=True)
+        return
 
     if merge_only:
         resume_adapter = True
@@ -3875,8 +4412,10 @@ def main(
     is_continuing_same_ckpt = bool((resume_adapter or (add_steps > 0)) and not from_adapter)
     eff_host_accum = int(grad_accum) if int(grad_accum or 0) >= 1 else 4
     raw_slice_n = (smoke_steps * max(6, eff_host_accum + 2)) if (0 < smoke_steps <= 400 and not is_continuing_same_ckpt) else 0
-    # Never stride-truncate an already curated <= 1,800-row SFT file (`sft_tx_64ctx.jsonl` v2) when running >= 100 steps!
-    slice_n = 0 if (smoke_steps >= 100 and raw_slice_n >= 600 and sft_file.endswith("sft_tx_64ctx.jsonl")) else raw_slice_n
+    # Never stride-truncate curated 64k / on-policy RFT SFT files (`sft_tx_64ctx*.jsonl`, `sft_onpolicy_rft*.jsonl`)!
+    sft_base_name = Path(sft_file).name if sft_file else ""
+    is_curated_tx_sft = ("tx_64ctx" in sft_base_name) or ("onpolicy_rft" in sft_base_name)
+    slice_n = 0 if (smoke_steps >= 60 and is_curated_tx_sft) else raw_slice_n
     dpo_slice_n = ((dpo_steps * 8) if (0 < dpo_steps <= 150) else raw_slice_n)
     sft_arg: str | bytes = b""
     dpo_arg: str | bytes = b""

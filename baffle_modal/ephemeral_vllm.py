@@ -337,8 +337,10 @@ def _run_ephemeral_worker_impl(
         requested_ctx=max_model_len,
     )
 
+    load_format = cache_res.get("load_format", "")
+
     def _build_vllm_cmd(ctx_len: int, enable_dspark: bool, fp8_kv: bool = False) -> list[str]:
-        return build_vllm_serve_cmd(
+        cmd = build_vllm_serve_cmd(
             local_model_dir=local_model_dir,
             model_repo=model_repo,
             family_spec=family_spec,
@@ -353,6 +355,13 @@ def _run_ephemeral_worker_impl(
             loop_passes=loop_passes,
             fp8_kv=fp8_kv,
         )
+        if load_format == "sharded_state" and "--load-format" not in cmd:
+            # Remove prefetch flags incompatible with pre-sliced sharded_state loader
+            if "--safetensors-load-strategy" in cmd:
+                idx = cmd.index("--safetensors-load-strategy")
+                del cmd[idx : idx + 2]
+            cmd += ["--load-format", "sharded_state"]
+        return cmd
 
     if serving_merged:
         print(f"[baffle-modal] Serving merged fine-tuned checkpoint from {local_model_dir} (source: {merged_dir})", flush=True)
@@ -1152,6 +1161,192 @@ def verify_cuda_jit_cpu() -> dict:
     return results
 
 
+# ── Modal GPU Memory Snapshot + Post-Restore Ephemeral X25519 Key (`baffle.md` §5.1.6) ──
+# Critical Security Invariant:
+#   - Phase 1 (`snap=True`): Loads weights into vLLM (`--enable-sleep-mode`) and sleeps GPU pages
+#     for fast (`~25-40s`) snapshot restore, generating ZERO cryptographic keys!
+#   - Phase 2 (`snap=False`, post-restore): Wakes vLLM and generates a fresh in-RAM `PrivateKey.generate()`
+#     X25519 keypair *after* snapshot restore so no two restored containers ever share a private key!
+def build_post_restore_ephemeral_keypair() -> tuple[Any, str, Any]:
+    from nacl.public import PrivateKey, SealedBox
+
+    priv = PrivateKey.generate()
+    pub_b64 = base64.b64encode(bytes(priv.public_key)).decode("ascii")
+    return priv, pub_b64, SealedBox(priv)
+
+
+def build_sleep_mode_vllm_flags(enable_gpu_snapshot: bool = True) -> list[str]:
+    return ["--enable-sleep-mode"] if enable_gpu_snapshot else []
+
+
+def _export_sharded_state_script(local_model_dir: str, out_dir: str, tp_size: int, trust_remote_code: bool) -> str:
+    return (
+        "from pathlib import Path; "
+        "from vllm import LLM; "
+        f"out = Path({out_dir!r}); out.mkdir(parents=True, exist_ok=True); "
+        f"llm = LLM(model={local_model_dir!r}, tensor_parallel_size={int(tp_size)}, "
+        f"trust_remote_code={bool(trust_remote_code)}, max_model_len=4096, enforce_eager=True); "
+        "llm.llm_engine.model_executor.save_sharded_state(path=str(out)); "
+        "(out / '.baffle_sharded_ready').write_text('ok\\n', encoding='utf-8')"
+    )
+
+
+@app.function(
+    image=vllm_nightly_image,
+    gpu="B200:2",
+    max_containers=1,
+    ephemeral_disk=524288,
+    volumes={"/cache": hf_vol},
+    timeout=7200,
+)
+def export_sharded_checkpoint(model_repo: str, tp_size: int = 2, lora_name: str = "") -> dict:
+    """Pre-slice a cached or merged checkpoint into `/cache/sharded/<tag>_tp<N>` (`--load-format sharded_state`)
+    so multi-GPU cold boots skip dynamic tensor slicing across ranks (`baffle.md` §5.1.6).
+    """
+    cache_res = resolve_cached_model_dir(
+        model_repo,
+        hf_vol,
+        download_if_missing=False,
+        stage_nvme_single_gpu=True,
+        tp_size=tp_size,
+        lora_name=lora_name,
+        prefer_sharded_state=False,
+    )
+    src_dir = cache_res["local_model_dir"]
+    family_spec = get_model_family_spec(model_repo)
+    eff_lora = cache_res["lora_name"] if cache_res["serving_merged"] else ""
+    tag = eff_lora if eff_lora else hashlib.sha256(model_repo.encode("utf-8")).hexdigest()[:16]
+    out_dir = Path(f"/cache/sharded/{tag}_tp{tp_size}")
+    t0 = time.monotonic()
+    script = _export_sharded_state_script(src_dir, str(out_dir), tp_size, family_spec.trust_remote_code)
+    env = prepare_vllm_env(family_spec, _setup_cuda13_toolkit)
+    env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"sharded_state export failed:\n{proc.stderr[-1200:]}")
+    hf_vol.commit()
+    return {"ok": True, "shardedDir": str(out_dir), "tp": tp_size, "sec": round(time.monotonic() - t0, 2)}
+
+
+_SNAPSHOT_CLS_KWARGS: dict = {
+    "image": vllm_nightly_image,
+    "gpu": "B200",
+    "max_containers": 1,
+    "ephemeral_disk": 524288,
+    "volumes": {"/cache": hf_vol},
+    "timeout": 86400,
+    "enable_memory_snapshot": True,
+    "experimental_options": {"enable_gpu_snapshot": True},
+}
+
+
+class _SnapshotE2eeWorkerDef:
+    """GPU-Memory-Snapshotted E2EE Worker (`enable_gpu_snapshot=True` + vLLM `--enable-sleep-mode`).
+    Generates its ephemeral X25519 keypair strictly inside `@modal.enter(snap=False)` *post-restore*!
+    """
+
+    model_repo = modal.parameter(default="thinkingmachines/Inkling-2-Mini")
+    max_model_len = modal.parameter(default=131072)
+    lora_name = modal.parameter(default="")
+
+    @modal.enter(snap=True)
+    def boot_and_sleep_before_snapshot(self) -> None:
+        import httpx
+
+        self.priv_key = None
+        self.pub_key_b64 = ""
+        self.unseal_box = None
+        cache_res = resolve_cached_model_dir(
+            self.model_repo,
+            hf_vol,
+            download_if_missing=False,
+            stage_nvme_single_gpu=True,
+            tp_size=1,
+            lora_name=self.lora_name,
+        )
+        self.local_model_dir = cache_res["local_model_dir"]
+        self.serving_merged = cache_res["serving_merged"]
+        self.family_spec = get_model_family_spec(self.model_repo)
+        _, sm_tag, total_vram = probe_gpu_cluster(1)
+        vllm_env = prepare_vllm_env(self.family_spec, _setup_cuda13_toolkit, sm_tag=sm_tag)
+        vllm_env["VLLM_SERVER_DEV_MODE"] = "1"
+        eff_ctx, offload_gb = compute_effective_ctx_and_offload(
+            self.model_repo, self.family_spec, total_vram, requested_ctx=self.max_model_len
+        )
+        self.effective_max_len = eff_ctx
+        cmd = build_vllm_serve_cmd(
+            local_model_dir=self.local_model_dir,
+            model_repo=self.model_repo,
+            family_spec=self.family_spec,
+            tp_size=1,
+            ctx_len=eff_ctx,
+            mode="interactive",
+            cpu_offload_gb=offload_gb,
+            chosen_reasoning_parser=resolve_reasoning_parser(self.family_spec),
+            serving_merged=self.serving_merged,
+            lora_name=self.lora_name,
+        ) + build_sleep_mode_vllm_flags(True)
+        self.vllm_proc, err_tail = boot_vllm_and_wait_healthy(cmd, vllm_env, port=8001, timeout_s=1800.0)
+        if self.vllm_proc is None:
+            raise RuntimeError(f"Snapshot vLLM boot failed: {summarize_vllm_fatal_tail(err_tail)}")
+        # Put vLLM GPU KV/weights into sleep level 1 right before Modal captures GPU memory snapshot
+        httpx.post("http://127.0.0.1:8001/sleep?level=1", timeout=30.0)
+
+    @modal.enter(snap=False)
+    def wake_and_mint_post_restore_keys(self) -> None:
+        import httpx
+
+        httpx.post("http://127.0.0.1:8001/wake_up", timeout=30.0)
+        # Mint fresh ephemeral RAM-only X25519 keypair POST-RESTORE!
+        self.priv_key, self.pub_key_b64, self.unseal_box = build_post_restore_ephemeral_keypair()
+
+    @modal.method()
+    def serve_tunnel(self, idle_kill_sec: int = 300) -> None:
+        import uvicorn
+        from fastapi import FastAPI
+
+        if not self.priv_key or not self.pub_key_b64:
+            self.priv_key, self.pub_key_b64, self.unseal_box = build_post_restore_ephemeral_keypair()
+        api = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+        last_activity = [time.monotonic()]
+
+        @api.post("/e2ee/heartbeat", response_model=None)
+        async def _hb(body: dict):
+            _ = self.unseal_box.decrypt(base64.b64decode(body["payload"]))
+            last_activity[0] = time.monotonic()
+            return {"ok": True}
+
+        @api.post("/e2ee/shutdown", response_model=None)
+        async def _sd(body: dict):
+            _ = self.unseal_box.decrypt(base64.b64decode(body["payload"]))
+            threading.Timer(0.1, lambda: os._exit(0)).start()
+            return {"ok": True}
+
+        with modal.forward(8000) as tunnel:
+            print(
+                "BAFFLE_MODAL_READY "
+                + json.dumps(
+                    {
+                        "url": tunnel.url,
+                        "pubkey": self.pub_key_b64,
+                        "model": self.model_repo,
+                        "lora": self.lora_name,
+                        "servingMerged": self.serving_merged,
+                        "gpuSnapshot": True,
+                        "maxModelLen": self.effective_max_len,
+                        "tp": 1,
+                    }
+                ),
+                flush=True,
+            )
+            uvicorn.run(api, host="0.0.0.0", port=8000, access_log=False, log_level="warning")
+
+
+# Resolve PEP-563 stringified annotations to real Python type objects for Modal's `parameter_serde_registry`!
+_SnapshotE2eeWorkerDef.__annotations__ = {"model_repo": str, "max_model_len": int, "lora_name": str}
+SnapshotE2eeWorker = app.cls(**_SNAPSHOT_CLS_KWARGS)(_SnapshotE2eeWorkerDef)
+
+
 @app.local_entrypoint()
 def main(
     model: str = "deepseek-v4.1-flash-1017",
@@ -1161,11 +1356,36 @@ def main(
     lora: str = "",
     loop_passes: int = 0,
     verify_jit_only: bool = False,
+    export_sharded: bool = False,
+    gpu_snapshot: bool = False,
 ) -> None:
     if verify_jit_only:
         res = verify_cuda_jit_cpu.remote()
         print("CUDA_JIT_OK", json.dumps(res), flush=True)
         return
+
+    if export_sharded:
+        modal_gpu, tp_size = resolve_gpu_preset(gpu)
+        model_repo = resolve_model_repo(model)
+        hf_tok = os.environ.get("BAFFLE_HF_TOKEN", "") or os.environ.get("HF_TOKEN", "")
+        ensure_model_cached.remote(model_repo=model_repo, hf_token=hf_tok)
+        fn = export_sharded_checkpoint.with_options(gpu=modal_gpu, memory=compute_host_memory_mib(model_repo, tp_size))
+        info = fn.remote(model_repo=model_repo, tp_size=tp_size, lora_name=lora)
+        print("BAFFLE_SHARDED_EXPORT_OK", json.dumps(info), flush=True)
+        return
+
+    if gpu_snapshot:
+        modal_gpu, tp_size = resolve_gpu_preset(gpu)
+        if tp_size == 1:
+            model_repo = resolve_model_repo(model)
+            hf_tok = os.environ.get("BAFFLE_HF_TOKEN", "") or os.environ.get("HF_TOKEN", "")
+            cache_info = ensure_model_cached.remote(model_repo=model_repo, hf_token=hf_tok)
+            print(f"BAFFLE_MODAL_GPU_SPINUP_START {json.dumps(cache_info)}", flush=True)
+            SnapCls = SnapshotE2eeWorker.with_options(gpu=modal_gpu, memory=compute_host_memory_mib(model_repo, 1))
+            SnapCls(model_repo=model_repo, max_model_len=max_model_len, lora_name=lora).serve_tunnel.remote(
+                idle_kill_sec=idle_kill_sec
+            )
+            return
 
     if getattr(app, "app_id", None):
         print(f"BAFFLE_MODAL_APP_ID {app.app_id}", flush=True)

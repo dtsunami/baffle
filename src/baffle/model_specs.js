@@ -6,6 +6,8 @@
  */
 
 export const DEFAULT_INKLING_ADAPTER = 'inkling2_26b_bf_ops_v2';
+export const DEFAULT_RIPPLE_INSTRUCT_ADAPTER = 'ripple65b_instruct_tx_64k_v4';
+export const DEFAULT_SOVEREIGN_MODAL_MODEL = 'ripple-65b-preview';
 
 export const MODAL_MODEL_ALIASES = {
   'inkling-2-mini': 'thinkingmachines/Inkling-2-Mini',
@@ -155,15 +157,17 @@ export const SOVEREIGN_MODEL_PROFILES = {
   'ripple-65b-preview': {
     id: 'ricursiveAI/Ripple-65B-Preview',
     family: 'ripple_instruct',
+    defaultAdapter: DEFAULT_RIPPLE_INSTRUCT_ADAPTER,
+    speculativeDraftModel: 'ricursiveAI/Ripple-65B-Preview-DFlash2',
     license: 'Apache-2.0 (Ricursive Intelligence)',
     architecture: '80-Layer Thin-and-Deep Dense Transformer (d_model=5120, 4:1 SWA 1024 + Global NoPE, 2M ctx)',
     totalParams: '65B',
     activeParams: '65B per token',
     diskFootprint: '~125 GB BF16 safetensors (~33 GB NVFP4 in ricursiveAI/Ripple-65B-Preview-NVFP4)',
     kvCache: 'Compact 4:1 SWA (64 × 1024w) + 16 Global NoPE (trained up to 2M ctx)',
-    recommendedGpu: 'Train: 1xb200 (180GB native BF16 LoRA) · Serve: 2xb200 (BF16) or 1xb200 (NVFP4/FP8)',
-    defaultTrainGpu: 'B200',
-    defaultServeGpu: '2xb200',
+    recommendedGpu: 'Train: 1xb300 / 1xb200 (native BF16 LoRA) · Serve: 1xb300 (BF16 TP=1, 1M ctx) or 1xb200 (NVFP4/FP8)',
+    defaultTrainGpu: 'B300',
+    defaultServeGpu: '1xb300',
     defaultTemperature: 0.3,
     defaultTopP: 0.95,
     defaultPresencePenalty: 0.15,

@@ -1,0 +1,1527 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b101d'/%3E%3Cpath d='M32 10l18 7.5v13.5c0 12-7.6 22.5-18 26-10.4-3.5-18-14-18-26V17.5L32 10z' fill='%23111c33' stroke='%2338bdf8' stroke-width='3.5'/%3E%3Cpath d='M24 32l5.5 5.5L41 26' fill='none' stroke='%2322c55e' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+<title>Baffle — Sovereign Home Call Shield &amp; AI Errand Workbench</title>
+<style>
+  :root {
+    --bg: #0b0f19;
+    --rail: #070a12;
+    --sidebar: #0f1524;
+    --canvas: #0b101d;
+    --cell: #121a2d;
+    --cell-hover: #162038;
+    --border: #1e2b48;
+    --border-bright: #2e4470;
+    --text: #e6eefc;
+    --muted: #8ca2c7;
+    --cyan: #38bdf8;
+    --green: #22c55e;
+    --amber: #f59e0b;
+    --purple: #a855f7;
+    --red: #ef4444;
+    --statusbar: #093b5e;
+    --mono: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
+    --sans: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    overflow: hidden;
+  }
+
+  /* ── VS Code Workbench Shell ── */
+  .app-shell {
+    display: grid;
+    grid-template-rows: 1fr 26px;
+    height: 100vh;
+    width: 100vw;
+  }
+  .workspace {
+    display: grid;
+    grid-template-columns: 54px 310px 1fr;
+    height: calc(100vh - 26px);
+    overflow: hidden;
+  }
+  .workspace.no-sidebar {
+    grid-template-columns: 54px 1fr;
+  }
+
+  /* Activity Rail (Left) */
+  .activity-rail {
+    background: var(--rail);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 0;
+    user-select: none;
+  }
+  .rail-group { display: flex; flex-direction: column; gap: 6px; align-items: center; width: 100%; }
+  .rail-btn {
+    position: relative;
+    width: 42px;
+    height: 42px;
+    border-radius: 10px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    font-size: 19px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: 0.14s;
+  }
+  .rail-btn:hover { color: var(--text); background: rgba(56, 189, 248, 0.08); }
+  .rail-btn.active {
+    color: var(--cyan);
+    background: rgba(56, 189, 248, 0.14);
+    border-color: rgba(56, 189, 248, 0.35);
+    box-shadow: inset 3px 0 0 var(--cyan);
+  }
+  .rail-badge {
+    position: absolute;
+    top: 3px;
+    right: 3px;
+    background: var(--amber);
+    color: #090d16;
+    font-family: var(--mono);
+    font-size: 10px;
+    font-weight: 800;
+    padding: 0 5px;
+    border-radius: 999px;
+    line-height: 15px;
+  }
+
+  /* Explorer Sidebar */
+  .sidebar {
+    background: var(--sidebar);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .sidebar-hdr {
+    padding: 12px 14px 10px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .sidebar-title {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 11.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+  }
+  .filter-strip { display: flex; gap: 5px; flex-wrap: wrap; }
+  .chip {
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: rgba(7, 10, 18, 0.65);
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .chip.active { border-color: var(--cyan); color: var(--cyan); background: rgba(56, 189, 248, 0.13); font-weight: 600; }
+  .thread-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .thr-card {
+    padding: 10px 11px;
+    border-radius: 9px;
+    border: 1px solid rgba(30, 43, 72, 0.75);
+    background: rgba(11, 16, 29, 0.72);
+    cursor: pointer;
+    transition: 0.13s;
+  }
+  .thr-card:hover { border-color: var(--border-bright); background: var(--cell); }
+  .thr-card.active {
+    border-color: var(--cyan);
+    background: rgba(56, 189, 248, 0.11);
+    box-shadow: inset 3px 0 0 var(--cyan);
+  }
+  .thr-row1 { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; }
+  .thr-row2 { font-size: 11.5px; color: var(--muted); margin-top: 4px; display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+
+  /* Center Editor / Jupyter Notebook Stream */
+  .main-stage {
+    background: var(--canvas);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .topbar {
+    height: 48px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(12, 18, 32, 0.92);
+    padding: 0 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-shrink: 0;
+  }
+  .breadcrumb {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13.5px;
+    font-weight: 600;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .cmd-trigger {
+    background: rgba(7, 10, 18, 0.8);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    border-radius: 7px;
+    padding: 5px 12px;
+    font-size: 12px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .cmd-trigger:hover { border-color: var(--cyan); color: var(--text); }
+  .kbd {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--cell);
+    border: 1px solid var(--border);
+  }
+
+  /* Pi-hole Style 4-Tile KPI Summary Banner */
+  .pihole-kpis {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 12px;
+    padding: 14px 20px 6px;
+    flex-shrink: 0;
+  }
+  .pi-tile {
+    border-radius: 11px;
+    padding: 12px 15px;
+    border: 1px solid var(--border);
+    position: relative;
+    overflow: hidden;
+  }
+  .pi-tile.blue { background: linear-gradient(135deg, rgba(14, 116, 144, 0.34), rgba(15, 23, 42, 0.9)); border-color: rgba(56, 189, 248, 0.4); }
+  .pi-tile.red { background: linear-gradient(135deg, rgba(153, 27, 27, 0.34), rgba(15, 23, 42, 0.9)); border-color: rgba(239, 68, 68, 0.4); }
+  .pi-tile.green { background: linear-gradient(135deg, rgba(21, 128, 61, 0.34), rgba(15, 23, 42, 0.9)); border-color: rgba(34, 197, 94, 0.45); }
+  .pi-tile.purple { background: linear-gradient(135deg, rgba(107, 33, 168, 0.34), rgba(15, 23, 42, 0.9)); border-color: rgba(168, 85, 247, 0.45); }
+  .pi-tile .lbl { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: #cbd5e1; }
+  .pi-tile .val { font-family: var(--mono); font-size: 22px; font-weight: 800; margin-top: 3px; }
+  .pi-tile .sub { font-size: 11.3px; color: var(--muted); margin-top: 2px; }
+
+  /* Jupyter Notebook Scroll Area */
+  .stage-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px 20px 24px;
+  }
+  .nb-cell {
+    display: grid;
+    grid-template-columns: 62px 1fr;
+    gap: 8px;
+    margin-bottom: 12px;
+    align-items: start;
+  }
+  .nb-gutter {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    text-align: right;
+    padding-top: 10px;
+    user-select: none;
+  }
+  .nb-body {
+    background: var(--cell);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--cyan);
+    border-radius: 9px;
+    padding: 11px 14px;
+  }
+  .nb-body.cell-forward { border-left-color: var(--green); background: rgba(20, 83, 45, 0.16); }
+  .nb-body.agent-cell { border-left-color: var(--purple); }
+  .nb-body.blocked-cell { border-left-color: var(--red); background: rgba(127, 29, 29, 0.15); }
+  .nb-body.approval-cell {
+    border-color: var(--amber);
+    border-left: 4px solid var(--amber);
+    background: rgba(120, 53, 15, 0.22);
+  }
+  .nb-hdr {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-bottom: 5px;
+  }
+  .nb-content {
+    font-size: 13.2px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  /* Jupyter Bottom Cell Composer */
+  .composer-bar {
+    border-top: 1px solid var(--border);
+    background: var(--sidebar);
+    padding: 10px 20px;
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    flex-shrink: 0;
+  }
+  .composer-bar input {
+    flex: 1;
+    background: var(--canvas);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 9px 13px;
+    font-size: 13px;
+    font-family: var(--sans);
+  }
+  .composer-bar input:focus { outline: none; border-color: var(--cyan); }
+
+  /* VS Code Bottom Status Bar */
+  .statusbar {
+    height: 26px;
+    background: var(--statusbar);
+    color: #e0f2fe;
+    font-family: var(--mono);
+    font-size: 11.2px;
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    user-select: none;
+  }
+  .sb-group { display: flex; align-items: center; gap: 14px; overflow: hidden; white-space: nowrap; }
+  .sb-item { display: flex; align-items: center; gap: 5px; }
+
+  /* Reusable Form & Card Controls */
+  .panel-card {
+    background: var(--cell);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 18px 20px;
+    margin-bottom: 16px;
+  }
+  .panel-card h2 { margin: 0 0 5px; font-size: 16px; }
+  .panel-card p.desc { margin: 0 0 14px; font-size: 12.8px; color: var(--muted); }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; font-weight: 500; }
+  input[type="text"], input[type="password"], select, textarea {
+    width: 100%;
+    background: #090e1a;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 9px 11px;
+    font-size: 13px;
+    font-family: var(--sans);
+  }
+  button {
+    background: #18233d;
+    color: var(--text);
+    border: 1px solid var(--border-bright);
+    border-radius: 8px;
+    padding: 8px 14px;
+    font-size: 12.8px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: 0.14s;
+  }
+  button:hover { border-color: var(--cyan); }
+  button.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
+  button.primary:hover { background: #0369a1; }
+  button.success { background: #15803d; border-color: #22c55e; color: #fff; }
+  button.purple { background: #7e22ce; border-color: #a855f7; color: #fff; }
+  button.danger { background: rgba(239, 68, 68, 0.16); border-color: rgba(239, 68, 68, 0.55); color: #fca5a5; }
+
+  .pill {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: rgba(7, 10, 18, 0.7);
+  }
+  .pill.green { color: #86efac; border-color: rgba(34, 197, 94, 0.45); }
+  .pill.purple { color: #e9d5ff; border-color: rgba(168, 85, 247, 0.5); }
+  .pill.red { color: #fca5a5; border-color: rgba(239, 68, 68, 0.5); }
+  .pill.amber { color: #fcd34d; border-color: rgba(245, 158, 11, 0.5); }
+
+  /* Full-Screen First-Boot Onboarding & Login Modal */
+  .overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(6, 9, 17, 0.92);
+    backdrop-filter: blur(10px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 100;
+    padding: 18px;
+    overflow-y: auto;
+  }
+  .overlay.open { display: flex; }
+  .wizard-box {
+    width: 100%;
+    max-width: 580px;
+    background: linear-gradient(180deg, #131d34, #0c1324);
+    border: 1px solid var(--border-bright);
+    border-radius: 16px;
+    padding: 26px 28px;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+  }
+  .key-detect {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    margin-top: 5px;
+    min-height: 18px;
+    color: #86efac;
+  }
+  .code-pre {
+    background: #060912;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 11px 13px;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: #bae6fd;
+    overflow-x: auto;
+    white-space: pre-wrap;
+  }
+
+  .toast {
+    position: fixed;
+    right: 20px;
+    bottom: 38px;
+    background: #101d38;
+    border: 1px solid var(--cyan);
+    padding: 10px 15px;
+    border-radius: 10px;
+    font-size: 12.8px;
+    display: none;
+    z-index: 200;
+    box-shadow: 0 12px 30px rgba(0,0,0,0.5);
+  }
+
+  /* Mobile Responsive Layout */
+  @media (max-width: 920px) {
+    .workspace, .workspace.no-sidebar {
+      grid-template-columns: 1fr;
+      grid-template-rows: 1fr 54px;
+    }
+    .activity-rail {
+      grid-row: 2;
+      flex-direction: row;
+      justify-content: space-around;
+      border-right: none;
+      border-top: 1px solid var(--border);
+      padding: 4px 8px;
+    }
+    .rail-group { flex-direction: row; justify-content: space-around; }
+    .rail-group.bottom { display: none; }
+    .sidebar { display: none; }
+    .pihole-kpis { grid-template-columns: 1fr 1fr; padding: 10px 12px 4px; gap: 8px; }
+    .grid-2 { grid-template-columns: 1fr; }
+    .nb-cell { grid-template-columns: 1fr; }
+    .nb-gutter { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<div class="app-shell">
+  <div class="workspace" id="workspace">
+
+    <!-- 1. VS CODE ACTIVITY BAR -->
+    <aside class="activity-rail">
+      <div class="rail-group">
+        <button class="rail-btn active" data-view="inbox" title="Inbox, Call Shield &amp; 1-Tap Approvals">
+          📥
+          <span class="rail-badge" id="badge-approvals" style="display:none">0</span>
+        </button>
+        <button class="rail-btn" data-view="errands" title="Start an AI Errand (Cancel, Erase Data, Dispute Fee, Hold Queue)">⚡</button>
+        <button class="rail-btn" data-view="shield" title="Caller Books (VIP / Allow / Block) &amp; Forwarding Rules">🛡️</button>
+        <button class="rail-btn" data-view="pi" title="Pi 4 &amp; Pi 5 Setup, Phone Pairing QR &amp; Encrypted Backup">🍓</button>
+      </div>
+      <div class="rail-group bottom">
+        <button class="rail-btn" data-view="devtools" title="Advanced Engineer Workbenches (Serve, Lab, Forge, Raw SIP)">🔧</button>
+      </div>
+    </aside>
+
+    <!-- 2. EXPLORER SIDEBAR (THREADS & FILTERS) -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-hdr">
+        <div class="sidebar-title">
+          <span>Calls, Alerts &amp; Errands</span>
+          <button id="btn-sim-quick" style="padding:3px 8px;font-size:11px;" title="Send a test call through the shield">+ Test Call</button>
+        </div>
+        <div class="filter-strip">
+          <span class="chip active" data-filter="all">All</span>
+          <span class="chip" data-filter="forwarded">📲 Cell</span>
+          <span class="chip" data-filter="agent">🤖 Agent</span>
+          <span class="chip" data-filter="blocked">✗ Blocked</span>
+        </div>
+      </div>
+      <div class="thread-scroll" id="sidebar-threads"></div>
+    </aside>
+
+    <!-- 3. CENTER WORKBENCH & JUPYTER CELL CANVAS -->
+    <section class="main-stage">
+      <div class="topbar">
+        <div class="breadcrumb" id="topbar-title">
+          <span>🛡️ Baffle Home Shield</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <button class="cmd-trigger" id="btn-cmd-palette">
+            <span>Quick Action…</span>
+            <span class="kbd">Ctrl+K</span>
+          </button>
+          <button id="btn-pair-qr" style="padding:5px 10px;font-size:12px;">📱 Pair Phone</button>
+        </div>
+      </div>
+
+      <!-- Pi-hole Style At-a-Glance Metrics -->
+      <div class="pihole-kpis">
+        <div class="pi-tile blue">
+          <div class="lbl">Calls &amp; Alerts Handled</div>
+          <div class="val" id="kpi-total">0</div>
+          <div class="sub" id="kpi-policy-sub">Shield: Press-1 Gate → Cell</div>
+        </div>
+        <div class="pi-tile red">
+          <div class="lbl">Robocalls Blocked</div>
+          <div class="val" id="kpi-blocked">0</div>
+          <div class="sub">Dropped pre-answer (SIP 603)</div>
+        </div>
+        <div class="pi-tile green">
+          <div class="lbl">Forwarded to Your Cell</div>
+          <div class="val" id="kpi-forwarded">0</div>
+          <div class="sub" id="kpi-cell-num">Cell forward not set yet</div>
+        </div>
+        <div class="pi-tile purple">
+          <div class="lbl">Authorized Agent Spend</div>
+          <div class="val">$0.00</div>
+          <div class="sub" id="kpi-errands">Decline-all retention mandate</div>
+        </div>
+      </div>
+
+      <!-- VIEW A: INBOX & JUPYTER THREAD STREAM -->
+      <div class="stage-scroll" id="view-inbox">
+        <div id="pending-approvals-banner"></div>
+        <div id="thread-header-actions" style="display:none;margin-bottom:12px;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;background:var(--cell);padding:10px 14px;border-radius:10px;border:1px solid var(--border);">
+          <div>
+            <div style="font-weight:700;font-size:14px;" id="active-thr-subject"></div>
+            <div style="font-size:11.8px;color:var(--muted);font-family:var(--mono);" id="active-thr-meta"></div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button id="act-vip">⭐ VIP</button>
+            <button id="act-allow">✓ Allow</button>
+            <button id="act-block" class="danger">✗ Block</button>
+            <button id="act-forward" class="success">📲 Send to Cell</button>
+          </div>
+        </div>
+        <div id="notebook-cells"></div>
+      </div>
+
+      <!-- VIEW B: 1-CLICK CONSUMER ERRANDS -->
+      <div class="stage-scroll" id="view-errands" style="display:none;">
+        <div class="grid-2">
+          <div class="panel-card">
+            <h2>✂️ Cancel a Subscription</h2>
+            <p class="desc">Navigates cancellation flows, sends statutory ROSCA revocation notice, declines every retention pitch ($0 spend cap), and captures written confirmation.</p>
+            <button class="primary pick-errand" data-mnv="cancel-subscription">Select Cancellation</button>
+          </div>
+          <div class="panel-card">
+            <h2>🧹 Erase My Personal Data (GDPR / CCPA)</h2>
+            <p class="desc">Sends legally cited deletion demand from a unique per-vendor tracking address, tracks the 30/45-day statutory clock, and prepares a regulator bundle if ignored.</p>
+            <button class="primary pick-errand" data-mnv="gdpr-ccpa-erasure">Select Data Erasure</button>
+          </div>
+          <div class="panel-card">
+            <h2>💳 Dispute a Junk / Hidden Fee</h2>
+            <p class="desc">Files formal Fair Credit Billing Act (15 U.S.C. § 1666) billing dispute and demands full fee reversal without accepting partial store credit.</p>
+            <button class="primary pick-errand" data-mnv="dispute-junk-fee">Select Fee Dispute</button>
+          </div>
+          <div class="panel-card">
+            <h2>⏱️ Wait on Hold &amp; Ring My Cell</h2>
+            <p class="desc">Dials customer service, navigates phone menus, waits through 45 minutes of hold music at $0 AI token cost, and rings your cell the moment a human speaks.</p>
+            <button class="primary pick-errand" data-mnv="operator-phone-errand">Select Hold Queue Waiter</button>
+          </div>
+        </div>
+
+        <div class="panel-card">
+          <h2 id="errand-form-title">Launch Errand: cancel-subscription</h2>
+          <p class="desc">Standing Mandate locked: <b>Decline all retention offers · $0.00 spend authority · Disclose automated agency</b>.</p>
+          <input type="hidden" id="errand-id" value="cancel-subscription" />
+          <div class="grid-2">
+            <div>
+              <label>Company Name or Service Phone Number</label>
+              <input type="text" id="errand-target" placeholder="e.g. Acme Fitness or +1-800-555-0199" />
+            </div>
+            <div>
+              <label>Account Email, Member ID, or Invoice # (Proof of Account)</label>
+              <input type="text" id="errand-proof" placeholder="e.g. Member #AF-99201 or billing email" />
+            </div>
+          </div>
+          <div style="margin-top:12px;display:flex;justify-content:flex-end;">
+            <button id="btn-launch-errand" class="purple">▶ Start Errand &amp; Open Notebook Cell</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- VIEW C: SHIELD & CONTACTS (PI-HOLE STYLE) -->
+      <div class="stage-scroll" id="view-shield" style="display:none;">
+        <div class="grid-2">
+          <div class="panel-card">
+            <h2>📲 Cell-Phone Forwarding &amp; Screening Mode</h2>
+            <p class="desc">Every call hits your Baffle shield first. Spammers are dropped silently; verified humans forward to your cell phone with push logs.</p>
+            <div style="margin-bottom:10px;">
+              <label>Your Cell Phone Number</label>
+              <input type="text" id="sh-cell" placeholder="+14155550199" />
+            </div>
+            <div style="margin-bottom:12px;">
+              <label>When an Unknown Number Calls:</label>
+              <select id="sh-mode">
+                <option value="gate-then-forward">Ask caller to Press 1 (blocks 99% of robocalls), then ring my cell</option>
+                <option value="ai-screen-then-forward">Baffle AI asks caller's name &amp; reason, texts me, then rings my cell</option>
+                <option value="strict-allowlist">Only ring my cell for VIP &amp; Allowed contacts (reject strangers)</option>
+                <option value="forward-all">Ring my cell for everyone except Blocklisted numbers</option>
+              </select>
+            </div>
+            <button id="btn-save-shield-simple" class="success">Save Forwarding Rules</button>
+          </div>
+
+          <div class="panel-card">
+            <h2>📇 VIP, Allowed &amp; Blocked Numbers</h2>
+            <p class="desc"><b>VIPs</b> ring your cell immediately. <b>Blocked</b> numbers get carrier-declined before the line ever answers.</p>
+            <div style="display:flex;gap:7px;margin-bottom:10px;flex-wrap:wrap;">
+              <select id="cb-kind" style="width:135px;">
+                <option value="vip">⭐ VIP</option>
+                <option value="allowlist">✓ Allowed</option>
+                <option value="blocklist">✗ Blocked</option>
+              </select>
+              <input type="text" id="cb-num" placeholder="+14155550100" style="width:155px;" />
+              <input type="text" id="cb-label" placeholder="Name (e.g. Mom, Doctor)" style="flex:1;min-width:130px;" />
+              <button id="btn-cb-add" class="primary">Add</button>
+            </div>
+            <pre class="code-pre" id="cb-list" style="max-height:210px;margin:0;"></pre>
+          </div>
+        </div>
+      </div>
+
+      <!-- VIEW D: PI 4 & PI 5 DEPLOYMENT, PHONE QR & ENCRYPTED BACKUP -->
+      <div class="stage-scroll" id="view-pi" style="display:none;">
+        <div class="panel-card">
+          <h2>🍓 Detected Appliance Profile: <span id="pi-hw-badge" style="color:var(--cyan)">Checking…</span></h2>
+          <p class="desc" id="pi-hw-detail">Pure-JS SIP + 2-Leg RTP Call-Whisper Engine — zero 30-minute Asterisk C compilation required on Debian 12 or Debian 13.</p>
+          <div id="pi-hw-warnings"></div>
+        </div>
+
+        <div class="grid-2">
+          <div class="panel-card">
+            <h2>Option 1 · Raspberry Pi 4 (4GB+ · USB 3.0 SSD)</h2>
+            <p class="desc">Ultra-lean ~95 MB RAM footprint: 24/7 SIP Call Shield, 2-Leg Cell Whisper Forwarding, `ntfy` Push &amp; Statutory Email.</p>
+            <label>1-Command Install on Raspberry Pi OS Lite (64-bit):</label>
+            <pre class="code-pre">git clone https://github.com/dfstar/baffle.git &amp;&amp; cd baffle
+sudo bash ./scripts/install-pi-appliance.sh --port 8080</pre>
+            <div style="font-size:12px;color:var(--muted);">Then open <b>http://baffle.local:8080</b> — 1 click to activate!</div>
+          </div>
+
+          <div class="panel-card">
+            <h2>Option 2 · Raspberry Pi 5 (8GB · M.2 NVMe SSD)</h2>
+            <p class="desc">Hardware AES/SHA + fast NVMe enables full local headless Chromium Web Cancellations + local Whisper voice screening.</p>
+            <label>1-Command Install with Local Chromium Enabled:</label>
+            <pre class="code-pre">git clone https://github.com/dfstar/baffle.git &amp;&amp; cd baffle
+sudo bash ./scripts/install-pi-appliance.sh --port 8080 --with-chromium</pre>
+            <div style="font-size:12px;color:var(--muted);">Or build a 0-SSH Pi Imager `.img.xz` via <code>scripts/build-pi-image.sh</code>.</div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="panel-card">
+            <h2>📱 Pair Your Phone (Zero App Store Required)</h2>
+            <p class="desc">Scan [1] to pin Baffle to your phone's Home Screen. Scan [2] in the free <b>ntfy</b> app to receive instant call &amp; 1-tap approval notifications anywhere.</p>
+            <div style="display:flex;gap:20px;flex-wrap:wrap;align-items:center;">
+              <div style="text-align:center;">
+                <img id="qr-app" alt="App QR" style="width:136px;height:136px;border-radius:8px;background:#fff;padding:6px;" />
+                <div style="font-size:11px;color:var(--muted);margin-top:4px;">[1] Home Screen App</div>
+              </div>
+              <div style="text-align:center;">
+                <img id="qr-ntfy" alt="ntfy QR" style="width:136px;height:136px;border-radius:8px;background:#fff;padding:6px;" />
+                <div style="font-size:11px;color:var(--muted);margin-top:4px;">[2] Private Push Topic</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <h2>🔐 Encrypted Off-Box Backup &amp; Restore</h2>
+            <p class="desc">Protects your `vault.enc`, caller books, call threads, statutory deadlines, and SHA-256 receipts against SSD failure.</p>
+            <div style="margin-bottom:10px;">
+              <label>Backup Encryption Passphrase</label>
+              <input type="password" id="bk-pass" placeholder="Enter your Baffle passphrase" />
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button id="btn-export-backup" class="primary">⬇️ Download Encrypted Backup</button>
+              <label style="margin:0;">
+                <span style="display:inline-block;padding:8px 14px;border-radius:8px;background:#18233d;border:1px solid var(--border-bright);font-size:12.8px;font-weight:600;cursor:pointer;">📂 Restore Backup File</span>
+                <input type="file" id="inp-restore-file" accept=".json" style="display:none;" />
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="panel-card">
+            <h2>🌐 Public IPv4 &amp; Dynamic DNS (WireGuard / Home ISP)</h2>
+            <p class="desc">
+              <b>Calls need zero DDNS:</b> SIP registration works automatically even when your home IP changes.
+              <b>WireGuard remote phone access</b> uses DDNS so your phone always finds your home Pi when your ISP rotates IPs.
+            </p>
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:11px;background:#080d18;padding:8px 11px;border-radius:8px;border:1px solid var(--border);">
+              <span style="font-size:12px;color:var(--muted);">Your Public IPv4:</span>
+              <code id="pi-pub-ip" style="font-family:var(--mono);color:var(--cyan);font-weight:700;">detecting…</code>
+              <button id="btn-copy-pub-ip" style="margin-left:auto;padding:4px 9px;font-size:11.5px;">📋 Copy IP</button>
+            </div>
+            <div class="grid-2" style="margin-bottom:10px;">
+              <div>
+                <label>DDNS Provider</label>
+                <select id="ddns-prov">
+                  <option value="duckdns">DuckDNS (Free 1-Token Subdomain)</option>
+                  <option value="cloudflare">Cloudflare DNS (Own Domain)</option>
+                </select>
+              </div>
+              <div>
+                <label>Hostname / Subdomain</label>
+                <input type="text" id="ddns-domain" placeholder="mybaffle.duckdns.org" />
+              </div>
+            </div>
+            <div class="grid-2" style="margin-bottom:10px;">
+              <div>
+                <label>DuckDNS Token or Cloudflare API Token</label>
+                <input type="password" id="ddns-token" placeholder="Stored in vault.enc" />
+              </div>
+              <div id="ddns-zone-wrap" style="display:none;">
+                <label>Cloudflare Zone ID</label>
+                <input type="text" id="ddns-zone" placeholder="32-char Zone ID" />
+              </div>
+            </div>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <button id="btn-save-ddns" class="success">Sync &amp; Enable 5-Min Auto-DDNS</button>
+              <span id="ddns-status-line" style="font-family:var(--mono);font-size:11.5px;color:var(--muted);"></span>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <h2>☎️ Connect `voip.ms` Line (Zero-Whitelist or 1-Time API)</h2>
+            <p class="desc">
+              <b>Note:</b> `voip.ms` REST API only accepts raw IPv4 (or <code>0.0.0.0</code> during 30s setup — turn REST API back OFF right after!). Or paste a Sub-Account below to skip the REST API whitelist completely:
+            </p>
+            <div class="grid-2" style="margin-bottom:10px;">
+              <div>
+                <label>Direct Sub-Account (`123456_baffle`)</label>
+                <input type="text" id="direct-sub" placeholder="123456_baffle" />
+              </div>
+              <div>
+                <label>Sub-Account SIP Password</label>
+                <input type="password" id="direct-pass" placeholder="SIP sub-account password" />
+              </div>
+            </div>
+            <button id="btn-save-direct-sip" class="primary">📡 Auto-Pick Fastest POP &amp; Register SIP (Zero API Whitelist)</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- VIEW E: DEVELOPER WORKBENCHES -->
+      <div class="stage-scroll" id="view-devtools" style="display:none;">
+        <div class="panel-card">
+          <h2>🔧 Advanced Engineering Workbenches</h2>
+          <p class="desc">Full protocol, Modal GPU cluster, Asterisk dialplan synthesizer, and LoRA post-training studios.</p>
+          <div class="grid-2">
+            <a href="sip.html" style="text-decoration:none;color:inherit;">
+              <div class="panel-card" style="margin:0;border-color:rgba(34,197,94,0.45);">
+                <h2>④ Raw SIP &amp; Asterisk 22 Engineer Console (`/sip.html`)</h2>
+                <p class="desc" style="margin:0;">Synthesize `#tryinclude` Asterisk `pjsip.baffle.conf` dialplans, probe 12 POPs, and test raw DTMF/RTP.</p>
+              </div>
+            </a>
+            <a href="serve.html" style="text-decoration:none;color:inherit;">
+              <div class="panel-card" style="margin:0;border-color:rgba(56,189,248,0.45);">
+                <h2>① Ephemeral Modal E2EE GPU Launchpad (`/serve.html`)</h2>
+                <p class="desc" style="margin:0;">Configure 1×B300 / 2×B200 vLLM open-weight workers (`Ripple-65B`, `Inkling-2`, `Ergo`).</p>
+              </div>
+            </a>
+            <a href="lab.html" style="text-decoration:none;color:inherit;">
+              <div class="panel-card" style="margin:0;">
+                <h2>② Inference Theory &amp; Silicon Replay Lab (`/lab.html`)</h2>
+                <p class="desc" style="margin:0;">Inspect TTFT, ITL, KV cache pressure, and hardware traces.</p>
+              </div>
+            </a>
+            <a href="forge.html" style="text-decoration:none;color:inherit;">
+              <div class="panel-card" style="margin:0;">
+                <h2>③ Sovereign Forge LoRA SFT Workbench (`/forge.html`)</h2>
+                <p class="desc" style="margin:0;">Inspect `telemetry.jsonl` loss curves, response masking, and VRAM budgets.</p>
+              </div>
+            </a>
+          </div>
+        </div>
+      </div>
+
+      <!-- Jupyter Bottom Cell Input -->
+      <div class="composer-bar" id="composer-bar">
+        <span style="font-family:var(--mono);font-size:12px;color:var(--cyan);font-weight:700;">In [*]:</span>
+        <input type="text" id="inp-cell-prompt" placeholder="Ask Baffle Agent to act on the selected thread (or type a new task) and press Enter…" />
+        <button id="btn-run-cell" class="purple">▶ Run Cell</button>
+      </div>
+    </section>
+  </div>
+
+  <!-- 4. VS CODE BOTTOM STATUS BAR -->
+  <footer class="statusbar">
+    <div class="sb-group">
+      <span class="sb-item" id="sb-vault">🔓 Vault Ready</span>
+      <span class="sb-item" id="sb-sip">📡 SIP Idle</span>
+      <span class="sb-item" id="sb-cell">📲 Cell Off</span>
+    </div>
+    <div class="sb-group">
+      <span class="sb-item" id="sb-hw">🍓 Appliance</span>
+      <span class="sb-item" id="sb-model">🤖 AI Ready</span>
+      <span class="sb-item" id="sb-sse">● Live</span>
+    </div>
+  </footer>
+</div>
+
+<!-- ═════════════════════════════════════════════════════════════════════════ -->
+<!-- FIRST-BOOT 1-CLICK CLAIM WIZARD / LOGIN OVERLAY                          -->
+<!-- ═════════════════════════════════════════════════════════════════════════ -->
+<div class="overlay" id="claim-overlay">
+  <div class="wizard-box" id="claim-card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+      <span class="pill green" id="wiz-hw-pill">🍓 Baffle Appliance Detected</span>
+      <span style="font-family:var(--mono);font-size:11px;color:var(--muted);">1-Screen Setup · Zero Cloud Custody</span>
+    </div>
+    <h2 style="margin:4px 0 6px;font-size:21px;">Welcome to Your Baffle Home Shield</h2>
+    <p style="margin:0 0 18px;font-size:13px;color:var(--muted);">
+      Set one passphrase and paste your AI key. Everything stays encrypted on your own hardware (`Argon2id + XChaCha20`).
+    </p>
+
+    <div style="margin-bottom:13px;">
+      <label>1. Create Box Passphrase (unlocks Web UI &amp; encrypted Vault)</label>
+      <input type="password" id="wiz-pass" placeholder="At least 8 characters…" />
+    </div>
+
+    <div style="margin-bottom:13px;">
+      <label>2. Paste Your AI Provider Key (auto-detects Anthropic, OpenRouter, OpenAI, Gemini, Grok, or `ollama`)</label>
+      <input type="password" id="wiz-apikey" placeholder="sk-ant-... / sk-or-... / sk-... / AIza... / ollama" />
+      <div class="key-detect" id="wiz-key-badge"></div>
+    </div>
+
+    <div style="margin-bottom:14px;">
+      <label>3. Your Cell Phone Number (screened calls &amp; alerts forward here)</label>
+      <input type="text" id="wiz-cell" placeholder="+1 (415) 555-0199" />
+    </div>
+
+    <details style="margin-bottom:16px;background:#090e1a;border:1px solid var(--border);border-radius:9px;padding:9px 12px;">
+      <summary style="cursor:pointer;font-size:12.5px;color:var(--cyan);font-weight:600;">Optional: Connect voip.ms Phone Number (Direct Sub-Account or 1-Time API)</summary>
+      <div style="margin-top:9px;font-size:11.8px;color:var(--muted);line-height:1.45;">
+        <b>Path A — Zero IP Whitelist (Sub-Account):</b> Paste an existing sub-account &amp; SIP password (auto-picks fastest POP).
+      </div>
+      <div class="grid-2" style="margin-top:6px;margin-bottom:10px;">
+        <div>
+          <label>SIP Sub-Account</label>
+          <input type="text" id="wiz-sip-sub" placeholder="123456_baffle" />
+        </div>
+        <div>
+          <label>Sub-Account SIP Password</label>
+          <input type="password" id="wiz-sip-pass" placeholder="SIP password" />
+        </div>
+      </div>
+      <div style="font-size:11.8px;color:var(--muted);line-height:1.45;border-top:1px solid var(--border);padding-top:8px;">
+        <b>Path B — 1-Time REST API Auto-Create:</b> Whitelist <code id="wiz-pub-ip" style="color:var(--cyan);font-family:var(--mono);">detecting IP…</code> (or <code>0.0.0.0</code> for 30s, then disable API after!) in <i>voip.ms → Main Menu → SOAP and REST/JSON API</i>.
+      </div>
+      <div class="grid-2" style="margin-top:6px;">
+        <div>
+          <label>voip.ms Email</label>
+          <input type="text" id="wiz-vms-user" placeholder="you@example.com" />
+        </div>
+        <div>
+          <label>voip.ms API Password</label>
+          <input type="password" id="wiz-vms-pass" placeholder="REST API password" />
+        </div>
+      </div>
+    </details>
+
+    <button id="btn-activate-oneclick" class="primary" style="width:100%;padding:11px;font-size:14.5px;">
+      🚀 Activate My Baffle (1 Click)
+    </button>
+    <div id="wiz-err" style="color:#fca5a5;font-size:12.3px;margin-top:8px;"></div>
+  </div>
+
+  <!-- LOGIN / VAULT UNLOCK CARD (shown when already claimed) -->
+  <div class="wizard-box" id="login-card" style="display:none;max-width:430px;">
+    <h2 style="margin:0 0 6px;">🔒 Unlock Baffle Appliance</h2>
+    <p style="margin:0 0 16px;font-size:13px;color:var(--muted);">Enter your passphrase to sign in and unlock `vault.enc` in RAM.</p>
+    <input type="password" id="login-pass" placeholder="Passphrase…" style="margin-bottom:12px;" />
+    <button id="btn-login-submit" class="primary" style="width:100%;padding:10px;">Unlock &amp; Sign In</button>
+    <div id="login-err" style="color:#fca5a5;font-size:12.3px;margin-top:8px;"></div>
+  </div>
+</div>
+
+<!-- COMMAND PALETTE (Ctrl+K) -->
+<div class="overlay" id="palette-overlay">
+  <div class="wizard-box" style="max-width:500px;padding:16px;">
+    <input type="text" id="palette-input" placeholder="Type a command (e.g. Simulate Call, Cancel Subscription, Backup, Pi 5)…" style="margin-bottom:10px;" />
+    <div id="palette-list" style="display:flex;flex-direction:column;gap:5px;max-height:280px;overflow-y:auto;"></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const S = {
+  view: 'inbox',
+  filter: 'all',
+  appliance: {},
+  sip: { threads: [], books: { vip: [], allowlist: [], blocklist: [] }, config: {}, voice: {} },
+  approvals: { pending: [], recent: [] },
+  selectedThreadId: null,
+  selectedThread: null,
+};
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => { el.style.display = 'none'; }, 3500);
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function detectKeyInstant(k) {
+  const s = String(k || '').trim();
+  if (!s) return '';
+  if (/^sk-ant-/i.test(s)) return '✓ Auto-detected: Anthropic Claude (ZDR-friendly)';
+  if (/^sk-or-/i.test(s)) return '✓ Auto-detected: OpenRouter (Strict ZDR Lock enabled)';
+  if (/^AIza[0-9A-Za-z_-]{16,}/.test(s)) return '✓ Auto-detected: Google Gemini';
+  if (/^xai-/i.test(s)) return '✓ Auto-detected: xAI Grok';
+  if (/^sk-/.test(s)) return '✓ Auto-detected: OpenAI';
+  if (/^(ollama|local)$/i.test(s)) return '✓ Auto-detected: Local Ollama (Zero Cloud Egress)';
+  return '! Unrecognized key prefix (expected sk-ant-..., sk-or-..., sk-..., AIza..., xai-..., or ollama)';
+}
+
+document.getElementById('wiz-apikey').addEventListener('input', (e) => {
+  document.getElementById('wiz-key-badge').textContent = detectKeyInstant(e.target.value);
+});
+
+async function api(url, body = null) {
+  const res = await fetch(url, body !== null ? {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  } : undefined);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.ok === false) {
+    const err = new Error(data.error || `HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+// Activity Rail Navigation
+function switchView(view) {
+  S.view = view;
+  document.querySelectorAll('.rail-btn').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
+  for (const v of ['inbox', 'errands', 'shield', 'pi', 'devtools']) {
+    const el = document.getElementById('view-' + v);
+    if (el) el.style.display = v === view ? 'block' : 'none';
+  }
+  const showSidebar = view === 'inbox';
+  document.getElementById('sidebar').style.display = showSidebar && window.innerWidth > 920 ? 'flex' : (showSidebar ? '' : 'none');
+  document.getElementById('workspace').classList.toggle('no-sidebar', !showSidebar);
+  document.getElementById('composer-bar').style.display = view === 'inbox' ? 'flex' : 'none';
+  const titles = {
+    inbox: '📥 Inbox · Calls, Alerts & Jupyter Agent Cells',
+    errands: '⚡ Start an Anti-Friction Errand',
+    shield: '🛡️ Caller Shield, Forwarding & Contacts',
+    pi: '🍓 Raspberry Pi 4 / Pi 5 Appliance, Phone Pairing & Backup',
+    devtools: '🔧 Engineer Workbenches',
+  };
+  document.getElementById('topbar-title').textContent = titles[view] || 'Baffle';
+}
+
+document.querySelectorAll('.rail-btn').forEach((btn) => {
+  btn.addEventListener('click', () => switchView(btn.dataset.view));
+});
+
+document.getElementById('btn-pair-qr').addEventListener('click', () => switchView('pi'));
+
+// Filter chips
+document.querySelectorAll('.chip').forEach((ch) => {
+  ch.addEventListener('click', () => {
+    S.filter = ch.dataset.filter;
+    document.querySelectorAll('.chip').forEach((c) => c.classList.toggle('active', c === ch));
+    renderSidebar();
+  });
+});
+
+function renderAll() {
+  const ap = S.appliance || {};
+  const hw = ap.hardware || {};
+  const sum = ap.shieldSummary || {};
+  const cfg = S.sip.config || {};
+  const v = S.sip.voice || {};
+  const books = S.sip.books || { vip: [], allowlist: [], blocklist: [] };
+
+  // KPIs
+  document.getElementById('kpi-total').textContent = String(sum.totalCallsAndAlerts ?? S.sip.threads.length ?? 0);
+  document.getElementById('kpi-blocked').textContent = String(sum.blockedCount ?? 0);
+  document.getElementById('kpi-forwarded').textContent = String(sum.forwardedToCellCount ?? 0);
+  document.getElementById('kpi-policy-sub').textContent = `Policy: ${cfg.screeningMode || 'gate-then-forward'}`;
+  document.getElementById('kpi-cell-num').textContent = cfg.cellForwardEnabled && cfg.cellNumberMasked
+    ? `Active → ${cfg.cellNumberMasked}`
+    : 'Click Shield icon to set cell #';
+  document.getElementById('kpi-errands').textContent = `${sum.activeErrandsCount || 0} active errand(s) · $0 spend cap`;
+
+  // Approvals badge & banner
+  const pend = S.approvals.pending || [];
+  const badge = document.getElementById('badge-approvals');
+  if (pend.length > 0) {
+    badge.style.display = 'block';
+    badge.textContent = String(pend.length);
+  } else {
+    badge.style.display = 'none';
+  }
+
+  const bannerEl = document.getElementById('pending-approvals-banner');
+  bannerEl.innerHTML = pend.map((a) => `
+    <div class="nb-cell">
+      <div class="nb-gutter" style="color:var(--amber);font-weight:700;">WAIT</div>
+      <div class="nb-body approval-cell">
+        <div class="nb-hdr">
+          <span style="color:#fcd34d;font-weight:700;">⚠️ 1-Tap Approval Requested: ${esc(a.opName)}</span>
+          <span>${esc(String(a.createdAt || '').slice(11, 19))}</span>
+        </div>
+        <div class="nb-content" style="font-family:var(--mono);font-size:12px;margin-bottom:10px;">${esc(JSON.stringify(a.preview, null, 2))}</div>
+        <div style="display:flex;gap:8px;">
+          <button class="success btn-apr-act" data-id="${esc(a.id)}" data-allow="1">✓ Approve Action</button>
+          <button class="danger btn-apr-act" data-id="${esc(a.id)}" data-allow="0">✗ Decline</button>
+        </div>
+      </div>
+    </div>
+  `).join('');
+
+  bannerEl.querySelectorAll('.btn-apr-act').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      try {
+        await api(`/api/appliance/approvals/${encodeURIComponent(btn.dataset.id)}`, {
+          allow: btn.dataset.allow === '1',
+        });
+        toast(btn.dataset.allow === '1' ? '✓ Approved' : '✗ Declined');
+        await refreshEverything();
+      } catch (e) { toast(e.message); }
+    });
+  });
+
+  // Hardware & Pairing QR
+  if (hw.profile) {
+    document.getElementById('pi-hw-badge').textContent = hw.profile.badge;
+    document.getElementById('wiz-hw-pill').textContent = `🍓 ${hw.profile.badge}`;
+    document.getElementById('sb-hw').textContent = `🍓 ${hw.profile.badge}`;
+  }
+  const warnEl = document.getElementById('pi-hw-warnings');
+  warnEl.innerHTML = (hw.warnings || []).map((w) => `<div style="color:#fcd34d;font-size:12px;margin-top:4px;">⚠️ ${esc(w)}</div>`).join('');
+
+  const appUrl = ap.appUrl || window.location.origin;
+  const ntfyUrl = ap.ntfySubscribeUrl || 'https://ntfy.sh';
+  document.getElementById('qr-app').src = `/api/appliance/qr?text=${encodeURIComponent(appUrl)}`;
+  document.getElementById('qr-ntfy').src = `/api/appliance/qr?text=${encodeURIComponent(ntfyUrl)}`;
+
+  // Status bar
+  document.getElementById('sb-vault').textContent = ap.vaultUnlocked ? '🔓 Vault Unlocked' : '🔒 Vault Locked';
+  document.getElementById('sb-sip').textContent = v.registered ? `📡 SIP Live (${v.server})` : '📡 SIP Standby';
+  document.getElementById('sb-cell').textContent = cfg.cellForwardEnabled && cfg.cellNumberMasked ? `📲 ${cfg.cellNumberMasked}` : '📲 Cell Off';
+  document.getElementById('sb-model').textContent = ap.provider ? `🤖 ${ap.provider}/${ap.model}` : '🤖 Ready';
+
+  // Shield contacts view
+  if (cfg.screeningMode) document.getElementById('sh-mode').value = cfg.screeningMode;
+  const cbRows = [
+    ...books.vip.map((x) => `⭐ VIP       ${x.number.padEnd(14)} ${x.name || ''}`),
+    ...books.allowlist.map((x) => `✓  ALLOWED   ${x.number.padEnd(14)} ${x.name || ''}`),
+    ...books.blocklist.map((x) => `✗  BLOCKED   ${x.number.padEnd(14)} ${x.label || ''} (dropped: ${x.hits || 0})`),
+  ];
+  document.getElementById('cb-list').textContent = cbRows.length ? cbRows.join('\n') : 'No contacts added yet.';
+
+  renderSidebar();
+  renderNotebook();
+}
+
+function renderSidebar() {
+  const box = document.getElementById('sidebar-threads');
+  const list = (S.sip.threads || []).filter((t) => {
+    if (S.filter === 'forwarded') return t.forwardedToCell;
+    if (S.filter === 'agent') return t.agentAttached;
+    if (S.filter === 'blocked') return t.status === 'blocked' || t.status === 'rejected';
+    return true;
+  });
+
+  if (!list.length) {
+    box.innerHTML = `<div style="padding:14px;font-size:12.3px;color:var(--muted);">Inbox is clean. Click <b>+ Test Call</b> above or launch an <b>Errand (⚡)</b> on the left rail.</div>`;
+    return;
+  }
+
+  box.innerHTML = list.map((t) => {
+    const active = t.id === S.selectedThreadId ? 'active' : '';
+    const tag = t.forwardedToCell
+      ? '<span class="pill green">📲 Cell</span>'
+      : (t.status === 'blocked' || t.status === 'rejected')
+        ? '<span class="pill red">✗ Blocked</span>'
+        : t.agentAttached
+          ? `<span class="pill purple">🤖 ${esc(t.agentState)}</span>`
+          : `<span class="pill">${esc(t.status)}</span>`;
+    return `
+      <div class="thr-card ${active}" data-tid="${esc(t.id)}">
+        <div class="thr-row1">
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(t.subject || t.callerName || t.remote)}</span>
+          <span style="font-family:var(--mono);font-size:10.5px;color:var(--muted);">${esc(String(t.updatedAt || '').slice(11, 16))}</span>
+        </div>
+        <div class="thr-row2">${tag} <span>${esc(t.remote || '')}</span></div>
+      </div>
+    `;
+  }).join('');
+
+  box.querySelectorAll('.thr-card').forEach((el) => {
+    el.addEventListener('click', () => selectThread(el.dataset.tid));
+  });
+}
+
+async function selectThread(tid) {
+  S.selectedThreadId = tid;
+  renderSidebar();
+  try {
+    const r = await api(`/api/sip/threads/${encodeURIComponent(tid)}`);
+    S.selectedThread = r.thread;
+    renderNotebook();
+  } catch (e) { toast(e.message); }
+}
+
+function renderNotebook() {
+  const thr = S.selectedThread;
+  const hdr = document.getElementById('thread-header-actions');
+  const cellsEl = document.getElementById('notebook-cells');
+
+  if (!thr) {
+    hdr.style.display = 'none';
+    cellsEl.innerHTML = `
+      <div class="nb-cell">
+        <div class="nb-gutter">In [1]:</div>
+        <div class="nb-body">
+          <div class="nb-hdr"><span>Baffle Notebook Ready</span><span>Standing Mandate: $0.00 Spend</span></div>
+          <div class="nb-content">Type a task in the <b>In [*]:</b> bar below, click <b>+ Test Call</b> in the sidebar to see how incoming calls screen &amp; forward to your cell phone, or tap <b>⚡</b> on the left rail to cancel a subscription.</div>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  hdr.style.display = 'flex';
+  document.getElementById('active-thr-subject').textContent = thr.subject || thr.callerName || thr.remote;
+  document.getElementById('active-thr-meta').textContent = `${thr.id} · ${thr.kind} · ${thr.remote || ''} · ${thr.status}`;
+
+  const evs = thr.events || [];
+  cellsEl.innerHTML = evs.map((e, i) => {
+    const isOut = e.type?.startsWith('agent.') || e.type?.startsWith('cell.');
+    const gutter = isOut ? `Out[${i + 1}]:` : `In [${i + 1}]:`;
+    const cls = e.type?.includes('cell')
+      ? 'cell-forward'
+      : e.type?.startsWith('agent.')
+        ? 'agent-cell'
+        : (e.type?.includes('blocked') || e.type?.includes('error') || e.type?.includes('veto'))
+          ? 'blocked-cell'
+          : '';
+    return `
+      <div class="nb-cell">
+        <div class="nb-gutter">${gutter}</div>
+        <div class="nb-body ${cls}">
+          <div class="nb-hdr">
+            <span style="font-family:var(--mono);font-weight:600;color:var(--cyan);">${esc(e.type)}</span>
+            <span style="font-family:var(--mono);">${esc(String(e.ts || '').slice(11, 19))}</span>
+          </div>
+          <div class="nb-content">${esc(e.detail || e.transcript || e.title || '')}</div>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+async function refreshEverything() {
+  try {
+    const ap = await api('/api/appliance/status');
+    S.appliance = ap;
+
+    const overlay = document.getElementById('claim-overlay');
+    const claimCard = document.getElementById('claim-card');
+    const loginCard = document.getElementById('login-card');
+
+    if (ap.applianceMode && !ap.claimed) {
+      overlay.classList.add('open');
+      claimCard.style.display = 'block';
+      loginCard.style.display = 'none';
+      api('/api/appliance/public-ip').then((ipr) => {
+        if (ipr.publicIpv4) document.getElementById('wiz-pub-ip').textContent = ipr.publicIpv4;
+      }).catch(() => {});
+      return;
+    }
+    if (ap.applianceMode && ap.claimed && !ap.authenticated) {
+      overlay.classList.add('open');
+      claimCard.style.display = 'none';
+      loginCard.style.display = 'block';
+      return;
+    }
+    overlay.classList.remove('open');
+
+    const [sipData, aprData, ddnsData] = await Promise.all([
+      api('/api/sip/status'),
+      api('/api/appliance/approvals'),
+      api('/api/appliance/ddns').catch(() => ({ publicIpv4: null, ddns: {} })),
+    ]);
+    S.sip = sipData;
+    S.approvals = aprData.approvals || { pending: [], recent: [] };
+    if (ddnsData.publicIpv4) {
+      document.getElementById('pi-pub-ip').textContent = ddnsData.publicIpv4;
+    }
+    if (ddnsData.ddns) {
+      const d = ddnsData.ddns;
+      if (d.domain) document.getElementById('ddns-domain').value = d.domain;
+      if (d.provider) document.getElementById('ddns-prov').value = d.provider;
+      document.getElementById('ddns-zone-wrap').style.display = d.provider === 'cloudflare' ? 'block' : 'none';
+      document.getElementById('ddns-status-line').textContent = d.enabled
+        ? `✓ Active (${d.domain} → ${d.lastIp || 'syncing'})`
+        : 'DDNS idle';
+    }
+
+    if (!S.selectedThreadId && S.sip.threads.length > 0) {
+      S.selectedThreadId = S.sip.threads[0].id;
+    }
+    if (S.selectedThreadId) {
+      const tr = await api(`/api/sip/threads/${encodeURIComponent(S.selectedThreadId)}`).catch(() => null);
+      if (tr?.thread) S.selectedThread = tr.thread;
+    }
+    renderAll();
+  } catch (e) {
+    if (e.status === 401) {
+      document.getElementById('claim-overlay').classList.add('open');
+      document.getElementById('claim-card').style.display = 'none';
+      document.getElementById('login-card').style.display = 'block';
+    }
+  }
+}
+
+document.getElementById('ddns-prov').addEventListener('change', (e) => {
+  document.getElementById('ddns-zone-wrap').style.display = e.target.value === 'cloudflare' ? 'block' : 'none';
+});
+
+document.getElementById('btn-copy-pub-ip').addEventListener('click', async () => {
+  const ip = document.getElementById('pi-pub-ip').textContent.trim();
+  if (ip && !ip.includes('detect')) {
+    await navigator.clipboard.writeText(ip);
+    toast(`Copied ${ip} to clipboard`);
+  }
+});
+
+document.getElementById('btn-save-ddns').addEventListener('click', async () => {
+  try {
+    const r = await api('/api/appliance/ddns', {
+      enabled: true,
+      provider: document.getElementById('ddns-prov').value,
+      domain: document.getElementById('ddns-domain').value.trim(),
+      token: document.getElementById('ddns-token').value.trim(),
+      zoneId: document.getElementById('ddns-zone').value.trim(),
+    });
+    toast(`✓ DDNS synced → ${r.result?.ip || 'OK'}`);
+    await refreshEverything();
+  } catch (e) { toast(e.message); }
+});
+
+document.getElementById('btn-save-direct-sip').addEventListener('click', async () => {
+  try {
+    const r = await api('/api/sip/install/voipms', {
+      mode: 'direct',
+      subAccount: document.getElementById('direct-sub').value.trim(),
+      subPassword: document.getElementById('direct-pass').value,
+    });
+    toast(`✓ Connected ${r.provisioned.subUsername} @ ${r.provisioned.pop} (zero API whitelist!)`);
+    await refreshEverything();
+  } catch (e) { toast(e.message); }
+});
+
+// 1-Click First-Boot Activation
+document.getElementById('btn-activate-oneclick').addEventListener('click', async () => {
+  const errEl = document.getElementById('wiz-err');
+  errEl.textContent = '';
+  const btn = document.getElementById('btn-activate-oneclick');
+  btn.disabled = true;
+  btn.textContent = 'Activating Shield & Encrypting Vault…';
+  try {
+    await api('/api/appliance/claim', {
+      passphrase: document.getElementById('wiz-pass').value,
+      apiKey: document.getElementById('wiz-apikey').value.trim(),
+      cellNumber: document.getElementById('wiz-cell').value.trim(),
+      sipSubAccount: document.getElementById('wiz-sip-sub').value.trim(),
+      sipSubPassword: document.getElementById('wiz-sip-pass').value,
+      voipmsEmail: document.getElementById('wiz-vms-user').value.trim(),
+      voipmsApiPassword: document.getElementById('wiz-vms-pass').value,
+    });
+    toast('✓ Baffle Activated! Scan QR to pair your phone.');
+    await refreshEverything();
+    switchView('pi');
+  } catch (e) {
+    errEl.textContent = e.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '🚀 Activate My Baffle (1 Click)';
+  }
+});
+
+// Login & Vault Unlock
+document.getElementById('btn-login-submit').addEventListener('click', async () => {
+  const errEl = document.getElementById('login-err');
+  errEl.textContent = '';
+  try {
+    await api('/api/appliance/login', {
+      passphrase: document.getElementById('login-pass').value,
+    });
+    document.getElementById('login-pass').value = '';
+    toast('✓ Signed in & Vault unlocked in RAM');
+    await refreshEverything();
+  } catch (e) {
+    errEl.textContent = e.message;
+  }
+});
+
+// Quick Test Call
+document.getElementById('btn-sim-quick').addEventListener('click', async () => {
+  try {
+    const r = await api('/api/sip/threads', {
+      from: '+14155550142',
+      callerName: 'Dr. Clinic Reminder',
+      dtmfDigit: '1',
+      source: 'shield-test',
+    });
+    S.selectedThreadId = r.verdict.threadId;
+    toast(`Screened call → ${r.verdict.action}`);
+    await refreshEverything();
+  } catch (e) { toast(e.message); }
+});
+
+// Jupyter Bottom Cell Runner
+async function runNotebookPrompt() {
+  const inp = document.getElementById('inp-cell-prompt');
+  const prompt = inp.value.trim();
+  if (!prompt) return;
+  inp.value = '';
+  try {
+    if (S.selectedThreadId) {
+      await api(`/api/sip/threads/${encodeURIComponent(S.selectedThreadId)}/attach`, { goal: prompt });
+      toast('▶ Running Baffle Agent on thread…');
+    } else {
+      const r = await api('/api/appliance/ask', { prompt });
+      S.selectedThreadId = r.thread.id;
+      toast('▶ Started new Baffle Agent notebook thread…');
+    }
+    await refreshEverything();
+  } catch (e) { toast(e.message); }
+}
+document.getElementById('btn-run-cell').addEventListener('click', runNotebookPrompt);
+document.getElementById('inp-cell-prompt').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') runNotebookPrompt();
+});
+
+// Thread quick actions
+async function threadBook(book) {
+  if (!S.selectedThread?.remote) return toast('No phone number on this thread');
+  try {
+    await api('/api/sip/books', { book, number: S.selectedThread.remote, name: S.selectedThread.callerName });
+    toast(`Added ${S.selectedThread.remote} to ${book}`);
+    await refreshEverything();
+  } catch (e) { toast(e.message); }
+}
+document.getElementById('act-vip').addEventListener('click', () => threadBook('vip'));
+document.getElementById('act-allow').addEventListener('click', () => threadBook('allowlist'));
+document.getElementById('act-block').addEventListener('click', () => threadBook('blocklist'));
+document.getElementById('act-forward').addEventListener('click', async () => {
+  try {
+    await api('/api/sip/control', { action: 'forward' });
+    toast('📲 Forwarding live call to your cell');
+  } catch (e) { toast(e.message); }
+});
+
+// Errand launcher
+document.querySelectorAll('.pick-errand').forEach((b) => {
+  b.addEventListener('click', () => {
+    document.getElementById('errand-id').value = b.dataset.mnv;
+    document.getElementById('errand-form-title').textContent = `Launch Errand: ${b.dataset.mnv}`;
+    document.getElementById('errand-target').focus();
+  });
+});
+
+document.getElementById('btn-launch-errand').addEventListener('click', async () => {
+  try {
+    const maneuverId = document.getElementById('errand-id').value;
+    const target = document.getElementById('errand-target').value.trim();
+    const proofOfRelationship = document.getElementById('errand-proof').value.trim();
+    const r = await api('/api/sip/maneuver', { maneuverId, target, proofOfRelationship, attachAgent: true });
+    S.selectedThreadId = r.run.threadId;
+    toast(`✓ Started ${maneuverId}`);
+    switchView('inbox');
+    await refreshEverything();
+  } catch (e) { toast(e.message); }
+});
+
+// Shield & Contacts
+document.getElementById('btn-save-shield-simple').addEventListener('click', async () => {
+  try {
+    const cellNumber = document.getElementById('sh-cell').value.trim();
+    const screeningMode = document.getElementById('sh-mode').value;
+    const patch = { screeningMode };
+    if (cellNumber) patch.cellNumber = cellNumber;
+    await api('/api/sip/config', patch);
+    toast('✓ Saved cell forwarding & screening policy');
+    await refreshEverything();
+  } catch (e) { toast(e.message); }
+});
+
+document.getElementById('btn-cb-add').addEventListener('click', async () => {
+  try {
+    await api('/api/sip/books', {
+      book: document.getElementById('cb-kind').value,
+      number: document.getElementById('cb-num').value.trim(),
+      name: document.getElementById('cb-label').value.trim(),
+    });
+    document.getElementById('cb-num').value = '';
+    document.getElementById('cb-label').value = '';
+    toast('✓ Saved contact');
+    await refreshEverything();
+  } catch (e) { toast(e.message); }
+});
+
+// Encrypted Backup & Restore
+document.getElementById('btn-export-backup').addEventListener('click', async () => {
+  try {
+    const passphrase = document.getElementById('bk-pass').value;
+    const r = await api('/api/appliance/backup/export', { passphrase });
+    const blob = new Blob([JSON.stringify(r.backup, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `baffle-encrypted-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    toast(`✓ Exported ${r.backup.fileCount} encrypted state files`);
+  } catch (e) { toast(e.message); }
+});
+
+document.getElementById('inp-restore-file').addEventListener('change', async (ev) => {
+  const file = ev.target.files?.[0];
+  if (!file) return;
+  try {
+    const passphrase = document.getElementById('bk-pass').value;
+    const bundle = JSON.parse(await file.text());
+    const r = await api('/api/appliance/backup/import', { passphrase, bundle });
+    toast(`✓ Restored ${r.restored.restoredCount} files!`);
+    await refreshEverything();
+  } catch (e) { toast(e.message); }
+});
+
+// VS Code Command Palette (Ctrl+K)
+const COMMANDS = [
+  { label: '📥 Go to Inbox & Approvals', run: () => switchView('inbox') },
+  { label: '📞 Simulate Inbound Screened Call → Cell Forward', run: () => document.getElementById('btn-sim-quick').click() },
+  { label: '✂️ Start Errand: Cancel a Subscription', run: () => { switchView('errands'); document.querySelector('[data-mnv="cancel-subscription"]').click(); } },
+  { label: '🧹 Start Errand: Erase Personal Data (GDPR/CCPA)', run: () => { switchView('errands'); document.querySelector('[data-mnv="gdpr-ccpa-erasure"]').click(); } },
+  { label: '⏱️ Start Errand: Wait Hold Queue & Ring My Cell', run: () => { switchView('errands'); document.querySelector('[data-mnv="operator-phone-errand"]').click(); } },
+  { label: '🛡️ Configure Cell Forwarding & VIP Contacts', run: () => switchView('shield') },
+  { label: '🍓 View Pi 4 / Pi 5 Installers, Phone QR & Encrypted Backup', run: () => switchView('pi') },
+  { label: '🔧 Open Engineer Workbenches (SIP, Serve, Lab, Forge)', run: () => switchView('devtools') },
+];
+
+function openPalette() {
+  const ov = document.getElementById('palette-overlay');
+  ov.classList.add('open');
+  const inp = document.getElementById('palette-input');
+  inp.value = '';
+  renderPalette('');
+  inp.focus();
+}
+
+function renderPalette(q) {
+  const low = q.toLowerCase();
+  const listEl = document.getElementById('palette-list');
+  const hits = COMMANDS.filter((c) => c.label.toLowerCase().includes(low));
+  listEl.innerHTML = hits.map((c, idx) => `
+    <button style="text-align:left;width:100%;" data-cidx="${COMMANDS.indexOf(c)}">${esc(c.label)}</button>
+  `).join('');
+  listEl.querySelectorAll('button').forEach((b) => {
+    b.addEventListener('click', () => {
+      document.getElementById('palette-overlay').classList.remove('open');
+      COMMANDS[Number(b.dataset.cidx)].run();
+    });
+  });
+}
+
+document.getElementById('btn-cmd-palette').addEventListener('click', openPalette);
+document.getElementById('palette-input').addEventListener('input', (e) => renderPalette(e.target.value));
+window.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    openPalette();
+  } else if (e.key === 'Escape') {
+    document.getElementById('palette-overlay').classList.remove('open');
+  }
+});
+
+// Live SSE updates
+try {
+  const es = new EventSource('/api/monitor/stream');
+  es.onmessage = (ev) => {
+    try {
+      const d = JSON.parse(ev.data);
+      if (d.source === 'sip' || d.source === 'appliance' || String(d.event || '').startsWith('sip_')) {
+        refreshEverything();
+      }
+    } catch {}
+  };
+} catch {}
+
+refreshEverything();
+</script>
+</body>
+</html>

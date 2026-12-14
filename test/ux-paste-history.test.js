@@ -262,7 +262,15 @@ describe('completeSlashCommand', () => {
     expect(res.value).toBe('/s');
     expect(res.cursor).toBe(2);
     expect(res.replaceRange).toEqual([0, 2]);
-    expect(res.items.map((i) => i.label)).toEqual(['/status', '/shard', '/sovereign', '/sip', '/sync']);
+    expect(res.items.map((i) => i.label)).toEqual([
+      '/sessions',
+      '/stream',
+      '/status',
+      '/shard',
+      '/sovereign',
+      '/sip',
+      '/sync',
+    ]);
   });
 
   it('completes subcommands after a recognized command', () => {

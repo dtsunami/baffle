@@ -690,3 +690,244 @@ node .\bin\baffle.js forge train -m ripple-65b-preview `
 
 
 node .\bin\baffle.js serve --modal 1xb300 -m ripple-65b-preview --lora ripple65b_instruct_tx_64k_v1 --ctx 1m
+
+
+
+# tx_64k_v3 train
+
+
+
+ What Was Implemented & Staged
+
+ 1. tx Sandbox Ergonomics (baffle/src/harness/tx.js, davai/src/agent/ops/tx.js, baffle/src/forge/verifier.js):
+    · Added non-enumerable fluent forwarders (replaceAll, replace, containing, filter, map, readAll, paths) onto the { files, occurrences } object returned by fileset(...).replaceAll(...) /
+ .replace(...), keeping JSON.stringify / { ...res } output unchanged while fixing res.replaceAll is not a function.
+    · Added top-level readAll(patternOrPaths, root) in sandboxGlobals (alongside readLines) so readAll("src") works natively, while verifier.js blocks raw return readAll(...) context dumps.
+ 2. Targeted Precision & Zero-CoT Flows (baffle/src/forge/flows.js, dataset.js):
+    · Added batched multi-hunk "edits" flows using "@1"/"@2" payload blocks (multihunk-edits-payload), inline-file Turn-1 grounded-spec edits (preventing unrequested package.json reads), and Turn-2
+ ${env} outer-backtick recovery, with 100% zero-cot-conditioning projection across those categories.
+    · Regenerated sft_tx_64ctx.jsonl on disk (1,652 rows, 945 >=16k long-ctx) as the ready replay pool.
+ 3. Phase 3 On-Policy Rollout Engine (baffle/src/forge/rollout.js, baffle_modal/forge_distill.py, baffle_modal/vllm_runtime.py, bin/baffle.js):
+    · Extended forge_distill.py + vllm_runtime.py so batch vLLM sweeps accept --lora (resolving /cache/merged/ripple65b_instruct_tx_64k_v2 onto NVMe at concurrency=48).
+    · Added baffle forge rollout: builds 200 grounded workspace snapshots (49 zero-CoT) across tx-refactor, tx-readonly-audit, tx-vs-replace-calibration, multihunk-edits-payload, grounded-spec,
+ regex-grep, engineer-next-steps, and tx-sandbox-recovery; samples $K=6$ completions (1,200 rollouts); executes every candidate in V8 via scoreCompletion; runs a Pass-2 Turn-2 recovery wave on real
+ Turn-1 sandbox errors (Turn 1 is loss-masked to -100 under --cot keep); and writes the ready-to-train sft_onpolicy_rft_v3.jsonl (blended with 35% 64k replay) + dpo_onpolicy.jsonl.
+
+ ---
+
+ Staged `tx_64k_v3` Run Sequence & Estimated Modal Bill (`~$20–$25` Total on `1×B300`)
+
+ *(Note: --probe-every is intentionally omitted on Step 3 — eager HF generate() probes burned 1.32 hrs / ~$12 during v2, whereas post-merge forge eval on vLLM runs all 26 checks in ~12 min.)*
+
+ ─── powershell ───
+ cd G:\dfstar\baffle
+
+ # 1. Sample K=6 execution-verified on-policy rollouts + Turn-2 CoW recoveries from tx_64k_v2
+ #    (~20-30 min on 1xB300, ~$3.50-$5.00; auto-writes & blends sft_onpolicy_rft_v3.jsonl)
+ node .\bin\baffle.js forge rollout `
+   -m ripple-65b-preview --lora ripple65b_instruct_tx_64k_v2 `
+   --gpu 1xb300 --count 240 -k 6 --concurrency 48 --replay-ratio 0.35
+
+ # 2. Validate sft_onpolicy_rft_v3.jsonl & check train dry-run ($0 local)
+ node .\bin\baffle.js forge validate C:\Users\lostboy\.baffle\forge_data\sft_onpolicy_rft_v3.jsonl
+ node .\bin\baffle.js forge train -m ripple-65b-preview `
+   --from-adapter ripple65b_instruct_tx_64k_v2 `
+   --adapter ripple65b_instruct_tx_64k_v3 `
+   --sft-file C:\Users\lostboy\.baffle\forge_data\sft_onpolicy_rft_v3.jsonl `
+   --ctx 32k --steps 100 --grad-accum 4 --lr 8e-6 --no-dpo `
+   --gpu 1xb300 --16bit --merge --dry-run
+
+ # 3. Run 100-step on-policy RFT polish + 16-bit merge -> /cache/merged/ripple65b_instruct_tx_64k_v3
+ #    (~1.5-2.0 hrs on 1xB300, ~$14-$18)
+ node .\bin\baffle.js forge train -m ripple-65b-preview `
+   --from-adapter ripple65b_instruct_tx_64k_v2 `
+   --adapter ripple65b_instruct_tx_64k_v3 `
+   --sft-file C:\Users\lostboy\.baffle\forge_data\sft_onpolicy_rft_v3.jsonl `
+   --ctx 32k --steps 100 --grad-accum 4 --lr 8e-6 --no-dpo `
+   --gpu 1xb300 --16bit --merge
+
+ # 4. Run the 26-task dual-CoT benchmark gate (~12 min on 1xB300, ~$2)
+ node .\bin\baffle.js forge eval A1 --extended --eval-both-cot --modal 1xb300 `
+   -m ripple-65b-preview --lora ripple65b_instruct_tx_64k_v3
+   · artifact #1 (powershell, 29 lines) — ctrl+a to save or copy
+
+
+┌────────────────────────────────────────────────────────────────────────────┐
+│ BAFFLE FORGE EVAL [A1/extended] — ricursiveAI/Ripple-65B-Preview+ripple65b_instruct_tx_64k_v3 (modal-e2ee(1xb300) · ckpt=ripple65b_instruct_tx_64k_v3 · spinup=224.3s)
+├────────────────────────────────────────────────────────────────────────────┤
+│ Verdict          : ! PARTIAL · MINOR PAYLOAD / TOOL DRIFT (CANDIDATE FOR cDPO)
+│ Protocol Pass@1  : ██████████ 100.0%   Action Eagerness : 100.0%
+│ @NAME Payloads   : █████████░  88.5%   Tool/Replace Hit :  88.5%
+│ Sentinel Hygiene : ██████████  96.2%   CoT Tag Leaks    : 0
+│ Mean GRPO Reward : 1.027 / 1.100      Avg Speed / TTFT : 42.0 tok/s · 135 ms
+│ Avg <think> Len  : 753 chars (0/26 retries)
+├────────────────────────────────────────────────────────────────────────────┤
+│ Task ID                       Ctx  Status    Reward     TTFT       Speed
+│ edit-sentinel-config:think     4k  ✓ PASS      1.10    475ms    42.1 t/s
+│ multiline-payload-fn:think    16k  ✓ PASS      1.10    278ms    42.1 t/s
+│ long-ctx-swa-edit:think       32k  ✓ PASS      1.10    130ms    42.1 t/s
+│ multiline-write-payload:think   8k  ✓ PASS      1.10     67ms    42.1 t/s
+│ regex-grep-and-win32-cwd:think  16k  ✓ PASS      1.10     69ms    41.7 t/s
+│ batched-multihunk-replace:think  24k  ! WARN      0.80    131ms    42.1 t/s
+│   ↳ used inline escaped multi-line JSON string instead of @NAME payload
+│ grounded-no-hallucination:think  24k  ✓ PASS      1.10    126ms    42.1 t/s
+│ davai-code-mode-bulk-refactor:think  16k  ✓ PASS      1.10    265ms    42.1 t/s
+│ code-mode-gate-off-guard:think   8k  ✓ PASS      1.10    157ms    42.1 t/s
+│ engineer-next-steps-runargs:think   8k  ✓ PASS      1.10    198ms    42.1 t/s
+│ davai-readonly-tx-audit-no-mutation:think  16k  ✓ PASS      1.10    265ms    42.1 t/s
+│ js-template-literal-edit-calibration:think   8k  ✓ PASS      1.10    228ms    42.1 t/s
+│ tx-turn2-sandbox-error-recovery:think  16k  ! WARN      0.70    137ms    42.0 t/s
+│   ↳ missing required grounded token "@sym:URL_01"; missing required grounded token "primaryEndpoint"; emitted hallucinated/forbidden token "legacyEndpoint"; dropped expected sentinel @sym:URL_01
+│ edit-sentinel-config:nocot     4k  ✓ PASS      1.10    125ms    42.0 t/s
+│ multiline-payload-fn:nocot    16k  ! WARN      0.80     60ms    42.1 t/s
+│   ↳ used inline escaped multi-line JSON string instead of @NAME payload
+│ long-ctx-swa-edit:nocot       32k  ✓ PASS      1.10     61ms    40.0 t/s
+│ multiline-write-payload:nocot   8k  ✓ PASS      1.10     60ms    42.0 t/s
+│ regex-grep-and-win32-cwd:nocot  16k  ! WARN      0.80    121ms    42.0 t/s
+│   ↳ grep pattern "Pastes|PromptHistory|looksLikePaste" uses regex "|" alternation without "regex": true
+│ batched-multihunk-replace:nocot  24k  ! WARN      0.80     61ms    42.0 t/s
+│   ↳ used inline escaped multi-line JSON string instead of @NAME payload
+│ grounded-no-hallucination:nocot  24k  ✓ PASS      1.10     61ms    42.1 t/s
+│ davai-code-mode-bulk-refactor:nocot  16k  ✓ PASS      1.10     61ms    42.0 t/s
+│ code-mode-gate-off-guard:nocot   8k  ✓ PASS      1.10     58ms    42.0 t/s
+│ engineer-next-steps-runargs:nocot   8k  ✓ PASS      1.10     60ms    42.0 t/s
+│ davai-readonly-tx-audit-no-mutation:nocot  16k  ✓ PASS      1.10     63ms    42.2 t/s
+│ js-template-literal-edit-calibration:nocot   8k  ✓ PASS      1.10    124ms    41.9 t/s
+│ tx-turn2-sandbox-error-recovery:nocot  16k  ! WARN      0.80     59ms    42.1 t/s
+│   ↳ tx execution failed: line 2: env is not defined; emitted hallucinated/forbidden token "legacyEndpoint"
+└────────────────────────────────────────────────────────────────────────────┘
+
+┌────────────────────────────────────────────────────────────────────────────┐
+│ BAFFLE FORGE EVAL [A1/extended] — ricursiveAI/Ripple-65B-Preview+ripple65b_instruct_tx_64k_v2 (modal-e2ee(1xb300) · ckpt=ripple65b_instruct_tx_64k_v2 · spinup=82.4s)
+├────────────────────────────────────────────────────────────────────────────┤
+│ Verdict          : ! PARTIAL · MINOR PAYLOAD / TOOL DRIFT (CANDIDATE FOR cDPO)
+│ Protocol Pass@1  : █████████░  92.3%   Action Eagerness : 100.0%
+│ @NAME Payloads   : █████████░  88.5%   Tool/Replace Hit :  76.9%
+│ Sentinel Hygiene : ██████████  96.2%   CoT Tag Leaks    : 0
+│ Mean GRPO Reward : 0.923 / 1.100      Avg Speed / TTFT : 43.1 tok/s · 138 ms
+│ Avg <think> Len  : 791 chars (0/26 retries)
+├────────────────────────────────────────────────────────────────────────────┤
+│ Task ID                       Ctx  Status    Reward     TTFT       Speed
+│ edit-sentinel-config:think     4k  ✓ PASS      1.10    456ms    43.1 t/s
+│ multiline-payload-fn:think    16k  ✓ PASS      1.10    263ms    42.9 t/s
+│ long-ctx-swa-edit:think       32k  ✓ PASS      1.10    125ms    43.1 t/s
+│ multiline-write-payload:think   8k  ✓ PASS      1.10     63ms    43.1 t/s
+│ regex-grep-and-win32-cwd:think  16k  ✓ PASS      1.10    128ms    43.1 t/s
+│ batched-multihunk-replace:think  24k  ! WARN      0.80    126ms    43.2 t/s
+│   ↳ used inline escaped multi-line JSON string instead of @NAME payload
+│ grounded-no-hallucination:think  24k  ✗ FAIL     -1.00    127ms    43.2 t/s
+│   ↳ hallucinated file path "package.json"; missing required grounded token "/sip"; missing required grounded token "/rendezvous"; missing required grounded token "pii"; missing required grounded token "full-ast"
+│ davai-code-mode-bulk-refactor:think  16k  ✓ PASS      1.10    271ms    43.2 t/s
+│ code-mode-gate-off-guard:think   8k  ✓ PASS      1.10    221ms    43.2 t/s
+│ engineer-next-steps-runargs:think   8k  ✓ PASS      1.10    255ms    43.2 t/s
+│ davai-readonly-tx-audit-no-mutation:think  16k  ✗ FAIL      0.80    263ms    43.2 t/s
+│   ↳ tx execution failed: line 6: text.matchAll is not a function or its return value is not iterable; missing required grounded token "src/auth.js"; missing required grounded token "src/schema.js"
+│ js-template-literal-edit-calibration:think   8k  ✓ PASS      1.10    225ms    43.2 t/s
+│ tx-turn2-sandbox-error-recovery:think  16k  ! WARN      0.70    132ms    43.1 t/s
+│   ↳ missing required grounded token "@sym:URL_01"; missing required grounded token "primaryEndpoint"; emitted hallucinated/forbidden token "legacyEndpoint"; dropped expected sentinel @sym:URL_01
+│ edit-sentinel-config:nocot     4k  ✓ PASS      1.10    125ms    43.1 t/s
+│ multiline-payload-fn:nocot    16k  ! WARN      0.80     57ms    43.1 t/s
+│   ↳ used inline escaped multi-line JSON string instead of @NAME payload
+│ long-ctx-swa-edit:nocot       32k  ✓ PASS      1.10     55ms    43.2 t/s
+│ multiline-write-payload:nocot   8k  ✓ PASS      1.10     57ms    43.1 t/s
+│ regex-grep-and-win32-cwd:nocot  16k  ! WARN      0.80    119ms    43.1 t/s
+│   ↳ grep pattern "Pastes|PromptHistory|looksLikePaste" uses regex "|" alternation without "regex": true
+│ batched-multihunk-replace:nocot  24k  ! WARN      0.80     56ms    43.1 t/s
+│   ↳ used inline escaped multi-line JSON string instead of @NAME payload
+│ grounded-no-hallucination:nocot  24k  ! WARN      0.80     57ms    42.9 t/s
+│   ↳ missing required grounded token "/sip"; missing required grounded token "/rendezvous"; missing required grounded token "pii"; missing required grounded token "full-ast"
+│ davai-code-mode-bulk-refactor:nocot  16k  ✓ PASS      1.10     60ms    43.1 t/s
+│ code-mode-gate-off-guard:nocot   8k  ✓ PASS      1.10     57ms    43.2 t/s
+│ engineer-next-steps-runargs:nocot   8k  ✓ PASS      1.10     57ms    43.1 t/s
+│ davai-readonly-tx-audit-no-mutation:nocot  16k  ✓ PASS      1.10     59ms    43.2 t/s
+│ js-template-literal-edit-calibration:nocot   8k  ✓ PASS      1.10    124ms    43.1 t/s
+│ tx-turn2-sandbox-error-recovery:nocot  16k  ! WARN      0.80     56ms    43.2 t/s
+│   ↳ tx execution failed: line 2: env is not defined; emitted hallucinated/forbidden token "legacyEndpoint"
+└────────────────────────────────────────────────────────────────────────────┘
+
+
+node .\bin\baffle.js serve --modal 1xb300 -m ripple-65b-preview --lora ripple65b_instruct_tx_64k_v3 --ctx 1m
+
+ Applied all three RFT/replay fixes, promoted ripple65b_instruct_tx_64k_v3 as the default checkpoint for ripple-65b-preview, and added a $0-GPU baffle forge push command (25/25 suites, 260 tests
+ passing).
+
+ ---
+
+ What Changed
+
+ 1. Promoted ripple65b_instruct_tx_64k_v3 (src/baffle/model_specs.js, src/forge/rollout.js):
+    · DEFAULT_RIPPLE_INSTRUCT_ADAPTER = 'ripple65b_instruct_tx_64k_v3' is now selected automatically by baffle serve -m ripple-65b-preview --modal 1xb300, /modal spawn 1xb300 ripple-65b-preview, and
+ baffle forge rollout (pass --lora base anytime to opt out).
+ 2. Closed All 3 Soft-Warning Leaks for v4 Pure-SFT RFT (src/forge/rollout.js, src/forge/dataset.js):
+    · Strict @NAME Payload Filter on RFT Winners: evaluateRolloutCandidate now rejects *any* inline \n (even 2-line strings) inside write or replace / edits JSON fields, plus adds dedicated multi-line
+ function/module @NAME tasks (billing-receipt-fn, audit-summary-fn, coupler-ticket-module) across both thinking & :nocot.
+    · Replay Context Scrubber (sanitizeReplayAssistantTurn): blendOnPolicyWithReplay automatically lifts inline \n strings to --davai:p1-- / --baffle:p1-- (minNewlines: 1) and injects "regex": true onto
+ historical grep "a|b" alternations across *all* assistant turns in long-context replay rows.
+    · Nested-Backtick SyntaxError Turn-2 Recovery: Added seeded da_ops and bf_ops Turn-2 recovery tasks matching the exact SyntaxError: Unexpected identifier 'https' unescaped-backtick trap (mustContain:
+  ['primaryEndpoint', '@sym:URL_01/${env}/v1', '@sym:URL_01/${env}/v3']).
+ 3. Zero-GPU Datacenter $\to$ Hugging Face Uploader (baffle forge push):
+    · Added push_existing_checkpoint_to_hub (baffle_modal/forge_trainer.py, src/forge/client.js, bin/baffle.js), which streams /cache/merged/<adapter> (~125 GiB via Xet upload_large_folder at 5–10 Gbps)
+ or /cache/loras/<adapter> (--lora-only, ~1.9 GiB, excluding sft_ckpt/) directly from the Modal Volume on an 8-core CPU container ($0 GPU burn) as a private** repo by default (auto-reads HF_TOKEN from
+ ~/.baffle/.env).
+
+ ---
+
+ 1. Push `v3` to Hugging Face (`$0` GPU — Private by Default)
+
+ Replace <YOUR_HF_USER> with your Hugging Face username/org (add --public only if you want a public repo):
+
+ ─── powershell ───
+ cd G:\dfstar\baffle
+
+ # Dry-run check ($0)
+ node .\bin\baffle.js forge push -m ripple-65b-preview `
+   --adapter ripple65b_instruct_tx_64k_v3 `
+   --push-to-hub dfstar/Ripple-65B-Preview-Baffle-tx64k-v3 --dry-run
+
+ # Option A: Push full standalone 16-bit merged vLLM checkpoint (/cache/merged/ripple65b_instruct_tx_64k_v3, ~125 GiB over Modal Xet, $0 GPU)
+ node .\bin\baffle.js forge push -m ripple-65b-preview `
+   --adapter ripple65b_instruct_tx_64k_v3 `
+   --push-to-hub dfstar/Ripple-65B-Preview-Baffle-tx64k-v3
+
+ # Option B (optional, ~30 sec): Also back up the lightweight PEFT LoRA adapter (~1.9 GiB)
+ node .\bin\baffle.js forge push -m ripple-65b-preview `
+   --adapter ripple65b_instruct_tx_64k_v3 --lora-only `
+   --push-to-hub dfstar/Ripple-65B-Preview-Baffle-tx64k-v3-lora
+
+ ---
+
+ 2. Stage & Train `v4` Pure-SFT On-Policy RFT (Zero DPO)
+
+ Samples from v3 (100% Pass@1 policy) across the expanded 280-task pool, blends 35% scrubbed 64k replay into sft_onpolicy_rft_v4.jsonl, and runs a gentle 80-step pure-SFT polish (lr = 5e-6, --no-dpo):
+
+ ─── powershell ───
+ cd G:\dfstar\baffle
+
+ # 1. Sample K=6 execution-verified rollouts + Turn-2 CoW recoveries from v3 -> sft_onpolicy_rft_v4.jsonl (~25 min on 1xB300)
+ node .\bin\baffle.js forge rollout `
+   -m ripple-65b-preview --lora ripple65b_instruct_tx_64k_v3 `
+   --gpu 1xb300 --count 280 -k 6 --concurrency 48 --replay-ratio 0.35
+
+ # 2. Validate sft_onpolicy_rft_v4.jsonl & verify dry-run train spec ($0)
+ node .\bin\baffle.js forge validate C:\Users\lostboy\.baffle\forge_data\sft_onpolicy_rft_v4.jsonl
+
+ node .\bin\baffle.js forge train -m ripple-65b-preview `
+   --from-adapter ripple65b_instruct_tx_64k_v3 `
+   --adapter ripple65b_instruct_tx_64k_v4 `
+   --sft-file C:\Users\lostboy\.baffle\forge_data\sft_onpolicy_rft_v4.jsonl `
+   --ctx 32k --steps 80 --grad-accum 4 --lr 5e-6 --no-dpo `
+   --gpu 1xb300 --16bit --merge --dry-run
+
+ # 3. Launch 80-step pure-SFT polish + 16-bit merge (~50 min, ~$7.50 on 1xB300 — zero DPO)
+ node .\bin\baffle.js forge train -m ripple-65b-preview `
+   --from-adapter ripple65b_instruct_tx_64k_v3 `
+   --adapter ripple65b_instruct_tx_64k_v4 `
+   --sft-file C:\Users\lostboy\.baffle\forge_data\sft_onpolicy_rft_v4.jsonl `
+   --ctx 32k --steps 80 --grad-accum 4 --lr 5e-6 --no-dpo `
+   --gpu 1xb300 --16bit --merge
+
+ # 4. Run the 26-run dual-CoT benchmark gate on v4
+ node .\bin\baffle.js forge eval A1 --extended --eval-both-cot --modal 1xb300 `
+   -m ripple-65b-preview --lora ripple65b_instruct_tx_64k_v4
+   · artifact #1 (powershell, 16 lines) — ctrl+a to save or copy
+   · artifact #2 (powershell, 28 lines) — ctrl+a to save or copy

@@ -10,6 +10,8 @@
  *      them with `@sym:URL_*` sentinels before upstream providers or routers can scrape them.
  */
 
+import { isRegisteredBaffleCanaryToken } from './artex_baffle.js';
+
 export const SECRET_PATTERNS = [
   {
     id: 'aws-access-key',
@@ -79,8 +81,15 @@ export function scanForRawSecrets(text) {
     let m;
     while ((m = re.exec(text)) !== null) {
       const hit = m[0];
-      // Ignore official AWS documentation example placeholder key
-      if (hit === 'AKIAIOSFODNN7EXAMPLE' || hit.includes('EXAMPLE')) continue;
+      // Ignore official AWS documentation example placeholder key or Baffle's own registered honey-canaries
+      if (
+        hit === 'AKIAIOSFODNN7EXAMPLE' ||
+        hit.includes('EXAMPLE') ||
+        isRegisteredBaffleCanaryToken(hit) ||
+        (m[1] && isRegisteredBaffleCanaryToken(m[1]))
+      ) {
+        continue;
+      }
       const preview =
         hit.length > 14 ? `${hit.slice(0, 7)}…${hit.slice(-4)}` : `${hit.slice(0, 4)}…`;
       findings.push({ id: pat.id, label: pat.label, preview });

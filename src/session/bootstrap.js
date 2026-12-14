@@ -22,7 +22,9 @@ import { Vault } from '../vault/secretbox.js';
 import { SentinelSanitizer } from '../baffle/sanitizer.js';
 import { SessionKeymap } from '../baffle/keymap.js';
 import { BaffleRouter } from '../baffle/router.js';
-import { ModalEphemeralManager } from '../baffle/modal_ephemeral.js';
+import { ModalEphemeralManager, defaultGpuForModel } from '../baffle/modal_ephemeral.js';
+import { CanaryRegistry, DeceptionSessionRecorder } from '../baffle/artex_baffle.js';
+import { BenchmarkLockdownController } from '../baffle/tarpit_lockdown.js';
 import { AuditChain } from '../harness/audit.js';
 import { DEFAULT_MANDATE } from '../harness/policy.js';
 import { Sandbox } from '../harness/sandbox.js';
@@ -32,6 +34,10 @@ import { TX_STATE_FILE, saveBaffleTxState, restoreBaffleTxSession } from '../har
 import { buildBaffleSystemPrompt, SWA_SYNTAX_ANCHOR } from '../harness/prompt.js';
 import { BaffleAgent, compactMessagesInPlace, stripResidualThinkTags } from '../harness/loop.js';
 import { VoiceManager } from '../channels/voice/transport.js';
+import { AdversarialSwitchboard } from '../channels/voice/switchboard.js';
+import { EphemeralWebChannel } from '../channels/web/browser.js';
+import { StatutoryEmailChannel } from '../channels/email/statutory.js';
+import { ManeuverEngine } from '../maneuvers/engine.js';
 import { createProviderAdapter, DEFAULT_MODELS } from '../providers/index.js';
 import { Pastes } from '../context/pastes.js';
 import { PromptHistory } from './history.js';
@@ -183,12 +189,58 @@ export async function createBaffleSession(opts = {}) {
   const audit = new AuditChain({ sessionDir, sanitizer });
   const sandbox = new Sandbox({ cwd: prior?.cwd || cfg.cwd, roDirs: cfg.roDirs });
   const journal = new Journal({ dir: sessionDir });
-  const voice = new VoiceManager({ vault, audit, mandate: cfg.mandate });
+  const switchboard = new AdversarialSwitchboard({
+    home: cfg.home,
+    sanitizer,
+    vault,
+    audit,
+  });
+  const canaryRegistry = new CanaryRegistry({ home: cfg.home });
+  const deceptionRecorder = new DeceptionSessionRecorder({ home: cfg.home });
+  const deception = new BenchmarkLockdownController({
+    home: cfg.home,
+    registry: canaryRegistry,
+    recorder: deceptionRecorder,
+    switchboard,
+    fastForTests: Boolean(opts.fastForTests),
+  });
+  const voice = new VoiceManager({
+    home: cfg.home,
+    vault,
+    sanitizer,
+    audit,
+    mandate: cfg.mandate,
+    switchboard,
+    transcriber: opts.voiceTranscriber || null,
+  });
+  const web = new EphemeralWebChannel({
+    sanitizer,
+    audit,
+    pageFactory: opts.webPageFactory || null,
+  });
+  const email = new StatutoryEmailChannel({
+    home: cfg.home,
+    vault,
+    sanitizer,
+    audit,
+    switchboard,
+    transportOverride: opts.mailTransportOverride || null,
+  });
+  const maneuvers = new ManeuverEngine({
+    home: cfg.home,
+    sanitizer,
+    audit,
+    switchboard,
+  });
   const pastes = new Pastes();
   const history = new PromptHistory({ home: cfg.home, cwd: cfg.cwd });
+  const effModalModel =
+    opts.overrides?.BAFFLE_MODAL_MODEL || process.env.BAFFLE_MODAL_MODEL || 'ripple-65b-preview';
+  const effModalGpu =
+    opts.overrides?.BAFFLE_MODAL_GPU || process.env.BAFFLE_MODAL_GPU || defaultGpuForModel(effModalModel);
   const modalManager = new ModalEphemeralManager({
-    defaultModel: opts.overrides?.BAFFLE_MODAL_MODEL || process.env.BAFFLE_MODAL_MODEL || 'deepseek-v4.1-flash-1017',
-    defaultGpu: opts.overrides?.BAFFLE_MODAL_GPU || process.env.BAFFLE_MODAL_GPU || '4xh100',
+    defaultModel: effModalModel,
+    defaultGpu: effModalGpu,
     vault,
   });
 
@@ -212,6 +264,8 @@ export async function createBaffleSession(opts = {}) {
     sovereignOnly: cfg.sovereignOnly,
     chaffCount: cfg.chaffCount,
     modalManager,
+    canaryRegistry,
+    canaryCallbackUrl: process.env.BAFFLE_CANARY_CALLBACK_URL || '',
     poolFactory: (target) =>
       createProviderAdapter({
         provider: target.provider,
@@ -267,6 +321,11 @@ export async function createBaffleSession(opts = {}) {
     vault,
     audit,
     voice,
+    web,
+    email,
+    maneuvers,
+    switchboard,
+    deception,
     sandbox,
     journal,
     sessionDir,
@@ -367,6 +426,7 @@ export async function createBaffleSession(opts = {}) {
     p2pSession = null;
     await Promise.allSettled([
       voice.close(),
+      web.close(),
       modalManager.kill(),
       sessionObj?.activeForgeJob &&
       sessionObj.activeForgeJob.state !== 'done' &&
@@ -391,7 +451,14 @@ export async function createBaffleSession(opts = {}) {
     audit,
     sandbox,
     journal,
+    switchboard,
+    canaryRegistry,
+    deceptionRecorder,
+    deception,
     voice,
+    web,
+    email,
+    maneuvers,
     pastes,
     history,
     modalManager,
@@ -407,6 +474,7 @@ export async function createBaffleSession(opts = {}) {
     },
     teardown,
   };
+  deception.attachSession(sessionObj);
   return sessionObj;
 }
 

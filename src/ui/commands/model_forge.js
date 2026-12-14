@@ -322,7 +322,7 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
         push({ role: 'system', text: `✓ Pushed live control to ${jid}: ${JSON.stringify(ack)}` });
         return true;
       }
-      if (['train', 'resume', 'merge', 'inspect', 'cache'].includes(sub)) {
+      if (['train', 'resume', 'merge', 'inspect', 'cache', 'push'].includes(sub)) {
         const parsed = parseForgeTrainArgs(rest.slice(1), {
           sub,
           home: session.cfg.home,
@@ -338,7 +338,7 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
         session.activeForgeJob = ctl;
         session.emitForgeJob?.(ctl);
 
-        if (deps.openForgePane && !parsed.inspectOnly && !parsed.cacheOnly) {
+        if (deps.openForgePane && !parsed.inspectOnly && !parsed.cacheOnly && !parsed.pushOnly) {
           deps.openForgePane(ctl);
           ctl.start().catch((err) => {
             push({ role: 'error', text: `Forge train error: ${err.message}` });

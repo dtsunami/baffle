@@ -488,9 +488,17 @@ def fetch_hf_seed_prompts(
     return gzip.compress(payload.encode("utf-8"), compresslevel=6)
 
 
-def _prompt_cache_key(model_repo: str, samples_per_teacher: int, messages: list[dict[str, Any]]) -> str:
+def _prompt_cache_key(
+    model_repo: str,
+    samples_per_teacher: int,
+    messages: list[dict[str, Any]],
+    *,
+    lora_name: str = "",
+    chat_template_kwargs: dict[str, Any] | None = None,
+) -> str:
     h = hashlib.sha256()
-    h.update(f"{model_repo}|k={samples_per_teacher}\0".encode("utf-8"))
+    kw_tag = json.dumps(chat_template_kwargs or {}, sort_keys=True, separators=(",", ":"))
+    h.update(f"{model_repo}|lora={lora_name}|k={samples_per_teacher}|kw={kw_tag}\0".encode("utf-8"))
     for m in messages or []:
         role = str(m.get("role") or "")
         content = str(m.get("content") or "").strip()
@@ -506,6 +514,82 @@ def _is_cacheable_candidates(cands: list[dict[str, Any]], expected_k: int) -> bo
         if fin.startswith("http_") or fin.startswith("err:"):
             return False
     return True
+
+
+def _resolve_reply_ckpt_path(model_repo: str, lora_name: str, samples_per_teacher: int) -> Path:
+    ckpt_dir = Path("/cache/forge_distill_ckpt")
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    eff_slug_src = f"{model_repo}_{lora_name}" if lora_name else model_repo
+    model_slug = re.sub(r"[^a-z0-9._-]+", "_", eff_slug_src.lower()).strip("_")
+    return ckpt_dir / f"{model_slug}_k{samples_per_teacher}.jsonl"
+
+
+@app.function(
+    image=cache_image,
+    cpu=4.0,
+    memory=16384,
+    volumes={"/cache": hf_vol},
+    timeout=600,
+)
+def try_rehydrate_cached_batch_cpu(
+    model_repo: str,
+    prompts_gz: bytes,
+    samples_per_teacher: int = 1,
+    lora_name: str = "",
+) -> dict[str, Any]:
+    """Zero-GPU pre-check against `/cache/forge_distill_ckpt/...` on `baffle-hf-cache`.
+
+    If 100% of requested prompts already completed in an earlier sweep (e.g. before a host-side Ctrl+C
+    or reconnect), returns the full compressed JSONL immediately from CPU with $0 GPU allocation!
+    """
+    hf_vol.reload()
+    prompts = [
+        json.loads(ln)
+        for ln in gzip.decompress(prompts_gz).decode("utf-8").split("\n")
+        if ln.strip()
+    ]
+    ckpt_file = _resolve_reply_ckpt_path(model_repo, lora_name, samples_per_teacher)
+    if not prompts or not ckpt_file.is_file():
+        return {"complete": False, "rehydrated": 0, "total": len(prompts), "gz": b""}
+
+    cached_by_hash: dict[str, list[dict[str, Any]]] = {}
+    try:
+        with open(ckpt_file, "r", encoding="utf-8", newline="\n") as cf:
+            for raw_ln in cf:
+                if not raw_ln.strip():
+                    continue
+                try:
+                    rec = json.loads(raw_ln)
+                    ph = rec.get("promptHash")
+                    cands = rec.get("candidates") or []
+                    if ph and _is_cacheable_candidates(cands, samples_per_teacher):
+                        cached_by_hash[ph] = cands
+                except ValueError:
+                    continue
+    except OSError:
+        return {"complete": False, "rehydrated": 0, "total": len(prompts), "gz": b""}
+
+    out_rows: list[dict[str, Any]] = []
+    for item in prompts:
+        ph = _prompt_cache_key(
+            model_repo,
+            samples_per_teacher,
+            item.get("messages") or [],
+            lora_name=lora_name,
+            chat_template_kwargs=item.get("chat_template_kwargs"),
+        )
+        if ph in cached_by_hash:
+            out_rows.append({"seedId": item["seedId"], "candidates": cached_by_hash[ph]})
+
+    if len(out_rows) == len(prompts):
+        out_str = "\n".join(json.dumps(r, ensure_ascii=False) for r in out_rows) + "\n"
+        return {
+            "complete": True,
+            "rehydrated": len(out_rows),
+            "total": len(prompts),
+            "gz": gzip.compress(out_str.encode("utf-8"), compresslevel=6),
+        }
+    return {"complete": False, "rehydrated": len(out_rows), "total": len(prompts), "gz": b""}
 
 
 def compute_batch_request_timeout_s(
@@ -538,6 +622,7 @@ def _run_batch_vllm_impl(
     explicit_max_tokens: bool = False,
     use_reply_cache: bool = True,
     request_timeout_s: float = 0.0,
+    lora_name: str = "",
 ) -> bytes:
     import httpx
 
@@ -560,11 +645,21 @@ def _run_batch_vllm_impl(
     hf_vol.reload()
     ckpt_dir = Path("/cache/forge_distill_ckpt")
     ckpt_dir.mkdir(parents=True, exist_ok=True)
-    model_slug = re.sub(r"[^a-z0-9._-]+", "_", model_repo.lower()).strip("_")
+    eff_slug_src = f"{model_repo}_{lora_name}" if lora_name else model_repo
+    model_slug = re.sub(r"[^a-z0-9._-]+", "_", eff_slug_src.lower()).strip("_")
     ckpt_file = ckpt_dir / f"{model_slug}_k{samples_per_teacher}.jsonl"
 
     results: list[dict[str, Any] | None] = [None] * len(prompts)
-    prompt_hashes = [_prompt_cache_key(model_repo, samples_per_teacher, p.get("messages") or []) for p in prompts]
+    prompt_hashes = [
+        _prompt_cache_key(
+            model_repo,
+            samples_per_teacher,
+            p.get("messages") or [],
+            lora_name=lora_name,
+            chat_template_kwargs=p.get("chat_template_kwargs"),
+        )
+        for p in prompts
+    ]
 
     cached_by_hash: dict[str, list[dict[str, Any]]] = {}
     if use_reply_cache and ckpt_file.is_file():
@@ -606,16 +701,20 @@ def _run_batch_vllm_impl(
         out_str = "\n".join(json.dumps(r, ensure_ascii=False) for r in out_rows) + ("\n" if out_rows else "")
         return gzip.compress(out_str.encode("utf-8"), compresslevel=6)
 
-    # 1. Resolve cached weights on `baffle-hf-cache` & lock offline env vars
+    # 1. Resolve cached weights (or merged `/cache/merged/<lora_name>`) on `baffle-hf-cache` & lock offline env vars
     cache_res = resolve_cached_model_dir(
         model_repo,
         hf_vol=None,  # already reloaded above
         download_if_missing=False,
         stage_nvme_single_gpu=True,
         tp_size=tp_size,
+        lora_name=lora_name,
         log_prefix="[baffle-distill]",
     )
     local_model_dir = cache_res["local_model_dir"]
+    serving_merged = bool(cache_res.get("serving_merged"))
+    serving_lora = bool(cache_res.get("serving_lora"))
+    eff_served_model = lora_name if serving_lora and lora_name else model_repo
 
     # 2. Probe cluster VRAM + SM arch & prepare CUDA/vLLM environment (`sm103` B300 JIT-safe!)
     _, sm_tag, total_vram = probe_gpu_cluster(tp_size)
@@ -641,6 +740,8 @@ def _run_batch_vllm_impl(
         mode="batch",
         cpu_offload_gb=cpu_offload_gb,
         chosen_reasoning_parser=chosen_reasoning_parser,
+        serving_merged=serving_merged,
+        lora_name=lora_name if serving_lora else "",
         concurrency=concurrency,
     )
 
@@ -701,10 +802,12 @@ def _run_batch_vllm_impl(
                     item = prompts[idx]
                     cands: list[dict[str, Any]] = []
                     for s_i in range(samples_per_teacher):
-                        base_temp = family_spec.default_temperature or 0.3
-                        temp = base_temp if s_i == 0 else min(0.85, base_temp + 0.25 * s_i)
+                        base_temp = item.get("temperature")
+                        if not isinstance(base_temp, (int, float)):
+                            base_temp = family_spec.default_temperature or 0.3
+                        temp = float(base_temp) if (s_i == 0 or samples_per_teacher == 1) else min(0.85, float(base_temp) + 0.15 * s_i)
                         payload = build_vllm_chat_payload(
-                            model=model_repo,
+                            model=eff_served_model,
                             messages=item["messages"],
                             family_spec=family_spec,
                             max_tokens=max_tokens,
@@ -855,6 +958,7 @@ def run_vllm_batch_teacher(
     explicit_max_tokens: bool = False,
     use_reply_cache: bool = True,
     request_timeout_s: float = 0.0,
+    lora_name: str = "",
 ) -> bytes:
     return _run_batch_vllm_impl(
         model_repo,
@@ -866,6 +970,7 @@ def run_vllm_batch_teacher(
         explicit_max_tokens,
         use_reply_cache,
         request_timeout_s,
+        lora_name=lora_name,
     )
 
 
@@ -887,6 +992,7 @@ def run_vllm_batch_teacher_nightly(
     explicit_max_tokens: bool = False,
     use_reply_cache: bool = True,
     request_timeout_s: float = 0.0,
+    lora_name: str = "",
 ) -> bytes:
     return _run_batch_vllm_impl(
         model_repo,
@@ -898,6 +1004,7 @@ def run_vllm_batch_teacher_nightly(
         explicit_max_tokens,
         use_reply_cache,
         request_timeout_s,
+        lora_name=lora_name,
     )
 
 
@@ -919,6 +1026,7 @@ def run_vllm_batch_teacher_ergo(
     explicit_max_tokens: bool = False,
     use_reply_cache: bool = True,
     request_timeout_s: float = 0.0,
+    lora_name: str = "",
 ) -> bytes:
     return _run_batch_vllm_impl(
         model_repo,
@@ -930,6 +1038,7 @@ def run_vllm_batch_teacher_ergo(
         explicit_max_tokens,
         use_reply_cache,
         request_timeout_s,
+        lora_name=lora_name,
     )
 
 
@@ -982,28 +1091,53 @@ def main(
     merged_by_seed: dict[str, list[dict[str, Any]]] = {}
     for t in teachers:
         m_repo = resolve_model_repo(t["model"])
-        modal_gpu, tp_size = resolve_gpu_preset(t.get("gpu") or "1xb200")
-        f_spec = get_model_family_spec(m_repo)
-        variant = select_worker_variant(f_spec)
-        if variant == "ergo":
-            base_fn = run_vllm_batch_teacher_ergo
-        elif variant == "nightly":
-            base_fn = run_vllm_batch_teacher_nightly
-        else:
-            base_fn = run_vllm_batch_teacher
-        host_mem = compute_host_memory_mib(m_repo, tp_size)
-        fn = base_fn.with_options(gpu=modal_gpu, memory=host_mem)
-        res_gz = fn.remote(
-            model_repo=m_repo,
-            tp_size=tp_size,
-            prompts_gz=prompts_gz,
-            samples_per_teacher=samples_per_teacher,
-            concurrency=concurrency,
-            max_tokens=max_tokens,
-            explicit_max_tokens=explicit_max_tokens,
-            use_reply_cache=not no_reply_cache,
-            request_timeout_s=request_timeout_s,
-        )
+        lora_slug = str(t.get("lora") or "").strip()
+        res_gz: bytes | None = None
+        if not no_reply_cache:
+            cpu_hit = try_rehydrate_cached_batch_cpu.remote(
+                model_repo=m_repo,
+                prompts_gz=prompts_gz,
+                samples_per_teacher=samples_per_teacher,
+                lora_name=lora_slug,
+            )
+            if cpu_hit.get("complete") and cpu_hit.get("gz"):
+                print(
+                    f"[baffle-distill] ✓ 100% Volume reply-ckpt HIT ({cpu_hit['rehydrated']}/{cpu_hit['total']} prompts) "
+                    f"on CPU for '{m_repo}' — skipped GPU allocation ($0 GPU)!",
+                    flush=True,
+                )
+                res_gz = cpu_hit["gz"]
+            elif int(cpu_hit.get("rehydrated") or 0) > 0:
+                print(
+                    f"[baffle-distill] Partial Volume reply-ckpt HIT ({cpu_hit['rehydrated']}/{cpu_hit['total']} prompts cached); "
+                    f"allocating GPU only for {cpu_hit['total'] - cpu_hit['rehydrated']} remaining prompt(s)...",
+                    flush=True,
+                )
+
+        if res_gz is None:
+            modal_gpu, tp_size = resolve_gpu_preset(t.get("gpu") or "1xb200")
+            f_spec = get_model_family_spec(m_repo)
+            variant = select_worker_variant(f_spec)
+            if variant == "ergo":
+                base_fn = run_vllm_batch_teacher_ergo
+            elif variant == "nightly":
+                base_fn = run_vllm_batch_teacher_nightly
+            else:
+                base_fn = run_vllm_batch_teacher
+            host_mem = compute_host_memory_mib(m_repo, tp_size)
+            fn = base_fn.with_options(gpu=modal_gpu, memory=host_mem)
+            res_gz = fn.remote(
+                model_repo=m_repo,
+                tp_size=tp_size,
+                prompts_gz=prompts_gz,
+                samples_per_teacher=samples_per_teacher,
+                concurrency=concurrency,
+                max_tokens=max_tokens,
+                explicit_max_tokens=explicit_max_tokens,
+                use_reply_cache=not no_reply_cache,
+                request_timeout_s=request_timeout_s,
+                lora_name=lora_slug,
+            )
         for ln in gzip.decompress(res_gz).decode("utf-8").split("\n"):
             if not ln.strip():
                 continue
@@ -1016,3 +1150,4 @@ def main(
         for sid, cands in merged_by_seed.items()
     ]
     Path(out_file).write_text("\n".join(out_lines) + ("\n" if out_lines else ""), encoding="utf-8")
+    print(f"BAFFLE_DISTILL_OUTPUT_WRITTEN {len(out_lines)}", flush=True)

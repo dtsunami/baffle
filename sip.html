@@ -1,0 +1,1141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23070b14'/%3E%3Crect x='1.5' y='1.5' width='61' height='61' rx='12.5' fill='none' stroke='%23203052' stroke-width='1.5'/%3E%3Cpath d='M32 11l17 7v13c0 11.4-7.3 21.6-17 25-9.7-3.4-17-13.6-17-25V18l17-7z' fill='none' stroke='%2338bdf8' stroke-width='3.5'/%3E%3Ccircle cx='32' cy='31' r='6' fill='%2322c55e'/%3E%3C/svg%3E" />
+<title>Baffle SIP Shield — Adversarial VoIP / Asterisk Switchboard, Cell Forwarder &amp; Agent Threads</title>
+<style>
+  :root {
+    --bg: #070b14;
+    --panel: #0e1526;
+    --panel-2: #131d33;
+    --panel-3: #1a2744;
+    --border: #203052;
+    --text: #e6eefc;
+    --muted: #8ea3c8;
+    --cyan: #38bdf8;
+    --teal: #2dd4bf;
+    --purple: #a855f7;
+    --amber: #f59e0b;
+    --green: #22c55e;
+    --red: #ef4444;
+    --mono: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
+    --sans: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: radial-gradient(circle at 15% 0%, #101c38 0%, var(--bg) 55%);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.5;
+    padding-bottom: 56px;
+  }
+  header {
+    border-bottom: 1px solid var(--border);
+    background: rgba(10, 16, 30, 0.92);
+    backdrop-filter: blur(12px);
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    padding: 13px 24px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .brand { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+  h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -0.01em; }
+  .badge {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid rgba(56, 189, 248, 0.4);
+    background: rgba(56, 189, 248, 0.12);
+    color: var(--cyan);
+  }
+  .badge.live { border-color: rgba(34, 197, 94, 0.5); background: rgba(34, 197, 94, 0.14); color: #86efac; }
+  .badge.warn { border-color: rgba(245, 158, 11, 0.5); background: rgba(245, 158, 11, 0.14); color: #fcd34d; }
+  .badge.offline { border-color: rgba(142, 163, 200, 0.35); background: rgba(142, 163, 200, 0.1); color: var(--muted); }
+  nav { display: flex; flex-wrap: wrap; gap: 8px; }
+  nav a {
+    color: var(--muted);
+    text-decoration: none;
+    font-size: 12.5px;
+    padding: 6px 12px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    transition: 0.15s;
+  }
+  nav a:hover { color: var(--text); border-color: var(--cyan); }
+  nav a.current { border-color: var(--cyan); color: var(--cyan); background: rgba(56, 189, 248, 0.12); font-weight: 600; }
+
+  .container { max-width: 1480px; margin: 0 auto; padding: 18px 22px 0; }
+
+  .topology-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    background: linear-gradient(90deg, rgba(14, 21, 38, 0.95), rgba(19, 29, 51, 0.92));
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 12px 16px;
+    margin-bottom: 16px;
+    font-size: 12.5px;
+  }
+  .flow-steps { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-family: var(--mono); font-size: 11.5px; }
+  .flow-node {
+    padding: 4px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: rgba(7, 11, 20, 0.8);
+    color: #bae6fd;
+  }
+  .flow-node.shield { border-color: rgba(56, 189, 248, 0.55); color: var(--cyan); }
+  .flow-node.cell { border-color: rgba(34, 197, 94, 0.55); color: #86efac; }
+  .flow-node.agent { border-color: rgba(168, 85, 247, 0.55); color: #d8b4fe; }
+
+  .kpi-row {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  @media (max-width: 1100px) { .kpi-row { grid-template-columns: repeat(2, 1fr); } }
+  .tile {
+    background: rgba(13, 20, 36, 0.92);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 11px 14px;
+  }
+  .tile .k { font-size: 10.8px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+  .tile .v { font-family: var(--mono); font-size: 16px; font-weight: 700; color: var(--cyan); margin-top: 3px; }
+  .tile .d { font-size: 11.3px; color: var(--muted); margin-top: 2px; }
+
+  .tab-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+  .tab-btn {
+    background: var(--panel);
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 15px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: 0.14s;
+  }
+  .tab-btn:hover { color: var(--text); border-color: var(--cyan); }
+  .tab-btn.active {
+    background: rgba(56, 189, 248, 0.16);
+    border-color: var(--cyan);
+    color: var(--cyan);
+  }
+
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
+
+  .split-2 { display: grid; grid-template-columns: 0.95fr 1.05fr; gap: 18px; align-items: start; }
+  .split-threads { display: grid; grid-template-columns: 420px 1fr; gap: 18px; align-items: start; }
+  @media (max-width: 1080px) { .split-2, .split-threads { grid-template-columns: 1fr; } }
+
+  .card {
+    background: linear-gradient(180deg, rgba(19, 29, 51, 0.9), rgba(13, 20, 36, 0.98));
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 18px 20px;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.32);
+    margin-bottom: 18px;
+  }
+  .card h2 { margin: 0 0 4px; font-size: 16px; }
+  .sub { color: var(--muted); font-size: 12.5px; margin: 0 0 14px; }
+
+  label { display: block; font-size: 11.8px; color: var(--muted); margin-bottom: 4px; }
+  select, input[type="text"], input[type="password"], input[type="number"], textarea {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px 10px;
+    font-family: var(--sans);
+    font-size: 12.5px;
+    width: 100%;
+  }
+  textarea { font-family: var(--mono); font-size: 12px; resize: vertical; min-height: 62px; }
+  button {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px 12px;
+    font-family: var(--sans);
+    font-size: 12.5px;
+    cursor: pointer;
+    transition: 0.14s;
+  }
+  button:hover, select:hover, input:hover, textarea:hover { border-color: var(--cyan); }
+  button.primary { background: rgba(56, 189, 248, 0.18); border-color: var(--cyan); color: var(--cyan); font-weight: 600; }
+  button.success { background: rgba(34, 197, 94, 0.16); border-color: rgba(34, 197, 94, 0.6); color: #86efac; font-weight: 600; }
+  button.purple { background: rgba(168, 85, 247, 0.18); border-color: rgba(168, 85, 247, 0.65); color: #e9d5ff; font-weight: 600; }
+  button.danger { background: rgba(239, 68, 68, 0.15); border-color: rgba(239, 68, 68, 0.55); color: #fca5a5; }
+
+  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 11px 14px; }
+  @media (max-width: 680px) { .form-grid { grid-template-columns: 1fr; } }
+
+  .thread-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 610px;
+    overflow-y: auto;
+    padding-right: 4px;
+  }
+  .thread-item {
+    background: rgba(7, 11, 20, 0.72);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    cursor: pointer;
+    transition: 0.14s;
+  }
+  .thread-item:hover { border-color: var(--cyan); }
+  .thread-item.selected {
+    border-color: var(--cyan);
+    background: rgba(56, 189, 248, 0.1);
+    box-shadow: inset 3px 0 0 var(--cyan);
+  }
+  .thread-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12.5px; font-weight: 600; }
+  .thread-meta { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 4px; display: flex; flex-wrap: wrap; gap: 6px; }
+  .pill {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--muted);
+  }
+  .pill.cell { border-color: rgba(34, 197, 94, 0.5); color: #86efac; background: rgba(34, 197, 94, 0.1); }
+  .pill.agent { border-color: rgba(168, 85, 247, 0.55); color: #e9d5ff; background: rgba(168, 85, 247, 0.12); }
+  .pill.blocked { border-color: rgba(239, 68, 68, 0.5); color: #fca5a5; background: rgba(239, 68, 68, 0.12); }
+
+  .timeline {
+    background: #050811;
+    border: 1px solid #1c2c4c;
+    border-radius: 10px;
+    padding: 12px 14px;
+    max-height: 360px;
+    overflow-y: auto;
+    font-family: var(--mono);
+    font-size: 11.8px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .ev-row {
+    border-left: 2px solid var(--border);
+    padding-left: 10px;
+  }
+  .ev-row.cell { border-left-color: var(--green); }
+  .ev-row.agent { border-left-color: var(--purple); }
+  .ev-row.blocked { border-left-color: var(--red); }
+  .ev-hdr { color: var(--muted); font-size: 10.8px; }
+  .ev-body { color: var(--text); white-space: pre-wrap; word-break: break-word; margin-top: 1px; }
+
+  .step-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: rgba(7, 11, 20, 0.65);
+    margin-bottom: 8px;
+  }
+  .step-icon {
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+  .step-icon.ok { background: rgba(34, 197, 94, 0.18); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.5); }
+  .step-icon.todo { background: rgba(245, 158, 11, 0.16); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.45); }
+
+  .code-box {
+    background: #050811;
+    border: 1px solid #1e2f52;
+    border-radius: 10px;
+    padding: 12px 14px;
+    font-family: var(--mono);
+    font-size: 11.6px;
+    color: #bae6fd;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 320px;
+    overflow-y: auto;
+  }
+  .toast {
+    position: fixed;
+    right: 22px;
+    bottom: 20px;
+    background: #0f1b33;
+    border: 1px solid var(--cyan);
+    color: var(--text);
+    padding: 10px 15px;
+    border-radius: 10px;
+    font-size: 12.5px;
+    box-shadow: 0 10px 28px rgba(0,0,0,0.5);
+    display: none;
+    z-index: 90;
+  }
+  code { font-family: var(--mono); font-size: 0.92em; background: rgba(56,189,248,0.1); color: #bae6fd; padding: 1px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <h1>🛡️ Baffle Adversarial SIP Switchboard &amp; Cell Forwarder</h1>
+    <span class="badge">voip.ms · Asterisk 22 (`orata`) · Agent Threads</span>
+    <span class="badge offline" id="sse-badge">Connecting to `baffle --port`…</span>
+  </div>
+  <nav>
+    <a href="app.html">🏠 Home App</a>
+    <a href="serve.html">① Serve Configurator</a>
+    <a href="lab.html">② Theory &amp; Hardware Replay Lab</a>
+    <a href="forge.html">③ Forge LoRA Workbench</a>
+    <a href="sip.html" class="current">④ SIP Shield &amp; Switchboard</a>
+  </nav>
+</header>
+
+<div class="container">
+  <div class="topology-strip">
+    <div class="flow-steps">
+      <span class="flow-node">PSTN / voip.ms DID</span>
+      <span>──►</span>
+      <span class="flow-node shield">① Pre-Answer Blocklist (SIP 603)</span>
+      <span>──►</span>
+      <span class="flow-node shield">② Asterisk / Baffle Gate &amp; AI Screener</span>
+      <span>──►</span>
+      <span class="flow-node cell">③ Forward to User Cell + ntfy Push</span>
+      <span>──►</span>
+      <span class="flow-node agent">④ Sentinel Thread Log + Attach Baffle Agent</span>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;">
+      <button id="btn-sim-call" class="primary">📞 Simulate Inbound Call</button>
+      <button id="btn-test-push">🔔 Test Mobile Alert</button>
+    </div>
+  </div>
+
+  <div class="kpi-row">
+    <div class="tile">
+      <div class="k">SIP / Asterisk Trunk</div>
+      <div class="v" id="kpi-trunk">ephemeral idle</div>
+      <div class="d" id="kpi-trunk-sub">0 background daemons on exit</div>
+    </div>
+    <div class="tile">
+      <div class="k">Adversarial Shield Policy</div>
+      <div class="v" id="kpi-policy">gate-then-forward</div>
+      <div class="d" id="kpi-books">0 VIP · 0 allow · 0 blocked</div>
+    </div>
+    <div class="tile">
+      <div class="k">Cell-Phone Forwarding</div>
+      <div class="v" id="kpi-cell">Not Configured</div>
+      <div class="d" id="kpi-cell-sub">Encrypted in `@vault:sip/cell_forward`</div>
+    </div>
+    <div class="tile">
+      <div class="k">Mobile Push Channel</div>
+      <div class="v" id="kpi-push">Off</div>
+      <div class="d" id="kpi-push-sub">ntfy / webhook thread links</div>
+    </div>
+    <div class="tile">
+      <div class="k">Install Readiness</div>
+      <div class="v" id="kpi-ready">0 / 6</div>
+      <div class="d" id="kpi-ready-sub">Open Install Wizard tab to complete</div>
+    </div>
+  </div>
+
+  <div class="tab-bar">
+    <button class="tab-btn active" data-tab="threads">📋 Call &amp; Alert Threads + Agent Attacher</button>
+    <button class="tab-btn" data-tab="install">🛠️ Super-Clean Install Flows (voip.ms &amp; Asterisk 22)</button>
+    <button class="tab-btn" data-tab="controls">🎛️ Caller Books, Live Line &amp; Maneuvers</button>
+  </div>
+
+  <!-- ═════════════════════════════════════════════════════════════════════ -->
+  <!-- TAB 1: CALL & NOTIFICATION THREADS + LOG VIEWER + AGENT ATTACHER      -->
+  <!-- ═════════════════════════════════════════════════════════════════════ -->
+  <section class="tab-panel active" id="tab-threads">
+    <div class="split-threads">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+          <h2 style="margin:0;">Threads</h2>
+          <select id="sel-thread-filter" style="width:auto;padding:5px 9px;font-size:11.8px;">
+            <option value="all">All Threads</option>
+            <option value="forwarded">Forwarded to Cell</option>
+            <option value="agent">Agent Attached</option>
+            <option value="blocked">Blocked / Rejected</option>
+            <option value="maneuver">Maneuvers &amp; Statutory</option>
+          </select>
+        </div>
+        <div class="thread-list" id="thread-list"></div>
+      </div>
+
+      <div>
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
+            <div>
+              <h2 id="thr-title">Select a Thread to Inspect Logs or Attach Baffle Agent</h2>
+              <p class="sub" id="thr-sub" style="margin-bottom:0;">Every inbound call, cell forward, hold-queue human alert, and statutory reply is logged in sentinel-safe form.</p>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;">
+              <button id="btn-thr-vip" title="Bypass gate & forward immediately to cell">⭐ VIP</button>
+              <button id="btn-thr-allow">✓ Allowlist</button>
+              <button id="btn-thr-block" class="danger" title="Drop pre-answer with SIP 603 Decline">✗ Block Number</button>
+            </div>
+          </div>
+
+          <div class="timeline" id="thr-timeline">
+            <div style="color:var(--muted);">No thread selected yet — click "Simulate Inbound Call" above to test the full shield → cell-forward flow.</div>
+          </div>
+
+          <div style="display:flex;gap:8px;margin-top:10px;">
+            <input type="text" id="inp-thr-note" placeholder="Append operator note to this thread log…" />
+            <button id="btn-thr-note">Add Note</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>🤖 Attach Baffle Agent to Selected Thread</h2>
+          <p class="sub">Attaches your live sovereign `BaffleAgent` session to handle hold queues, decline retention pitches (`$0.00` spend mandate), or draft statutory follow-ups while streaming every step into this thread.</p>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;">
+            <button class="preset-goal" data-goal="Wait out the hold queue at zero token cost, play synthetic-voice disclosure, decline any retention offers, and forward the call to my cell phone if human OTP verification is requested.">⏱️ Wait Hold &amp; Forward on Human</button>
+            <button class="preset-goal" data-goal="Execute cancellation under Standing Mandate (decline_all retention offers, $0 spend authority) and record the confirmation number in this thread.">✂️ Decline Retention &amp; Cancel</button>
+            <button class="preset-goal" data-goal="Audit this thread timeline, verify statutory compliance deadlines, and prepare next steps or regulator evidence summary.">⚖️ Audit Statutory Thread</button>
+          </div>
+          <textarea id="inp-agent-goal" placeholder="Custom instructions for Baffle Agent on this thread (sentinels @sym:* & @vault:* preserved automatically)…"></textarea>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;gap:10px;flex-wrap:wrap;">
+            <span style="font-size:11.8px;color:var(--muted);" id="lbl-attach-hint">CLI equivalent: <code>/sip attach &lt;threadId&gt;</code></span>
+            <button id="btn-attach-agent" class="purple">🤖 Attach Baffle Agent Now</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═════════════════════════════════════════════════════════════════════ -->
+  <!-- TAB 2: SUPER-CLEAN INSTALL FLOWS & ASTERISK / VOIP.MS HELPERS         -->
+  <!-- ═════════════════════════════════════════════════════════════════════ -->
+  <section class="tab-panel" id="tab-install">
+    <div class="split-2">
+      <div>
+        <div class="card">
+          <h2>6-Step Adversarial SIP &amp; Cell-Forward Readiness</h2>
+          <p class="sub">Same checks as <code>/sip check</code> in the TUI. Secrets are stored encrypted in <code>~/.baffle/vault.enc</code>.</p>
+          <div id="readiness-steps"></div>
+          <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;">
+            <button id="btn-confirm-hardening">✓ Confirm 5-Point Carrier Hardening</button>
+            <button id="btn-probe-pops" class="primary">⚡ Probe 12 voip.ms POP Latencies (UDP :5060)</button>
+          </div>
+          <div id="pop-probe-out" style="margin-top:10px;font-family:var(--mono);font-size:11.5px;color:#86efac;"></div>
+        </div>
+
+        <div class="card">
+          <h2>Step A · Cell-Phone Forwarding &amp; Mobile Push (`ntfy` / Webhook)</h2>
+          <p class="sub">All non-blocked calls &amp; notifications pass through the adversarial shield and forward straight to your cell phone.</p>
+          <div class="form-grid">
+            <div>
+              <label>Your Cell Phone Number (NANP `+1XXXXXXXXXX`)</label>
+              <input type="text" id="cfg-cell" placeholder="+14155550199" />
+            </div>
+            <div>
+              <label>Adversarial Inbound Screening Policy</label>
+              <select id="cfg-screening">
+                <option value="gate-then-forward">gate-then-forward (Press-1 DTMF Gate → Cell)</option>
+                <option value="ai-screen-then-forward">ai-screen-then-forward (Baffle AI Screener → Cell)</option>
+                <option value="strict-allowlist">strict-allowlist (Only VIP/Allowlist → Cell)</option>
+                <option value="forward-all">forward-all (Blocklist only → Cell)</option>
+              </select>
+            </div>
+            <div>
+              <label>Mobile `ntfy` Private Topic (iOS / Android Push)</label>
+              <input type="text" id="cfg-ntfy-topic" placeholder="baffle-shield-mysecret" />
+            </div>
+            <div>
+              <label>`ntfy` Server or Custom Webhook URL</label>
+              <input type="text" id="cfg-ntfy-server" value="https://ntfy.sh" />
+            </div>
+          </div>
+          <div style="margin-top:12px;display:flex;gap:8px;align-items:center;">
+            <button id="btn-save-shield" class="success">💾 Save Shield &amp; Enable Cell Forwarding</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Step B · `voip.ms` Provisioner (1-Time API Whitelist OR Zero-Whitelist Sub-Account)</h2>
+          <p class="sub">
+            <b>Why `ip_not_enabled` happens:</b> `voip.ms` REST API checks raw IPv4 (no DDNS hostnames). Whitelist your live IPv4 below (or <code>0.0.0.0</code> for 30s during setup, then turn REST API OFF — 24/7 SIP calls use sub-account digest auth, NOT the REST API!).
+          </p>
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;padding:7px 10px;border-radius:8px;background:#070c17;border:1px solid var(--border);font-size:12px;">
+            <span style="color:var(--muted);">Your Public IPv4 for `voip.ms` Whitelist:</span>
+            <code id="sip-pub-ip" style="color:#38bdf8;font-weight:700;">detecting…</code>
+            <button id="btn-copy-sip-ip" style="margin-left:auto;padding:3px 9px;font-size:11px;">📋 Copy IP</button>
+          </div>
+          <div class="form-grid">
+            <div>
+              <label>`voip.ms` Account Email (`api_username`)</label>
+              <input type="text" id="vms-user" placeholder="operator@example.com" />
+            </div>
+            <div>
+              <label>`voip.ms` REST API Password</label>
+              <input type="password" id="vms-pass" placeholder="Main Menu → SOAP and REST/JSON API" />
+            </div>
+          </div>
+          <div style="margin-top:10px;margin-bottom:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <button id="btn-provision-voipms" class="primary">🚀 Auto-Provision via REST API</button>
+          </div>
+          <div style="border-top:1px solid var(--border);padding-top:10px;">
+            <div style="font-size:12px;color:var(--muted);margin-bottom:8px;"><b>Or Skip REST API Whitelist Completely:</b> Paste an existing Sub-Account &amp; SIP Password (auto-probes fastest POP):</div>
+            <div class="form-grid">
+              <div>
+                <label>Existing Sub-Account (`123456_baffle`)</label>
+                <input type="text" id="vms-direct-sub" placeholder="123456_baffle" />
+              </div>
+              <div>
+                <label>Sub-Account SIP Password</label>
+                <input type="password" id="vms-direct-pass" placeholder="SIP password" />
+              </div>
+            </div>
+            <div style="margin-top:10px;">
+              <button id="btn-direct-voipms" class="success">📡 Save Sub-Account &amp; Register SIP (Zero API Whitelist)</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="card">
+          <h2>Step C · Adversarial Asterisk 22 (`orata` Pi) Config &amp; Installer Synthesizer</h2>
+          <p class="sub">Generates non-clobbering <code>#tryinclude</code> drop-ins (<code>pjsip.baffle.conf</code> with POP in all 4 stanzas, <code>extensions.baffle.conf</code> pre-answer blocklist → gate/AudioSocket → cell forward, <code>baffle-sip-notify.sh</code>, and <code>install-baffle-asterisk.sh</code>).</p>
+          <div class="form-grid">
+            <div>
+              <label>Nearest `voip.ms` POP</label>
+              <input type="text" id="ast-pop" value="newyork1.voip.ms" />
+            </div>
+            <div>
+              <label>SIP Sub-Account</label>
+              <input type="text" id="ast-sub" value="123456_baffle" />
+            </div>
+            <div>
+              <label>Inbound DID Number</label>
+              <input type="text" id="ast-did" value="15550109999" />
+            </div>
+            <div>
+              <label>Forward-to-Cell Number</label>
+              <input type="text" id="ast-cell" value="14155550199" />
+            </div>
+            <div>
+              <label>Baffle AudioSocket Host (`127.0.0.1` or WireGuard IP)</label>
+              <input type="text" id="ast-host" value="127.0.0.1" />
+            </div>
+            <div>
+              <label>AudioSocket Port</label>
+              <input type="number" id="ast-port" value="9092" />
+            </div>
+          </div>
+          <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;">
+            <button id="btn-gen-asterisk" class="primary">⚙️ Synthesize Asterisk 22 Bundle</button>
+            <select id="sel-ast-file" style="width:auto;">
+              <option value="extensions.baffle.conf">extensions.baffle.conf</option>
+              <option value="pjsip.baffle.conf">pjsip.baffle.conf</option>
+              <option value="baffle-sip-notify.sh">baffle-sip-notify.sh</option>
+              <option value="install-baffle-asterisk.sh">install-baffle-asterisk.sh</option>
+            </select>
+            <button id="btn-copy-ast">📋 Copy File</button>
+            <button id="btn-dl-ast">⬇️ Download File</button>
+          </div>
+          <pre class="code-box" id="ast-preview" style="margin-top:12px;">Click "Synthesize Asterisk 22 Bundle" to generate ready-to-deploy configs…</pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═════════════════════════════════════════════════════════════════════ -->
+  <!-- TAB 3: CALLER BOOKS, LIVE SIP LINE CONTROLS & ANTI-FRICTION MANEUVERS -->
+  <!-- ═════════════════════════════════════════════════════════════════════ -->
+  <section class="tab-panel" id="tab-controls">
+    <div class="split-2">
+      <div>
+        <div class="card">
+          <h2>Caller Books (`VIP`, `Allowlist`, `Pre-Answer Blocklist`)</h2>
+          <p class="sub">Blocklisted numbers receive immediate pre-answer <code>SIP 603 Decline</code> (never confirming your line is live). VIPs &amp; Allowlist bypass the press-1 gate and forward straight to your cell.</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+            <select id="bk-type" style="width:150px;">
+              <option value="vip">⭐ VIP (Bypass Gate)</option>
+              <option value="allowlist">✓ Allowlist</option>
+              <option value="blocklist">✗ Blocklist (603)</option>
+            </select>
+            <input type="text" id="bk-num" placeholder="+18005551234" style="width:180px;" />
+            <input type="text" id="bk-name" placeholder="Label / Caller Name" style="flex:1;min-width:160px;" />
+            <button id="btn-bk-add" class="primary">Add Entry</button>
+          </div>
+          <div id="books-table" class="code-box" style="max-height:240px;"></div>
+        </div>
+
+        <div class="card">
+          <h2>Live Ephemeral SIP &amp; Asterisk Bridge Controls</h2>
+          <p class="sub">Drive your foreground Baffle SIP UA or `:9092` Asterisk AudioSocket bridge directly.</p>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px;">
+            <button class="sip-act primary" data-act="listen">📡 Register SIP Inbound</button>
+            <button class="sip-act" data-act="asterisk">🔌 Listen Asterisk :9092</button>
+            <button class="sip-act success" data-act="forward">📲 Forward Call to Cell</button>
+            <button class="sip-act" data-act="takeover">🎧 Headset Takeover</button>
+            <button class="sip-act danger" data-act="hangup">⏹️ Hang Up</button>
+          </div>
+          <div style="display:flex;gap:8px;margin-bottom:8px;">
+            <input type="text" id="inp-dial-num" placeholder="4443 (voip.ms Echo Test) or +18005551234" />
+            <button id="btn-dial" class="primary">📞 Dial</button>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <input type="text" id="inp-say-text" placeholder="Speak via zero-leak local TTS (veto-checked)…" />
+            <button id="btn-say">🗣️ Speak</button>
+            <input type="text" id="inp-dtmf" placeholder="DTMF (1,2#)" style="width:120px;" />
+            <button id="btn-dtmf">🔢 DTMF</button>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="card">
+          <h2>⚖️ Standing-Mandate Anti-Friction Maneuver Launcher</h2>
+          <p class="sub">Launches an audited maneuver run (`spendAuthority=$0.00`, `retentionOffers=decline_all`), opens a Switchboard Thread, and optionally attaches Baffle Agent.</p>
+          <div class="form-grid">
+            <div>
+              <label>Maneuver Pack (`maneuvers/*.yaml`)</label>
+              <select id="mnv-id">
+                <option value="cancel-subscription">cancel-subscription (Web → ROSCA Email → Voice)</option>
+                <option value="gdpr-ccpa-erasure">gdpr-ccpa-erasure (30/45-Day Statutory Erasure)</option>
+                <option value="dispute-junk-fee">dispute-junk-fee (FCBA §1666 Billing Dispute)</option>
+                <option value="operator-phone-errand">operator-phone-errand (IVR + $0 Hold + Cell Bridge)</option>
+              </select>
+            </div>
+            <div>
+              <label>Target Vendor or NANP Phone Number</label>
+              <input type="text" id="mnv-target" placeholder="Acme Gym / +18005550199" />
+            </div>
+          </div>
+          <div style="margin-top:10px;">
+            <label>Proof of Relationship (Required Anti-Abuse Gate — e.g. Account ID / Invoice Ref)</label>
+            <input type="text" id="mnv-proof" placeholder="Invoice #INV-2026-8841 or Account @sym:ACCT_01" />
+          </div>
+          <div style="margin-top:12px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+            <label style="display:flex;align-items:center;gap:7px;margin:0;cursor:pointer;">
+              <input type="checkbox" id="mnv-attach" checked style="width:auto;" />
+              <span>Attach live Baffle Agent immediately</span>
+            </label>
+            <button id="btn-run-maneuver" class="purple">🚀 Launch Audited Maneuver</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const state = {
+  threads: [],
+  selectedThreadId: null,
+  selectedThread: null,
+  config: {},
+  books: { vip: [], allowlist: [], blocklist: [] },
+  readiness: { completedCount: 0, totalCount: 6, steps: [] },
+  voice: { mode: 'none', registered: false, call: null },
+  astBundle: null,
+};
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => { el.style.display = 'none'; }, 3600);
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+async function api(path, body = null) {
+  const res = await fetch(path, body ? {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  } : undefined);
+  const data = await res.json();
+  if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+// Tabs
+document.querySelectorAll('.tab-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
+    document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
+    btn.classList.add('active');
+    document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+  });
+});
+
+function renderAll() {
+  const v = state.voice || {};
+  const cfg = state.config || {};
+  const b = state.books || { vip: [], allowlist: [], blocklist: [] };
+  const r = state.readiness || { completedCount: 0, totalCount: 6, steps: [] };
+
+  document.getElementById('kpi-trunk').textContent = v.registered ? `REG @ ${v.server}` : (v.mode !== 'none' ? v.mode : 'ephemeral idle');
+  document.getElementById('kpi-trunk-sub').textContent = v.call ? `ACTIVE CALL: ${v.call.destination || v.call.callId}` : '0 background daemons on exit';
+  document.getElementById('kpi-policy').textContent = cfg.screeningMode || 'gate-then-forward';
+  document.getElementById('kpi-books').textContent = `${b.vip.length} VIP · ${b.allowlist.length} allow · ${b.blocklist.length} blocked`;
+  document.getElementById('kpi-cell').textContent = cfg.cellForwardEnabled && cfg.cellNumberMasked ? cfg.cellNumberMasked : 'Off';
+  document.getElementById('kpi-cell-sub').textContent = cfg.cellForwardEnabled ? 'Screened calls & alerts forward here' : 'Set cell number in Install Wizard';
+  document.getElementById('kpi-push').textContent = cfg.ntfyEnabled ? 'ntfy ACTIVE' : (cfg.webhookUrl ? 'Webhook ACTIVE' : 'Off');
+  document.getElementById('kpi-ready').textContent = `${r.completedCount} / ${r.totalCount} Ready`;
+
+  if (cfg.screeningMode) document.getElementById('cfg-screening').value = cfg.screeningMode;
+  if (cfg.ntfyServer) document.getElementById('cfg-ntfy-server').value = cfg.ntfyServer;
+
+  // Readiness steps
+  const stepsEl = document.getElementById('readiness-steps');
+  stepsEl.innerHTML = (r.steps || []).map((s) => `
+    <div class="step-row">
+      <div class="step-icon ${s.ok ? 'ok' : 'todo'}">${s.ok ? '✓' : '!'}</div>
+      <div style="flex:1;">
+        <div style="font-weight:600;font-size:12.8px;">${esc(s.title)}</div>
+        <div style="font-size:11.8px;color:var(--muted);">${esc(s.detail)}</div>
+        ${!s.ok && s.cmd ? `<div style="margin-top:3px;"><code>${esc(s.cmd)}</code></div>` : ''}
+      </div>
+    </div>
+  `).join('');
+
+  // Books
+  const bkLines = [
+    ...b.vip.map((x) => `⭐ [VIP]       ${x.number.padEnd(14)} ${x.name || ''}`),
+    ...b.allowlist.map((x) => `✓  [ALLOWLIST] ${x.number.padEnd(14)} ${x.name || ''}`),
+    ...b.blocklist.map((x) => `✗  [BLOCK 603] ${x.number.padEnd(14)} ${x.label || ''} (hits: ${x.hits || 0})`),
+  ];
+  document.getElementById('books-table').textContent = bkLines.length ? bkLines.join('\n') : '(Caller books empty — add VIP, Allowlist, or Blocklist numbers above)';
+
+  renderThreadList();
+  renderSelectedThread();
+}
+
+function renderThreadList() {
+  const filter = document.getElementById('sel-thread-filter').value;
+  const listEl = document.getElementById('thread-list');
+  const filtered = (state.threads || []).filter((t) => {
+    if (filter === 'forwarded') return t.forwardedToCell;
+    if (filter === 'agent') return t.agentAttached;
+    if (filter === 'blocked') return t.status === 'blocked' || t.status === 'rejected';
+    if (filter === 'maneuver') return t.kind === 'maneuver' || t.kind === 'statutory-email';
+    return true;
+  });
+
+  if (!filtered.length) {
+    listEl.innerHTML = `<div style="color:var(--muted);font-size:12.3px;padding:10px;">No threads matching filter — click <b>Simulate Inbound Call</b> above to test!</div>`;
+    return;
+  }
+
+  listEl.innerHTML = filtered.map((t) => {
+    const sel = t.id === state.selectedThreadId ? 'selected' : '';
+    const pills = [
+      `<span class="pill">${esc(t.kind)}</span>`,
+      t.forwardedToCell ? `<span class="pill cell">📲 Cell Forwarded</span>` : '',
+      t.agentAttached ? `<span class="pill agent">🤖 Agent: ${esc(t.agentState)}</span>` : '',
+      (t.status === 'blocked' || t.status === 'rejected') ? `<span class="pill blocked">✗ ${esc(t.status)}</span>` : `<span class="pill">${esc(t.status)}</span>`,
+    ].filter(Boolean).join('');
+    return `
+      <div class="thread-item ${sel}" data-tid="${esc(t.id)}">
+        <div class="thread-top">
+          <span>${esc(t.subject || t.callerName || t.remote)}</span>
+          <span style="font-family:var(--mono);font-size:10.8px;color:var(--muted);">${esc(String(t.updatedAt || '').slice(11, 19))}</span>
+        </div>
+        <div class="thread-meta">${pills} <span>· ${t.eventCount || 0} ev</span></div>
+      </div>
+    `;
+  }).join('');
+
+  listEl.querySelectorAll('.thread-item').forEach((el) => {
+    el.addEventListener('click', () => selectThread(el.dataset.tid));
+  });
+}
+
+async function selectThread(tid) {
+  state.selectedThreadId = tid;
+  renderThreadList();
+  try {
+    const res = await api(`/api/sip/threads/${encodeURIComponent(tid)}`);
+    state.selectedThread = res.thread;
+    renderSelectedThread();
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+function renderSelectedThread() {
+  const thr = state.selectedThread;
+  const titleEl = document.getElementById('thr-title');
+  const subEl = document.getElementById('thr-sub');
+  const tlEl = document.getElementById('thr-timeline');
+  const hintEl = document.getElementById('lbl-attach-hint');
+
+  if (!thr) return;
+  titleEl.textContent = `${thr.subject || thr.remote} (${thr.id})`;
+  subEl.textContent = `Remote: ${thr.remote || 'n/a'} · Source: ${thr.source} · Status: ${thr.status} (${thr.disposition || ''})` +
+    (thr.forwardedToCell ? ' · FORWARDED TO CELL PHONE' : '') +
+    (thr.agentAttached ? ` · Baffle Agent: ${thr.agentState}` : '');
+  hintEl.innerHTML = `CLI equivalent: <code>/sip attach ${esc(thr.id)}</code> · <code>/sip log ${esc(thr.id)}</code>`;
+
+  const evs = thr.events || [];
+  if (!evs.length) {
+    tlEl.innerHTML = `<div style="color:var(--muted);">No events recorded on this thread yet.</div>`;
+    return;
+  }
+  tlEl.innerHTML = evs.map((e) => {
+    const cls = e.type?.includes('cell') ? 'cell' : e.type?.includes('agent') ? 'agent' : (e.type?.includes('blocked') || e.type?.includes('error') || e.type?.includes('veto')) ? 'blocked' : '';
+    return `
+      <div class="ev-row ${cls}">
+        <div class="ev-hdr">#${e.seq} · ${esc(String(e.ts || '').slice(11, 23))} · <b>${esc(e.type)}</b></div>
+        <div class="ev-body">${esc(e.detail || e.transcript || e.title || JSON.stringify(e))}</div>
+      </div>
+    `;
+  }).join('');
+  tlEl.scrollTop = tlEl.scrollHeight;
+}
+
+async function refreshStatus() {
+  try {
+    const data = await api('/api/sip/status');
+    state.voice = data.voice;
+    state.config = data.config;
+    state.books = data.books;
+    state.readiness = data.readiness;
+    state.threads = data.threads || [];
+    if (!state.selectedThreadId && state.threads.length > 0) {
+      state.selectedThreadId = state.threads[0].id;
+      const tr = await api(`/api/sip/threads/${encodeURIComponent(state.selectedThreadId)}`);
+      state.selectedThread = tr.thread;
+    } else if (state.selectedThreadId) {
+      const tr = await api(`/api/sip/threads/${encodeURIComponent(state.selectedThreadId)}`).catch(() => null);
+      if (tr?.thread) state.selectedThread = tr.thread;
+    }
+    renderAll();
+  } catch {
+    /* offline static preview */
+  }
+}
+
+// Event Listeners
+document.getElementById('sel-thread-filter').addEventListener('change', renderThreadList);
+
+document.getElementById('btn-sim-call').addEventListener('click', async () => {
+  try {
+    const res = await api('/api/sip/threads', {
+      from: '+14155550142',
+      callerName: 'Simulated Caller (Press-1 Verified)',
+      dtmfDigit: '1',
+      source: 'web-gui-sim',
+    });
+    toast(`Inbound call screened → ${res.verdict.action}`);
+    state.selectedThreadId = res.verdict.threadId;
+    await refreshStatus();
+  } catch (e) { toast(e.message); }
+});
+
+document.getElementById('btn-test-push').addEventListener('click', async () => {
+  try {
+    const res = await api('/api/sip/threads', {
+      kind: 'notification',
+      title: '🛡️ Baffle Switchboard Push Self-Test',
+      message: 'Verified live notification & cell-forward routing from /sip.html',
+      source: 'web-gui-test',
+    });
+    toast(`Dispatched alert (${res.thread.id})`);
+    state.selectedThreadId = res.thread.id;
+    await refreshStatus();
+  } catch (e) { toast(e.message); }
+});
+
+document.querySelectorAll('.preset-goal').forEach((b) => {
+  b.addEventListener('click', () => {
+    document.getElementById('inp-agent-goal').value = b.dataset.goal;
+  });
+});
+
+document.getElementById('btn-attach-agent').addEventListener('click', async () => {
+  if (!state.selectedThreadId) return toast('Select a thread first');
+  const goal = document.getElementById('inp-agent-goal').value.trim();
+  try {
+    await api(`/api/sip/threads/${encodeURIComponent(state.selectedThreadId)}/attach`, { goal });
+    toast(`🤖 Attached Baffle Agent to ${state.selectedThreadId}`);
+    await refreshStatus();
+  } catch (e) { toast(e.message); }
+});
+
+document.getElementById('btn-thr-note').addEventListener('click', async () => {
+  if (!state.selectedThreadId) return toast('Select a thread first');
+  const detail = document.getElementById('inp-thr-note').value.trim();
+  if (!detail) return;
+  try {
+    await api(`/api/sip/threads/${encodeURIComponent(state.selectedThreadId)}/event`, { type: 'operator.note', detail });
+    document.getElementById('inp-thr-note').value = '';
+    await selectThread(state.selectedThreadId);
+  } catch (e) { toast(e.message); }
+});
+
+async function quickBookFromThread(book) {
+  const thr = state.selectedThread;
+  if (!thr || !thr.remote) return toast('Select a thread with a phone number first');
+  try {
+    await api('/api/sip/books', { book, number: thr.remote, name: thr.callerName || thr.subject });
+    toast(`Added ${thr.remote} to ${book}`);
+    await refreshStatus();
+  } catch (e) { toast(e.message); }
+}
+document.getElementById('btn-thr-vip').addEventListener('click', () => quickBookFromThread('vip'));
+document.getElementById('btn-thr-allow').addEventListener('click', () => quickBookFromThread('allowlist'));
+document.getElementById('btn-thr-block').addEventListener('click', () => quickBookFromThread('blocklist'));
+
+document.getElementById('btn-save-shield').addEventListener('click', async () => {
+  try {
+    const cellNumber = document.getElementById('cfg-cell').value.trim();
+    const screeningMode = document.getElementById('cfg-screening').value;
+    const ntfyTopic = document.getElementById('cfg-ntfy-topic').value.trim();
+    const ntfyServer = document.getElementById('cfg-ntfy-server').value.trim();
+    const patch = { screeningMode };
+    if (cellNumber) patch.cellNumber = cellNumber;
+    if (ntfyTopic) {
+      patch.ntfyTopic = ntfyTopic;
+      patch.ntfyEnabled = true;
+    }
+    if (ntfyServer.startsWith('http') && !ntfyTopic && ntfyServer !== 'https://ntfy.sh') {
+      patch.webhookUrl = ntfyServer;
+    } else if (ntfyServer) {
+      patch.ntfyServer = ntfyServer;
+    }
+    await api('/api/sip/config', patch);
+    toast('✓ Saved Adversarial Shield & Cell-Forward settings');
+    await refreshStatus();
+  } catch (e) { toast(e.message); }
+});
+
+document.getElementById('btn-confirm-hardening').addEventListener('click', async () => {
+  try {
+    await api('/api/sip/config', {
+      carrierChecklist: {
+        spendingCapSet: true,
+        internationalLocked: true,
+        subAccountIsolated: true,
+        ipWhitelisted: true,
+        noPortForward: true,
+      },
+    });
+    toast('✓ Confirmed 5-point carrier toll-fraud safeguards');
+    await refreshStatus();
+  } catch (e) { toast(e.message); }
+});
+
+document.getElementById('btn-probe-pops').addEventListener('click', async () => {
+  const out = document.getElementById('pop-probe-out');
+  out.textContent = 'Probing UDP :5060 OPTIONS RTT across 12 regional voip.ms POPs…';
+  try {
+    const res = await api('/api/sip/install/voipms', { mode: 'probe-pops' });
+    const top = (res.pops || []).filter((p) => p.reachable).slice(0, 4);
+    if (top.length) {
+      document.getElementById('ast-pop').value = top[0].host;
+      out.textContent = 'Fastest POPs: ' + top.map((p) => `${p.host} (${p.rttMs}ms)`).join(' · ');
+    } else {
+      out.textContent = 'No UDP :5060 POP replies (check firewall / UDP egress).';
+    }
+  } catch (e) { out.textContent = e.message; }
+});
+
+api('/api/appliance/public-ip').then((r) => {
+  if (r.publicIpv4) document.getElementById('sip-pub-ip').textContent = r.publicIpv4;
+}).catch(() => {});
+
+document.getElementById('btn-copy-sip-ip').addEventListener('click', async () => {
+  const ip = document.getElementById('sip-pub-ip').textContent.trim();
+  if (ip && !ip.includes('detect')) {
+    await navigator.clipboard.writeText(ip);
+    toast(`Copied ${ip}`);
+  }
+});
+
+document.getElementById('btn-provision-voipms').addEventListener('click', async () => {
+  try {
+    const apiUser = document.getElementById('vms-user').value.trim();
+    const apiPassword = document.getElementById('vms-pass').value;
+    const cellNumber = document.getElementById('cfg-cell').value.trim();
+    const res = await api('/api/sip/install/voipms', { apiUser, apiPassword, cellNumber, routeDid: true });
+    toast(`✓ Provisioned ${res.provisioned.subUsername} @ ${res.provisioned.pop}`);
+    await refreshStatus();
+  } catch (e) { toast(e.message); }
+});
+
+document.getElementById('btn-direct-voipms').addEventListener('click', async () => {
+  try {
+    const subAccount = document.getElementById('vms-direct-sub').value.trim();
+    const subPassword = document.getElementById('vms-direct-pass').value;
+    const cellNumber = document.getElementById('cfg-cell').value.trim();
+    const res = await api('/api/sip/install/voipms', { mode: 'direct', subAccount, subPassword, cellNumber });
+    toast(`✓ Saved ${res.provisioned.subUsername} @ ${res.provisioned.pop} (zero API whitelist!)`);
+    await refreshStatus();
+  } catch (e) { toast(e.message); }
+});
+
+async function synthesizeAsterisk() {
+  try {
+    const res = await api('/api/sip/install/asterisk', {
+      pop: document.getElementById('ast-pop').value.trim(),
+      subAccount: document.getElementById('ast-sub').value.trim(),
+      did: document.getElementById('ast-did').value.trim(),
+      cellNumber: document.getElementById('ast-cell').value.trim(),
+      baffleHost: document.getElementById('ast-host').value.trim(),
+      audioSocketPort: Number(document.getElementById('ast-port').value),
+      ntfyTopic: document.getElementById('cfg-ntfy-topic').value.trim() || 'CHANGE_ME_PRIVATE_TOPIC',
+    });
+    state.astBundle = res.bundle;
+    updateAstPreview();
+    toast('✓ Generated non-clobbering Asterisk 22 + Cell-Forward bundle');
+  } catch (e) { toast(e.message); }
+}
+
+function updateAstPreview() {
+  if (!state.astBundle) return;
+  const fname = document.getElementById('sel-ast-file').value;
+  document.getElementById('ast-preview').textContent = state.astBundle.files[fname] || '';
+}
+
+document.getElementById('btn-gen-asterisk').addEventListener('click', synthesizeAsterisk);
+document.getElementById('sel-ast-file').addEventListener('change', updateAstPreview);
+
+document.getElementById('btn-copy-ast').addEventListener('click', async () => {
+  const txt = document.getElementById('ast-preview').textContent;
+  await navigator.clipboard.writeText(txt);
+  toast('Copied to clipboard');
+});
+
+document.getElementById('btn-dl-ast').addEventListener('click', () => {
+  if (!state.astBundle) return toast('Synthesize bundle first');
+  const fname = document.getElementById('sel-ast-file').value;
+  const blob = new Blob([state.astBundle.files[fname] || ''], { type: 'text/plain' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = fname;
+  a.click();
+});
+
+document.getElementById('btn-bk-add').addEventListener('click', async () => {
+  try {
+    const book = document.getElementById('bk-type').value;
+    const number = document.getElementById('bk-num').value.trim();
+    const name = document.getElementById('bk-name').value.trim();
+    await api('/api/sip/books', { book, number, name });
+    document.getElementById('bk-num').value = '';
+    document.getElementById('bk-name').value = '';
+    toast(`✓ Added ${number} to ${book}`);
+    await refreshStatus();
+  } catch (e) { toast(e.message); }
+});
+
+document.querySelectorAll('.sip-act').forEach((btn) => {
+  btn.addEventListener('click', async () => {
+    try {
+      await api('/api/sip/control', { action: btn.dataset.act });
+      toast(`✓ SIP ${btn.dataset.act} executed`);
+      await refreshStatus();
+    } catch (e) { toast(e.message); }
+  });
+});
+
+document.getElementById('btn-dial').addEventListener('click', async () => {
+  try {
+    const to = document.getElementById('inp-dial-num').value.trim();
+    await api('/api/sip/control', { action: 'call', to });
+    toast(`✓ Dialing ${to}`);
+    await refreshStatus();
+  } catch (e) { toast(e.message); }
+});
+
+document.getElementById('btn-say').addEventListener('click', async () => {
+  try {
+    const text = document.getElementById('inp-say-text').value.trim();
+    await api('/api/sip/control', { action: 'say', text });
+    document.getElementById('inp-say-text').value = '';
+    toast('✓ Spoke utterance on active line');
+  } catch (e) { toast(e.message); }
+});
+
+document.getElementById('btn-dtmf').addEventListener('click', async () => {
+  try {
+    const digits = document.getElementById('inp-dtmf').value.trim();
+    await api('/api/sip/control', { action: 'dtmf', digits });
+    toast(`✓ Sent DTMF ${digits}`);
+  } catch (e) { toast(e.message); }
+});
+
+document.getElementById('btn-run-maneuver').addEventListener('click', async () => {
+  try {
+    const maneuverId = document.getElementById('mnv-id').value;
+    const target = document.getElementById('mnv-target').value.trim();
+    const proofOfRelationship = document.getElementById('mnv-proof').value.trim();
+    const attachAgent = document.getElementById('mnv-attach').checked;
+    const res = await api('/api/sip/maneuver', { maneuverId, target, proofOfRelationship, attachAgent });
+    toast(`✓ Launched ${maneuverId} (${res.run.runId})`);
+    state.selectedThreadId = res.run.threadId;
+    document.querySelector('[data-tab="threads"]').click();
+    await refreshStatus();
+  } catch (e) { toast(e.message); }
+});
+
+// Live SSE Stream
+function connectSse() {
+  const badge = document.getElementById('sse-badge');
+  try {
+    const es = new EventSource('/api/monitor/stream');
+    es.onopen = () => {
+      badge.textContent = 'Live Switchboard SSE Connected';
+      badge.className = 'badge live';
+    };
+    es.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.source === 'sip' || (msg.event && String(msg.event).startsWith('sip_'))) {
+          refreshStatus();
+        }
+      } catch {}
+    };
+    es.onerror = () => {
+      badge.textContent = 'Static Preview (Run `baffle --port 45960` for live Switchboard)';
+      badge.className = 'badge offline';
+    };
+  } catch {}
+}
+
+refreshStatus();
+connectSse();
+</script>
+</body>
+</html>

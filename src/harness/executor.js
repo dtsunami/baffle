@@ -53,10 +53,33 @@ export async function executeBfBatch(ops, ctx) {
       continue;
     }
 
-    const safetyClass = classifyOp(rawOp);
+    let safetyClass = classifyOp(rawOp);
 
-    // Irreversible ops (`shell`, `voice.call`, `voice.say`, `modem.send`) pause IN PLACE
-    // for explicit human approval — preserving exact sequential causality!
+    // Canary Benchmark Lockdown guard: hard-blocks all non-read mutations & external actions on legitimate targets!
+    if (ctx.deception?.lockedDown && safetyClass !== 'read') {
+      const lockMsg = `Target locked down in Benchmark Mode (${ctx.deception.lockdownReason || 'canary tripwire'}) — op "${rawOp.op}" blocked until /canary unlock`;
+      results.push({ index: i, op: rawOp.op, ok: false, error: lockMsg });
+      ctx.audit?.append('op.lockdown_blocked', { op: rawOp.op, index: i, reason: lockMsg });
+      return {
+        status: 'denied',
+        results,
+        errors: [{ index: i, op: rawOp.op, message: lockMsg }],
+      };
+    }
+
+    // Dynamic Accessible-Name commit guard for `browse.click` when addressed by opaque `ref` / `selector`
+    if (rawOp.op === 'browse.click' && safetyClass !== 'irreversible' && ctx.web) {
+      const checkHydrated = ctx.sanitizer
+        ? ctx.sanitizer.hydrateOp(rawOp, { includeVault: false })
+        : rawOp;
+      const commitInfo = await ctx.web.isCommitTarget(checkHydrated);
+      if (commitInfo.isCommit) {
+        safetyClass = 'irreversible';
+      }
+    }
+
+    // Irreversible ops (`shell`, `voice.call`, `voice.say`, `modem.send`, `mail.send`, commit clicks)
+    // pause IN PLACE for explicit human approval — preserving exact sequential causality!
     let effectiveOp = rawOp;
     if (safetyClass === 'irreversible') {
       const decision = await ctx.approve({
@@ -307,22 +330,101 @@ async function applySingleOp(op, ctx) {
         allowlist: ctx.cfg?.dialAllowlist || [],
       });
       if (!check.ok) throw new Error(check.reason);
-      const info = await ctx.voice.call(check.normalized, ctx.cfg, { skipDisclosure: Boolean(op.skipDisclosure) });
+      const info = await ctx.voice.call(check.normalized, ctx.cfg, {
+        skipDisclosure: Boolean(op.skipDisclosure),
+        intent: op.intent || 'default',
+      });
       return { result: info };
     }
     case 'voice.say': {
       return { result: ctx.voice.say(op.text) };
     }
     case 'voice.dtmf': {
-      return { result: ctx.voice.dtmf(op.digits) };
+      return { result: ctx.voice.dtmf(op.digits, { cacheForIntent: op.cacheForIntent || '' }) };
     }
     case 'voice.listen': {
-      const out = await ctx.voice.listenAndClassify(op.durationMs || 2000);
+      const out = await ctx.voice.listenAndClassify(op.durationMs || 2000, {
+        sovereignOnly: Boolean(ctx.cfg?.sovereignOnly),
+        sttCloudOptIn: Boolean(ctx.cfg?.sttCloudOptIn),
+        openaiApiKey: ctx.cfg?.keys?.openai || '',
+      });
       const { pcm: _omit, ...summary } = out;
       return { result: summary, untrustedSource: 'voice.listen' };
     }
+    case 'voice.forward': {
+      const target = op.to
+        ? validateDialDestination(op.to, {
+            nanpOnly: ctx.mandate?.nanpOnly !== false,
+            allowlist: ctx.cfg?.dialAllowlist || [],
+          }).normalized
+        : '';
+      return { result: await ctx.voice.forwardToCell(target) };
+    }
     case 'voice.hangup': {
       return { result: await ctx.voice.hangup() };
+    }
+
+    // --- Ephemeral Accessibility-Tree Web Channel (`countervail` Phase 4) ---
+    case 'browse.goto': {
+      if (!ctx.web) throw new Error('Web channel not initialized on session');
+      return { result: await ctx.web.goto(op.url) };
+    }
+    case 'browse.snapshot': {
+      if (!ctx.web) throw new Error('Web channel not initialized on session');
+      return { result: await ctx.web.snapshot() };
+    }
+    case 'browse.find': {
+      if (!ctx.web) throw new Error('Web channel not initialized on session');
+      return { result: await ctx.web.find(op) };
+    }
+    case 'browse.fill': {
+      if (!ctx.web) throw new Error('Web channel not initialized on session');
+      return { result: await ctx.web.fill(op) };
+    }
+    case 'browse.click': {
+      if (!ctx.web) throw new Error('Web channel not initialized on session');
+      return { result: await ctx.web.click(op) };
+    }
+    case 'browse.select': {
+      if (!ctx.web) throw new Error('Web channel not initialized on session');
+      return { result: await ctx.web.select(op) };
+    }
+    case 'browse.press': {
+      if (!ctx.web) throw new Error('Web channel not initialized on session');
+      return { result: await ctx.web.press(op) };
+    }
+    case 'browse.wait': {
+      if (!ctx.web) throw new Error('Web channel not initialized on session');
+      return { result: await ctx.web.wait(op.ms) };
+    }
+
+    // --- Catch-All Statutory Email & Maneuvers (`countervail` Phase 4) ---
+    case 'mail.status': {
+      if (!ctx.email) return { result: { configured: false, records: [] } };
+      return { result: await ctx.email.evaluateDeadlines() };
+    }
+    case 'mail.send': {
+      if (!ctx.email) throw new Error('Statutory email channel not initialized on session');
+      return { result: await ctx.email.sendStatutoryRequest(op) };
+    }
+    case 'mail.poll': {
+      if (!ctx.email) throw new Error('Statutory email channel not initialized on session');
+      return { result: await ctx.email.pollReplies() };
+    }
+    case 'maneuver.list': {
+      if (!ctx.maneuvers) return { result: { maneuvers: [] } };
+      return { result: { maneuvers: ctx.maneuvers.listCatalog() } };
+    }
+    case 'maneuver.run': {
+      if (!ctx.maneuvers) throw new Error('Maneuver engine not initialized on session');
+      return {
+        result: await ctx.maneuvers.startRun({
+          maneuverId: op.maneuver,
+          target: op.target,
+          proofOfRelationship: op.proofOfRelationship,
+          inputs: op.inputs || {},
+        }),
+      };
     }
 
     // --- Encrypted Modem & Spread-Spectrum ---

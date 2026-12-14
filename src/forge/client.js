@@ -205,6 +205,9 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
   let mergeOnly = sub === 'merge';
   let inspectOnly = sub === 'inspect';
   let cacheOnly = sub === 'cache';
+  let pushOnly = sub === 'push';
+  let pushArtifact = 'auto';
+  let pushPublic = false;
   let sftOnlyBackup = false;
   let fromAdapter = '';
   let mergedName = '';
@@ -312,7 +315,13 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
     } else if (a === '--resume') resumeAdapter = true;
     else if (a === '--merge' || a === '--merge-16bit') merge16bit = true;
     else if (a === '--export-gguf') exportGguf = argv[++i] || 'q4_k_m';
-    else if (a === '--push-to-hub' || a === '--hub-repo') pushToHub = argv[++i] || '';
+    else if (a === '--push-to-hub' || a === '--hub-repo' || a === '--repo') pushToHub = argv[++i] || '';
+    else if (a === '--push-only') pushOnly = true;
+    else if (a === '--lora-only') pushArtifact = 'lora';
+    else if (a === '--merged-only') pushArtifact = 'merged';
+    else if (a === '--artifact') pushArtifact = String(argv[++i] || 'auto').toLowerCase();
+    else if (a === '--public') pushPublic = true;
+    else if (a === '--private') pushPublic = false;
     else if (a === '--sft-file') {
       sftFile = argv[++i] || sftFile;
       sftFileExplicit = true;
@@ -404,6 +413,9 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
     loadIn4bitMode,
     inspectOnly,
     cacheOnly,
+    pushOnly,
+    pushArtifact,
+    pushPublic,
     probeEvery,
     probePrompts,
     probeMaxTokens,
@@ -442,25 +454,27 @@ export function formatForgeDryRunSummary(ctl) {
   const { cmd, args } = ctl.buildModalSpawnSpec({ includeJobId: false });
   const targetMergedLabel =
     ctl.mergedName || (ctl.sftOnlyBackup ? `${ctl.adapterName}_sft_only` : ctl.adapterName);
-  const modeTag = ctl.cacheOnly
-    ? ' [CPU WEIGHT CACHE PRE-STAGE ONLY — $0 GPU]'
-    : ctl.inspectOnly
-      ? ' [PREFLIGHT ARCH + LoRA + TEMPLATE INSPECT ONLY — 0 STEPS]'
-      : ctl.mergeOnly
-        ? ' [MERGE ONLY]'
-        : ctl.addSteps > 0
-          ? ` (+${ctl.addSteps} burst steps)`
-          : ctl.smokeSteps > 0
-            ? ` (${ctl.smokeSteps} steps)`
-            : ` (${ctl.numEpochs} epoch)`;
+  const modeTag = ctl.pushOnly
+    ? ` [CPU HF HUB UPLOAD ONLY (${ctl.pushArtifact.toUpperCase()}) — $0 GPU]`
+    : ctl.cacheOnly
+      ? ' [CPU WEIGHT CACHE PRE-STAGE ONLY — $0 GPU]'
+      : ctl.inspectOnly
+        ? ' [PREFLIGHT ARCH + LoRA + TEMPLATE INSPECT ONLY — 0 STEPS]'
+        : ctl.mergeOnly
+          ? ' [MERGE ONLY]'
+          : ctl.addSteps > 0
+            ? ` (+${ctl.addSteps} burst steps)`
+            : ctl.smokeSteps > 0
+              ? ` (${ctl.smokeSteps} steps)`
+              : ` (${ctl.numEpochs} epoch)`;
   const sftDesc =
-    ctl.mergeOnly || ctl.dpoOnly || ctl.inspectOnly || ctl.cacheOnly
+    ctl.mergeOnly || ctl.dpoOnly || ctl.inspectOnly || ctl.cacheOnly || ctl.pushOnly
       ? '(skipped)'
       : fs.existsSync(ctl.sftFile)
         ? `${ctl.sftFile} (${(fs.statSync(ctl.sftFile).size / (1024 * 1024)).toFixed(2)} MB)`
         : `${ctl.sftFile} (not generated yet — run \`baffle forge dataset\`)`;
   const dpoDesc =
-    ctl.mergeOnly || ctl.inspectOnly || ctl.cacheOnly
+    ctl.mergeOnly || ctl.inspectOnly || ctl.cacheOnly || ctl.pushOnly
       ? '(none needed)'
       : ctl.dpoFile && fs.existsSync(ctl.dpoFile)
         ? `${ctl.dpoFile} (${(fs.statSync(ctl.dpoFile).size / (1024 * 1024)).toFixed(2)} MB)`
@@ -469,8 +483,8 @@ export function formatForgeDryRunSummary(ctl) {
     `Baffle Forge LoRA SFT + DPO Trainer\n` +
     `  Base Model : ${ctl.baseModel} (family=${getModelSpec(ctl.baseModel).family || 'auto'}, 4bit=${ctl.loadIn4bitMode})\n` +
     `  Adapter    : /cache/loras/${ctl.adapterName}${ctl.fromAdapter ? ` (branched from /cache/loras/${ctl.fromAdapter}/sft_final_backup!)` : ctl.sftOnlyBackup ? '/sft_final_backup [UNWRAP DPO -> SFT-ONLY]' : ''} (rank=${ctl.loraRank}, maxSeq=${ctl.maxSeqLength}, lr=${ctl.learningRate}${ctl.gradAccum > 0 ? `, gradAccum=${ctl.gradAccum}` : ''})\n` +
-    `  GPU        : ${ctl.gpu}${modeTag}${ctl.resumeAdapter ? ' [RESUME]' : ''}${ctl.dpoOnly ? ` [DPO-ONLY · loss=${ctl.dpoLossType} · smooth=${ctl.dpoLabelSmoothing} · rpo=${ctl.dpoRpoAlpha} · beta=${ctl.dpoBeta} · lr=${ctl.dpoLr} · maxMargin=${ctl.dpoMaxMargin}${ctl.noHesitantDpo ? ' · syntax-only' : ''}]` : ''}\n` +
-    `  Exports    : merge16bit=${ctl.merge16bit} (-> /cache/merged/${targetMergedLabel}) · gguf=${ctl.exportGguf || 'none'}${ctl.pushToHub ? ` · hub=${ctl.pushToHub} (private)` : ''}\n` +
+    `  GPU        : ${ctl.pushOnly ? 'CPU-8core' : ctl.gpu}${modeTag}${ctl.resumeAdapter ? ' [RESUME]' : ''}${ctl.dpoOnly ? ` [DPO-ONLY · loss=${ctl.dpoLossType} · smooth=${ctl.dpoLabelSmoothing} · rpo=${ctl.dpoRpoAlpha} · beta=${ctl.dpoBeta} · lr=${ctl.dpoLr} · maxMargin=${ctl.dpoMaxMargin}${ctl.noHesitantDpo ? ' · syntax-only' : ''}]` : ''}\n` +
+    `  Exports    : merge16bit=${ctl.merge16bit} (-> /cache/merged/${targetMergedLabel}) · gguf=${ctl.exportGguf || 'none'}${ctl.pushToHub ? ` · hub=${ctl.pushToHub} (${ctl.pushPublic ? 'public' : 'private'})` : ''}\n` +
     `  SFT Data   : ${sftDesc}\n` +
     `  DPO Data   : ${dpoDesc}\n` +
     (ctl.includeTags || ctl.excludeTags
@@ -502,6 +516,9 @@ export class ForgeTrainController extends EventEmitter {
     this.loadIn4bitMode = opts.loadIn4bitMode || 'auto';
     this.inspectOnly = Boolean(opts.inspectOnly);
     this.cacheOnly = Boolean(opts.cacheOnly);
+    this.pushOnly = Boolean(opts.pushOnly);
+    this.pushArtifact = String(opts.pushArtifact || 'auto').toLowerCase();
+    this.pushPublic = Boolean(opts.pushPublic);
     this.smokeSteps = Number(opts.smokeSteps || 0);
     this.probeEvery = Number(opts.probeEvery || 0);
     this.probePrompts = Number(opts.probePrompts || 4);
@@ -713,7 +730,7 @@ export class ForgeTrainController extends EventEmitter {
   buildModalSpawnSpec({ includeJobId = true } = {}) {
     const runner = resolveModalRunner();
     const modalArgs = runner.prefixArgs.map((x) => (x.endsWith('ephemeral_vllm.py') ? TRAINER_SCRIPT : x));
-    const skipData = this.mergeOnly || this.inspectOnly || this.cacheOnly;
+    const skipData = this.mergeOnly || this.inspectOnly || this.cacheOnly || this.pushOnly;
     const args = [
       ...(runner.prefixArgs[0] === '-m' && includeJobId ? ['-W', 'ignore'] : []),
       ...modalArgs,
@@ -774,6 +791,9 @@ export class ForgeTrainController extends EventEmitter {
       ...(this.merge16bit ? ['--merge-16bit'] : []),
       ...(this.exportGguf ? ['--export-gguf', this.exportGguf] : []),
       ...(this.pushToHub ? ['--push-to-hub', this.pushToHub] : []),
+      ...(this.pushOnly ? ['--push-only'] : []),
+      ...(this.pushArtifact && this.pushArtifact !== 'auto' ? ['--push-artifact', this.pushArtifact] : []),
+      ...(this.pushPublic ? ['--push-public'] : []),
       ...(this.includeTags ? ['--include-tags', this.includeTags] : []),
       ...(this.excludeTags ? ['--exclude-tags', this.excludeTags] : []),
       ...(this.replayRatio > 0 ? ['--replay-ratio', String(this.replayRatio)] : []),
@@ -787,10 +807,10 @@ export class ForgeTrainController extends EventEmitter {
   }
 
   start() {
-    if (!this.mergeOnly && !this.dpoOnly && !this.inspectOnly && !this.cacheOnly && !fs.existsSync(this.sftFile)) {
+    if (!this.mergeOnly && !this.dpoOnly && !this.inspectOnly && !this.cacheOnly && !this.pushOnly && !fs.existsSync(this.sftFile)) {
       throw new Error(`Missing ${this.sftFile} — run \`baffle forge dataset\` first.`);
     }
-    if (this.dpoOnly && !this.inspectOnly && !this.cacheOnly && (!this.dpoFile || !fs.existsSync(this.dpoFile))) {
+    if (this.dpoOnly && !this.inspectOnly && !this.cacheOnly && !this.pushOnly && (!this.dpoFile || !fs.existsSync(this.dpoFile))) {
       throw new Error(`Missing ${this.dpoFile} — run \`baffle forge dataset\` first.`);
     }
     fs.mkdirSync(this.jobDir, { recursive: true });

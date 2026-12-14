@@ -20,11 +20,13 @@ USAGE
   baffle -p "summarize README.md"  one-shot headless print mode (wipes keys on exit)
   baffle --pocket                  serve Baffle Pocket iOS PWA + print terminal QR to install offline!
   baffle --resume [id]             resume sentinel-redacted session (hydrates w/ vault unlock)
+  baffle appliance [--port 8080] [--host 0.0.0.0]  run 24/7 Pi 4 / Pi 5 home SIP shield & 1-click Web UI (/app.html)
+  baffle decoy-node [--persona <id>] [--hub <url>] [--secret <hex>]  run Pi cluster Anti-ARTEX / crypto wallet mimic node
   baffle serve [-m <model>] [--modal [gpu]] [--lora <id>] [--port 8090]  serve E2EE Modal worker as local OpenAI /v1 API (for davai --baffle!)
   baffle doctor [--json]           check environment, keys, vault, sandbox, audit chain & audio (also /doctor)
       --fix [-y]                   print a fix command for each failing check and run it only on explicit "y"
   baffle model teardown [--all|--dry-run|--json|<ap-...>]  destroy active Modal app instances (also baffle modal ...)
-  baffle forge <profiles|pathclear|dataset|validate|distill|cache|inspect|train|resume|merge|quantize|eval|jobs|diag>  Sovereign LoRA SFT/cDPO CLI
+  baffle forge <profiles|pathclear|dataset|validate|distill|rollout|cache|inspect|train|resume|merge|quantize|eval|jobs|diag>  Sovereign LoRA SFT/RFT/cDPO CLI
 
 OPTIONS
   -p, --print              headless stdout mode (no TUI)
@@ -179,9 +181,9 @@ export function parseBaffleArgs(argv) {
         out.overrides.BAFFLE_PROVIDER = next();
         break;
       case '--modal': {
-        const maybeGpu = argv[i + 1] && !argv[i + 1].startsWith('-') ? next() : '4xh100';
-        out.modalGpu = maybeGpu;
-        out.overrides.BAFFLE_MODAL_GPU = maybeGpu;
+        const explicitGpu = argv[i + 1] && !argv[i + 1].startsWith('-') ? next() : null;
+        out.modalGpu = explicitGpu || 'auto';
+        if (explicitGpu) out.overrides.BAFFLE_MODAL_GPU = explicitGpu;
         break;
       }
       case '--obfuscate':
@@ -410,7 +412,7 @@ export async function runModelCli(
 }
 
 export async function runServeCli(argv = [], { stdout = process.stdout, stderr = process.stderr } = {}) {
-  let model = 'inkling-2-mini';
+  let model = process.env.BAFFLE_MODAL_MODEL || 'ripple-65b-preview';
   let gpu = null;
   let lora = undefined;
   let maxModelLen = undefined;
@@ -435,7 +437,7 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
           `bridge (http://127.0.0.1:8090/v1), and launches the linked \`davai\` Ink TUI directly\n` +
           `in the SAME terminal (with live E2EE GPU telemetry in StatusBar + \`/bridge\` / \`ctrl+b\`)!\n\n` +
           `Options:\n` +
-          `  -m, --model <id>       model alias or HF repo (default: inkling-2-mini; e.g. ripple-65b-preview, arex-2, deepseek-v4.1-flash-1017)\n` +
+          `  -m, --model <id>       model alias or HF repo (default: ripple-65b-preview + v4; e.g. inkling-2-mini, arex-2, deepseek-v4.1-flash-1017)\n` +
           `      --modal [gpu]      GPU preset (default: auto for model; e.g. 1xb300, 1xb200, rtx-pro-6000, 4xh100, 4xb200)\n` +
           `      --gpu <gpu>        alias for --modal <gpu>\n` +
           `      --lora <name>      LoRA adapter on baffle-hf-cache (or "none" for base weights)\n` +
@@ -681,8 +683,91 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
   return 0;
 }
 
+export async function runApplianceCli(argv = [], { stdout = process.stdout, stderr = process.stderr } = {}) {
+  let host = process.env.BAFFLE_APPLIANCE_HOST || '0.0.0.0';
+  let port = Number(process.env.BAFFLE_APPLIANCE_PORT || 8080);
+  let cwd = process.cwd();
+
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '-h' || a === '--help') {
+      stdout.write(
+        `Usage: baffle appliance [--port 8080] [--host 0.0.0.0] [-C <dir>]\n\n` +
+          `Starts Baffle in persistent 24/7 Home Appliance mode (Pi 4 / Pi 5 / Home Server):\n` +
+          `  - Serves the VS Code + Jupyter + Pi-hole style Home App at / (and /app.html)\n` +
+          `  - Enforces first-boot 1-click passphrase claim & HttpOnly LAN session cookies\n` +
+          `  - Keeps pure-JS SIP Call Shield + 2-Leg Cell Whisper Forwarding online 24/7\n`,
+      );
+      return 0;
+    } else if (a === '--port') {
+      port = Number(argv[++i] || 8080);
+    } else if (a === '--host' || a === '--bind') {
+      host = argv[++i] || '0.0.0.0';
+    } else if (a === '-C' || a === '--cwd') {
+      cwd = path.resolve(argv[++i] || cwd);
+    } else if (a.startsWith('-')) {
+      throw new UsageError(`Unknown flag for \`baffle appliance\`: ${a}`);
+    }
+  }
+
+  const { createBaffleSession, resolveBaffleHome } = await import('../src/session/bootstrap.js');
+  const { startMonitorServer } = await import('../src/server/monitor_server.js');
+  const { detectApplianceHardware, detectLanIpv4 } = await import('../src/appliance/hardware.js');
+
+  const home = resolveBaffleHome();
+  const hw = detectApplianceHardware();
+  const sess = await createBaffleSession({ cwd });
+  const srv = await startMonitorServer({
+    host,
+    port,
+    home,
+    session: sess,
+    applianceMode: true,
+  });
+
+  const lanIp = detectLanIpv4();
+  const claimed = srv.applianceAuth.isClaimed();
+
+  // If the box rebooted after power loss and `vault.enc` exists (locked) + unencrypted ntfy fallback is configured,
+  // send a quiet reboot notification so the owner knows to tap & unlock RAM vault!
+  if (claimed && !sess.vault.unlocked && sess.switchboard?.config.ntfyEnabled) {
+    void sess.switchboard
+      .notifyAndForward(null, {
+        event: 'appliance-rebooted',
+        title: '🍓 Baffle Pi Rebooted — Tap to Unlock Vault',
+        message: `Open http://${lanIp}:${srv.port}/ to unlock your Argon2id vault in RAM after power cycle.`,
+        skipCellForward: true,
+      })
+      .catch(() => {});
+  }
+
+  stderr.write(
+    `\n  ╭────────────────────────────────────────────────────────────────────╮\n` +
+      `  │  🍓 Baffle Home Appliance Running — ${hw.profile.badge.padEnd(28)} │\n` +
+      `  │  Web UI (LAN) : http://${lanIp}:${srv.port}/${' '.repeat(Math.max(1, 35 - `${lanIp}:${srv.port}`.length))}│\n` +
+      `  │  Status       : ${(claimed ? 'Claimed (Sign in to unlock Vault)' : 'First-Boot Ready (1-Click Setup!)').padEnd(48)} │\n` +
+      `  ╰────────────────────────────────────────────────────────────────────╯\n\n`,
+  );
+
+  await new Promise((resolve) => {
+    process.once('SIGINT', resolve);
+    process.once('SIGTERM', resolve);
+  });
+
+  await srv.close();
+  await sess.teardown('appliance-stop');
+  return 0;
+}
+
 async function main() {
   const rawArgv = process.argv.slice(2);
+  if (rawArgv[0] === 'appliance') {
+    return runApplianceCli(rawArgv.slice(1));
+  }
+  if (rawArgv[0] === 'decoy-node' || rawArgv[0] === 'decoy') {
+    const { runDecoyNodeCli } = await import('../src/ui/commands/canary_deception.js');
+    return runDecoyNodeCli(rawArgv.slice(1));
+  }
   if (rawArgv[0] === 'serve') {
     return runServeCli(rawArgv.slice(1));
   }
@@ -795,7 +880,17 @@ async function main() {
       const files =
         targets.length > 0
           ? targets
-          : ['staged_seeds.jsonl', 'sft_trajectories.jsonl', 'sft_instruct.jsonl', 'sft_tx_64ctx.jsonl', 'dpo_pairs.jsonl']
+          : [
+              'staged_seeds.jsonl',
+              'sft_trajectories.jsonl',
+              'sft_instruct.jsonl',
+              'sft_tx_64ctx.jsonl',
+              'sft_onpolicy_rft.jsonl',
+              'sft_onpolicy_rft_v3.jsonl',
+              'sft_onpolicy_rft_v4.jsonl',
+              'dpo_pairs.jsonl',
+              'dpo_onpolicy.jsonl',
+            ]
               .map((fn) => path.join(dataDir, fn))
               .filter((fp) => fs.existsSync(fp));
       if (!files.length) {
@@ -1061,7 +1156,7 @@ async function main() {
       process.stdout.write(JSON.stringify(summarizeForgeTelemetry(target.dir), null, 2) + '\n');
       return 0;
     }
-    if (['train', 'resume', 'merge', 'inspect', 'cache'].includes(sub)) {
+    if (['train', 'resume', 'merge', 'inspect', 'cache', 'push'].includes(sub)) {
       const {
         ForgeTrainController,
         parseForgeTrainArgs,
@@ -1076,17 +1171,24 @@ async function main() {
         return 0;
       }
 
-      if (!parsed.mergeOnly && !parsed.dpoOnly && !parsed.inspectOnly && !parsed.cacheOnly && !fs.existsSync(parsed.sftFile)) {
+      if (parsed.pushOnly && !parsed.pushToHub) {
+        process.stderr.write(
+          'Usage: baffle forge push -m <model> --adapter <checkpoint> --push-to-hub <hf-user>/<repo> [--lora-only|--merged-only] [--public]\n',
+        );
+        return 2;
+      }
+
+      if (!parsed.mergeOnly && !parsed.dpoOnly && !parsed.inspectOnly && !parsed.cacheOnly && !parsed.pushOnly && !fs.existsSync(parsed.sftFile)) {
         process.stderr.write(`Missing ${parsed.sftFile} — run \`baffle forge dataset\` first.\n`);
         return 1;
       }
-      if (parsed.dpoOnly && !parsed.inspectOnly && !parsed.cacheOnly && (!parsed.dpoFile || !fs.existsSync(parsed.dpoFile))) {
+      if (parsed.dpoOnly && !parsed.inspectOnly && !parsed.cacheOnly && !parsed.pushOnly && (!parsed.dpoFile || !fs.existsSync(parsed.dpoFile))) {
         process.stderr.write(`Missing ${parsed.dpoFile} — run \`baffle forge dataset\` first.\n`);
         return 1;
       }
 
       const useInteractivePane =
-        process.stdout.isTTY && process.stdin.isTTY && !parsed.noTui && !parsed.inspectOnly && !parsed.cacheOnly;
+        process.stdout.isTTY && process.stdin.isTTY && !parsed.noTui && !parsed.inspectOnly && !parsed.cacheOnly && !parsed.pushOnly;
       if (useInteractivePane) {
         const [{ default: React }, { render }, { ForgeTrainPane }] = await Promise.all([
           import('react'),
@@ -1228,12 +1330,13 @@ async function main() {
       try {
         let spinupSec = null;
         if (parsedEvalArgs.modalGpu) {
-          const targetModel = parsedEvalArgs.overrides.BAFFLE_MODEL || 'inkling-2-mini';
+          const targetModel = parsedEvalArgs.overrides.BAFFLE_MODEL || 'ripple-65b-preview';
+          const effEvalGpu = parsedEvalArgs.modalGpu === 'auto' ? undefined : parsedEvalArgs.modalGpu;
           process.stderr.write(
-            `[forge eval] Spawning ephemeral Modal ${parsedEvalArgs.modalGpu.toUpperCase()} for ${targetModel}${loraArg ? ` (lora=${loraArg})` : ''}…\n`,
+            `[forge eval] Spawning ephemeral Modal ${(effEvalGpu || s.modalManager.gpuConfig.gpu).toUpperCase()} for ${targetModel}${loraArg ? ` (lora=${loraArg})` : ''}…\n`,
           );
           const st = await s.modalManager.spawn({
-            gpu: parsedEvalArgs.modalGpu,
+            gpu: effEvalGpu,
             model: targetModel,
             lora: loraArg,
             onLog: (l) => process.stderr.write(`  [modal] ${l}\n`),
@@ -1278,8 +1381,53 @@ async function main() {
       }
       return 0;
     }
+    if (sub === 'rollout' || sub === 'rft') {
+      const {
+        parseForgeRolloutArgs,
+        formatForgeRolloutDryRun,
+        ForgeRolloutController,
+        validateForgeJsonlFile,
+      } = await import('../src/forge/index.js');
+      const { reapAllTrackedModalResourcesSync } = await import('../src/baffle/modal_reaper.js');
+      const home = resolveBaffleHome();
+      const cfg = parseForgeRolloutArgs(rawArgv.slice(2), { home });
+      process.stdout.write(formatForgeRolloutDryRun(cfg) + '\n');
+      if (cfg.dryRun) return 0;
+
+      const ctl = new ForgeRolloutController(cfg);
+      const rollSig = () => {
+        ctl.abort();
+        reapAllTrackedModalResourcesSync();
+        process.exit(130);
+      };
+      process.once('SIGINT', rollSig);
+      process.once('SIGTERM', rollSig);
+      ctl.on('log', (line) => process.stderr.write(`  [modal] ${line}\n`));
+      try {
+        const res = await ctl.run();
+        const val = fs.existsSync(res.outBlended) && res.blendedV3Total > 0 ? validateForgeJsonlFile(res.outBlended) : null;
+        const failStr = Object.entries(res.failureReasons || {})
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 6)
+          .map(([k, n]) => `${k}=${n}`)
+          .join(', ');
+        process.stdout.write(
+          `\n✓ Phase 3 On-Policy Execution-Verified Rollouts Complete!\n` +
+            `  Pass 1 Solved    : ${res.pass1Solved}/${res.totalTasks} (${res.passAtK}% Pass@${res.samplesPerTask})\n` +
+            `  Turn-2 Recovered : ${res.turn2Recovered}/${res.liveRecoveryAttempted} live CoW sandbox errors fixed (Turn 1 loss-masked to -100)\n` +
+            `  RFT Winners      : ${res.rftWinnersWritten} -> ${res.outRft}\n` +
+            `  Ready v3 SFT Mix : ${res.blendedV3Total} rows (${res.replayAdded} 64k replay rows blended) -> ${res.outBlended}${val ? ` [${val.ok ? 'VALID' : 'ISSUES'}]` : ''}\n` +
+            `  On-Policy cDPO   : ${res.onPolicyDpoPairs} pairs -> ${res.outDpo}\n` +
+            (failStr ? `  Unsolved reasons : ${failStr}\n` : ''),
+        );
+        return val && !val.ok ? 1 : 0;
+      } finally {
+        process.off('SIGINT', rollSig);
+        process.off('SIGTERM', rollSig);
+      }
+    }
     process.stderr.write(
-      'Usage: baffle forge <profiles | pathclear | bench | dataset [outDir] | validate [files...] | distill | cache | inspect | train | resume | merge | quantize | eval [A0|A1] | jobs | diag>\n',
+      'Usage: baffle forge <profiles | pathclear | bench | dataset [outDir] | validate [files...] | distill | rollout | cache | inspect | train | resume | merge | push | quantize | eval [A0|A1] | jobs | diag>\n',
     );
     return 2;
   }
@@ -1416,7 +1564,8 @@ async function main() {
       `\n  [baffle-monitor] Live Studio & Telemetry Server listening on ${monitorSrv.url}\n` +
         `    · Modal Launchpad & CLI : ${monitorSrv.serveUrl}\n` +
         `    · Inference Theory/Lab  : ${monitorSrv.labUrl}\n` +
-        `    · Forge LoRA Workbench  : ${monitorSrv.forgeUrl}\n\n`,
+        `    · Forge LoRA Workbench  : ${monitorSrv.forgeUrl}\n` +
+        `    · SIP Shield & Threads  : ${monitorSrv.sipUrl}\n\n`,
     );
   }
 
@@ -1435,9 +1584,12 @@ async function main() {
       if (args.maxModelLen) daemonSession.modalManager.configuredMaxModelLen = args.maxModelLen;
       monitorSrv.attachSession(daemonSession);
       if (args.modalGpu) {
-        process.stderr.write(`  [baffle-monitor] Spawning E2EE Modal ${args.modalGpu.toUpperCase()} worker…\n`);
+        const effMonGpu = args.modalGpu === 'auto' ? undefined : args.modalGpu;
+        process.stderr.write(
+          `  [baffle-monitor] Spawning E2EE Modal ${(effMonGpu || daemonSession.modalManager.gpuConfig.gpu).toUpperCase()} worker…\n`,
+        );
         await daemonSession.modalManager.spawn({
-          gpu: args.modalGpu,
+          gpu: effMonGpu,
           lora: args.lora || null,
           maxModelLen: args.maxModelLen,
           onLog: (l) => process.stderr.write(`    ${l}\n`),

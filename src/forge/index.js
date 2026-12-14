@@ -17,6 +17,7 @@ export {
 export {
   buildForgeDataset,
   buildSeedPositiveExamples,
+  canonicalizeMultilinePayloads,
   synthesizeNegativeVariant,
   hashConversationMessages,
   DPO_FAILURE_MODE_WEIGHTS,
@@ -72,6 +73,16 @@ export {
   parsePathclearArgs,
   forgePathclearCli,
 } from './pathclear.js';
+export {
+  buildRolloutTasks,
+  evaluateRolloutCandidate,
+  selectBestRolloutForTask,
+  sanitizeReplayAssistantTurn,
+  blendOnPolicyWithReplay,
+  parseForgeRolloutArgs,
+  formatForgeRolloutDryRun,
+  ForgeRolloutController,
+} from './rollout.js';
 export {
   ForgeTrainController,
   parseForgeTrainArgs,

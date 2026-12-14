@@ -15,6 +15,7 @@ import { useLineEditor } from './editor.js';
 import { FountainQrPane } from './FountainQrPane.js';
 import { ForgeTrainPane } from './ForgeTrainPane.js';
 import { TxPane, formatPreviewBlock, truncateInline } from './TxPane.js';
+import { SipSwitchboardPane } from './SipSwitchboardPane.js';
 
 const h = React.createElement;
 const COMPOSER_RESERVED_CTRL = new Set(['x']);
@@ -28,6 +29,15 @@ const SLASH_COMMANDS = [
   { cmd: '/clear', desc: 'drop in-memory conversation context' },
   { cmd: '/history', desc: 'recent prompts across sessions' },
   { cmd: '/replay', desc: 're-run a prompt from /history' },
+  { cmd: '/context', desc: 'token usage breakdown & paste manager', subs: ['drop-pastes'] },
+  { cmd: '/compact', desc: 'manual context compaction trigger' },
+  { cmd: '/tps', desc: 'per-turn TTFT & tok/s throughput rollup' },
+  { cmd: '/sessions', desc: 'list recent sentinel-redacted sessions' },
+  { cmd: '/stream', desc: 'read back Turn-N streamed <think> reasoning' },
+  { cmd: '/keys', desc: 'configure provider API keys', subs: ['anthropic', 'openrouter', 'gemini', 'openai', 'grok'] },
+  { cmd: '/env', desc: 'switch ~/.baffle/.env.<profile>' },
+  { cmd: '/config', desc: 'inspect resolved config & posture' },
+  { cmd: '/yolo', desc: 'toggle auto-approve on irreversible ops', subs: ['on', 'off'] },
   { cmd: '/doctor', desc: 'environment & security posture check' },
   { cmd: '/status', desc: 'session, vault, router, SIP, Modal & P2P state' },
   { cmd: '/audit', desc: 'verify SHA-256 receipt hash chain' },
@@ -38,11 +48,44 @@ const SLASH_COMMANDS = [
   { cmd: '/shard', desc: 'ZDR multi-provider turn rotation', subs: ['on', 'off'] },
   { cmd: '/sovereign', desc: 'hard-block 3rd-party clouds', subs: ['on', 'off'] },
   { cmd: '/chaff', desc: 'synthetic decoy queries per turn', subs: ['0', '1', '2', '3', '4'] },
+  {
+    cmd: '/canary',
+    desc: 'Anti-ARTEX & crypto wallet traps, Pi cluster & replay',
+    subs: ['status', 'personas', 'plant', 'test', 'tarpit', 'sessions', 'replay', 'cluster', 'unlock'],
+  },
   { cmd: '/model', desc: 'switch model, pair, effort, or teardown', subs: ['pair', 'unpair', 'effort', 'teardown'] },
   { cmd: '/modal', desc: 'ephemeral E2EE Modal GPU cluster', subs: ['spawn', 'up', 'status', 'logs', 'bench', 'hf-token', 'kill', 'down', 'teardown'] },
   { cmd: '/forge', desc: 'sovereign LoRA SFT/cDPO & eval', subs: ['profiles', 'dataset', 'cache', 'inspect', 'train', 'resume', 'merge', 'studio', 'jobs', 'diag', 'ctl', 'eval'] },
-  { cmd: '/sip', desc: 'ephemeral cross-platform SIP line', subs: ['setup', 'listen', 'call', 'say', 'dtmf', 'takeover', 'hangup', 'status'] },
-  { cmd: '/rendezvous', desc: 'speakerphone cell-call -> P2P E2EE link', subs: ['init', 'join', 'status', 'close'] },
+  {
+    cmd: '/sip',
+    desc: 'adversarial SIP shield, cell forwarder & thread UI',
+    subs: [
+      'pane',
+      'check',
+      'setup',
+      'forward',
+      'screen',
+      'notify',
+      'book',
+      'books',
+      'threads',
+      'log',
+      'attach',
+      'simulate',
+      'hardening',
+      'asterisk',
+      'listen',
+      'call',
+      'say',
+      'dtmf',
+      'takeover',
+      'hangup',
+      'status',
+    ],
+  },
+  { cmd: '/maneuver', desc: 'Standing-Mandate anti-friction maneuvers', subs: ['list', 'run', 'runs'] },
+  { cmd: '/mail', desc: 'catch-all statutory email & deadlines', subs: ['status', 'dns', 'poll', 'complaint'] },
+  { cmd: '/rendezvous', desc: 'speakerphone cell-call -> P2P SRTP link', subs: ['init', 'join', 'verify-sas', 'status', 'close'] },
   { cmd: '/sync', desc: 'air-gap iPhone Pocket & Fountain-QR sync', subs: ['pickup', 'dropoff', 'fountain', 'pocket', 'dsss-tx', 'css-tx', 'dsss-rx'] },
   { cmd: '/modem', desc: 'encrypted AFSK/BPSK/QPSK/DSSS/CSS modem', subs: ['devices', 'test', 'send'] },
 ];
@@ -122,6 +165,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
   const [fountainState, setFountainState] = useState(null);
   const [forgeController, setForgeController] = useState(null);
   const [txPaneOpen, setTxPaneOpen] = useState(false);
+  const [sipPaneOpen, setSipPaneOpen] = useState(false);
   const [txMode, setTxMode] = useState(false);
   const [modalLogs, setModalLogs] = useState([]);
   const [showModalLogs, setShowModalLogs] = useState(true);
@@ -369,11 +413,28 @@ export function App({ session, initialInput, modalAutoSpawn }) {
     };
   }, [agent, push, sanitizer, stdout]);
 
+  useEffect(() => {
+    const sb = session.switchboard;
+    if (!sb) return undefined;
+    const onSbEv = (ev) => {
+      if (ev.event === 'sip_notification') {
+        push({
+          role: 'info',
+          text:
+            `  🛡️ [SIP Switchboard] ${ev.title}: ${ev.message}` +
+            (ev.threadId ? ` (view: \`/sip log ${ev.threadId}\` · attach agent: \`/sip attach ${ev.threadId}\`)` : ''),
+        });
+      }
+    };
+    sb.on('event', onSbEv);
+    return () => sb.off('event', onSbEv);
+  }, [push, session.switchboard]);
+
   useInput((ch, key) => {
-    if (key.ctrl && ch === 'l' && !approval && !fountainState && !forgeController && !txPaneOpen) {
+    if (key.ctrl && ch === 'l' && !approval && !fountainState && !forgeController && !txPaneOpen && !sipPaneOpen) {
       setShowModalLogs((v) => !v);
     }
-    if (key.ctrl && ch === 'c' && !forgeController && !txPaneOpen) {
+    if (key.ctrl && ch === 'c' && !forgeController && !txPaneOpen && !sipPaneOpen) {
       if (busy) {
         agent.cancel();
       } else if (!composerHasTextRef.current) {
@@ -419,6 +480,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           openFountainPane: (st) => setFountainState(st),
           openForgePane: (ctl) => setForgeController(ctl),
           openTxPane: () => setTxPaneOpen(true),
+          openSipPane: () => setSipPaneOpen(true),
           onReplay: (replayText) => submitLineRef.current(replayText),
           exit,
         });
@@ -461,7 +523,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
 
   const editor = useLineEditor({
     initialHistory: session.history?.all() ?? [],
-    isActive: !approval && !fountainState && !forgeController && !txPaneOpen,
+    isActive: !approval && !fountainState && !forgeController && !txPaneOpen && !sipPaneOpen,
     multiline: true,
     enableHistory: true,
     enableSearch: true,
@@ -505,8 +567,9 @@ export function App({ session, initialInput, modalAutoSpawn }) {
     ranInit.current = true;
     (async () => {
       if (modalAutoSpawn) {
+        const effGpu = modalAutoSpawn === 'auto' ? session.modalManager.gpuConfig.gpu : modalAutoSpawn;
         const loraSuffix = session.modalManager.activeLora ? ` ${session.modalManager.activeLora}` : '';
-        await submitLine(`/modal spawn ${modalAutoSpawn}${loraSuffix ? ` ${session.modalManager.model}${loraSuffix}` : ''}`);
+        await submitLine(`/modal spawn ${effGpu}${loraSuffix ? ` ${session.modalManager.model}${loraSuffix}` : ''}`);
       }
       if (initialInput) {
         await submitLine(initialInput);
@@ -661,7 +724,14 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           onSubmit: submitLine,
         })
       : null,
-    !approval && !fountainState && !forgeController && !txPaneOpen
+    sipPaneOpen
+      ? h(SipSwitchboardPane, {
+          session,
+          onClose: () => setSipPaneOpen(false),
+          onAttachThread: (tid) => submitLine(`/sip attach ${tid}`),
+        })
+      : null,
+    !approval && !fountainState && !forgeController && !txPaneOpen && !sipPaneOpen
       ? h(
           Box,
           { flexDirection: 'column', paddingX: 1, marginTop: 1 },

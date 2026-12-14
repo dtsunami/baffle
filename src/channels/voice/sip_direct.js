@@ -334,16 +334,94 @@ export class SipDirectTransport extends EventEmitter {
       body: sdp,
     });
     this.#sendSip(resp, this.call.remoteHost, this.call.remotePort);
+    this.call.toTag = toTag;
     this.call.state = 'up';
     this.#startRtpPump();
     this.emit('call-up', { callId: this.call.callId, direction: 'inbound' });
   }
 
-  #buildResponse(reqMsg, status, reason, { toTag, contentType, body = '' } = {}) {
+  /**
+   * Decline a ringing inbound call pre-answer (`603 Decline` — zero live-line confirmation for blocklisted numbers!).
+   */
+  rejectIncoming({ status = 603, reason = 'Decline' } = {}) {
+    if (!this.call || this.call.state !== 'ringing' || !this.call.inviteMsg) {
+      return { rejected: false };
+    }
+    const c = this.call;
+    this.call = null;
+    const toTag = crypto.randomBytes(4).toString('hex');
+    const resp = this.#buildResponse(c.inviteMsg, status, reason, { toTag });
+    this.#sendSip(resp, c.remoteHost, c.remotePort);
+    this.emit('hangup', { callId: c.callId, by: 'shield-reject', status });
+    return { rejected: true, callId: c.callId, status };
+  }
+
+  /**
+   * Forward a ringing inbound call straight to the operator's cell phone via SIP `302 Moved Temporarily`!
+   */
+  redirectIncoming(targetNumber) {
+    if (!this.call || this.call.state !== 'ringing' || !this.call.inviteMsg) {
+      throw new Error('No ringing inbound call to redirect');
+    }
+    const cleanTarget = String(targetNumber).replace(/[^\d+]/g, '').replace(/^\+/, '');
+    if (!cleanTarget) throw new Error('Invalid redirect target number');
+    const c = this.call;
+    this.call = null;
+    const toTag = crypto.randomBytes(4).toString('hex');
+    const contactOverride = `<sip:${cleanTarget}@${this.server}>`;
+    const resp = this.#buildResponse(c.inviteMsg, 302, 'Moved Temporarily', {
+      toTag,
+      contactOverride,
+    });
+    this.#sendSip(resp, c.remoteHost, c.remotePort);
+    this.emit('forwarded', { callId: c.callId, target: cleanTarget, method: '302-redirect' });
+    return { forwarded: true, callId: c.callId, target: cleanTarget, method: '302-redirect' };
+  }
+
+  /**
+   * Blind-transfer an answered/screened SIP call to the operator's cell phone via RFC 3515 `REFER`!
+   */
+  transferActiveCall(targetNumber) {
+    if (!this.call || this.call.state !== 'up') {
+      throw new Error('No active answered call to transfer');
+    }
+    const cleanTarget = String(targetNumber).replace(/[^\d+]/g, '').replace(/^\+/, '');
+    if (!cleanTarget) throw new Error('Invalid transfer target number');
+    const c = this.call;
+    const contactIp = this.publicIp || this.localIp;
+    const branch = `z9hG4bK-${crypto.randomBytes(6).toString('hex')}`;
+    const dialogTarget = c.dialogTarget || `sip:${this.server}`;
+    const referUri = `sip:${cleanTarget}@${this.server}`;
+    const cseq = (c.cseq || 2) + 1;
+    c.cseq = cseq;
+    const refer = [
+      `REFER ${dialogTarget} SIP/2.0`,
+      `Via: SIP/2.0/UDP ${contactIp}:${this.localSipPort};rport;branch=${branch}`,
+      `Max-Forwards: 70`,
+      `From: <sip:${this.username}@${this.server}>;tag=${c.fromTag || crypto.randomBytes(4).toString('hex')}`,
+      `To: ${c.toHeader}`,
+      `Call-ID: ${c.callId}`,
+      `CSeq: ${cseq} REFER`,
+      `Refer-To: <${referUri}>`,
+      `Referred-By: <sip:${this.username}@${this.server}>`,
+      `Contact: <sip:${this.username}@${contactIp}:${this.localSipPort}>`,
+      `User-Agent: baffle/0.1`,
+      `Content-Length: 0`,
+      '',
+      '',
+    ].join('\r\n');
+    this.#sendSip(refer, c.remoteHost || this.server, c.remotePort || this.port);
+    this.emit('forwarded', { callId: c.callId, target: cleanTarget, method: 'REFER' });
+    return { forwarded: true, callId: c.callId, target: cleanTarget, method: 'REFER' };
+  }
+
+  #buildResponse(reqMsg, status, reason, { toTag, contentType, contactOverride, body = '' } = {}) {
     const vias = Array.isArray(reqMsg.headers.via) ? reqMsg.headers.via : [reqMsg.headers.via];
     let toHdr = reqMsg.headers.to || '';
     if (toTag && !/;tag=/i.test(toHdr)) toHdr = `${toHdr};tag=${toTag}`;
     const bodyBytes = Buffer.byteLength(body, 'utf8');
+    const contactVal =
+      contactOverride || `<sip:${this.username}@${this.publicIp || this.localIp}:${this.localSipPort}>`;
     const lines = [
       `SIP/2.0 ${status} ${reason}`,
       ...vias.filter(Boolean).map((v) => `Via: ${v}`),
@@ -351,7 +429,7 @@ export class SipDirectTransport extends EventEmitter {
       `To: ${toHdr}`,
       `Call-ID: ${reqMsg.headers['call-id']}`,
       `CSeq: ${reqMsg.headers.cseq}`,
-      `Contact: <sip:${this.username}@${this.publicIp || this.localIp}:${this.localSipPort}>`,
+      `Contact: ${contactVal}`,
       `User-Agent: baffle/0.1`,
       ...(contentType ? [`Content-Type: ${contentType}`] : []),
       `Content-Length: ${bodyBytes}`,

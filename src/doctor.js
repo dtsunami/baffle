@@ -356,7 +356,85 @@ export async function runDoctor(opts = {}) {
     add('crypto', 'fail', `libsodium failed to load: ${err?.message || err}`, 'reinstall dependencies: npm install');
   }
 
-  // 17. Test suites
+  // 17. Adversarial SIP Shield & Maneuver Pack (strictly read-only — creates zero dirs/files!)
+  probe('sip-shield', () => {
+    const maneuversDir = path.join(ROOT, 'maneuvers');
+    const mCount = fs.existsSync(maneuversDir)
+      ? fs.readdirSync(maneuversDir).filter((f) => f.endsWith('.yaml') || f.endsWith('.yml')).length
+      : 0;
+    const sipCfgFile = path.join(home, 'sip', 'config.json');
+    let cellDetail = 'cell-forward=unconfigured (`/sip forward <cell>` or `/sip.html`)';
+    if (fs.existsSync(sipCfgFile)) {
+      try {
+        const sc = JSON.parse(fs.readFileSync(sipCfgFile, 'utf8'));
+        cellDetail =
+          sc.cellForwardEnabled && sc.cellNumberMasked
+            ? `policy=${sc.screeningMode} · cell-forward=${sc.cellNumberMasked}`
+            : `policy=${sc.screeningMode || 'gate-then-forward'} · cell-forward=off`;
+      } catch {
+        cellDetail = 'sip/config.json unreadable';
+      }
+    }
+    add('sip-shield', 'ok', `${mCount} built-in maneuver(s) · ${cellDetail}`);
+  });
+
+  // 18. Anti-ARTEX & Crypto Canary Deception Shield (strictly read-only — creates zero dirs/files!)
+  probe('canaries', () => {
+    const canaryFile = path.join(home, 'deception', 'canaries.json');
+    if (!fs.existsSync(canaryFile)) {
+      add(
+        'canaries',
+        'skip',
+        'no decoys planted yet (`/canary plant <dir>` or `baffle decoy-node` for Pi cluster)',
+      );
+      return;
+    }
+    const parsed = JSON.parse(fs.readFileSync(canaryFile, 'utf8'));
+    const list = Array.isArray(parsed.canaries) ? parsed.canaries : [];
+    const planted = list.filter((c) => c.kind === 'planted-pack');
+    const chaff = list.filter((c) => c.kind === 'dragos-prompt-chaff');
+    const quarantined = Array.isArray(parsed.quarantinedProviders) ? parsed.quarantinedProviders : [];
+    const nodes = Object.keys(parsed.clusterNodes || {}).length;
+    const missingFiles = planted.filter(
+      (c) => Array.isArray(c.files) && c.files.some((f) => !fs.existsSync(f)),
+    );
+
+    if (quarantined.length > 0) {
+      add(
+        'canaries',
+        'warn',
+        `${quarantined.length} leaky AI provider(s) QUARANTINED (${quarantined.map((q) => q.provider).join(', ')}) · ${list.length} canary token(s)`,
+        'inspect captured hits with `/canary sessions` and `/canary replay <id>`',
+      );
+      return;
+    }
+    if (missingFiles.length > 0) {
+      add(
+        'canaries',
+        'warn',
+        `${missingFiles.length} planted decoy pack(s) missing files on disk`,
+        're-plant decoys with `/canary plant <dir>`',
+      );
+      return;
+    }
+    if (planted.length > 0 && !parsed.lastSelfTestAt) {
+      add(
+        'canaries',
+        'warn',
+        `${planted.length} planted pack(s) · ${chaff.length} chaff token(s) · ${nodes} Pi node(s) · alert pipeline NOT self-tested yet`,
+        'run `/canary test` once to verify 3 A.M. ntfy/SIP alert delivery',
+      );
+      return;
+    }
+    add(
+      'canaries',
+      'ok',
+      `${planted.length} planted pack(s) · ${chaff.length} chaff token(s) · ${nodes} Pi cluster node(s)` +
+        (parsed.lastSelfTestAt ? ` · self-tested ${parsed.lastSelfTestAt}` : ''),
+    );
+  });
+
+  // 19. Test suites
   probe('tests', () => {
     const testDir = path.join(ROOT, 'test');
     const n = fs.existsSync(testDir) ? fs.readdirSync(testDir).filter((f) => f.endsWith('.test.js')).length : 0;

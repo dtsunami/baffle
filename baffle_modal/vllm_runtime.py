@@ -259,6 +259,30 @@ def stage_dir_to_nvme_parallel(
     return {"staged": True, "reused": False, "bytes": total_bytes, "sec": elapsed}
 
 
+def resolve_sharded_state_dir(
+    model_dir: str | Path,
+    model_repo: str,
+    tp_size: int,
+    *,
+    lora_name: str = "",
+) -> Path | None:
+    """Locate a pre-sliced `--load-format sharded_state` directory for `(model_repo / lora_name, tp_size)`
+    if previously exported onto `/cache/sharded/` (`baffle.md` §5.1.6 fast cold-boot path).
+    """
+    tag = lora_name if lora_name else hashlib.sha256(model_repo.encode("utf-8")).hexdigest()[:16]
+    candidates = [
+        Path(f"/cache/sharded/{tag}_tp{tp_size}"),
+        Path(model_dir) / f"sharded_tp{tp_size}",
+    ]
+    for cand in candidates:
+        if cand.is_dir() and (
+            (cand / ".baffle_sharded_ready").is_file()
+            or any(cand.glob("model-rank-0-part-*.safetensors"))
+        ):
+            return cand
+    return None
+
+
 def resolve_cached_model_dir(
     model_repo: str,
     hf_vol: Any | None = None,
@@ -268,6 +292,7 @@ def resolve_cached_model_dir(
     stage_nvme_single_gpu: bool = False,
     tp_size: int = 1,
     lora_name: str = "",
+    prefer_sharded_state: bool = True,
     log_prefix: str = "[baffle-modal]",
 ) -> dict[str, Any]:
     """Resolve `/cache/hf/.baffle_cached_<sha>` on `baffle-hf-cache`, lock offline env vars,
@@ -365,6 +390,14 @@ def resolve_cached_model_dir(
                 flush=True,
             )
 
+    load_format = ""
+    if prefer_sharded_state and not serving_lora:
+        sharded_dir = resolve_sharded_state_dir(local_model_dir, model_repo, tp_size, lora_name=eff_lora if serving_merged else "")
+        if sharded_dir is not None:
+            local_model_dir = str(sharded_dir)
+            load_format = "sharded_state"
+            print(f"{log_prefix} Using pre-sliced TP={tp_size} sharded_state checkpoint: {sharded_dir}", flush=True)
+
     return {
         "local_model_dir": local_model_dir,
         "cached_offline": cached_offline,
@@ -373,6 +406,7 @@ def resolve_cached_model_dir(
         "serving_lora": serving_lora,
         "lora_name": eff_lora,
         "merged_dir": str(merged_dir) if serving_merged and merged_dir else "",
+        "load_format": load_format,
     }
 
 
@@ -682,7 +716,7 @@ def build_vllm_serve_cmd(
 
     lora_attached = False
     lora_supplied_template = False
-    if mode == "interactive" and not serving_merged and lora_name:
+    if not serving_merged and lora_name:
         lora_dir = Path(f"/cache/loras/{lora_name}")
         if lora_dir.is_dir():
             lora_attached = True

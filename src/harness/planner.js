@@ -39,11 +39,41 @@ export const BF_OPS_SPEC = {
 
   // Voice switchboard ops
   'voice.status': { required: [], optional: [] },
-  'voice.call': { required: ['to'], optional: ['mandate', 'skipDisclosure'] },
+  'voice.call': { required: ['to'], optional: ['mandate', 'skipDisclosure', 'intent'] },
   'voice.say': { required: ['text'], optional: [] },
-  'voice.dtmf': { required: ['digits'], optional: [] },
+  'voice.dtmf': { required: ['digits'], optional: ['cacheForIntent'] },
   'voice.listen': { required: [], optional: ['durationMs'] },
+  'voice.forward': { required: [], optional: ['to'] },
   'voice.hangup': { required: [], optional: [] },
+
+  // Ephemeral Accessibility-Tree Web ops (`countervail` Phase 4)
+  'browse.goto': { required: ['url'], optional: [] },
+  'browse.snapshot': { required: [], optional: [] },
+  'browse.find': { required: [], optional: ['target', 'text', 'role', 'name', 'ref', 'selector'] },
+  'browse.fill': { required: ['value'], optional: ['target', 'text', 'role', 'name', 'ref', 'selector'] },
+  'browse.click': { required: [], optional: ['target', 'text', 'role', 'name', 'ref', 'selector'] },
+  'browse.select': { required: ['value'], optional: ['target', 'text', 'role', 'name', 'ref', 'selector'] },
+  'browse.press': { required: [], optional: ['key', 'target', 'text', 'role', 'name', 'ref', 'selector'] },
+  'browse.wait': { required: [], optional: ['ms'] },
+
+  // Catch-all Statutory Email & Maneuver ops (`countervail` Phase 4)
+  'mail.status': { required: [], optional: [] },
+  'mail.send': {
+    required: ['to', 'proofOfRelationship'],
+    optional: [
+      'vendorName',
+      'statute',
+      'principalName',
+      'principalEmail',
+      'accountIdentifier',
+      'customParagraph',
+      'domain',
+      'baseMailbox',
+    ],
+  },
+  'mail.poll': { required: [], optional: [] },
+  'maneuver.list': { required: [], optional: [] },
+  'maneuver.run': { required: ['maneuver', 'target', 'proofOfRelationship'], optional: ['inputs'] },
 
   // Encrypted Modem, Spread-Spectrum & Sync ops
   'modem.devices': { required: [], optional: [] },
@@ -118,6 +148,19 @@ export function normalizeBfBatch(rawOps) {
         });
         return;
       }
+      if (hasEdits) {
+        const badHunkIdx = norm.edits.findIndex(
+          (h) => !h || typeof h !== 'object' || typeof h.old !== 'string' || h.old.length === 0 || typeof h.new !== 'string',
+        );
+        if (badHunkIdx !== -1) {
+          errors.push({
+            index: i,
+            op: 'replace',
+            message: `replace edits[${badHunkIdx}] requires a non-empty "old" string and a "new" string`,
+          });
+          return;
+        }
+      }
     }
 
     ops.push(norm);
@@ -145,6 +188,9 @@ export function simulateReplaceContent(content, op, relPath) {
   let total = 0;
   for (let i = 0; i < hunks.length; i++) {
     const h = hunks[i];
+    if (!h || typeof h.old !== 'string' || h.old.length === 0 || typeof h.new !== 'string') {
+      throw new Error(`replace hunk[${i}] in ${relPath} requires a non-empty "old" string and a "new" string`);
+    }
     if (h.regex) {
       const reG = new RegExp(h.old, 'gm');
       const matches = [...cur.matchAll(reG)];
@@ -160,11 +206,12 @@ export function simulateReplaceContent(content, op, relPath) {
       const rep = addedCr ? String(h.new).replace(/\r?\n/g, '\r\n') : String(h.new);
       let count = 0;
       let idx = 0;
+      const stepLen = Math.max(1, alignedOld.length);
       for (;;) {
         const at = cur.indexOf(alignedOld, idx);
         if (at === -1) break;
         count++;
-        idx = at + alignedOld.length;
+        idx = at + stepLen;
       }
       if (count === 0) {
         throw new Error(`"old" text not found in ${relPath}. Read the file first and match exact lines.`);
@@ -380,6 +427,36 @@ export function planBfBatch(ops, ctx) {
           });
           if (!check.ok) {
             return fail(i, op, `Policy blocked dial destination: ${check.reason}`);
+          }
+          return;
+        }
+
+        case 'voice.forward': {
+          if (op.to) {
+            const hydratedDest = hydrateForPlan(op.to);
+            const check = validateDialDestination(hydratedDest, {
+              nanpOnly: ctx.mandate?.nanpOnly !== false,
+              allowlist: ctx.cfg?.dialAllowlist || [],
+            });
+            if (!check.ok) {
+              return fail(i, op, `Policy blocked forward destination: ${check.reason}`);
+            }
+          }
+          return;
+        }
+
+        case 'browse.goto': {
+          const hydratedUrl = hydrateForPlan(op.url);
+          if (!/^https?:\/\//i.test(hydratedUrl)) {
+            return fail(i, op, `browse.goto requires an http:// or https:// URL (got "${hydratedUrl}")`);
+          }
+          return;
+        }
+
+        case 'mail.send': {
+          const hydratedTo = hydrateForPlan(op.to);
+          if (!hydratedTo.includes('@')) {
+            return fail(i, op, `mail.send requires a valid recipient email address (got "${hydratedTo}")`);
           }
           return;
         }

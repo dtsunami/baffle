@@ -152,9 +152,45 @@ Whenever a prompt produces **both** a failing rollout $y_1^-$ that threw a real 
 3. Emit `[system, user, assistant(y_1^-), user(da_results_err), assistant(y_2^+)]` into `sft_onpolicy_rft.jsonl` with `--cot keep`.
    - **Critical property already built into `forge_trainer.py:2934`:** `row_mask_meta` sets `needs_final_only = True` on multi-turn `--cot keep` rows, **masking $y_1^-$ completely to `-100`** and supervising **only $y_2^+$**! The model is never trained to make the Turn-1 error — only to diagnose and fix real `da_results`/`bf_results` errors in one shot.
 
-### 3C. Short On-Policy RFT (+ Optional On-Policy Margin-Capped `cDPO`) Burst
-- Run a **100-step pure-SFT polish** (`ripple65b_instruct_tx_64k_v3`) from `tx_64k_v2` at low LR (`lr = 8e-6`, `replay_ratio = 0.35` from `sft_tx_64ctx.jsonl`).
-- **Only if residual syntax/mutation slips remain >2% on `forge eval`:** pair Ripple's *own* `1.0` winner vs. Ripple's *own* `<1.0` execution failure from Step 3A (`dpo_onpolicy.jsonl`) and run `--dpo-only --gentle-dpo --dpo-steps 20` (`lr = 5e-7`, `beta = 0.4`, `dpo_max_margin = 1.5`). Never mix synthetic off-policy `dpo_pairs.jsonl` negatives onto `Ripple-65B-Preview`.
+### 3C. Short On-Policy RFT (+ Optional On-Policy Margin-Capped `cDPO`) Burst *(Implemented)*
+- `tx.js` (`baffle/src/harness/tx.js` & `davai/src/agent/ops/tx.js`) now supports fluent `.replaceAll(...)` / `.replace(...)` chaining on `fileset` results and top-level `readAll(globOrPaths, root)`.
+- `baffle forge rollout` (`src/forge/rollout.js` + `baffle_modal/forge_distill.py` `--lora` batch support) generates grounded multi-file tasks, samples $K=6$ rollouts from `/cache/merged/ripple65b_instruct_tx_64k_v2` on `1×B300`, runs Pass-2 Turn-2 CoW recovery on real Turn-1 V8 errors, and writes `sft_onpolicy_rft_v3.jsonl` (blended with `0.35` 64k replay from `sft_tx_64ctx.jsonl`) + `dpo_onpolicy.jsonl`.
+- Run a **100-step pure-SFT polish** (`ripple65b_instruct_tx_64k_v3`) from `tx_64k_v2` at low LR (`--lr 8e-6`, `--ctx 32k`, `--no-dpo` — omit `--probe-every` during SFT so eager HF `generate()` does not burn 1.3 hrs; evaluate post-merge on vLLM at 43 tok/s in 3 min):
+
+```powershell
+cd G:\dfstar\baffle
+
+# 1. Refresh sft_tx_64ctx.jsonl replay pool (adds multihunk @NAME edits + inline grounded-spec + zero-CoT parity)
+node .\bin\baffle.js forge dataset
+
+# 2. Generate execution-verified on-policy RFT + Turn-2 CoW recovery rollouts from tx_64k_v2 (~20-30 min, ~$4-$5 on 1xB300)
+node .\bin\baffle.js forge rollout `
+  -m ripple-65b-preview --lora ripple65b_instruct_tx_64k_v2 `
+  --gpu 1xb300 --count 240 -k 6 --concurrency 48 --replay-ratio 0.35
+
+# 3. Validate blended v3 RFT dataset & dry-run train check ($0)
+node .\bin\baffle.js forge validate C:\Users\lostboy\.baffle\forge_data\sft_onpolicy_rft_v3.jsonl
+node .\bin\baffle.js forge train -m ripple-65b-preview `
+  --from-adapter ripple65b_instruct_tx_64k_v2 `
+  --adapter ripple65b_instruct_tx_64k_v3 `
+  --sft-file C:\Users\lostboy\.baffle\forge_data\sft_onpolicy_rft_v3.jsonl `
+  --ctx 32k --steps 100 --grad-accum 4 --lr 8e-6 --no-dpo `
+  --gpu 1xb300 --16bit --merge --dry-run
+
+# 4. Launch 100-step on-policy RFT polish + 16-bit merge (~1.5-2.0 hrs, ~$14-$18 on 1xB300)
+node .\bin\baffle.js forge train -m ripple-65b-preview `
+  --from-adapter ripple65b_instruct_tx_64k_v2 `
+  --adapter ripple65b_instruct_tx_64k_v3 `
+  --sft-file C:\Users\lostboy\.baffle\forge_data\sft_onpolicy_rft_v3.jsonl `
+  --ctx 32k --steps 100 --grad-accum 4 --lr 8e-6 --no-dpo `
+  --gpu 1xb300 --16bit --merge
+
+# 5. Full 26-run dual-CoT benchmark gate on 1xB300 (~$2)
+node .\bin\baffle.js forge eval A1 --extended --eval-both-cot --modal 1xb300 `
+  -m ripple-65b-preview --lora ripple65b_instruct_tx_64k_v3
+```
+
+- **Only if residual syntax/mutation slips remain >2% on `forge eval`:** run `--dpo-only --gentle-dpo --dpo-steps 16 --dpo-file C:\Users\lostboy\.baffle\forge_data\dpo_onpolicy.jsonl` (`lr = 5e-7`, `beta = 0.4`, `dpo_max_margin = 1.5`). Never mix synthetic off-policy `dpo_pairs.jsonl` negatives onto `Ripple-65B-Preview`.
 
 ---
 

@@ -227,7 +227,7 @@ export function verifyTxCodePayload(code) {
   }
 
   if (
-    /\breturn\s+[^;\n]*\.readAll\s*\(\s*\)/.test(skeleton) ||
+    /\breturn\s+(?:[^;\n]*\.)?readAll\s*\([^;\n]*\)\s*;?\s*$/m.test(skeleton) ||
     (/\[\s*[A-Za-z_$][\w$]*\s*\]\s*=\s*read\s*\(/.test(skeleton) &&
       /\breturn\s+[A-Za-z_$][\w$]*\s*;?\s*$/.test(skeleton.trim()))
   ) {

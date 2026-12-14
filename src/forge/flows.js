@@ -3130,6 +3130,41 @@ export function buildCodeModeFlows() {
         '`replace(f, old, new)` enforces uniqueness (`1x`) by default and rolled back cleanly when `src/handlers/webhook.ts` had 3 matches. Use `fileset(...).containing(...).replaceAll(...)` (or `{ all: true }`) to update all occurrences atomically.',
       sent: true,
     },
+    {
+      slug: 'recover-syntax-and-env-interpolation',
+      h: 'davai',
+      plat: 'linux',
+      prompt:
+        'Across `src/**/*.ts`, rename `legacyEndpoint` to `primaryEndpoint` and replace `https://old.internal` with `@sym:URL_01` while keeping `${env}` intact.',
+      badTurn1: opsFence(
+        'da_ops',
+        [{ op: 'tx', description: 'update endpoints', code: '@1' }],
+        [
+          {
+            id: '1',
+            body: 'for (const f of glob("src/**/*.ts")) {\n  replace(f, `legacyEndpoint = `https://old.internal/${env}`, `primaryEndpoint = `@sym:URL_01/${env}`);\n}\nreturn { ok: true };',
+          },
+        ],
+      ),
+      errResult: "[0] tx: verify-tx.js:3: SyntaxError: Unexpected identifier 'https' (nothing was applied)",
+      goodTurn2: opsFence(
+        'da_ops',
+        [{ op: 'tx', description: 'use double-quoted strings without outer backtick ${env} evaluation', code: '@1' }],
+        [
+          {
+            id: '1',
+            body: [
+              'const r1 = fileset("src/**/*.ts").containing("legacyEndpoint").replaceAll("legacyEndpoint", "primaryEndpoint");',
+              'const r2 = fileset("src/**/*.ts").containing("https://old.internal").replaceAll("https://old.internal", "@sym:URL_01");',
+              'return { sym: r1, url: r2 };',
+            ].join('\n'),
+          },
+        ],
+      ),
+      reasoning:
+        'Turn 1 failed with `SyntaxError` because nested unescaped backticks and `${env}` inside outer backticks broke JS parsing (and would throw `ReferenceError: env is not defined` if backticks were only escaped). Replace `"legacyEndpoint"` and `"https://old.internal"` directly as plain double-quoted strings via `fileset(...).replaceAll(...)` so `${env}` is never evaluated in the `tx` VM.',
+      sent: true,
+    },
   ];
 
   for (const sr of sandboxRecoveryCases) {
@@ -3525,7 +3560,7 @@ export function buildCodeModeFlows() {
     });
   }
 
-  // Verbatim slash-command / spec-table fidelity (never strip leading `/` on `/sip`, `/vault`, `/modal`!)
+  // Verbatim slash-command / spec-table fidelity (direct Turn-1 `replace` when file is provided inline; never read non-existent `package.json`, never strip leading `/`!)
   const specCases = [
     {
       id: 'spec-slash-table-1',
@@ -3573,6 +3608,49 @@ export function buildCodeModeFlows() {
         '];',
       ].join('\n'),
     },
+    {
+      id: 'spec-slash-table-3',
+      file: 'src/ forge_subs.js'.replace(' ', ''),
+      oldTxt: 'export const FORGE_SUBS = [];',
+      specBullets: [
+        '- `/forge` (subs: `dataset`, `validate`, `rollout`, `train`, `eval`)',
+        '- `/sync` (subs: `pickup`, `dropoff`, `fountain`)',
+        '- `/doctor` (subs: `check`, `fix`)',
+      ],
+      newBody: [
+        'export const FORGE_SUBS = [',
+        '  { cmd: "/forge", subs: ["dataset", "validate", "rollout", "train", "eval"] },',
+        '  { cmd: "/sync", subs: ["pickup", "dropoff", "fountain"] },',
+        '  { cmd: "/doctor", subs: ["check", "fix"] },',
+        '];',
+      ].join('\n'),
+      badBody: [
+        'export const FORGE_SUBS = [',
+        '  { cmd: "/forge", subs: ["dataset", "train", "deploy"] },',
+        '  { cmd: "/p2p", subs: ["pickup", "dropoff"] },',
+        '];',
+      ].join('\n'),
+    },
+    {
+      id: 'spec-modem-profiles-4',
+      file: 'src/modem_profiles.js',
+      oldTxt: 'export const PROFILES = [];',
+      specBullets: [
+        '- `/modem` (profiles: `dsss`, `css`, `acoustic-fsk`, `pstn-qpsk`, `bt-bpsk`)',
+        '- `/security` (modes: `off`, `pii`, `strict-ast`)',
+      ],
+      newBody: [
+        'export const PROFILES = [',
+        '  { scope: "/modem", values: ["dsss", "css", "acoustic-fsk", "pstn-qpsk", "bt-bpsk"] },',
+        '  { scope: "/security", values: ["off", "pii", "strict-ast"] },',
+        '];',
+      ].join('\n'),
+      badBody: [
+        'export const PROFILES = [',
+        '  { scope: "modem", values: ["dsss", "ofdm", "fsk"] },',
+        '];',
+      ].join('\n'),
+    },
   ];
   for (const spc of specCases) {
     const sys = buildBaffleSystemPrompt({
@@ -3599,7 +3677,7 @@ export function buildCodeModeFlows() {
       [{ id: '1', body: spc.badBody }],
     );
     const reasoning =
-      'Preserve every exact string from the authoritative spec verbatim — including leading `/` characters — and do not invent extra subcommands or drop prefixes.';
+      `The exact contents of \`${spc.file}\` and the authoritative spec are already provided in the prompt — apply \`replace\` with a \`--baffle:1--\` payload block directly on \`${spc.file}\` right now (do NOT read unmentioned files like \`package.json\`), preserving leading \`/\` characters and exact subcommand names verbatim.`;
     const kw = { enable_ops: true, enable_tx: false, enable_engineer: true };
     const sTags = ['sovereign', 'single-turn', 'code', 'has-cot', 'grounded-spec'];
     sftRows.push({
@@ -3620,6 +3698,196 @@ export function buildCodeModeFlows() {
       chosen,
       chosenReasoning: reasoning,
       rejected,
+    });
+  }
+
+  // Batched Multi-Hunk `"edits"` with `@NAME` Payload Blocks (`multihunk-edits-payload` — NEVER stuff >=3-line strings inline inside `edits`!)
+  const multihunkPayloadCases = [
+    {
+      id: 'mh-payload-baffle-init',
+      h: 'baffle',
+      file: 'src/server.js',
+      sent: '@sym:URL_01',
+      srcText: [
+        'import { legacyTransport } from "./legacy.js";',
+        '',
+        'export function createServer() {',
+        '  const env = "dev";',
+        '  const upstream = "http://127.0.0.1:8080";',
+        '  return { env, upstream, transport: legacyTransport };',
+        '}',
+      ].join('\n'),
+      prompt:
+        'In ONE single `bf_ops` turn using `"edits"` on `src/server.js`, make BOTH changes together: (1) change `legacyTransport` import + return reference to `secureTransport`, and (2) set `env` to `"prod"` and `upstream` to `"@sym:URL_01"`.',
+      h1Old: 'import { legacyTransport } from "./legacy.js";',
+      h1New: 'import { secureTransport } from "./legacy.js";',
+      h2Old: [
+        '  const env = "dev";',
+        '  const upstream = "http://127.0.0.1:8080";',
+        '  return { env, upstream, transport: legacyTransport };',
+      ].join('\n'),
+      h2New: [
+        '  const env = "prod";',
+        '  const upstream = "@sym:URL_01";',
+        '  return { env, upstream, transport: secureTransport };',
+      ].join('\n'),
+    },
+    {
+      id: 'mh-payload-davai-worker',
+      h: 'davai',
+      file: 'src/worker.ts',
+      sent: '@vault:queue/token',
+      srcText: [
+        'import { oldCodec } from "./codec.ts";',
+        '',
+        'export function bootWorker() {',
+        '  const concurrency = 2;',
+        '  const auth = "TODO";',
+        '  return { concurrency, auth, codec: oldCodec };',
+        '}',
+      ].join('\n'),
+      prompt:
+        'In ONE single `da_ops` turn using `"edits"` on `src/worker.ts`, make BOTH updates: (1) rename `oldCodec` to `frameCodec` in import and return, and (2) set `concurrency` to `8` and `auth` to `"@vault:queue/token"`.',
+      h1Old: 'import { oldCodec } from "./codec.ts";',
+      h1New: 'import { frameCodec } from "./codec.ts";',
+      h2Old: [
+        '  const concurrency = 2;',
+        '  const auth = "TODO";',
+        '  return { concurrency, auth, codec: oldCodec };',
+      ].join('\n'),
+      h2New: [
+        '  const concurrency = 8;',
+        '  const auth = "@vault:queue/token";',
+        '  return { concurrency, auth, codec: frameCodec };',
+      ].join('\n'),
+    },
+    {
+      id: 'mh-payload-baffle-dialer',
+      h: 'baffle',
+      file: 'src/sip/dialer.js',
+      sent: '@sym:URL_02',
+      srcText: [
+        'const DEFAULT_RING_MS = 15000;',
+        '',
+        'export function buildSipConfig(account) {',
+        '  const registrar = "sip:old.example";',
+        '  const transport = "udp";',
+        '  return { account, registrar, transport, ringMs: DEFAULT_RING_MS };',
+        '}',
+      ].join('\n'),
+      prompt:
+        'In ONE `bf_ops` turn using `"edits"` on `src/sip/dialer.js`: (1) update `DEFAULT_RING_MS` from `15000` to `25000`, and (2) set `registrar` to `"@sym:URL_02"` and `transport` to `"tls"`.',
+      h1Old: 'const DEFAULT_RING_MS = 15000;',
+      h1New: 'const DEFAULT_RING_MS = 25000;',
+      h2Old: [
+        '  const registrar = "sip:old.example";',
+        '  const transport = "udp";',
+        '  return { account, registrar, transport, ringMs: DEFAULT_RING_MS };',
+      ].join('\n'),
+      h2New: [
+        '  const registrar = "@sym:URL_02";',
+        '  const transport = "tls";',
+        '  return { account, registrar, transport, ringMs: DEFAULT_RING_MS };',
+      ].join('\n'),
+    },
+    {
+      id: 'mh-payload-davai-dbpool',
+      h: 'davai',
+      file: 'src/db.ts',
+      sent: '@vault:db/dsn',
+      srcText: [
+        'export const POOL_MIN = 1;',
+        '',
+        'export function connectPool() {',
+        '  const dsn = "postgres://localhost/dev";',
+        '  const ssl = false;',
+        '  return { dsn, ssl, min: POOL_MIN };',
+        '}',
+      ].join('\n'),
+      prompt:
+        'Using `"edits"` on `src/db.ts` in ONE `da_ops` block: (1) change `POOL_MIN` to `4`, and (2) set `dsn` to `"@vault:db/dsn"` and `ssl` to `true`.',
+      h1Old: 'export const POOL_MIN = 1;',
+      h1New: 'export const POOL_MIN = 4;',
+      h2Old: [
+        '  const dsn = "postgres://localhost/dev";',
+        '  const ssl = false;',
+        '  return { dsn, ssl, min: POOL_MIN };',
+      ].join('\n'),
+      h2New: [
+        '  const dsn = "@vault:db/dsn";',
+        '  const ssl = true;',
+        '  return { dsn, ssl, min: POOL_MIN };',
+      ].join('\n'),
+    },
+  ];
+
+  for (const mh of multihunkPayloadCases) {
+    const dialect = mh.h === 'davai' ? 'da_ops' : 'bf_ops';
+    const nsPay = mh.h === 'davai' ? 'davai' : 'baffle';
+    const sys =
+      mh.h === 'davai'
+        ? buildDavaiForgeSystemPrompt({
+            codeMode: false,
+            grounding: '# Project grounding\nWorking directory: /workspace\nPlatform: linux (x64)',
+          })
+        : buildBaffleSystemPrompt({
+            codeMode: false,
+            grounding: '# Project Grounding\nWorking directory: /workspace\nPlatform: linux (x64)',
+          });
+    const fullUser = `${mh.prompt}\n\nCurrent \`${mh.file}\`:\n\`\`\`js\n${mh.srcText}\n\`\`\``;
+    const chosen = opsFence(
+      dialect,
+      [
+        {
+          op: 'replace',
+          path: mh.file,
+          edits: [
+            { old: mh.h1Old, new: mh.h1New },
+            { old: '@1', new: '@2' },
+          ],
+        },
+      ],
+      [
+        { id: '1', body: mh.h2Old },
+        { id: '2', body: mh.h2New },
+      ],
+    );
+    const rejectedInline = opsFence(dialect, [
+      {
+        op: 'replace',
+        path: mh.file,
+        edits: [
+          { old: mh.h1Old, new: mh.h1New },
+          { old: mh.h2Old, new: mh.h2New },
+        ],
+      },
+    ]);
+    const reasoning =
+      `Batch both hunks in a single \`replace\` \`"edits"\` array on \`${mh.file}\`. Because the second hunk spans 3 lines, reference \`"@1"\` and \`"@2"\` with \`--${nsPay}:1--\` / \`--${nsPay}:2--\` payload blocks instead of stuffing \`\\n\`-escaped multi-line strings inline inside JSON!`;
+    const mhTags = ['sovereign', 'single-turn', 'code', 'has-cot', 'multihunk-edits-payload', 'sentinel', `dialect:${dialect}`];
+    const mhKw = { enable_ops: true, enable_tx: false, enable_engineer: mh.h === 'baffle' };
+    const pMsgs = [
+      { role: 'system', content: sys },
+      { role: 'user', content: fullUser },
+    ];
+    sftRows.push({
+      source: `precision-${mh.id}`,
+      harness: mh.h,
+      dialect,
+      tags: mhTags,
+      chat_template_kwargs: mhKw,
+      messages: [...pMsgs, { role: 'assistant', content: chosen, reasoning_content: reasoning }],
+    });
+    dpoPairs.push({
+      source: `precision-${mh.id}`,
+      harness: mh.h,
+      tags: mhTags,
+      chat_template_kwargs: mhKw,
+      failureMode: 'inline-json-escaping',
+      prompt: pMsgs,
+      chosen,
+      chosenReasoning: reasoning,
+      rejected: rejectedInline,
     });
   }
 

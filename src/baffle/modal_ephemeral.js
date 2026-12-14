@@ -121,6 +121,7 @@ export const MODAL_GPU_CONFIGS = {
 
 import {
   DEFAULT_INKLING_ADAPTER,
+  DEFAULT_RIPPLE_INSTRUCT_ADAPTER,
   MODAL_MODEL_ALIASES,
   defaultGpuForModel,
   defaultMaxModelLenForConfig,
@@ -130,6 +131,7 @@ import {
 
 export {
   DEFAULT_INKLING_ADAPTER,
+  DEFAULT_RIPPLE_INSTRUCT_ADAPTER,
   MODAL_MODEL_ALIASES,
   defaultGpuForModel,
   defaultMaxModelLenForConfig,

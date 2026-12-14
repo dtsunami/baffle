@@ -1071,6 +1071,45 @@ describe('Distill Staged-Seed Passthrough, Stratified Sampling & Rejection Telem
     );
     expect(pyRes.status, pyRes.stderr || pyRes.stdout).toBe(0);
     expect(pyRes.stdout).toContain('RIPPLE_NERF_OK');
+
+    // Verify `_sanitize_checkpoint_hub_metadata` scrubs TRL/PEFT `/tmp/local_model_nvme` out of `README.md` & `adapter_config.json`
+    // and excludes `sft_final_backup` duplicate shards!
+    const sanRes = spawnSync(
+      pyBin,
+      [
+        '-c',
+        [
+          'import json, pathlib, sys, tempfile',
+          'sys.path.insert(0, ".")',
+          'from baffle_modal.forge_trainer import _sanitize_checkpoint_hub_metadata, HUB_UPLOAD_IGNORE_DIRS, HUB_UPLOAD_IGNORE_PATTERNS',
+          'assert "sft_final_backup" in HUB_UPLOAD_IGNORE_DIRS',
+          'assert "sft_final_backup/**" in HUB_UPLOAD_IGNORE_PATTERNS',
+          'with tempfile.TemporaryDirectory() as td:',
+          '    d = pathlib.Path(td)',
+          '    (d / "baffle_forge_meta.json").write_text(json.dumps({"baseModel": "ricursiveAI/Ripple-65B-Preview"}), encoding="utf-8")',
+          '    (d / "adapter_config.json").write_text(json.dumps({"base_model_name_or_path": "/tmp/local_model_nvme", "r": 32}), encoding="utf-8")',
+          '    (d / "tokenizer_config.json").write_text(json.dumps({"name_or_path": "/tmp/local_model_nvme"}), encoding="utf-8")',
+          '    (d / "README.md").write_text("---\\nbase_model:\\n- /tmp/local_model_nvme\\nlibrary_name: peft\\nmodel_name: /cache/loras/v3\\ntags:\\n- base_model:adapter:/tmp/local_model_nvme\\n- trl\\n---\\n# TRL auto card\\n", encoding="utf-8")',
+          '    rep = _sanitize_checkpoint_hub_metadata(d, canonical_base_repo="", chosen_kind="lora", adapter_slug="ripple65b_instruct_tx_64k_v3", repo_target="dfstar/Ripple-65B-Preview-Baffle-tx64k-v3-lora")',
+          '    assert rep["resolvedBase"] == "ricursiveAI/Ripple-65B-Preview", rep',
+          '    md = (d / "README.md").read_text(encoding="utf-8")',
+          '    assert "/tmp/local_model_nvme" not in md and "/cache/" not in md, md',
+          '    assert "base_model: ricursiveAI/Ripple-65B-Preview" in md, md',
+          '    assert "library_name: peft" in md, md',
+          '    assert "## Chat Template Switches" in md and "--tokenizer dfstar/Ripple-65B-Preview-Baffle-tx64k-v3-lora" in md, md',
+          '    ac = json.loads((d / "adapter_config.json").read_text(encoding="utf-8"))',
+          '    assert ac["base_model_name_or_path"] == "ricursiveAI/Ripple-65B-Preview", ac',
+          '    assert (d / "chat_template.jinja").is_file() and "<harness_mode " in (d / "chat_template.jinja").read_text(encoding="utf-8")',
+          '    tc = json.loads((d / "tokenizer_config.json").read_text(encoding="utf-8"))',
+          '    assert "<harness_mode " in tc.get("chat_template", ""), tc',
+          '    assert tc.get("name_or_path") == "ricursiveAI/Ripple-65B-Preview", tc',
+          'print("HUB_SANITIZE_OK")',
+        ].join('\n'),
+      ],
+      { cwd: REPO_ROOT, encoding: 'utf8', windowsHide: true },
+    );
+    expect(sanRes.status, sanRes.stderr || sanRes.stdout).toBe(0);
+    expect(sanRes.stdout).toContain('HUB_SANITIZE_OK');
   });
 
   it('guards 64k Ricursive SFT against MLP/SWA/CE OOM spikes and host torch deserialization failures', () => {

@@ -2,6 +2,17 @@
  * Session, Vault, Sanitizer & Security Posture Slash Commands (`src/ui/commands/vault_posture.js`).
  */
 import { OBFUSCATE_LEVELS } from '../../baffle/sanitizer.js';
+import { listBaffleSessions } from '../../session/bootstrap.js';
+import {
+  formatContextBreakdown,
+  runManualCompact,
+  formatTpsReport,
+  readSessionThinkingStream,
+  PROVIDER_ENV_VARS,
+  setProviderKeyInEnv,
+  listEnvProfiles,
+  applyEnvProfile,
+} from '../../session/perf_context.js';
 
 export async function handleVaultAndPostureCommand(cmdLower, rest, argStr, deps) {
   const { session, push, exit, helpText } = deps;
@@ -334,6 +345,182 @@ export async function handleVaultAndPostureCommand(cmdLower, rest, argStr, deps)
         text: on
           ? '✓ Sovereign-only egress lock ON — third-party cloud APIs blocked; only local (`ollama`/`llamacpp`) or E2EE Modal (`modal-e2ee`) permitted.'
           : '✓ Sovereign-only egress lock OFF.',
+      });
+      return true;
+    }
+
+    // ── Davai REPL UX Parity Commands (`parity.md`) ──────────────────────────
+
+    case '/context': {
+      const sub = (rest[0] || '').toLowerCase();
+      if (sub === 'drop-pastes' || sub === 'clear-pastes') {
+        session.pastes?.items?.clear?.();
+        push({ role: 'system', text: '✓ Cleared stored multi-line paste buffer.' });
+        return true;
+      }
+      push({ role: 'system', text: formatContextBreakdown(session) });
+      return true;
+    }
+
+    case '/compact': {
+      const targetToks = rest[0] ? Number(rest[0]) : null;
+      const targetChars = targetToks && Number.isFinite(targetToks) ? Math.round(targetToks * 3.6) : null;
+      const res = runManualCompact(session, targetChars);
+      if (res.compacted) {
+        push({
+          role: 'system',
+          text: `✓ Manual compact evicted ${res.evictedCount} older payload(s), freeing ~${res.freedTokens.toLocaleString()} tokens (${Math.round(res.freedChars / 1024)} KB).`,
+        });
+      } else {
+        push({
+          role: 'info',
+          text: `Nothing compacted (${res.reason || 'no oversized older bf_results segments outside protected tail'}).`,
+        });
+      }
+      return true;
+    }
+
+    case '/tps': {
+      push({ role: 'system', text: formatTpsReport(session) });
+      return true;
+    }
+
+    case '/sessions': {
+      const limit = Math.max(1, Math.min(50, parseInt(rest[0], 10) || 15));
+      const rows = listBaffleSessions(session.cfg.home).slice(0, limit);
+      if (!rows.length) {
+        push({ role: 'info', text: 'No saved sessions yet.' });
+        return true;
+      }
+      const lines = [
+        `Recent Sentinel-Redacted Sessions (${rows.length}):`,
+        '  ID        Started                   Provider / Model                  Sentinels  Workspace',
+        '  ────────  ────────────────────────  ────────────────────────────────  ─────────  ─────────',
+        ...rows.map((s) => {
+          const cur = s.id === session.id ? '*' : ' ';
+          const mdl = `${s.provider || '?'}/${s.model || '?'}`.slice(0, 32).padEnd(32);
+          const syms = `${s.obfuscate || 'pii'}(${s.symbolCount ?? 0})`.padEnd(9);
+          return `${cur} ${String(s.id).padEnd(8)}  ${String(s.startedAt).slice(0, 24).padEnd(24)}  ${mdl}  ${syms}  ${s.cwd || ''}`;
+        }),
+        '',
+        'Resume any session from shell with: baffle --resume <id>',
+      ];
+      push({ role: 'system', text: lines.join('\n') });
+      return true;
+    }
+
+    case '/stream': {
+      const turnNum = rest[0] ? parseInt(rest[0], 10) : null;
+      const res = readSessionThinkingStream(session, turnNum);
+      if (!res.found) {
+        push({
+          role: 'info',
+          text: `No streamed <think> reasoning recorded${turnNum ? ` for turn #${turnNum}` : ' in this session yet'}.`,
+        });
+        return true;
+      }
+      push({
+        role: 'thinking',
+        text: `💭 Streamed Reasoning — Turn #${res.turn} (${res.source}, ${res.text.length} chars):\n${res.text}`,
+      });
+      return true;
+    }
+
+    case '/keys': {
+      const prov = (rest[0] || '').toLowerCase();
+      const keyVal = rest[1] ? argStr.replace(/^\S+\s+/, '').trim() : '';
+      if (!prov) {
+        const rows = Object.entries(PROVIDER_ENV_VARS).map(([p, envVar]) => {
+          const present = Boolean(session.cfg.keys?.[p]);
+          return `  ${p.padEnd(12)} (${envVar.padEnd(20)}) : ${present ? '✓ configured (value hidden)' : '· not set'}`;
+        });
+        push({
+          role: 'system',
+          text: [
+            'Configured Provider Credentials (presence only — values never printed):',
+            ...rows,
+            '',
+            'Set or rotate a key: /keys <anthropic|openrouter|gemini|openai|grok> <api_key>',
+          ].join('\n'),
+        });
+        return true;
+      }
+      if (!keyVal) {
+        push({ role: 'error', text: `Usage: /keys ${prov} <api_key>` });
+        return true;
+      }
+      const saved = setProviderKeyInEnv(session, prov, keyVal);
+      push({
+        role: 'system',
+        text: `✓ Saved ${saved.envVar} to ${saved.envFile} (0600) and updated live session key for "${saved.provider}".`,
+      });
+      return true;
+    }
+
+    case '/env': {
+      const name = (rest[0] || '').trim();
+      const profiles = listEnvProfiles(session.cfg.home);
+      if (!name) {
+        push({
+          role: 'system',
+          text:
+            `Active env profile: ${session.cfg.envProfile || 'default'}\n` +
+            `Available profiles in ${session.cfg.home}: ${profiles.join(', ')}\n` +
+            `Switch profile: /env <name> (reads ~/.baffle/.env.<name>)`,
+        });
+        return true;
+      }
+      const applied = applyEnvProfile(session, name);
+      push({
+        role: 'system',
+        text: `✓ Switched to env profile "${applied.profile}" → ${applied.provider}/${applied.model}`,
+      });
+      return true;
+    }
+
+    case '/config': {
+      const sbCfg = session.switchboard?.publicConfig() || {};
+      const safeConfig = {
+        sessionId: session.id,
+        home: session.cfg.home,
+        cwd: session.sandbox.writeRoot,
+        roDirs: session.cfg.roDirs,
+        provider: session.router.name,
+        model: session.router.model,
+        envProfile: session.cfg.envProfile || 'default',
+        obfuscate: session.sanitizer.level,
+        activeSentinels: session.sanitizer.symbolCount,
+        sharding: session.router.sharding,
+        sovereignOnly: session.router.sovereignOnly,
+        chaffCount: session.router.chaffCount,
+        codeMode: Boolean(session.cfg.codeMode),
+        yolo: Boolean(session.cfg.yolo),
+        vaultUnlocked: session.vault.unlocked,
+        configuredProviders: Object.entries(session.cfg.keys || {})
+          .filter(([p, k]) => Boolean(k) && p !== 'ollama')
+          .map(([p]) => p),
+        mandate: session.cfg.mandate,
+        sipShield: {
+          screeningMode: sbCfg.screeningMode,
+          cellForwardEnabled: sbCfg.cellForwardEnabled,
+          cellNumberMasked: sbCfg.cellNumberMasked || null,
+          ntfyEnabled: sbCfg.ntfyEnabled,
+        },
+      };
+      push({ role: 'system', text: JSON.stringify(safeConfig, null, 2) });
+      return true;
+    }
+
+    case '/yolo': {
+      const arg = (rest[0] || '').toLowerCase();
+      const next = arg === 'on' ? true : arg === 'off' ? false : !session.cfg.yolo;
+      session.cfg.yolo = next;
+      session.audit?.append('posture.yolo', { enabled: next });
+      push({
+        role: 'system',
+        text: next
+          ? '▲ YOLO auto-approve ON — irreversible ops (`shell`, `voice.call`, `mail.send`) will execute without interactive confirmation.'
+          : '✓ YOLO auto-approve OFF — irreversible ops require explicit `[y / Enter]` approval.',
       });
       return true;
     }

@@ -1,0 +1,30 @@
+# Apache-2.0 Maneuver Definition — GDPR Art. 17 / CCPA §1798.105 Data Erasure (`baffle.md` §8 Phase 4)
+maneuver: gdpr-ccpa-erasure
+title: Statutory Personal Data Erasure & 30/45-Day Deadline Tracker
+description: Sends per-run correlation-addressed statutory deletion request, polls vendor replies, and generates a hash-chained DPA/AG complaint bundle if overdue.
+
+outcome:
+  personal_data_erased: true
+  statutory_receipt_chained: true
+
+inputs:
+  - vendor
+  - privacy_email
+  - account_identity
+  - jurisdiction
+
+strategies:
+  - email.statutory
+  - web.privacy_portal
+
+mandate:
+  retention_offers: decline_all
+  accept_marketing_opt_out_only: false
+  spend_authority: 0.00
+
+escalate_when:
+  - government_id_upload_requested
+  - statutory_deadline_overdue
+
+success_criteria:
+  - written_erasure_confirmation_received

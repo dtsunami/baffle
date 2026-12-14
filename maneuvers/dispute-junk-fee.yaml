@@ -1,0 +1,31 @@
+# Apache-2.0 Maneuver Definition — Dispute Junk / Unauthorized Fee (`baffle.md` §8 Phase 4)
+maneuver: dispute-junk-fee
+title: Dispute Unauthorized / Undisclosed Junk Fee & Request Refund
+description: Requests fee reversal via web billing portal, FCBA 15 U.S.C. §1666 statutory notice, or voice billing queue with cell-phone escalation.
+
+outcome:
+  fee_credited_or_refunded: true
+  written_notice_preserved: true
+
+inputs:
+  - vendor
+  - disputed_amount_usd
+  - billing_proof
+  - fee_description
+
+strategies:
+  - email.statutory_fcba
+  - web.billing_support
+  - voice.billing_queue
+
+mandate:
+  retention_offers: decline_all
+  accept_partial_store_credit: false
+  spend_authority: 0.00
+
+escalate_when:
+  - account_closure_threatened
+  - partial_settlement_offered
+
+success_criteria:
+  - full_fee_credit_confirmed

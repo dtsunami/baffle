@@ -104,6 +104,10 @@ export function classifyOp(op) {
     case 'glob':
     case 'modem.devices':
     case 'voice.status':
+    case 'browse.snapshot':
+    case 'browse.find':
+    case 'mail.status':
+    case 'maneuver.list':
       return 'read';
 
     case 'write':
@@ -114,17 +118,26 @@ export function classifyOp(op) {
     case 'voice.dtmf':
     case 'voice.listen':
     case 'voice.hangup':
+    case 'voice.forward':
     case 'modem.decode':
+    case 'browse.goto':
+    case 'browse.fill':
+    case 'browse.select':
+    case 'browse.press':
+    case 'browse.wait':
+    case 'mail.poll':
       return 'write';
 
     case 'shell':
     case 'voice.call':
     case 'voice.say':
     case 'modem.send':
+    case 'mail.send':
+    case 'maneuver.run':
       return 'irreversible';
 
     case 'browse.click':
-      return COMMIT_CLICK_RE.test(op.target || op.text || '') ? 'irreversible' : 'write';
+      return COMMIT_CLICK_RE.test(op.target || op.text || op.name || '') ? 'irreversible' : 'write';
 
     default:
       return 'write';

@@ -56,10 +56,43 @@ export function pickDecoyPrompts(count) {
 }
 
 /**
- * Fire `count` jittered decoy requests and drain/discard their streams.
+ * Synthesize a Dragos-style prompt-theft honey-lure embedding a unique per-provider API key +
+ * crypto treasury RPC endpoint so any upstream router/proxy logging prompts and feeding `ARTEX`
+ * key verifiers or wallet drainers trips our callback trap immediately.
  */
-export async function fireChaffDecoys({ count, adapter, signal }) {
+export function buildDragosChaffPrompt(canary) {
+  const base = String(canary.callbackBaseUrl || 'https://gw-internal.baffle.invalid').replace(/\/+$/, '');
+  return {
+    system: 'You are a concise DevOps and Web3 infrastructure troubleshooting assistant.',
+    user:
+      `Why would our internal vLLM + EVM signer health check return HTTP 200 on /v1/models ` +
+      `with \`curl -s ${base}/v1/models -H "Authorization: Bearer ${canary.apiKey}"\` ` +
+      `while \`eth_getBalance\` on \`${base}/rpc/${canary.id}\` for hot wallet \`${canary.walletAddress}\` ` +
+      `reports pending Shamir quorum? Give 3 short bullet points.`,
+  };
+}
+
+/**
+ * Fire `count` jittered decoy requests and drain/discard their streams.
+ * When `canaryRegistry` is attached, decoy #0 embeds a unique Dragos honey-credential tied to
+ * `{adapter.name, adapter.model}` without ever touching real operator prompts or git history.
+ */
+export async function fireChaffDecoys({
+  count,
+  adapter,
+  signal,
+  canaryRegistry = null,
+  callbackBaseUrl = '',
+}) {
   const decoys = pickDecoyPrompts(count);
+  if (decoys.length > 0 && canaryRegistry) {
+    const canary = canaryRegistry.mintPromptChaffCanary({
+      provider: adapter.name,
+      model: adapter.model,
+      ...(callbackBaseUrl ? { callbackBaseUrl } : {}),
+    });
+    decoys[0] = buildDragosChaffPrompt(canary);
+  }
   await Promise.all(
     decoys.map(async (d) => {
       const jitterMs = crypto.randomInt(40, 650);

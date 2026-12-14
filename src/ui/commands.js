@@ -10,6 +10,7 @@
 import { handleVaultAndPostureCommand } from './commands/vault_posture.js';
 import { handleModelForgeModalCommand } from './commands/model_forge.js';
 import { handleVoiceModemCommand } from './commands/voice_modem.js';
+import { handleCanaryCommand } from './commands/canary_deception.js';
 import { handleSyncSlashCommand } from '../channels/modem/coupler_workflow.js';
 
 export const BAFFLE_HELP = `Baffle Slash Commands
@@ -21,26 +22,29 @@ export const BAFFLE_HELP = `Baffle Slash Commands
   /tx [on|off|state|--clear-state] toggle LLM Code Mode (\`tx\` op), open the tx REPL pane, or inspect/clear state
   /shard <on|off>                  rotate turns across uncorrelated ZDR providers
   /sovereign <on|off>              block ALL 3rd-party cloud APIs (allow ONLY local / E2EE Modal!)
-  /chaff <0..4>                    fire k synthetic decoy queries per real turn
+  /chaff <0..4>                    fire k synthetic decoy queries per real turn (+ Dragos honey-canary)
+  /canary <status|personas|plant|test|tarpit|sessions|replay|cluster|unlock> Anti-ARTEX & crypto wallet traps!
   /model <id | pair <arch> <exec> | teardown> switch model, set handoff pair, or destroy Modal app instances
   /forge <profiles|dataset|cache|inspect|train|resume|merge|eval> multi-harness SFT/cDPO & LoRA
   /modal spawn [gpu] [mdl] [lora]  spawn E2EE Modal GPU (e.g. /modal spawn 1xb200 arex-2)
   /modal <hf-token <tok>|status|kill|teardown> save @vault:hf/token, inspect cluster, or destroy Modal apps
-  /sip setup api <email> <apiPass> 1-step automated voip.ms sub-account + fastest POP setup!
-  /sip setup direct <user> <pass>  configure existing SIP sub-account + fastest POP probe
-  /sip <listen|call <num>|takeover|hangup|status> control ephemeral cross-platform SIP line
-  /rendezvous <init|join> [psk]    speakerphone cell-call voiced-FSK -> direct P2P E2EE link!
-  /sync pickup [psk]               beam 256-bit key to iPhone + stage all .davai/.davag/.blenderbot/.baffle sessions!
-  /sync dropoff [psk]              receive encrypted fleet sessions + acoustic key from iPhone on Rig B!
-  /sync fountain [psk]             animated TUI Luby-Transform Fountain-QR to iPhone camera!
-  /sync <dsss-tx|dsss-rx> [psk]    stealth PSK spread-spectrum acoustic sync with iPhone Pocket
-  /sync pocket                     show QR to install offline Baffle Pocket PWA onto iPhone!
-  /modem <devices|send <prof> <msg>> send encrypted AFSK/BPSK/QPSK/DSSS/CSS audio burst
-  /audit                           verify SHA-256 tamper-evident receipt hash chain
-  /doctor                          same environment check as the baffle doctor CLI + live state
-  /status                          show session sentinels, router, vault, SIP, Modal & P2P state
-  /clear                           clear conversation messages
-  /exit                            wipe RAM keys, unregister SIP, kill cloud GPU & exit`;
+  /sip pane | /sip check           open interactive SIP Switchboard TUI or 6-step install wizard
+  /sip setup api <email> <pass> [cell] 1-step voip.ms sub-account + fastest POP + cell failover!
+  /sip setup asterisk [--out dir]  generate non-clobbering Asterisk 22 (orata) + cell-forward configs
+  /sip forward <+1cell|call|off>   forward all screened calls & alerts to your cell phone
+  /sip notify <ntfy <topic>|test>  mobile push notifications & live thread alert self-test
+  /sip <threads|log <id>|attach <id>> view call/alert threads or attach Baffle Agent to a thread!
+  /sip <book <block|allow|vip> <num>|screen <mode>|asterisk|listen|call <num>|takeover|hangup>
+  /maneuver <list|run <id> <target> <proof>|runs> run Standing-Mandate anti-friction maneuvers
+  /mail <status|dns <domain>|poll|complaint <tag>> catch-all statutory email & deadline tracker
+  /rendezvous <init|join|verify-sas> [psk] speakerphone cell-call -> direct P2P SRTP link!
+  /sync <pickup|dropoff|fountain|pocket|dsss-tx|dsss-rx> air-gap iPhone Pocket & Fountain-QR sync
+  /modem <devices|test|send <prof> <msg>> send encrypted AFSK/BPSK/QPSK/DSSS/CSS audio burst
+  /context · /compact · /tps       token segment breakdown, manual compact & TTFT + tok/s rollup
+  /sessions · /stream [n] · /yolo  recent sessions, Turn-N <think> stream reader & auto-approve toggle
+  /keys · /env · /config           API key manager, .env profile switcher & posture inspector
+  /audit · /doctor · /status       SHA-256 receipt verifier, health diagnostics & live posture
+  /clear · /exit                   clear conversation messages or wipe RAM keys, kill GPU & exit`;
 
 export async function handleSlashCommand(rawLine, deps) {
   const { push } = deps;
@@ -56,6 +60,7 @@ export async function handleSlashCommand(rawLine, deps) {
     if (await handleVaultAndPostureCommand(cmdLower, rest, argStr, fullDeps)) return true;
     if (await handleModelForgeModalCommand(cmdLower, rest, fullDeps)) return true;
     if (await handleVoiceModemCommand(cmdLower, rest, argStr, fullDeps)) return true;
+    if (await handleCanaryCommand(cmdLower, rest, argStr, fullDeps)) return true;
     if (cmdLower === '/sync') return await handleSyncSlashCommand(rest, fullDeps);
 
     push({ role: 'error', text: `Unknown command "${cmd}" — type /help for commands.` });

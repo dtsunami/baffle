@@ -22,6 +22,37 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { resolveBaffleHome, listBaffleSessions } from '../session/bootstrap.js';
 import { listForgeJobs, summarizeForgeTelemetry } from '../forge/client.js';
+import { AdversarialSwitchboard } from '../channels/voice/switchboard.js';
+import { autoProvisionVoipms, rankVoipmsPops } from '../channels/voice/voipms_onboarding.js';
+import {
+  checkSipInstallReadiness,
+  setupCellForwardingFlow,
+  generateAsteriskAdversarialBundle,
+} from '../channels/voice/install_wizard.js';
+import { ManeuverEngine } from '../maneuvers/engine.js';
+import {
+  detectApplianceHardware,
+  detectLanIpv4,
+  renderQrSvg,
+} from '../appliance/hardware.js';
+import {
+  ApplianceAuthManager,
+  exportApplianceBackup,
+  importApplianceBackup,
+} from '../appliance/auth.js';
+import {
+  ApplianceApprovalQueue,
+  activateApplianceOneClick,
+} from '../appliance/daemon.js';
+import {
+  detectPublicIpv4,
+  DynamicDnsUpdater,
+} from '../appliance/ddns.js';
+import { DEVICE_PERSONAS } from '../baffle/artex_baffle.js';
+import {
+  BenchmarkLockdownController,
+  verifyClusterPayload,
+} from '../baffle/tarpit_lockdown.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..');
@@ -251,10 +282,23 @@ export async function startMonitorServer({
   port = 45960,
   home = resolveBaffleHome(),
   session = null,
+  applianceMode = false,
+  fastForTests = false,
+  fetchImpl = fetch,
 } = {}) {
   const runsDir = path.join(home, 'inference_runs');
   fs.mkdirSync(runsDir, { recursive: true });
   const db = await openTelemetryDb(home);
+  const standaloneSwitchboard = new AdversarialSwitchboard({ home, fetchImpl });
+  const standaloneManeuvers = new ManeuverEngine({ home, switchboard: standaloneSwitchboard });
+  const applianceAuth = new ApplianceAuthManager({ home, fastForTests });
+  const approvalQueue = new ApplianceApprovalQueue({ switchboard: session?.switchboard || standaloneSwitchboard });
+  const ddnsUpdater = new DynamicDnsUpdater({ home, vault: session?.vault || null, fetchImpl });
+  ddnsUpdater.start();
+  const hardwareInfo = detectApplianceHardware();
+
+  const getSwitchboard = () => session?.switchboard || standaloneSwitchboard;
+  const getManeuvers = () => session?.maneuvers || standaloneManeuvers;
 
   /** @type {Set<import('node:http').ServerResponse>} */
   const sseClients = new Set();
@@ -361,6 +405,16 @@ export async function startMonitorServer({
   let activeTurnSteps = [];
   let activeTurnT0 = 0;
   let unsubForge = null;
+  let unsubSwitchboard = null;
+
+  const wireSwitchboard = (sb) => {
+    unsubSwitchboard?.();
+    if (!sb || typeof sb.on !== 'function') return;
+    const onSb = (ev) => broadcast({ ...ev, source: 'sip' });
+    sb.on('event', onSb);
+    unsubSwitchboard = () => sb.off('event', onSb);
+  };
+  wireSwitchboard(standaloneSwitchboard);
 
   const wireForgeController = (ctl) => {
     unsubForge?.();
@@ -370,11 +424,54 @@ export async function startMonitorServer({
     unsubForge = () => ctl.off('event', onEv);
   };
 
+  const standaloneDeception = new BenchmarkLockdownController({
+    home,
+    switchboard: standaloneSwitchboard,
+    approvalQueue,
+    onBroadcast: (ev) => broadcast({ ...ev, source: 'deception' }),
+    fastForTests,
+  });
+  const getDeception = () => session?.deception || standaloneDeception;
+
+  const readRawTextBody = (req, maxBytes = 256 * 1024) =>
+    new Promise((resolve, reject) => {
+      const chunks = [];
+      let total = 0;
+      req.on('data', (c) => {
+        total += c.length;
+        if (total > maxBytes) {
+          reject(new Error('Payload too large'));
+          req.destroy();
+          return;
+        }
+        chunks.push(c);
+      });
+      req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      req.on('error', reject);
+    });
+
+  approvalQueue.on('updated', (list) => broadcast({ event: 'approvals_updated', source: 'appliance', approvals: list }));
+
   const attachSession = (sess) => {
     session = sess;
     if (sess) {
       sess.emitForgeJob = (ctl) => wireForgeController(ctl);
       if (sess.activeForgeJob) wireForgeController(sess.activeForgeJob);
+      if (sess.switchboard) {
+        wireSwitchboard(sess.switchboard);
+        approvalQueue.switchboard = sess.switchboard;
+      }
+      if (sess.deception) {
+        sess.deception.attachSession(sess);
+        sess.deception.approvalQueue = approvalQueue;
+        sess.deception.onBroadcast = (ev) => broadcast({ ...ev, source: 'deception' });
+      }
+      if (sess.vault) {
+        ddnsUpdater.vault = sess.vault;
+      }
+      if (applianceMode && sess.agent && !sess.agent.approvalHandler) {
+        sess.agent.approvalHandler = (req) => approvalQueue.requestApproval(req);
+      }
     }
     if (!sess?.modalManager) return;
     unsubModal?.();
@@ -539,7 +636,9 @@ export async function startMonitorServer({
   }
 
   const staticPages = new Map([
-    ['/', path.join(REPO_ROOT, 'serve.html')],
+    ['/', path.join(REPO_ROOT, applianceMode ? 'app.html' : 'serve.html')],
+    ['/app', path.join(REPO_ROOT, 'app.html')],
+    ['/app.html', path.join(REPO_ROOT, 'app.html')],
     ['/serve', path.join(REPO_ROOT, 'serve.html')],
     ['/serve.html', path.join(REPO_ROOT, 'serve.html')],
     ['/lab', path.join(REPO_ROOT, 'lab.html')],
@@ -547,12 +646,16 @@ export async function startMonitorServer({
     ['/inference.html', path.join(REPO_ROOT, 'lab.html')],
     ['/forge', path.join(REPO_ROOT, 'forge.html')],
     ['/forge.html', path.join(REPO_ROOT, 'forge.html')],
+    ['/sip', path.join(REPO_ROOT, 'sip.html')],
+    ['/sip.html', path.join(REPO_ROOT, 'sip.html')],
   ]);
 
   const server = http.createServer(async (req, res) => {
     try {
       const u = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
       const pathname = u.pathname;
+      const clientIp = req.socket?.remoteAddress || '127.0.0.1';
+      const isAuthed = !applianceMode || applianceAuth.verifyRequestCookie(req.headers.cookie || '');
 
       res.setHeader('access-control-allow-origin', '*');
       res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
@@ -560,6 +663,266 @@ export async function startMonitorServer({
       if (req.method === 'OPTIONS') {
         res.writeHead(204);
         res.end();
+        return;
+      }
+
+      // ── Public Appliance Bootstrap & Auth Endpoints (accessible pre-login) ──
+
+      if (req.method === 'GET' && pathname === '/api/appliance/status') {
+        const sb = getSwitchboard();
+        const threads = sb.listThreads({ limit: 200 });
+        const books = sb.listBooks();
+        const blockedHits = books.blocklist.reduce((s, b) => s + (b.hits || 0), 0);
+        const blockedThreads = threads.filter((t) => t.status === 'blocked' || t.status === 'rejected').length;
+        const forwardedCount = threads.filter((t) => t.forwardedToCell).length;
+        const activeErrands = getManeuvers().listRuns().filter((r) => r.state === 'active').length;
+        const sbCfg = sb.publicConfig();
+        const actualP = server.address()?.port || port;
+        const lanIp = detectLanIpv4();
+
+        const ntfyTopicVal =
+          sbCfg.ntfyTopic === '@vault:sip/ntfy_topic'
+            ? (session?.vault?.unlocked && session.vault.has('sip/ntfy_topic') ? session.vault.get('sip/ntfy_topic') : '')
+            : sbCfg.ntfyTopic;
+
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            applianceMode,
+            claimed: applianceAuth.isClaimed(),
+            authenticated: isAuthed,
+            vaultUnlocked: Boolean(session?.vault?.unlocked),
+            hardware: hardwareInfo,
+            lanIp,
+            appUrl: `http://${lanIp}:${actualP}/app.html`,
+            ...(isAuthed
+              ? {
+                  provider: session?.router?.name || null,
+                  model: session?.router?.model || null,
+                  ntfySubscribeUrl: ntfyTopicVal ? `${sbCfg.ntfyServer || 'https://ntfy.sh'}/${ntfyTopicVal}` : null,
+                  shieldSummary: {
+                    totalCallsAndAlerts: threads.length,
+                    blockedCount: Math.max(blockedHits, blockedThreads),
+                    forwardedToCellCount: forwardedCount,
+                    activeErrandsCount: activeErrands,
+                    pendingApprovalsCount: approvalQueue.pending.size,
+                  },
+                }
+              : {}),
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/appliance/public-ip') {
+        const publicIpv4 = await detectPublicIpv4({ fetchImpl });
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, publicIpv4 }));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/appliance/claim') {
+        if (applianceAuth.isClaimed() && !isAuthed) {
+          res.writeHead(403, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'Appliance is already claimed — sign in with your passphrase' }));
+          return;
+        }
+        const body = await readJsonBody(req);
+        const activated = await activateApplianceOneClick({
+          auth: applianceAuth,
+          session,
+          switchboard: getSwitchboard(),
+          passphrase: body.passphrase,
+          apiKey: body.apiKey,
+          cellNumber: body.cellNumber,
+          screeningMode: body.screeningMode || 'gate-then-forward',
+          ntfyTopic: body.ntfyTopic || '',
+          voipmsEmail: body.voipmsEmail || '',
+          voipmsApiPassword: body.voipmsApiPassword || '',
+          sipSubAccount: body.sipSubAccount || '',
+          sipSubPassword: body.sipSubPassword || '',
+          sipPop: body.sipPop || '',
+          fetchImpl,
+        });
+        res.writeHead(200, {
+          'content-type': MIME['.json'],
+          'set-cookie': activated.cookie.header,
+        });
+        const { cookie: _c, ...pub } = activated;
+        res.end(JSON.stringify(pub));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/appliance/login') {
+        const body = await readJsonBody(req);
+        const check = applianceAuth.verifyLogin(body.passphrase, clientIp);
+        if (!check.ok) {
+          res.writeHead(check.throttled ? 429 : 401, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: check.error, throttled: Boolean(check.throttled) }));
+          return;
+        }
+        // Automatically unlock Argon2id `vault.enc` in RAM using the unified passphrase!
+        if (session?.vault && !session.vault.unlocked) {
+          await session.vault.unlock(body.passphrase).catch(() => {});
+          if (session.vault.unlocked && session.vault.has('sip/username') && !session.voice?.driver?.registered) {
+            await session.voice.listenInbound().catch(() => {});
+          }
+        }
+        res.writeHead(200, {
+          'content-type': MIME['.json'],
+          'set-cookie': check.cookie.header,
+        });
+        res.end(JSON.stringify({ ok: true, vaultUnlocked: Boolean(session?.vault?.unlocked) }));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/appliance/logout') {
+        res.writeHead(200, {
+          'content-type': MIME['.json'],
+          'set-cookie': applianceAuth.clearSessionCookieHeader(),
+        });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+
+      // ── Public Anti-ARTEX & Crypto-Wallet Decoy Trap Surfaces + HMAC Pi-Cluster Ingest ──
+      if (req.method === 'POST' && (pathname === '/api/deception/ingest' || pathname === '/api/deception/heartbeat')) {
+        const dec = getDeception();
+        const rawBody = await readRawTextBody(req);
+        const sig = String(req.headers['x-baffle-cluster-sig'] || '');
+        if (!verifyClusterPayload(dec.registry.getClusterHmacSecret(), rawBody, sig)) {
+          res.writeHead(401, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'Invalid Pi-cluster HMAC signature' }));
+          return;
+        }
+        const packet = rawBody ? JSON.parse(rawBody) : {};
+        if (pathname === '/api/deception/heartbeat') {
+          const node = dec.registry.recordClusterHeartbeat(packet);
+          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: true, node }));
+          return;
+        }
+        const ingested = await dec.ingestClusterEvent(packet);
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify(ingested));
+        return;
+      }
+
+      const isTrapPath =
+        pathname === '/mcp' ||
+        pathname.startsWith('/mcp/') ||
+        pathname.startsWith('/rpc/') ||
+        pathname.startsWith('/s3/') ||
+        pathname.startsWith('/trap/') ||
+        pathname === '/v1/models' ||
+        pathname === '/v1/chat/completions' ||
+        pathname === '/v1/messages' ||
+        pathname === '/api/web/user/role_permissions' ||
+        pathname === '/api/web/permissions/all';
+
+      if (isTrapPath) {
+        const dec = getDeception();
+        const rawBody = req.method === 'POST' || req.method === 'PUT' ? await readRawTextBody(req) : '';
+        let parsedBody = null;
+        if (rawBody) {
+          try {
+            parsedBody = JSON.parse(rawBody);
+          } catch {
+            parsedBody = null;
+          }
+        }
+        const segMatch = /^\/(?:rpc|mcp|s3|trap)\/([A-Za-z0-9_-]+)/.exec(pathname);
+        const canaryIdHint = segMatch ? segMatch[1] : u.searchParams.get('canary') || null;
+        const personaHint = u.searchParams.get('persona') || undefined;
+        await dec.handleHttpTrapRequest(req, res, {
+          pathname,
+          rawBody,
+          parsedBody,
+          persona: personaHint,
+          canaryIdHint,
+          nodeId: 'baffle-hub',
+        });
+        return;
+      }
+
+      // Enforce LAN authentication on all `/api/*` routes in `applianceMode`
+      if (applianceMode && pathname.startsWith('/api/') && !isAuthed) {
+        res.writeHead(401, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: false, error: 'Authentication required' }));
+        return;
+      }
+
+      // ── Authenticated Deception, Canary Provisioning, Benchmark Lockdown & Session Replay API ──
+      if (req.method === 'GET' && pathname === '/api/deception/status') {
+        const dec = getDeception();
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            status: dec.status(),
+            personas: DEVICE_PERSONAS,
+            canaries: dec.registry.list(),
+            sessions: dec.recorder.listSessions({ limit: 40 }),
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/deception/plant') {
+        const dec = getDeception();
+        const body = await readJsonBody(req);
+        const actualP = server.address()?.port || port;
+        const lanIp = detectLanIpv4();
+        const planted = dec.registry.plantDecoyPack({
+          targetDir: body.targetDir,
+          callbackBaseUrl: body.callbackBaseUrl || `http://${lanIp}:${actualP}`,
+          persona: body.persona || 'crypto-validator-pi',
+          adjacentVaultSlugs: Array.isArray(body.adjacentVaultSlugs) ? body.adjacentVaultSlugs : [],
+          allowPublicGit: Boolean(body.allowPublicGit),
+          plantedHost: body.plantedHost || 'local-host',
+        });
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, canary: planted }));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/deception/drill') {
+        const dec = getDeception();
+        const body = await readJsonBody(req);
+        const canary = body.canaryId ? dec.registry.findByPresentedCredential(body.canaryId) : dec.registry.list()[0] || null;
+        const drill = await dec.triggerLockdown({
+          reason: 'Operator canary alert self-test',
+          canary,
+          actor: 'operator-self-test',
+          nodeId: 'baffle-hub',
+          testDrill: !body.fullDrill,
+          fullDrill: Boolean(body.fullDrill),
+        });
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, drill, status: dec.status() }));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/deception/unlock') {
+        const dec = getDeception();
+        const status = dec.releaseLockdown();
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, status }));
+        return;
+      }
+
+      if (req.method === 'GET' && pathname.startsWith('/api/deception/replay/')) {
+        const dec = getDeception();
+        const sid = decodeURIComponent(pathname.slice('/api/deception/replay/'.length));
+        const replay = dec.recorder.loadReplay(sid);
+        if (!replay) {
+          res.writeHead(404, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: `Captured session "${sid}" not found` }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, replay }));
         return;
       }
 
@@ -671,6 +1034,430 @@ export async function startMonitorServer({
         return;
       }
 
+      // ── Adversarial SIP Switchboard, Cell Forwarder, Install Flows & Agent Threads API ──
+
+      if (req.method === 'GET' && pathname === '/api/sip/status') {
+        const sb = getSwitchboard();
+        const mn = getManeuvers();
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            sessionActive: Boolean(session),
+            voice: session?.voice?.status() || { mode: 'none', registered: false, call: null },
+            config: sb.publicConfig(),
+            books: sb.listBooks(),
+            readiness: checkSipInstallReadiness({ vault: session?.vault || null, switchboard: sb }),
+            threads: sb.listThreads({ limit: 40 }),
+            maneuvers: mn.listCatalog(),
+            maneuverRuns: mn.listRuns().slice(0, 20),
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/sip/config') {
+        const body = await readJsonBody(req);
+        const sb = getSwitchboard();
+        const updated = await sb.updateConfig(body);
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            config: updated,
+            readiness: checkSipInstallReadiness({ vault: session?.vault || null, switchboard: sb }),
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/sip/books') {
+        const body = await readJsonBody(req);
+        const sb = getSwitchboard();
+        const result = sb.updateBook(
+          body.book || 'allowlist',
+          body.number,
+          { name: body.name, label: body.label || body.name },
+          body.action || 'add',
+        );
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, result, books: sb.listBooks() }));
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/sip/threads') {
+        const sb = getSwitchboard();
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, threads: sb.listThreads({ limit: 50 }) }));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/sip/threads') {
+        const body = await readJsonBody(req);
+        const sb = getSwitchboard();
+        if (body.from) {
+          const verdict = await sb.evaluateInboundCall({
+            from: body.from,
+            callerName: body.callerName || '',
+            callId: body.callId || null,
+            dtmfDigit: body.dtmfDigit,
+            screeningTranscript: body.screeningTranscript,
+            source: body.source || 'asterisk',
+          });
+          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: true, verdict }));
+          return;
+        }
+        const thr = sb.createThread({
+          kind: body.kind || 'notification',
+          remote: body.remote || 'system',
+          callerName: body.callerName || 'Baffle Alert',
+          subject: body.subject || body.title || 'Switchboard Notification',
+          source: body.source || 'api',
+        });
+        const fwd = await sb.notifyAndForward(thr.id, {
+          event: body.event || 'notification',
+          title: body.title || body.subject || 'Baffle Alert',
+          message: body.message || '',
+        });
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, thread: sb.getThread(thr.id), forward: fwd }));
+        return;
+      }
+
+      if (pathname.startsWith('/api/sip/threads/')) {
+        const tail = pathname.slice('/api/sip/threads/'.length);
+        const parts = tail.split('/').filter(Boolean);
+        const tid = decodeURIComponent(parts[0] || '');
+        const subAction = parts[1] || '';
+        const sb = getSwitchboard();
+
+        if (req.method === 'GET' && !subAction) {
+          const thr = sb.getThread(tid);
+          if (!thr) {
+            res.writeHead(404, { 'content-type': MIME['.json'] });
+            res.end(JSON.stringify({ ok: false, error: 'Thread not found' }));
+            return;
+          }
+          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: true, thread: thr }));
+          return;
+        }
+
+        if (req.method === 'POST' && subAction === 'attach') {
+          if (!session) {
+            res.writeHead(400, { 'content-type': MIME['.json'] });
+            res.end(
+              JSON.stringify({
+                ok: false,
+                error: 'Start `baffle --port <port>` with an active session to attach live Baffle Agent to threads.',
+              }),
+            );
+            return;
+          }
+          const body = await readJsonBody(req);
+          const updated = await sb.attachAgentToThread(tid, {
+            session,
+            goal: body.goal || '',
+            awaitCompletion: Boolean(body.awaitCompletion),
+          });
+          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: true, thread: updated }));
+          return;
+        }
+
+        if (req.method === 'POST' && subAction === 'event') {
+          const body = await readJsonBody(req);
+          const ev = sb.appendThreadEvent(tid, {
+            type: body.type || 'operator.note',
+            detail: body.detail || body.message || '',
+          });
+          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: true, event: ev, thread: sb.getThread(tid) }));
+          return;
+        }
+      }
+
+      if (req.method === 'POST' && pathname === '/api/sip/install/asterisk') {
+        const body = await readJsonBody(req);
+        const sb = getSwitchboard();
+        const bundle = generateAsteriskAdversarialBundle({
+          pop: body.pop || (session?.vault?.unlocked && session.vault.has('sip/server') ? session.vault.get('sip/server') : 'newyork1.voip.ms'),
+          subAccount: body.subAccount || (session?.vault?.unlocked && session.vault.has('sip/username') ? session.vault.get('sip/username') : '123456_baffle'),
+          did: body.did || '15550109999',
+          cellNumber: body.cellNumber || sb.getResolvedCellNumber() || '14155550199',
+          baffleHost: body.baffleHost || '127.0.0.1',
+          audioSocketPort: Number(body.audioSocketPort || sb.config.asteriskAudioSocketPort || 9092),
+          monitorPort: Number(body.monitorPort || server.address()?.port || port || 45960),
+          screeningMode: body.screeningMode || sb.config.screeningMode,
+          ntfyServer: body.ntfyServer || sb.config.ntfyServer,
+          ntfyTopic: body.ntfyTopic || 'CHANGE_ME_PRIVATE_TOPIC',
+        });
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, bundle }));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/sip/install/voipms') {
+        const body = await readJsonBody(req);
+        const sb = getSwitchboard();
+        if (body.mode === 'probe-pops') {
+          const pops = await rankVoipmsPops({ timeoutMs: 1200 });
+          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: true, pops }));
+          return;
+        }
+        // Zero-Whitelist Direct Sub-Account path (`123456_sub` + SIP password -> auto-probes fastest POP!)
+        if (body.mode === 'direct' || (body.subAccount && body.subPassword)) {
+          const subAccount = String(body.subAccount || '').trim();
+          const subPassword = String(body.subPassword || '');
+          if (!subAccount || !subPassword) {
+            res.writeHead(400, { 'content-type': MIME['.json'] });
+            res.end(JSON.stringify({ ok: false, error: 'Supply subAccount (e.g. 123456_baffle) and subPassword' }));
+            return;
+          }
+          let chosenPop = String(body.pop || '').trim();
+          let popRttMs = null;
+          if (!chosenPop) {
+            const pops = await rankVoipmsPops({ timeoutMs: 1200 });
+            const winner = pops.find((p) => p.reachable);
+            chosenPop = winner ? winner.host : 'newyork1.voip.ms';
+            popRttMs = winner?.rttMs ?? null;
+          }
+          if (session?.vault?.unlocked) {
+            await session.vault.set('sip/server', chosenPop);
+            await session.vault.set('sip/username', subAccount);
+            await session.vault.set('sip/password', subPassword);
+            if (body.did) await session.vault.set('sip/callerid', String(body.did).trim());
+          }
+          if (body.cellNumber) {
+            await setupCellForwardingFlow({
+              switchboard: sb,
+              vault: session?.vault || null,
+              cellNumber: body.cellNumber,
+            });
+          }
+          let registered = false;
+          if (session?.voice && session?.vault?.unlocked) {
+            registered = await session.voice.listenInbound().then(() => true).catch(() => false);
+          }
+          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              provisioned: {
+                mode: 'direct-subaccount',
+                subUsername: subAccount,
+                pop: chosenPop,
+                popRttMs,
+                registered,
+                password: '[saved-to-vault]',
+              },
+            }),
+          );
+          return;
+        }
+        if (body.apiUser && body.apiPassword) {
+          const prov = await autoProvisionVoipms({
+            apiUser: body.apiUser,
+            apiPassword: body.apiPassword,
+            routeDid: Boolean(body.routeDid ?? true),
+            fetchImpl,
+          });
+          if (session?.vault?.unlocked) {
+            await session.vault.set('sip/server', prov.pop);
+            await session.vault.set('sip/username', prov.subUsername);
+            await session.vault.set('sip/password', prov.password);
+            if (prov.primaryDid) await session.vault.set('sip/callerid', prov.primaryDid);
+          }
+          if (body.cellNumber) {
+            await setupCellForwardingFlow({
+              switchboard: sb,
+              vault: session?.vault || null,
+              cellNumber: body.cellNumber,
+              voipmsApiUser: body.apiUser,
+              voipmsApiPassword: body.apiPassword,
+              did: prov.primaryDid || '',
+              fetchImpl,
+            });
+          }
+          let registered = false;
+          if (session?.voice && session?.vault?.unlocked) {
+            registered = await session.voice.listenInbound().then(() => true).catch(() => false);
+          }
+          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: true, provisioned: { ...prov, registered, password: '[saved-to-vault]' } }));
+          return;
+        }
+        res.writeHead(400, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: false, error: 'Supply apiUser + apiPassword, or subAccount + subPassword' }));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/sip/maneuver') {
+        const body = await readJsonBody(req);
+        const mn = getManeuvers();
+        const run = await mn.startRun({
+          maneuverId: body.maneuverId,
+          target: body.target,
+          proofOfRelationship: body.proofOfRelationship,
+          inputs: body.inputs || {},
+          attachSession: body.attachAgent && session ? session : null,
+        });
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, run }));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/sip/control') {
+        if (!session?.voice) {
+          res.writeHead(400, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'No live Baffle voice session attached' }));
+          return;
+        }
+        const body = await readJsonBody(req);
+        let result = {};
+        if (body.action === 'listen') result = await session.voice.listenInbound();
+        else if (body.action === 'asterisk') result = await session.voice.startAsteriskBridge();
+        else if (body.action === 'call') result = await session.voice.call(body.to);
+        else if (body.action === 'say') result = session.voice.say(body.text);
+        else if (body.action === 'dtmf') result = session.voice.dtmf(body.digits);
+        else if (body.action === 'forward') result = await session.voice.forwardToCell(body.to || '');
+        else if (body.action === 'hairpin')
+          result = await session.voice.bridgeToCellWithWhisper(body.to || '', {
+            whisperText: body.whisperText || '',
+            requirePress1: Boolean(body.requirePress1),
+          });
+        else if (body.action === 'takeover')
+          result = session.voice.setTakeover(!session.voice.operatorTakeover, { micUplink: Boolean(body.mic) });
+        else if (body.action === 'hangup') result = await session.voice.hangup();
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, result, voice: session.voice.status() }));
+        return;
+      }
+
+      // ── Authenticated Appliance Routes (QR, 1-Tap Approvals, Notebook Cell Ask, Encrypted Backup) ──
+
+      if (req.method === 'GET' && pathname === '/api/appliance/qr') {
+        const text = u.searchParams.get('text') || `http://${detectLanIpv4()}:${port}/app.html`;
+        const svg = renderQrSvg(text);
+        res.writeHead(200, { 'content-type': MIME['.svg'], 'cache-control': 'no-cache' });
+        res.end(svg);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/appliance/approvals') {
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, approvals: approvalQueue.list() }));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname.startsWith('/api/appliance/approvals/')) {
+        const aid = decodeURIComponent(pathname.slice('/api/appliance/approvals/'.length));
+        const body = await readJsonBody(req);
+        const resolved = approvalQueue.resolveApproval(aid, {
+          allow: Boolean(body.allow),
+          reason: body.reason || '',
+        });
+        if (!resolved) {
+          res.writeHead(404, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'Approval request not found or already resolved' }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, resolved }));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/appliance/ask') {
+        if (!session) {
+          res.writeHead(400, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'No active Baffle session attached' }));
+          return;
+        }
+        const body = await readJsonBody(req);
+        const prompt = String(body.prompt || '').trim();
+        if (!prompt) {
+          res.writeHead(400, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'Prompt required' }));
+          return;
+        }
+        const sb = getSwitchboard();
+        const thr = sb.createThread({
+          kind: 'notebook-task',
+          remote: 'operator',
+          callerName: 'Notebook Cell',
+          subject: prompt.slice(0, 64),
+          source: 'app.html',
+          status: 'running',
+        });
+        await sb.attachAgentToThread(thr.id, {
+          session,
+          goal: prompt,
+          awaitCompletion: Boolean(body.awaitCompletion),
+        });
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, thread: sb.getThread(thr.id) }));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/appliance/backup/export') {
+        const body = await readJsonBody(req);
+        const backup = await exportApplianceBackup({
+          home,
+          passphrase: body.passphrase,
+          fastForTests,
+        });
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, backup }));
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/appliance/ddns') {
+        const publicIpv4 = await detectPublicIpv4({ fetchImpl });
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, publicIpv4, ddns: ddnsUpdater.publicStatus() }));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/appliance/ddns') {
+        const body = await readJsonBody(req);
+        if (body.action === 'sync') {
+          const synced = await ddnsUpdater.syncNow({ force: true });
+          res.writeHead(synced.ok ? 200 : 400, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify(synced));
+          return;
+        }
+        const result = await ddnsUpdater.configure({
+          enabled: body.enabled !== false,
+          provider: body.provider || 'duckdns',
+          domain: body.domain || '',
+          token: body.token || '',
+          zoneId: body.zoneId || '',
+        });
+        if (result && result.ok === false) {
+          res.writeHead(400, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify(result));
+          return;
+        }
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, result, ddns: ddnsUpdater.publicStatus() }));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/appliance/backup/import') {
+        const body = await readJsonBody(req);
+        const restored = await importApplianceBackup({
+          home,
+          bundle: body.bundle,
+          passphrase: body.passphrase,
+          fastForTests,
+        });
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, restored }));
+        return;
+      }
+
       const pageFile = staticPages.get(pathname);
       if (req.method === 'GET' && pageFile && fs.existsSync(pageFile)) {
         const ext = path.extname(pageFile);
@@ -704,15 +1491,25 @@ export async function startMonitorServer({
     host,
     port: actualPort,
     url,
+    appUrl: `${url}/app.html`,
     serveUrl: `${url}/serve.html`,
     labUrl: `${url}/lab.html`,
     forgeUrl: `${url}/forge.html`,
+    sipUrl: `${url}/sip.html`,
+    applianceAuth,
+    approvalQueue,
+    ddnsUpdater,
+    get deception() {
+      return getDeception();
+    },
     broadcast,
     attachSession,
     close: async () => {
       if (pollTimer) clearInterval(pollTimer);
+      ddnsUpdater.stop();
       unsubModal?.();
       unsubForge?.();
+      unsubSwitchboard?.();
       for (const c of sseClients) {
         try {
           c.end();

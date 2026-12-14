@@ -1,0 +1,27 @@
+# Apache-2.0 Maneuver Definition — Operator Phone Queue Errand (`baffle.md` §8 Phase 4)
+maneuver: operator-phone-errand
+title: Automated IVR Navigation, Zero-Token Hold Wait & Cell-Phone Bridge
+description: Dials an NANP service line, plays synthetic-voice disclosure, traverses/caches DTMF menus, waits out hold music at $0 token burn, and forwards to operator cell phone when a live human answers.
+
+outcome:
+  human_agent_reached: true
+  bridged_to_operator_cell: true
+
+inputs:
+  - destination
+  - errand_goal
+  - account_identity
+
+strategies:
+  - voice.ivr_hold_and_forward
+
+mandate:
+  retention_offers: decline_all
+  spend_authority: 0.00
+
+escalate_when:
+  - live_human_reached
+  - identity_verification_required
+
+success_criteria:
+  - operator_bridged_or_errand_confirmed

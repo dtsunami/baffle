@@ -22,7 +22,21 @@ const MAX_NUDGES = 2;
 // of reading slices until `MAX_STEPS`!
 const READ_ONLY_CONVERGE_SOFT = 12;
 const READ_ONLY_CONVERGE_HARD = 18;
-const READ_ONLY_OPS = new Set(['read', 'list', 'grep', 'glob', 'voice.status', 'modem.devices']);
+import fs from 'node:fs';
+import path from 'node:path';
+
+const READ_ONLY_OPS = new Set([
+  'read',
+  'list',
+  'grep',
+  'glob',
+  'voice.status',
+  'modem.devices',
+  'browse.snapshot',
+  'browse.find',
+  'mail.status',
+  'maneuver.list',
+]);
 // Default context compaction threshold (~160k chars ≈ ~46k tokens), keeping multi-file reads well under
 // Modal vLLM's 65,536-token `--max-model-len` ceiling (with 8k–16k generation headroom)!
 const DEFAULT_MAX_CONTEXT_CHARS = 160_000;
@@ -255,6 +269,8 @@ export class BaffleAgent extends EventEmitter {
       this.nextTxSeq = maxSeq + 1;
     }
     this.stats = { turns: 0, ops: 0, inTokens: 0, outTokens: 0, cost: 0 };
+    /** Per-turn TTFT & throughput telemetry for `/tps`. */
+    this.perfTurns = [];
   }
 
   steer(text) {
@@ -548,7 +564,10 @@ export class BaffleAgent extends EventEmitter {
         }
 
         this.stats.turns++;
-        this.emit('turn-start', { turn: this.stats.turns, route: this.router.name, model: this.router.model });
+        const turnNumber = this.stats.turns;
+        const turnT0 = performance.now();
+        let turnFirstByteAt = 0;
+        this.emit('turn-start', { turn: turnNumber, route: this.router.name, model: this.router.model });
 
         let fullText = '';
         let fullThinking = '';
@@ -577,6 +596,7 @@ export class BaffleAgent extends EventEmitter {
             },
           })) {
             if (ev.t === 'thinking') {
+              if (!turnFirstByteAt) turnFirstByteAt = performance.now();
               fullThinking += ev.delta;
               this.emit('thinking', ev.delta);
               if (!degenerateHit && fullThinking.length - checkedThinkLen >= REPEAT_CHECK_EVERY) {
@@ -589,6 +609,7 @@ export class BaffleAgent extends EventEmitter {
                 }
               }
             } else if (ev.t === 'text') {
+              if (!turnFirstByteAt) turnFirstByteAt = performance.now();
               fullText += ev.delta;
               // Hydrate `@sym:*` (never `@vault:*`!) for live operator TUI display if desired
               this.emit('text', ev.delta);
@@ -675,6 +696,39 @@ export class BaffleAgent extends EventEmitter {
           : stripped.cleanText;
         const safeAssistantText = this.sanitizer.scrub(cleanedText);
         const safeThinking = fullThinking ? this.sanitizer.scrub(fullThinking) : '';
+        const turnEndAt = performance.now();
+        const durationMs = Math.max(1, Math.round(turnEndAt - turnT0));
+        const ttftMs = turnFirstByteAt ? Math.max(0, Math.round(turnFirstByteAt - turnT0)) : durationMs;
+        const streamSec = Math.max(0.02, (durationMs - ttftMs) / 1000);
+        const estOutToks =
+          typeof turnUsage?.out === 'number' && turnUsage.out > 0
+            ? turnUsage.out
+            : Math.ceil((safeAssistantText.length + safeThinking.length) / 3.8);
+        const turnTps = +(estOutToks / streamSec).toFixed(1);
+
+        this.perfTurns.push({
+          turn: turnNumber,
+          at: new Date().toISOString(),
+          provider: this.router.name,
+          model: this.router.model,
+          inTokens: turnUsage?.contextIn || turnUsage?.in || null,
+          outTokens: estOutToks,
+          ttftMs,
+          durationMs,
+          tps: turnTps,
+        });
+
+        // Persist full sentinel-scrubbed `<think>` stream to `streams/turn-<N>.txt` for `/stream [n]`
+        if (safeThinking && this.sessionDir) {
+          try {
+            const streamsDir = path.join(this.sessionDir, 'streams');
+            fs.mkdirSync(streamsDir, { recursive: true });
+            fs.writeFileSync(path.join(streamsDir, `turn-${turnNumber}.txt`), safeThinking + '\n');
+          } catch {
+            /* non-fatal */
+          }
+        }
+
         this.messages.push({
           role: 'assistant',
           content: [{ type: 'text', text: safeAssistantText.trim() ? safeAssistantText : '(no output)' }],
@@ -682,6 +736,11 @@ export class BaffleAgent extends EventEmitter {
         this.logEvent?.('assistant', {
           text: safeAssistantText,
           stop: turnStopReason,
+          provider: this.router.name,
+          model: this.router.model,
+          ttftMs,
+          durationMs,
+          tps: turnTps,
           ...(safeThinking
             ? {
                 thinkingChars: safeThinking.length,
@@ -690,7 +749,14 @@ export class BaffleAgent extends EventEmitter {
             : {}),
           ...(turnUsage ? { usage: turnUsage } : {}),
         });
-        this.emit('turn-end', { text: safeAssistantText, thinking: safeThinking, stop: turnStopReason });
+        this.emit('turn-end', {
+          text: safeAssistantText,
+          thinking: safeThinking,
+          stop: turnStopReason,
+          ttftMs,
+          durationMs,
+          tps: turnTps,
+        });
 
         // Dedicated empty-thinking recovery: if the turn streamed internal `<think>` only (0 visible text),
         // retry immediately with `enable_thinking: false` (`<think>\n\n</think>\n` prefill) so the model
@@ -821,17 +887,26 @@ export class BaffleAgent extends EventEmitter {
           vault: this.vault,
           audit: this.audit,
           voice: this.voice,
+          web: this.web,
+          email: this.email,
+          maneuvers: this.maneuvers,
+          switchboard: this.switchboard,
+          deception: this.deception || null,
           mandate: this.cfg?.mandate,
           cfg: this.cfg,
           txState: this.txState,
           sessionDir: this.sessionDir,
           shellTimeout: this.cfg?.shellTimeout || 120_000,
           signal,
-          approve: (req) =>
-            new Promise((resolve) => {
-              if (this.cfg?.yolo) return resolve({ allow: true });
+          approve: (req) => {
+            if (this.cfg?.yolo) return Promise.resolve({ allow: true });
+            if (typeof this.approvalHandler === 'function') {
+              return this.approvalHandler(req);
+            }
+            return new Promise((resolve) => {
               this.emit('approval-request', { ...req, respond: resolve });
-            }),
+            });
+          },
         });
 
         let hadCommittedTx = false;

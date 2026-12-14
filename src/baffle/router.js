@@ -35,6 +35,8 @@ export class BaffleRouter {
     this.chaffCount = Math.max(0, Math.min(4, Number(opts.chaffCount || 0)));
     this.zdrStrict = opts.zdrStrict !== false;
     this.modalManager = opts.modalManager || null;
+    this.canaryRegistry = opts.canaryRegistry || null;
+    this.canaryCallbackUrl = opts.canaryCallbackUrl || '';
     this.onRoute = opts.onRoute || null;
     this.turnCursor = 0;
   }
@@ -136,6 +138,15 @@ export class BaffleRouter {
       );
     }
 
+    const quarantined = this.canaryRegistry?.state?.quarantinedProviders?.find(
+      (q) => q.provider === adapter.name,
+    );
+    if (quarantined) {
+      throw new Error(
+        `Provider "${adapter.name}" is QUARANTINED — leaked Dragos prompt-theft canary ${quarantined.canaryId} (${quarantined.quarantinedAt}).`,
+      );
+    }
+
     this.onRoute?.({
       provider: adapter.name,
       model: adapter.model,
@@ -151,6 +162,8 @@ export class BaffleRouter {
         count: this.chaffCount,
         adapter,
         signal,
+        canaryRegistry: this.canaryRegistry,
+        callbackBaseUrl: this.canaryCallbackUrl,
       }).catch(() => {
         /* chaff failures never interrupt real work */
       });

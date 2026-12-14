@@ -262,7 +262,7 @@ export function computeDpoPairWeight(pair) {
  * Lets `buildForgeDataset` rescue real-world inline-escaped sessions (`be670670`!) by turning the
  * rewritten `@p1` form into `chosen` and the raw inline-escaped turn into a real DPO `rejected` pair!
  */
-export function canonicalizeMultilinePayloads(assistantText, { dialect = 'bf_ops' } = {}) {
+export function canonicalizeMultilinePayloads(assistantText, { dialect = 'bf_ops', minNewlines = 2 } = {}) {
   const ex = extractBfOps(assistantText);
   if (ex.parseError || !Array.isArray(ex.ops) || ex.ops.length === 0) return null;
 
@@ -272,7 +272,7 @@ export function canonicalizeMultilinePayloads(assistantText, { dialect = 'bf_ops
   let pIdx = 1;
   const liftField = (val) => {
     if (typeof val !== 'string') return val;
-    if ((val.match(/\n/g) || []).length < 2) return val;
+    if ((val.match(/\n/g) || []).length < minNewlines) return val;
     const id = `p${pIdx++}`;
     payloads.push({ id, body: val });
     return `@${id}`;
@@ -638,11 +638,15 @@ export function buildForgeDataset({
       lastAsst?.reasoning_content || /<think>[\s\S]+<\/think>/i.test(String(lastAsst?.content || '')),
     );
     if (!hasOpsFence || !hasBankedCot) return null;
+    const rTags = Array.isArray(row.tags) ? row.tags : [];
+    const alwaysProjectZeroCot = rTags.some((t) =>
+      ['multihunk-edits-payload', 'grounded-spec', 'regex-grep', 'tx-sandbox-recovery'].includes(t),
+    );
     const digest = crypto
       .createHash('sha256')
       .update(`zero_cot:${row.source || ''}:${String(lastAsst.content || '').slice(0, 160)}`)
       .digest();
-    if (digest[0] / 255 >= zeroCotCloneRate) return null;
+    if (!alwaysProjectZeroCot && digest[0] / 255 >= zeroCotCloneRate) return null;
 
     const cleanMsgs = row.messages.map((m, idx) => {
       if (idx !== lastAsstIdx || m?.role !== 'assistant') return m;

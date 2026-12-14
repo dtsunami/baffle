@@ -65,7 +65,10 @@ export async function runBaffleHeadless(input, opts = {}) {
 
   try {
     if (opts.modalGpu) {
-      await session.modalManager.spawn({ gpu: opts.modalGpu, lora: opts.lora });
+      await session.modalManager.spawn({
+        gpu: opts.modalGpu === 'auto' ? undefined : opts.modalGpu,
+        lora: opts.lora,
+      });
     }
     await agent.run(input);
   } finally {
