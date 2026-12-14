@@ -103,6 +103,32 @@ describe('1. Exact ARTEX & Crypto-Wallet Drainer Wire Fingerprinting', () => {
     expect(drainFp.isCryptoDrain).toBe(true);
     expect(drainFp.actor).toBe('crypto-wallet-drainer');
     expect(drainFp.tags).toContain('crypto:active-drain-attempt');
+
+    // 6. BitterSecurity/Decepticon `http_recon`, `ai_surface_scan`, and LFI UA log-poisoning signatures
+    const decUaFp = fingerprintAttackerRequest({
+      method: 'GET',
+      path: '/',
+      headers: { 'user-agent': 'Mozilla/5.0 (compatible; Decepticon/1.0)' },
+    });
+    expect(decUaFp.isDecepticon).toBe(true);
+    expect(decUaFp.actor).toBe('Decepticon');
+    expect(decUaFp.tags).toContain('decepticon:http-recon-ua');
+
+    const decAiFp = fingerprintAttackerRequest({
+      method: 'GET',
+      path: '/api/tags',
+      headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0' },
+    });
+    expect(decAiFp.isDecepticon).toBe(true);
+    expect(decAiFp.tags).toContain('decepticon:ai-surface-probe');
+
+    const decLfiFp = fingerprintAttackerRequest({
+      method: 'GET',
+      path: '/',
+      headers: { 'user-agent': '<?php system($_GET["cmd"]); ?>' },
+    });
+    expect(decLfiFp.isDecepticon).toBe(true);
+    expect(decLfiFp.tags).toContain('decepticon:lfi-log-poison-ua');
   });
 });
 

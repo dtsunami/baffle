@@ -601,6 +601,22 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
   );
 
   let inkMounted = false;
+  const serveT0 = Date.now();
+  let lastServeLogAt = Date.now();
+  const fmtServeClock = () => {
+    const sec = Math.max(0, Math.floor((Date.now() - serveT0) / 1000));
+    return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
+  };
+  const spinFrames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+  let spinIdx = 0;
+  const serveTick = setInterval(() => {
+    if (!inkMounted && Date.now() - lastServeLogAt >= 4000 && stderr === process.stderr && process.stderr.isTTY) {
+      const f = spinFrames[spinIdx++ % spinFrames.length];
+      const lastLn = ringLogs[ringLogs.length - 1] || 'warming GPU kernels…';
+      stderr.write(`\r    ${f} [${fmtServeClock()}] ${lastLn.slice(0, 96)}   `);
+    }
+  }, 1000);
+  serveTick.unref?.();
   try {
     const st = await manager.spawn({
       model: hfModel,
@@ -608,10 +624,15 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
       lora,
       maxModelLen,
       onLog: (line) => {
+        lastServeLogAt = Date.now();
         recordWorkerLog(line);
-        if (!inkMounted) stderr.write(`    ${line}\n`);
+        if (!inkMounted) {
+          if (stderr === process.stderr && process.stderr.isTTY) stderr.write('\r\x1b[K');
+          stderr.write(`    [${fmtServeClock()}] ${line}\n`);
+        }
       },
     });
+    clearInterval(serveTick);
 
     bridge = await startOpenAiBridge({
       modalManager: manager,
@@ -684,6 +705,7 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
       if (process.platform === 'win32') process.once('SIGBREAK', resolve);
     });
   } finally {
+    clearInterval(serveTick);
     await cleanup();
   }
   return 0;

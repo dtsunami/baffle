@@ -36,7 +36,9 @@ export async function handleSyncSlashCommand(rest, deps) {
   const { session, push, openFountainPane } = deps;
   const playAudio = deps.playAudio || playPcm16;
   const recordAudio = deps.recordAudio || recordPcm16;
-  const openServer = deps.startPocketServer || startPocketServer;
+  const openServer =
+    deps.startPocketServer ||
+    ((opts = {}) => startPocketServer({ smsInbox: session.smsInbox || null, ...opts }));
 
   const sub = (rest[0] || 'fountain').toLowerCase();
   const psk =

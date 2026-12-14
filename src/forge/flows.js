@@ -720,7 +720,7 @@ export function buildOperatorNextStepsFlows() {
       messages: [
         {
           role: 'system',
-          content: winBaffleSys('G:\\dfstar\\baffle', ['bin/', 'src/', 'baffle_modal/', 'ERGO_DISTILL_HANDOFF.md']),
+          content: winBaffleSys('G:\\dfstar\\baffle', ['bin/', 'src/', 'baffle_modal/', 'docs/']),
         },
         {
           role: 'user',
@@ -758,7 +758,7 @@ export function buildOperatorNextStepsFlows() {
       messages: [
         {
           role: 'system',
-          content: winBaffleSys('G:\\dfstar\\baffle', ['bin/', 'src/', 'FORGE_HANDOFF.md']),
+          content: winBaffleSys('G:\\dfstar\\baffle', ['bin/', 'src/', 'docs/']),
         },
         {
           role: 'user',

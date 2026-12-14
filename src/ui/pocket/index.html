@@ -25,9 +25,10 @@
   </header>
 
   <nav class="tabbar">
-    <button data-tab="tab-acoustic" class="active">Acoustic DSSS</button>
+    <button data-tab="tab-acoustic" class="active">Acoustic</button>
+    <button data-tab="tab-2fa">2FA Codes</button>
     <button data-tab="tab-optical">Fountain QR</button>
-    <button data-tab="tab-vault">Pocket Vault</button>
+    <button data-tab="tab-vault">Vault</button>
   </nav>
 
   <!-- Shown automatically on iPhone if opened over plain http:// instead of https:// -->
@@ -216,6 +217,76 @@
       <h2>Carried Sessions &amp; <code>keymap.enc</code></h2>
       <p class="hint">Sentinel-redacted transcripts carried between your Windows, Mac, and Pi rigs:</p>
       <ul id="sessionList" class="kv-list"></ul>
+    </div>
+  </section>
+
+  <!-- TAB 4: OFFLINE TOTP AUTHENTICATOR, ACOUSTIC 2FA BEAM & SIM-SWAP-PROOF SMS CODES -->
+  <section id="tab-2fa" class="tab-pane">
+    <div class="card">
+      <h2>
+        <span>Offline 2FA Authenticator (RFC 6238)</span>
+        <span id="totpClockBadge" style="color:var(--cyan);font-size:11.5px;font-family:ui-monospace,monospace">30s</span>
+      </h2>
+      <p class="hint">
+        100% offline TOTP seeds encrypted in your iPhone AES-256-GCM Vault. Tap any code to copy, or tap
+        <b>🔊 Chirp</b> to beam the 6-digit code over room audio to <code>/2fa verify acoustic</code>!
+      </p>
+
+      <!-- Zero-friction inline vault unlock if locked -->
+      <div id="totpUnlockGate" class="status-hero">
+        <div class="hero-icon">🔒</div>
+        <div class="hero-body">
+          <div class="hero-title">Unlock Pocket Vault for 2FA Codes</div>
+          <div class="row" style="margin:6px 0 0">
+            <input id="totpQuickPass" type="password" placeholder="Vault Passphrase" />
+            <button id="btnTotpQuickUnlock" class="btn" style="flex:0 0 96px;min-height:40px;padding:8px 12px">Unlock</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="totpUnlockedBody" style="display:none">
+        <div id="totpCodeList" class="totp-grid"></div>
+
+        <video id="totpQrVideo" playsinline muted autoplay style="width:100%;max-height:220px;border-radius:12px;background:#000;object-fit:cover;display:none;margin:8px 0"></video>
+        <div id="totpScanStatus" style="display:none;font-family:ui-monospace,monospace;font-size:11.5px;color:var(--cyan);margin-bottom:8px"></div>
+
+        <div class="row" style="margin-top:8px">
+          <button id="btnScanTotpQr" class="btn green">📷 Scan 2FA QR</button>
+          <button id="btnPhotoTotpQr" class="btn secondary">🖼 Photo QR</button>
+          <button id="btnStopTotpQr" class="btn danger" style="display:none">✕ Stop</button>
+        </div>
+        <input id="totpPhotoInput" type="file" accept="image/*" capture="environment" style="display:none" />
+
+        <details style="margin-top:8px">
+          <summary style="cursor:pointer;font-size:12px;color:var(--muted);padding:4px 0">
+            + Paste Base32 Secret or <code>otpauth://</code> URI Manually
+          </summary>
+          <div style="margin-top:8px">
+            <div class="row">
+              <input id="totpLabelInput" type="text" placeholder="Account label (e.g. GitHub, AWS, Baffle)" />
+            </div>
+            <div class="row">
+              <input id="totpSecretInput" type="text" placeholder="JBSWY3DPEHPK3PXP or otpauth://totp/..." />
+              <button id="btnAddTotpManual" class="btn green" style="flex:0 0 96px">Add</button>
+            </div>
+          </div>
+        </details>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>
+        <span>SIM-Swap-Proof 2FA Text Codes</span>
+        <button id="btnRefreshSms2fa" class="btn secondary" style="flex:0 0 auto;min-height:30px;padding:4px 10px;font-size:11.5px">↻ Sync Rig</button>
+      </h2>
+      <p class="hint">
+        Inbound 2FA SMS codes caught on your isolated <code>voip.ms</code> DID (<code>/2fa sms</code>) — zero carrier SIM exposure:
+      </p>
+      <div id="sms2faList" class="totp-grid"></div>
+      <div class="row" style="margin-top:8px">
+        <input id="smsExtractInput" type="text" placeholder="Or paste any 2FA SMS text to extract &amp; copy code…" />
+        <button id="btnExtractSmsCode" class="btn secondary" style="flex:0 0 92px">Extract</button>
+      </div>
     </div>
   </section>
 

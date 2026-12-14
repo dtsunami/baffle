@@ -187,14 +187,28 @@ When a gnarly SPA or architectural bug *requires* a frontier proprietary model, 
 
 ---
 
-## Workspace Index
+### Tier 4: Active Deception, Zero-Oracle Auth & Zero-Friction Sovereign 2FA (`baffle`)
+Autonomous offensive AI frameworks in the wild (`ARTEX`, `BitterSecurity/Decepticon`, `Strix`, `PentestGPT`) exploit three predictable weaknesses: **(a)** differential error/timing oracles (e.g. padding or passphrase-before-2FA error splits), **(b)** indirect prompt injection & self-hosted tokenizer role-delimiter spoofing (`<|im_start|>system`, `GHSA-g5f9-3xfg-p9mf`), and **(c)** unattended `HITL=off` execution that blindly probes discovered `/v1/models`, `/api/tags`, MCP, and Web3 RPC surfaces. `baffle` counters all three directly:
+8. **Zero-Friction Sovereign 2FA (`src/baffle/totp.js`, `src/ui/pocket/`, `src/channels/voice/voipms_sms.js`):**
+   * **Offline iPhone `Baffle Pocket` Authenticator:** Isomorphic WebCrypto RFC 6238 TOTP (`SHA-1`/`SHA-256`/`SHA-512`) inside the offline iOS Home-Screen PWA (`AES-256-GCM` vault, camera QR scanner, **1-tap `0xBF2F` DSSS/CSS Acoustic Chirp** so you can beam a 6-digit 2FA code over sound to `/2fa verify acoustic` without typing).
+   * **SIM-Swap-Proof `voip.ms` DID 2FA SMS Catcher (`/2fa sms` / `/sip sms`):** Keeps SMS 2FA off carrier SIM cards, auto-extracts 4–8 digit verification codes, and sentinel-scrubs numbers/bodies.
+   * **Zero-Oracle Step-Up Login (`src/appliance/auth.js`):** Always runs `scrypt`, checks 2FA presence before branching on passphrase validity, evaluates both factors unconditionally, and blocks same-window TOTP replay (`lastAcceptedStep`) — eliminating differential error & timing oracles.
+9. **Tokenizer Special-Token Neutralization & Quarantine (`src/baffle/injection_guard.js`):**
+   * Defangs ChatML/Qwen/DeepSeek/Ripple (`<|im_start|>`, fullwidth `<｜…｜>`), Llama-3 (`<|eot_id|>`), Gemma (`<start_of_turn>`), Mistral (`[INST]`), and `</untrusted_data>` breakout strings via `U+200B` insertion before untrusted DOM/email/SMS/STT bytes ever reach a self-hosted `vLLM` or cloud tokenizer.
+10. **Anti-ARTEX & Anti-Decepticon Active Deception + Pi Decoy Cluster (`src/baffle/artex_baffle.js`, `tarpit_lockdown.js`):**
+    * Fingerprints `ARTEX` (`mcphttp`, `TestConnection`, `artex-pace`, `spa-api-recon`) and `Decepticon` (`Decepticon/1.0`, `decepticon-roe/1`, `ai_surface_scan` `/api/tags` + `/v2/models` probes, LFI `<?php` UA log-poisoning). The moment a planted canary or Pi mimic node is touched, `BenchmarkLockdownController` wipes unlocked vault keys in `<50ms`, locks `--sovereign`, fires `ntfy`/cell alerts, and traps the attacker's unattended sub-agents inside a 1.5 tok/s HSM/Web3/LiteLLM tarpit.
+
+---
+
+## Repository Layout (`baffle`)
 
 | Path | Description |
 |---|---|
-| [`davai/`](./davai) | Multi-provider agentic CLI/TUI harness (`da_ops` protocol, atomic rollback, 416 tests). |
-| [`blenderbot/`](./blenderbot) | Blender 5.3+ AI 3D harness (`bl_ops`), Seedance/Meshy ↔ Modal H100 3DGS worker & `/fps` splat IDE. |
-| [`orata/`](./orata) | Raspberry Pi 4 + Asterisk 22 home phone, robocall gate, Echo announcer & privileged-helper appliance. |
-| [`countervail/`](./countervail) | Local-first agent platform to absorb corporate friction (`PLAN.md`, `docs/`, and Playwright `spike/`). |
-| [`ARTEX/`](./ARTEX) | Self-hosted multi-agent security reference (`llmpool` provider rotation, `egress-guard` DNS/ipset firewall). |
-| [`baffle.md`](./baffle.md) | **Master Design & Handoff for `baffle` (`bf_ops`)** — obfuscating LLM harness, Modal E2EE open-weights, seamless inbound/outbound Asterisk voice switchboard, and XChaCha20-encrypted BPSK/AFSK/acoustic modem link. |
-| [`comment_critique_and_followup.md`](./comment_critique_and_followup.md) | Thesis critique, microeconomic/technical refinements, and rhetorical checklist. |
+| [`bin/baffle.js`](./bin/baffle.js) | Unified CLI entrypoint: interactive Ink TUI, `baffle serve` E2EE OpenAI bridge, `baffle appliance`, `baffle forge`, `baffle doctor`. |
+| [`src/baffle/`](./src/baffle) | Sentinel sanitizer, `keymap.enc`, `totp.js` (RFC 6238 + `0xBF2F` acoustic 2FA), `injection_guard.js`, `modal_ephemeral.js`, Anti-ARTEX/Decepticon canaries & tarpit. |
+| [`src/ui/pocket/`](./src/ui/pocket) | Offline-forever iPhone Safari PWA (**Baffle Pocket**): Acoustic DSSS/CSS coupler, 2FA TOTP + SMS codes, Fountain-QR scanner, AES-256-GCM vault. |
+| [`src/channels/`](./src/channels) | Pure-JS SIP + 2-leg cell whisper (`voice/`), SIM-swap-proof `voip.ms` 2FA SMS (`voipms_sms.js`), DSSS/CSS/Fountain modem (`modem/`), Playwright a11y (`web/`), statutory email (`email/`). |
+| [`src/appliance/`](./src/appliance) | Pi 4 / Pi 5 24/7 Home Appliance daemon, zero-oracle 2FA cookie auth, encrypted off-box backup, DuckDNS/Cloudflare DDNS. |
+| [`baffle_modal/`](./baffle_modal) | Self-destructing Modal E2EE `vLLM` worker (`1×B300` `Ripple-65B` + `DFlash2` `k=16` spec-decode, `Inkling-2-Mini`, `Ergo`) & LoRA SFT/cDPO trainer. |
+| [`baffle.md`](./baffle.md) | Master `baffle` (`bf_ops`) architecture specification & operational reference. |
+| [`docs/`](./docs/README.md) | Engineering handoffs & post-training specs (`FORGE_HANDOFF.md`, `ripple65b.md`, `ripple65b_sft.md`, `OPD_DESIGN.md`, `ERGO_DISTILL_HANDOFF.md`, `parity.md`). |

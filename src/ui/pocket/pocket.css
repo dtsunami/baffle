@@ -471,3 +471,95 @@ nav.tabbar button.active {
 .tab-pane.active {
   display: block;
 }
+
+/* 2FA TOTP & SMS OTP Cards */
+.totp-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.totp-item {
+  background: #090f19;
+  border: 1px solid #1d2b40;
+  border-radius: 13px;
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.totp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 650;
+  color: #cbd5e1;
+}
+
+.totp-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.totp-digits {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 26px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: var(--cyan);
+  cursor: pointer;
+  user-select: all;
+}
+
+.totp-digits.expiring {
+  color: var(--amber);
+}
+
+.totp-actions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.totp-mini-btn {
+  appearance: none;
+  background: #131f33;
+  border: 1px solid #283a56;
+  color: #e2e8f0;
+  border-radius: 9px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.totp-mini-btn:active {
+  transform: scale(0.95);
+}
+
+.totp-mini-btn.chirp {
+  border-color: rgba(52, 211, 153, 0.5);
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.14);
+}
+
+.totp-bar-track {
+  height: 4px;
+  border-radius: 99px;
+  background: #141f31;
+  overflow: hidden;
+}
+
+.totp-bar-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--green), var(--cyan));
+  transition: width 0.3s linear;
+}
+
+.totp-bar-fill.expiring {
+  background: var(--amber);
+}

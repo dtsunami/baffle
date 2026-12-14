@@ -35,6 +35,7 @@ import { buildBaffleSystemPrompt, SWA_SYNTAX_ANCHOR } from '../harness/prompt.js
 import { BaffleAgent, compactMessagesInPlace, stripResidualThinkTags } from '../harness/loop.js';
 import { VoiceManager } from '../channels/voice/transport.js';
 import { AdversarialSwitchboard } from '../channels/voice/switchboard.js';
+import { SmsOtpInbox } from '../channels/voice/voipms_sms.js';
 import { EphemeralWebChannel } from '../channels/web/browser.js';
 import { StatutoryEmailChannel } from '../channels/email/statutory.js';
 import { ManeuverEngine } from '../maneuvers/engine.js';
@@ -194,6 +195,10 @@ export async function createBaffleSession(opts = {}) {
     sanitizer,
     vault,
     audit,
+  });
+  const smsInbox = new SmsOtpInbox({
+    sanitizer,
+    switchboard,
   });
   const canaryRegistry = new CanaryRegistry({ home: cfg.home });
   const deceptionRecorder = new DeceptionSessionRecorder({ home: cfg.home });
@@ -452,6 +457,7 @@ export async function createBaffleSession(opts = {}) {
     sandbox,
     journal,
     switchboard,
+    smsInbox,
     canaryRegistry,
     deceptionRecorder,
     deception,

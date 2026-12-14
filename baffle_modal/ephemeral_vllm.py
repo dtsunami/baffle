@@ -579,9 +579,25 @@ def _run_ephemeral_worker_impl(
                 pf_q = v_map.get("vllm:gpu_prefix_cache_queries_total", v_map.get("vllm:prefix_cache_queries_total", 0.0))
                 pf_h = v_map.get("vllm:gpu_prefix_cache_hits_total", v_map.get("vllm:prefix_cache_hits_total", 0.0))
                 snap["prefixHitPct"] = round((pf_h / pf_q) * 100.0, 2) if pf_q > 0 else 0.0
-                sd_d = v_map.get("vllm:spec_decode_num_draft_tokens_total", 0.0)
-                sd_a = v_map.get("vllm:spec_decode_num_accepted_tokens_total", 0.0)
+                sd_steps = v_map.get(
+                    "vllm:spec_decode_num_drafts_total",
+                    v_map.get("vllm:spec_decode_num_drafts", 0.0),
+                )
+                sd_d = v_map.get(
+                    "vllm:spec_decode_num_draft_tokens_total",
+                    v_map.get("vllm:spec_decode_num_draft_tokens", 0.0),
+                )
+                sd_a = v_map.get(
+                    "vllm:spec_decode_num_accepted_tokens_total",
+                    v_map.get("vllm:spec_decode_num_accepted_tokens", 0.0),
+                )
+                snap["specDraftSteps"] = int(sd_steps)
+                snap["specDraftTokens"] = int(sd_d)
+                snap["specAcceptedTokens"] = int(sd_a)
                 snap["specAcceptRate"] = round(sd_a / sd_d, 3) if sd_d > 0 else None
+                # Expected tokens emitted per target verification pass (`1 + accepted / draft_steps`):
+                # critical for `k=16` block drafters like DFlash2 where e.g. 38% per-slot acceptance = 7.1 tok/step!
+                snap["specMeanAcceptLen"] = round(1.0 + (sd_a / sd_steps), 2) if sd_steps > 0 else None
                 snap["promptTokTotal"] = int(v_map.get("vllm:prompt_tokens_total", 0))
                 snap["genTokTotal"] = int(v_map.get("vllm:generation_tokens_total", 0))
         except Exception:

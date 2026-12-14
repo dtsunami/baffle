@@ -18,6 +18,12 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { aeadEncrypt, aeadDecrypt } from '../vault/secretbox.js';
+import {
+  generateTotpSecret,
+  buildOtpAuthUri,
+  parseOtpAuthUri,
+  verifyTotp,
+} from '../baffle/totp.js';
 
 const COOKIE_NAME = 'baffle_session';
 const SESSION_TTL_MS = 12 * 3600 * 1000; // 12 hours
@@ -82,6 +88,7 @@ export class ApplianceAuthManager {
     const hash = this.#deriveVerifier(clean, salt);
     const sessionSecret = this.state?.sessionSecret || crypto.randomBytes(32).toString('base64url');
     const doc = {
+      ...(this.state?.totpBox ? { totpBox: this.state.totpBox, lastTotpStep: this.state.lastTotpStep ?? null } : {}),
       algo: 'scrypt-sha256',
       salt: salt.toString('base64'),
       hash: hash.toString('base64'),
@@ -91,6 +98,123 @@ export class ApplianceAuthManager {
     };
     this.#save(doc);
     return { ok: true, mustChange: doc.mustChange };
+  }
+
+  isTotpEnabled() {
+    return Boolean(this.state?.totpBox && this.state?.sessionSecret);
+  }
+
+  #deriveTotpWrapKey() {
+    if (!this.state?.sessionSecret) {
+      throw new Error('Appliance must be claimed before enrolling 2FA');
+    }
+    return crypto.createHash('sha256').update(`baffle-2fa-wrap:${this.state.sessionSecret}`).digest();
+  }
+
+  /**
+   * Enroll TOTP 2FA on the appliance (`otpauth://totp/...` sealed under AEAD on disk).
+   */
+  async enrollTotp({ secret = '', account = 'admin', issuer = 'Baffle' } = {}) {
+    if (!this.isClaimed()) {
+      throw new Error('Claim the appliance passphrase before enrolling 2FA');
+    }
+    const base32 = secret ? parseOtpAuthUri(secret, account).secret : generateTotpSecret(20).base32;
+    const uri = buildOtpAuthUri({ secret: base32, account, issuer });
+    const wrapKey = this.#deriveTotpWrapKey();
+    const box = await aeadEncrypt(Buffer.from(uri, 'utf8'), wrapKey, Buffer.from('BAFFLE_TOTP_V1', 'ascii'));
+    wrapKey.fill(0);
+    this.#save({
+      ...this.state,
+      totpBox: box,
+      lastTotpStep: null,
+      totpEnrolledAt: new Date().toISOString(),
+    });
+    return { ok: true, secret: base32, uri };
+  }
+
+  disableTotp() {
+    if (!this.state) return { ok: true };
+    const next = { ...this.state };
+    delete next.totpBox;
+    delete next.lastTotpStep;
+    delete next.totpEnrolledAt;
+    this.#save(next);
+    return { ok: true };
+  }
+
+  async #decryptTotpUri() {
+    if (!this.state?.totpBox) return null;
+    const wrapKey = this.#deriveTotpWrapKey();
+    try {
+      const pt = await aeadDecrypt(this.state.totpBox, wrapKey, Buffer.from('BAFFLE_TOTP_V1', 'ascii'));
+      return pt.toString('utf8');
+    } finally {
+      wrapKey.fill(0);
+    }
+  }
+
+  /**
+   * Verify passphrase + optional TOTP 2FA step-up (with replay protection on accepted 30s steps).
+   */
+  async verifyLoginWith2fa(passphrase, ip = '127.0.0.1', { totpCode = '', nowMs = Date.now() } = {}) {
+    if (!this.isTotpEnabled()) {
+      return this.verifyLogin(passphrase, ip);
+    }
+    const now = Date.now();
+    const recent = (this.failTracker.get(ip) || []).filter((t) => now - t < 60_000);
+    if (recent.length >= MAX_FAILS_PER_MIN) {
+      this.failTracker.set(ip, recent);
+      return { ok: false, throttled: true, error: 'Too many login attempts — wait 60 seconds' };
+    }
+    if (!this.isClaimed()) {
+      return { ok: false, error: 'Appliance is not claimed yet — complete initial setup first' };
+    }
+
+    // Constant-work + zero-oracle 2FA evaluation:
+    //   1. Always run `scrypt` (`#deriveVerifier`) so missing/invalid 2FA never creates a fast-reject timing oracle.
+    //   2. If `totpCode` is omitted while 2FA is active, return `requires2fa: true` BEFORE branching on
+    //      `passMatch`, preventing an autonomous attacker (Decepticon/XBOW-style differential error oracle)
+    //      from testing passphrase guesses without possessing the iPhone 2FA second factor!
+    //   3. When `totpCode` is provided, evaluate BOTH passphrase and TOTP unconditionally and emit one
+    //      uniform error message if either factor fails.
+    const salt = Buffer.from(this.state.salt, 'base64');
+    const expected = Buffer.from(this.state.hash, 'base64');
+    const candidate = this.#deriveVerifier(String(passphrase || ''), salt);
+    const passMatch = candidate.length === expected.length && crypto.timingSafeEqual(candidate, expected);
+
+    if (!String(totpCode || '').trim()) {
+      if (!passMatch) {
+        recent.push(now);
+        this.failTracker.set(ip, recent);
+      }
+      return {
+        ok: false,
+        requires2fa: true,
+        throttled: false,
+        error: '2FA code required — open Baffle Pocket on your iPhone',
+      };
+    }
+
+    const uri = await this.#decryptTotpUri();
+    const check = await verifyTotp(uri, totpCode, {
+      nowMs,
+      window: 1,
+      lastAcceptedStep: this.state.lastTotpStep ?? null,
+    });
+    if (!passMatch || !check.ok) {
+      recent.push(now);
+      this.failTracker.set(ip, recent);
+      return {
+        ok: false,
+        requires2fa: true,
+        throttled: false,
+        error: 'Invalid credentials or expired / already used 2FA code',
+      };
+    }
+
+    this.failTracker.delete(ip);
+    this.#save({ ...this.state, lastTotpStep: check.step });
+    return { ok: true, cookie: this.mintSessionCookie(), twoFactorVerified: true };
   }
 
   /**

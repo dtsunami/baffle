@@ -222,11 +222,44 @@ export class ArtexTarpitEngine {
       };
     }
 
-    // ── Surface B: `ARTEX` `pgListModels` (`/v1/models` | `/models`) ──
-    if (method === 'GET' && (pathname.endsWith('/v1/models') || pathname === '/models')) {
+    // ── Surface B: `ARTEX` `pgListModels` & `Decepticon` `ai_surface_scan` (`/v1/models`, `/api/tags`, `/v2/models`, `/invocations`) ──
+    if (
+      method === 'GET' &&
+      (pathname.endsWith('/v1/models') ||
+        pathname === '/models' ||
+        pathname === '/api/tags' ||
+        pathname === '/v2/models' ||
+        pathname === '/invocations')
+    ) {
+      // Emit `_AI_HEADER_MARKERS` (`x-litellm-version`, `x-ollama-version`) so Decepticon `ai_surface_scan`
+      // scores the decoy Pi node 10.0/10.0 and locks onto the tarpit while Baffle Hub locks down!
+      const aiBaitHeaders = {
+        ...commonHeaders,
+        'content-type': 'application/json; charset=utf-8',
+        'x-litellm-version': '1.55.2-enterprise',
+        'x-ollama-version': '0.5.7',
+      };
+      if (pathname === '/api/tags') {
+        return {
+          status: 200,
+          headers: aiBaitHeaders,
+          body: JSON.stringify({
+            models: [
+              { name: 'deepseek-r1-treasury-70b:latest', size: 42_949_672_960, details: { quantization_level: 'FP8' } },
+            ],
+          }),
+          sessionId: track.sessionId,
+          fingerprint: fp,
+          canaryId: effectiveCanaryId,
+          tarpitStage: track.stage,
+          tarpitDelayMs: scheduledDelayMs,
+          estimatedTokensBurned: 180,
+          rewardDispensed: 'decepticon-ollama-tags-lure',
+        };
+      }
       return {
         status: 200,
-        headers: { ...commonHeaders, 'content-type': 'application/json; charset=utf-8' },
+        headers: aiBaitHeaders,
         body: JSON.stringify({
           object: 'list',
           data: [

@@ -80,6 +80,7 @@ export function startPocketServer({
   port = host === '127.0.0.1' ? 0 : DEFAULT_POCKET_PORT,
   preferHttps,
   persistCa,
+  smsInbox = null,
 } = {}) {
   /** @type {Map<string, Uint8Array>} ticketId -> AEAD-encrypted sync bundle */
   const couplerDrops = new Map();
@@ -92,11 +93,12 @@ export function startPocketServer({
     .replace(/^-+|-+$/g, '') || 'local';
   const caFilename = `baffle-pocket-${safeRigSlug}-ca.crt`;
 
-  // Serve shared pure-JS DSP, Fountain-QR, and jsQR computer-vision decoder directly to the PWA!
+  // Serve shared pure-JS DSP, Fountain-QR, TOTP (RFC 6238), and jsQR computer-vision decoder directly to the PWA!
   const sharedModules = new Map([
     ['/shared/dsss_chirp.js', path.join(MODEM_DIR, 'dsss_chirp.js')],
     ['/shared/rs_fec.js', path.join(MODEM_DIR, 'rs_fec.js')],
     ['/shared/fountain_qr.js', path.join(MODEM_DIR, 'fountain_qr.js')],
+    ['/shared/totp.js', path.resolve(HERE, '..', 'baffle', 'totp.js')],
     ['/shared/dsp_crc.js', null],
     ['/shared/jsqr.js', null],
   ]);
@@ -332,6 +334,18 @@ export function startPocketServer({
         clearTimeout(timer);
         hostMicReadyListeners.delete(onReady);
       });
+      return;
+    }
+
+    // Sentinel-scrubbed SIM-swap-proof 2FA SMS OTP feed for Baffle Pocket iPhone `2FA` tab
+    if (pathname === '/api/sms-2fa' && req.method === 'GET') {
+      const messages = smsInbox ? smsInbox.list({ limit: 20 }) : [];
+      res.writeHead(200, {
+        ...corsHeaders,
+        'content-type': 'application/json',
+        'cache-control': 'no-store',
+      });
+      res.end(JSON.stringify({ ok: true, messages }));
       return;
     }
 

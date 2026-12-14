@@ -104,7 +104,14 @@ export async function handleVaultAndPostureCommand(cmdLower, rest, argStr, deps)
           `  Obfuscator  : level=${session.sanitizer.level} · ${session.sanitizer.symbolCount} active @sym:* sentinels`,
           `  Code Mode   : ${session.cfg.codeMode ? 'ON' : 'OFF'} (${Object.keys(session.agent.txState || {}).length} state key(s), ${session.agent.txHistory?.length || 0} tx run(s))`,
           `  Router      : ${session.router.name} (${session.router.model}) · shard=${session.router.sharding} · chaff=${session.router.chaffCount}`,
-          `  Modal E2EE  : ${mStatus.state}${mStatus.workerPubKeyFp ? ` (X25519 fp ${mStatus.workerPubKeyFp})` : ''}`,
+          `  Modal E2EE  : ${mStatus.state}${mStatus.workerPubKeyFp ? ` (X25519 fp ${mStatus.workerPubKeyFp})` : ''}${
+            mStatus.speculative ? ` · spec=${mStatus.speculative}` : ''
+          }${
+            mStatus.lastHw?.specAcceptRate != null
+              ? ` · accept=${(mStatus.lastHw.specAcceptRate * 100).toFixed(1)}% (${mStatus.lastHw.specMeanAcceptLen ?? '—'} tok/target-pass)`
+              : ''
+          }`,
+          `  KV / Prefix : ${mStatus.lastHw ? `kv=${mStatus.lastHw.kvUsagePct ?? 0}% · prefixHit=${mStatus.lastHw.prefixHitPct ?? 0}% · preemptions=${mStatus.lastHw.preemptions ?? 0}` : '—'}`,
           `  SIP Line    : ${vStatus.mode}${vStatus.registered ? ` REGISTERED @ ${vStatus.server}` : ''}${vStatus.call ? ` · CALL ${vStatus.call.state}` : ''}`,
           `  P2P CellUp  : ${p2p}`,
           `  Audit Chain : ${auditRes.ok ? `VERIFIED (${auditRes.count} links, head ${auditRes.headHash.slice(0, 12)}…)` : `BROKEN: ${auditRes.reason}`}`,

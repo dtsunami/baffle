@@ -11,12 +11,14 @@ import { handleVaultAndPostureCommand } from './commands/vault_posture.js';
 import { handleModelForgeModalCommand } from './commands/model_forge.js';
 import { handleVoiceModemCommand } from './commands/voice_modem.js';
 import { handleCanaryCommand } from './commands/canary_deception.js';
+import { handleTwoFactorCommand } from './commands/two_factor.js';
 import { handleSyncSlashCommand } from '../channels/modem/coupler_workflow.js';
 
 export const BAFFLE_HELP = `Baffle Slash Commands
   /vault unlock <pass>             unlock (or initialize) Argon2id/XChaCha20 vault.enc in RAM
   /vault set <slug> <secret>       save secret as @vault:<slug> (scrubbed everywhere!)
   /vault list                      list stored @vault:<slug> handles
+  /2fa [setup|add|verify|sms]      offline iPhone Pocket TOTP + Acoustic 2FA chirp + voip.ms SMS OTPs!
   /obfuscate <off|pii|full-ast>    set sentinel redaction level (or /obfuscate term <word>)
   tx <code>                        run JS in the sentinel-safe CoW tx REPL (queues if busy; Ctrl+X toggles mode)
   /tx [on|off|state|--clear-state] toggle LLM Code Mode (\`tx\` op), open the tx REPL pane, or inspect/clear state
@@ -58,6 +60,7 @@ export async function handleSlashCommand(rawLine, deps) {
 
   try {
     if (await handleVaultAndPostureCommand(cmdLower, rest, argStr, fullDeps)) return true;
+    if (await handleTwoFactorCommand(cmdLower, rest, argStr, fullDeps)) return true;
     if (await handleModelForgeModalCommand(cmdLower, rest, fullDeps)) return true;
     if (await handleVoiceModemCommand(cmdLower, rest, argStr, fullDeps)) return true;
     if (await handleCanaryCommand(cmdLower, rest, argStr, fullDeps)) return true;

@@ -248,8 +248,20 @@ export function formatTpsReport(session) {
   const diskRows = loadBafflePerfHistory(session.cfg.home, { sessions: 20, exceptDir: session.dir });
   const allRollup = rollupBafflePerf([...liveTurns, ...diskRows]);
 
+  const mSt = session.modalManager?.status?.() || null;
+  const hw = mSt?.lastHw || null;
+  const specLine =
+    hw && hw.specAcceptRate != null
+      ? `  Speculative Decode (${mSt.speculative || 'active'}): ` +
+        `accept=${(hw.specAcceptRate * 100).toFixed(1)}% ` +
+        `(${hw.specAcceptedTokens ?? 0}/${hw.specDraftTokens ?? 0} drafted across ${hw.specDraftSteps ?? 0} steps` +
+        `${hw.specMeanAcceptLen != null ? ` · mean ${hw.specMeanAcceptLen} tok/target-pass` : ''}) · ` +
+        `prefixHit=${hw.prefixHitPct ?? 0}% · kv=${hw.kvUsagePct ?? 0}%`
+      : null;
+
   const lines = [
     `Throughput & Latency Telemetry (/tps) — Live Session (${liveTurns.length} turn${liveTurns.length === 1 ? '' : 's'})`,
+    ...(specLine ? [specLine] : []),
   ];
 
   if (liveTurns.length > 0) {

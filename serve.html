@@ -701,9 +701,15 @@ document.querySelectorAll('select, input').forEach((el) => {
       const st = await stRes.json();
       const badge = document.getElementById('mon-badge');
       badge.className = 'badge live';
-      badge.textContent = st.modal?.state === 'ready'
-        ? `● Live Modal: ${st.modal.gpu.toUpperCase()} (${st.modal.model})`
-        : `● Monitor Connected (${location.host})`;
+      const m = st.modal || {};
+      if (m.state === 'ready') {
+        const specTxt = m.speculative
+          ? ` · spec=${m.speculative}${m.lastHw?.specAcceptRate != null ? ` (${(m.lastHw.specAcceptRate * 100).toFixed(1)}% accept)` : ''}`
+          : '';
+        badge.textContent = `● Live Modal: ${m.gpu.toUpperCase()} (${m.model})${specTxt}`;
+      } else {
+        badge.textContent = `● Monitor Connected (${location.host})`;
+      }
     }
     if (jobsRes.ok) {
       const { jobs = [] } = await jobsRes.json();

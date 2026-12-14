@@ -663,6 +663,10 @@ export class ModalEphemeralManager {
     this.workerPubKey = null;
     this.clientKeypair = null;
     this.startedAt = null;
+    this.spawnStartedAt = null;
+    this.activeSpawnPromise = null;
+    this.speculative = null;
+    this.lastHw = null;
     this.maxModelLen = defaultMaxModelLenForConfig(this.model, this.gpuConfig.gpu);
     this.configuredMaxModelLen = null;
     this.state = 'stopped'; // 'stopped' | 'spawning' | 'ready' | 'error'
@@ -695,6 +699,8 @@ export class ModalEphemeralManager {
       model: this.model,
       lora: this.activeLora || null,
       servingMerged: Boolean(this.servingMerged),
+      speculative: this.speculative || null,
+      lastHw: this.lastHw ? { ...this.lastHw } : null,
       maxModelLen: this.maxModelLen || 65536,
       reasoningEffort: this.reasoningEffort || null,
       gpu: this.gpuConfig.gpu,
@@ -703,6 +709,10 @@ export class ModalEphemeralManager {
       workerUrl: this.workerUrl,
       workerPubKeyBase64: this.workerPubKey ? this.workerPubKey.toString('base64') : null,
       workerPubKeyFp: this.workerPubKey ? this.workerPubKey.subarray(0, 8).toString('hex') : null,
+      spawnElapsedSec:
+        this.state === 'spawning' && this.spawnStartedAt
+          ? Math.max(0, Math.floor((Date.now() - this.spawnStartedAt) / 1000))
+          : 0,
       uptimeSec: this.startedAt ? Math.round((Date.now() - this.startedAt) / 1000) : 0,
       idleKillSec: this.idleKillSec,
       timings: { ...this.timings },
@@ -844,13 +854,15 @@ export class ModalEphemeralManager {
     let coldPrepMs = 0;
 
     this.state = 'spawning';
+    this.spawnStartedAt = Date.now();
+    this.speculative = null;
     this.lastError = null;
     this.clientKeypair = await generateX25519Keypair();
 
     // Auto-discover `@vault:hf/token`, `HF_TOKEN`, or `~/.cache/huggingface/token` for fast authenticated Xet pulls!
     const hfToken = this.#discoverLocalHfToken();
 
-    return new Promise((resolve, reject) => {
+    const spawnPromise = new Promise((resolve, reject) => {
       const cliFlags = [
         '--model',
         this.model,
@@ -983,6 +995,7 @@ export class ModalEphemeralManager {
             this.workerUrl = info.url;
             this.workerPubKey = Buffer.from(info.pubkey, 'base64');
             this.servingMerged = Boolean(info.servingMerged);
+            this.speculative = info.speculative || (info.dspark ? 'dspark(k=7)' : null);
             if (typeof info.maxModelLen === 'number' && info.maxModelLen > 0) this.maxModelLen = info.maxModelLen;
             if (info.lora !== undefined) this.activeLora = info.lora || null;
             this.startedAt = Date.now();
@@ -1044,6 +1057,11 @@ export class ModalEphemeralManager {
         }
       });
     });
+    this.activeSpawnPromise = spawnPromise;
+    spawnPromise.finally(() => {
+      if (this.activeSpawnPromise === spawnPromise) this.activeSpawnPromise = null;
+    }).catch(() => {});
+    return spawnPromise;
   }
 
   #startHeartbeats() {
@@ -1214,6 +1232,7 @@ export class ModalEphemeralManager {
       const pt = await aeadDecrypt(env, replyKey, 'baffle-telemetry:0');
       const snap = JSON.parse(pt.toString('utf8'));
       pt.fill(0);
+      this.lastHw = snap;
       const enriched = { event: 'hw_telemetry', gpu: this.gpuConfig.gpu, ...snap };
       this.#emitTelemetry(enriched);
       return enriched;
@@ -1557,6 +1576,7 @@ export class ModalEphemeralManager {
                     }
                   }
                 } else if (ev.t === 'telem') {
+                  self.lastHw = ev;
                   self.#emitTelemetry({ event: 'turn_complete', hw: ev });
                 } else if (ev.t === 'usage') {
                   passUsage = {

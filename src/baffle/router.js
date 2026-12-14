@@ -125,6 +125,11 @@ export class BaffleRouter {
   }
 
   async *send({ system, messages, signal, isFollowUpStep = false, chatTemplateKwargs = undefined }) {
+    // If an E2EE Modal cluster is actively mid-spawn, await its readiness instead of silently
+    // leaking the operator's first prompt to the fallback cloud provider!
+    if (this.modalManager?.state === 'spawning' && this.modalManager.activeSpawnPromise) {
+      await this.modalManager.activeSpawnPromise;
+    }
     const adapter = this.pickAdapter({ isFollowUpStep });
     const isSovereign =
       adapter.name.startsWith('modal-e2ee') ||

@@ -20,9 +20,13 @@ export async function startBaffleTui(opts = {}) {
     session.agent.on('usage', (u) => opts.monitorSrv.broadcast({ event: 'agent_usage', ...u }));
   }
 
+  const headerRoute = opts.modalGpu
+    ? `modal-e2ee(${(opts.modalGpu === 'auto' ? session.modalManager.gpuConfig.gpu : opts.modalGpu).toLowerCase()})/${session.modalManager.model}${session.modalManager.activeLora ? `+${session.modalManager.activeLora}` : ''}`
+    : `${session.router.name}/${session.router.model}`;
+
   process.stdout.write(
     `\n  \x1b[36mbaffle\x1b[0m  \x1b[2mephemeral security repl · ${process.platform}/${process.arch}\x1b[0m\n` +
-      `  \x1b[2mrouter → ${session.router.name}/${session.router.model} · obfuscate=${session.sanitizer.level}\x1b[0m\n` +
+      `  \x1b[2mrouter → ${headerRoute} · obfuscate=${session.sanitizer.level}\x1b[0m\n` +
       `  \x1b[2mworkspace → ${session.sandbox.writeRoot}\x1b[0m\n` +
       (session.resumed
         ? `  \x1b[32mresumed ${session.resumed.id} (${session.resumed.turns} turns, ${session.resumed.hydratedSymbols} hydrated @sym tokens)\x1b[0m\n`

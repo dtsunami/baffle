@@ -10,7 +10,11 @@
     "bin",
     "src",
     "baffle_modal",
+    "maneuvers",
+    "scripts",
+    "app.html",
     "serve.html",
+    "sip.html",
     "lab.html",
     "forge.html"
   ],

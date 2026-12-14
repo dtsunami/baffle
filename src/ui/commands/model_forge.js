@@ -418,13 +418,14 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
           onLog: logSink,
         });
         const ckptBadge = st.lora ? ` · ${st.servingMerged ? 'merged' : 'lora'}=${st.lora}` : '';
+        const specBadge = st.speculative ? ` · spec=${st.speculative}` : '';
         const ctxBadge = st.maxModelLen ? ` · ctx=${Math.round(st.maxModelLen / 1024)}k` : '';
         push({
           role: 'system',
           text:
             `✓ Modal E2EE READY in ${(st.timings.spinupTotalMs / 1000).toFixed(2)}s ` +
             `(alloc ${st.timings.containerAllocMs}ms · hfCache ${st.timings.hfCacheMs}ms [offline=${st.timings.cachedOffline}] · vllmInit ${st.timings.vllmInitMs}ms)\n` +
-            `  ${st.gpuLabel} (TP=${st.tensorParallel}) · ${st.model}${ckptBadge}${ctxBadge} · RAM X25519 fp=${st.workerPubKeyFp}`,
+            `  ${st.gpuLabel} (TP=${st.tensorParallel}) · ${st.model}${ckptBadge}${specBadge}${ctxBadge} · RAM X25519 fp=${st.workerPubKeyFp}`,
         });
         return true;
       }

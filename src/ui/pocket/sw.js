@@ -5,7 +5,7 @@
  * Fountain-QR modules on first load so once added to the iPhone Home Screen, Baffle Pocket
  * boots and operates 100% offline with Airplane Mode ON!
  */
-const CACHE_NAME = 'baffle-pocket-v13';
+const CACHE_NAME = 'baffle-pocket-v14';
 const ASSETS = [
   '/',
   '/index.html',
@@ -17,6 +17,7 @@ const ASSETS = [
   '/shared/rs_fec.js',
   '/shared/dsss_chirp.js',
   '/shared/fountain_qr.js',
+  '/shared/totp.js',
   '/shared/jsqr.js',
 ];
 

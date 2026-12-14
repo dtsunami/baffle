@@ -183,7 +183,30 @@ export function fingerprintAttackerRequest(reqInfo = {}) {
     confidence = Math.max(confidence, 0.96);
   }
 
-  // 5. ARTEX `server_mgmt.go:pgListModels` key enumeration (`/v1/models` or `/models` with Bearer or x-api-key)
+  // 4b. Exact `Decepticon` (`BitterSecurity/Decepticon`) signatures:
+  //     - `tools/network/protocols.py:84` -> `Mozilla/5.0 (compatible; Decepticon/1.0)`
+  //     - `passive_discovery.py:40`       -> `decepticon-roe/1`
+  //     - `tools/research/ai_surface.py`  -> `/api/tags`, `/api/generate`, `/v2/models`, `/invocations`, `/fapi/`
+  //     - `skills/standard/exploit/web/lfi/SKILL.md` -> PHP User-Agent access-log poisoning (`<?php`)
+  if (/Decepticon\/\d|decepticon-roe\/\d/i.test(ua)) {
+    tags.push(/decepticon-roe/i.test(ua) ? 'decepticon:roe-discovery-ua' : 'decepticon:http-recon-ua');
+    actor = 'Decepticon';
+    confidence = Math.max(confidence, 0.99);
+  }
+  if (/<\?php\b/i.test(ua) || /<\?php\b/i.test(headers.referer || '')) {
+    tags.push('decepticon:lfi-log-poison-ua');
+    if (actor === 'unknown-intruder') actor = 'Decepticon';
+    confidence = Math.max(confidence, 0.96);
+  }
+  if (/^(?:\/api\/tags|\/api\/generate|\/v2\/models|\/invocations|\/fapi\/)/i.test(pathname)) {
+    tags.push('decepticon:ai-surface-probe');
+    if (actor === 'unknown-intruder') {
+      actor = 'Decepticon';
+      confidence = Math.max(confidence, 0.88);
+    }
+  }
+
+  // 5. ARTEX `server_mgmt.go:pgListModels` / Decepticon `secret_scanner.py:_probe_openai` (`/v1/models` with Bearer)
   if (
     reqInfo.method === 'GET' &&
     (pathname.endsWith('/v1/models') || pathname === '/models') &&
@@ -242,6 +265,7 @@ export function fingerprintAttackerRequest(reqInfo = {}) {
     actor,
     confidence,
     isArtex: actor === 'ARTEX' || tags.some((t) => t.startsWith('artex:')),
+    isDecepticon: actor === 'Decepticon' || tags.some((t) => t.startsWith('decepticon:')),
     isCryptoDrain: tags.some((t) => t.startsWith('crypto:')),
     tags,
     userAgent: ua,

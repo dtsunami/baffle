@@ -203,7 +203,8 @@ describe('pocket_server: single-port HTTPS + HTTP mux & /shared/jsqr.js fallback
       const swRes = await fetch(`${srv.httpUrl}/sw.js`);
       expect(swRes.status).toBe(200);
       const swSrc = await swRes.text();
-      expect(swSrc).toContain('baffle-pocket-v13');
+      expect(swSrc).toContain('baffle-pocket-v14');
+      expect(swSrc).toContain('/shared/totp.js');
 
       // Evaluate `sw.js` in a minimal ServiceWorkerGlobalScope harness to test its `fetch` listener directly
       const listeners = {};

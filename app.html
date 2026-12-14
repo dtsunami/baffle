@@ -758,6 +758,21 @@ sudo bash ./scripts/install-pi-appliance.sh --port 8080 --with-chromium</pre>
             <button id="btn-save-direct-sip" class="primary">📡 Auto-Pick Fastest POP &amp; Register SIP (Zero API Whitelist)</button>
           </div>
         </div>
+
+        <div class="panel-card">
+          <h2>🔐 Zero-Friction iPhone 2FA (Offline Baffle Pocket TOTP + SIM-Swap-Proof SMS Codes)</h2>
+          <p class="desc">
+            Pair your iPhone <b>Baffle Pocket</b> <code>2FA Codes</code> tab (100% offline, Airplane-Mode ready) to protect Appliance login, and view inbound 2FA SMS codes caught on your isolated <code>voip.ms</code> DID.
+          </p>
+          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px;">
+            <button id="btn-enroll-2fa" class="success">📷 Generate iPhone 2FA Pairing QR</button>
+            <button id="btn-disable-2fa" class="danger" style="display:none;">Disable Login 2FA</button>
+            <button id="btn-poll-sms-2fa">📲 Poll `voip.ms` 2FA Texts</button>
+            <span id="twofa-status-pill" class="pill">2FA Optional</span>
+          </div>
+          <div id="twofa-qr-box" style="display:none;background:#080d18;border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:10px;"></div>
+          <div id="sms-2fa-inbox" style="font-family:var(--mono);font-size:12px;color:var(--muted);"></div>
+        </div>
       </div>
 
       <!-- VIEW E: DEVELOPER WORKBENCHES -->
@@ -888,7 +903,11 @@ sudo bash ./scripts/install-pi-appliance.sh --port 8080 --with-chromium</pre>
   <div class="wizard-box" id="login-card" style="display:none;max-width:430px;">
     <h2 style="margin:0 0 6px;">🔒 Unlock Baffle Appliance</h2>
     <p style="margin:0 0 16px;font-size:13px;color:var(--muted);">Enter your passphrase to sign in and unlock `vault.enc` in RAM.</p>
-    <input type="password" id="login-pass" placeholder="Passphrase…" style="margin-bottom:12px;" />
+    <input type="password" id="login-pass" placeholder="Passphrase…" style="margin-bottom:10px;" />
+    <div id="login-2fa-wrap" style="display:none;margin-bottom:12px;">
+      <label>iPhone Baffle Pocket 6-Digit 2FA Code</label>
+      <input type="text" id="login-totp" inputmode="numeric" autocomplete="one-time-code" placeholder="123 456" />
+    </div>
     <button id="btn-login-submit" class="primary" style="width:100%;padding:10px;">Unlock &amp; Sign In</button>
     <div id="login-err" style="color:#fca5a5;font-size:12.3px;margin-top:8px;"></div>
   </div>
@@ -1202,6 +1221,13 @@ async function refreshEverything() {
       }).catch(() => {});
       return;
     }
+    const twoFaWrap = document.getElementById('login-2fa-wrap');
+    if (twoFaWrap) twoFaWrap.style.display = ap.twoFactorEnabled ? 'block' : 'none';
+    const twoFaPill = document.getElementById('twofa-status-pill');
+    const disBtn = document.getElementById('btn-disable-2fa');
+    if (twoFaPill) twoFaPill.textContent = ap.twoFactorEnabled ? '✓ Login 2FA Active' : '2FA Optional';
+    if (disBtn) disBtn.style.display = ap.twoFactorEnabled ? 'inline-block' : 'none';
+
     if (ap.applianceMode && ap.claimed && !ap.authenticated) {
       overlay.classList.add('open');
       claimCard.style.display = 'none';
@@ -1313,20 +1339,67 @@ document.getElementById('btn-activate-oneclick').addEventListener('click', async
   }
 });
 
-// Login & Vault Unlock
+// Login & Vault Unlock (with optional RFC 6238 TOTP step-up)
 document.getElementById('btn-login-submit').addEventListener('click', async () => {
   const errEl = document.getElementById('login-err');
   errEl.textContent = '';
   try {
     await api('/api/appliance/login', {
       passphrase: document.getElementById('login-pass').value,
+      totpCode: document.getElementById('login-totp')?.value.trim() || '',
     });
     document.getElementById('login-pass').value = '';
+    if (document.getElementById('login-totp')) document.getElementById('login-totp').value = '';
     toast('✓ Signed in & Vault unlocked in RAM');
     await refreshEverything();
   } catch (e) {
+    if (String(e.message || '').includes('2FA')) {
+      const w = document.getElementById('login-2fa-wrap');
+      if (w) w.style.display = 'block';
+    }
     errEl.textContent = e.message;
   }
+});
+
+document.getElementById('btn-enroll-2fa')?.addEventListener('click', async () => {
+  try {
+    const r = await api('/api/appliance/2fa', { action: 'enroll', account: 'appliance' });
+    const box = document.getElementById('twofa-qr-box');
+    box.style.display = 'block';
+    box.innerHTML =
+      `<div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;">` +
+      `<div style="background:#fff;padding:8px;border-radius:8px;width:148px;height:148px;">${r.qrSvg}</div>` +
+      `<div><div style="font-weight:700;margin-bottom:4px;color:var(--green);">✓ Scan in iPhone Baffle Pocket ("2FA Codes" tab)</div>` +
+      `<div style="font-family:var(--mono);font-size:12px;color:var(--cyan);word-break:break-all;">Seed: ${esc(r.secret)}</div>` +
+      `<div style="font-size:12px;color:var(--muted);margin-top:4px;">Works 100% offline in Airplane Mode once scanned.</div></div></div>`;
+    await refreshEverything();
+  } catch (e) { toast(e.message); }
+});
+
+document.getElementById('btn-disable-2fa')?.addEventListener('click', async () => {
+  try {
+    await api('/api/appliance/2fa', { action: 'disable' });
+    document.getElementById('twofa-qr-box').style.display = 'none';
+    toast('Disabled login 2FA requirement');
+    await refreshEverything();
+  } catch (e) { toast(e.message); }
+});
+
+document.getElementById('btn-poll-sms-2fa')?.addEventListener('click', async () => {
+  try {
+    const r = await api('/api/sip/sms?poll=1');
+    const el = document.getElementById('sms-2fa-inbox');
+    if (!r.messages?.length) {
+      el.textContent = '0 recent 2FA SMS texts on voip.ms DID.';
+      return;
+    }
+    el.innerHTML = r.messages.map((m) =>
+      `<div style="padding:6px 0;border-bottom:1px solid var(--border);">` +
+      `<b style="color:var(--cyan);font-size:14px;">${esc(m.primaryCode || '—')}</b> · ` +
+      `<span>${esc(m.senderHint || m.fromMasked)}</span> · ` +
+      `<span style="color:var(--muted);">${esc(m.messageScrubbed)}</span></div>`
+    ).join('');
+  } catch (e) { toast(e.message); }
 });
 
 // Quick Test Call

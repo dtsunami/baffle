@@ -42,6 +42,12 @@ const SLASH_COMMANDS = [
   { cmd: '/status', desc: 'session, vault, router, SIP, Modal & P2P state' },
   { cmd: '/audit', desc: 'verify SHA-256 receipt hash chain' },
   { cmd: '/vault', desc: 'Argon2id secret vault', subs: ['unlock', 'set', 'list', 'lock', 'wipe'] },
+  {
+    cmd: '/2fa',
+    desc: 'offline iPhone Pocket TOTP, Acoustic 2FA chirp & voip.ms SMS codes',
+    subs: ['setup', 'add', 'code', 'verify', 'sms', 'remove', 'disable', 'help'],
+  },
+  { cmd: '/totp', desc: 'alias for /2fa authenticator', subs: ['setup', 'add', 'code', 'verify', 'sms', 'remove'] },
   { cmd: '/obfuscate', desc: 'sentinel redaction level', subs: ['off', 'pii', 'full-ast', 'term'] },
   { cmd: '/tx', desc: 'Code Mode JS REPL & toggle', subs: ['on', 'off', 'status', 'state', '--state', '--clear-state', '--prompt'] },
   { cmd: '/repl', desc: 'open Code Mode tx REPL pane', subs: ['on', 'off', 'state', '--clear-state'] },
@@ -162,6 +168,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
   const [liveText, setLiveText] = useState('');
   const [busy, setBusy] = useState(false);
   const [approval, setApproval] = useState(null);
+  const [specPaneOpen, setSpecPaneOpen] = useState(false);
   const [fountainState, setFountainState] = useState(null);
   const [forgeController, setForgeController] = useState(null);
   const [txPaneOpen, setTxPaneOpen] = useState(false);
@@ -170,6 +177,8 @@ export function App({ session, initialInput, modalAutoSpawn }) {
   const [modalLogs, setModalLogs] = useState([]);
   const [showModalLogs, setShowModalLogs] = useState(true);
   const [perfSnap, setPerfSnap] = useState({ ttftMs: null, tps: 0 });
+  const [specSnap, setSpecSnap] = useState(null);
+  const [, setSpawnClockTick] = useState(0);
 
   const composerHasTextRef = useRef(false);
   const submitLineRef = useRef(null);
@@ -242,6 +251,11 @@ export function App({ session, initialInput, modalAutoSpawn }) {
         tm.lastTps = u.out / genSec;
         setPerfSnap({ ttftMs: tm.lastTtft, tps: tm.lastTps });
       }
+    };
+
+    const onHwTelemetry = (hw) => {
+      if (!hw || hw.specAcceptRate == null) return;
+      setSpecSnap(hw);
     };
 
     const onTurnEnd = ({ text, thinking }) => {
@@ -555,6 +569,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
     },
     onEscape: () => {
       if (busy) agent.cancel();
+      else if (specPaneOpen) setSpecPaneOpen(false);
     },
     onChange: (next) => {
       composerHasTextRef.current = Boolean(next.value.length);
@@ -579,6 +594,36 @@ export function App({ session, initialInput, modalAutoSpawn }) {
 
   const vStatus = voice.status();
   const mStatus = modalManager.status();
+  const liveSpec = specSnap || mStatus.lastHw || null;
+
+  useEffect(() => {
+    if (mStatus.state !== 'spawning') return undefined;
+    const t = setInterval(() => setSpawnClockTick((n) => n + 1), 1000);
+    t.unref?.();
+    return () => clearInterval(t);
+  }, [mStatus.state]);
+
+  const fmtElapsed = (sec) => {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const m = Math.floor(s / 60);
+    return `${m}:${String(s % 60).padStart(2, '0')}`;
+  };
+
+  const inferSpawnPhase = (logs) => {
+    for (let i = logs.length - 1; i >= 0; i--) {
+      const l = logs[i];
+      if (/Capturing CUDA graphs|cudagraph/i.test(l)) return 'capturing CUDA graphs';
+      if (/flashinfer\.jit|Building JIT/i.test(l)) return 'compiling FlashInfer JIT (cached after 1st run)';
+      if (/\[dflash_head\].*compile/i.test(l)) return 'torch.compile DFlash2 drafter';
+      if (/torch\.compile|Compiling a graph/i.test(l)) return 'torch.compile backbone';
+      if (/Loading weights|model weights loaded|Safetensors/i.test(l)) return 'loading safetensors into HBM';
+      if (/Staging|draft_model_nvme|model_nvme/i.test(l)) return 'staging weights to local NVMe';
+      if (/Launching vLLM/i.test(l)) return 'starting vLLM engine';
+      if (/Pre-caching|Fetching/i.test(l)) return 'CPU pre-caching weights ($0 GPU)';
+    }
+    return 'allocating Modal container';
+  };
+  const spawnPhase = mStatus.state === 'spawning' ? inferSpawnPhase(modalLogs) : '';
   const roleColors = {
     user: 'cyan',
     assistant: 'white',
@@ -674,15 +719,20 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           h(
             Box,
             { justifyContent: 'space-between' },
-            h(
-              Text,
-              { bold: true, color: mStatus.state === 'ready' ? 'cyan' : mStatus.state === 'spawning' ? 'yellow' : 'red' },
-              mStatus.state === 'ready'
-                ? `📡 Live Modal Engine Stream · ${mStatus.gpu.toUpperCase()} · ${mStatus.model}${mStatus.lora ? ` [${mStatus.servingMerged ? 'merged:' : 'lora:'}${mStatus.lora}]` : ''}`
-                : mStatus.state === 'spawning'
-                  ? `⏳ Spawning Modal ${mStatus.gpu.toUpperCase()} · ${mStatus.model}…`
-                  : `✗ Modal Worker Stopped (${mStatus.gpu.toUpperCase()}) — Last Container Logs:`,
-            ),
+            mStatus.state === 'spawning'
+              ? h(
+                  Text,
+                  { bold: true, color: 'yellow' },
+                  h(Spinner, { type: 'dots' }),
+                  ` Spawning Modal ${mStatus.gpu.toUpperCase()} · ${mStatus.model}${mStatus.lora ? `+${mStatus.lora}` : ''} · ${fmtElapsed(mStatus.spawnElapsedSec)} · ${spawnPhase}…`,
+                )
+              : h(
+                  Text,
+                  { bold: true, color: mStatus.state === 'ready' ? 'cyan' : 'red' },
+                  mStatus.state === 'ready'
+                    ? `📡 Live Modal Engine Stream · ${mStatus.gpu.toUpperCase()} · ${mStatus.model}${mStatus.lora ? ` [${mStatus.servingMerged ? 'merged:' : 'lora:'}${mStatus.lora}]` : ''}${mStatus.speculative ? ` · ⚡${mStatus.speculative}` : ''}`
+                    : `✗ Modal Worker Stopped (${mStatus.gpu.toUpperCase()}) — Last Container Logs:`,
+                ),
             h(Text, { color: 'gray' }, 'Ctrl+L hide/show · /modal logs'),
           ),
           ...modalLogs.slice(mStatus.state === 'ready' ? -4 : -10).map((ln, idx) =>
@@ -730,6 +780,33 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           onClose: () => setSipPaneOpen(false),
           onAttachThread: (tid) => submitLine(`/sip attach ${tid}`),
         })
+      : null,
+    liveSpec && liveSpec.specAcceptRate != null && !busy && !approval
+      ? h(
+          Box,
+          { paddingX: 1, marginTop: 1, borderStyle: 'single', borderColor: 'cyan' },
+          h(
+            Text,
+            { color: 'cyan', bold: true },
+            `⚡ Speculative Decode (${mStatus.speculative || 'active'}) — Last Turn`,
+          ),
+          h(
+            Text,
+            { color: 'white' },
+            `  Accept Rate      : ${liveSpec.specAcceptRate.toFixed(1)}%  (${liveSpec.specAcceptedTokens ?? 0} / ${liveSpec.specDraftTokens ?? 0} tokens across ${liveSpec.specDraftSteps ?? 0} draft steps)`,
+          ),
+          h(
+            Text,
+            { color: 'white' },
+            `  Mean Accept Len  : ${liveSpec.specMeanAcceptLen ?? '—'} tokens emitted per target verification pass`,
+          ),
+          h(
+            Text,
+            { color: 'white' },
+            `  Prefix Cache Hit : ${(liveSpec.prefixHitPct ?? 0).toFixed(1)}%  ·  KV Pool: ${(liveSpec.kvUsagePct ?? 0).toFixed(1)}%  ·  Preemptions: ${liveSpec.preemptions ?? 0}`,
+          ),
+          h(Text, { color: 'gray' }, '  (press Esc or run another turn to dismiss)'),
+        )
       : null,
     !approval && !fountainState && !forgeController && !txPaneOpen && !sipPaneOpen
       ? h(
@@ -790,7 +867,13 @@ export function App({ session, initialInput, modalAutoSpawn }) {
         h(Text, { color: 'cyan' }, `obf:${sanitizer.level}(${sanitizer.symbolCount} @sym)`),
         session.cfg?.codeMode ? h(Text, { color: 'magenta' }, ' · tx') : null,
         h(Text, { color: 'gray' }, ' · '),
-        h(Text, { color: 'white' }, `${router.name}/${router.model}`),
+        mStatus.state === 'spawning'
+          ? h(
+              Text,
+              { color: 'yellow' },
+              `modal-e2ee(${mStatus.gpu})[spawning…]/${mStatus.model}${mStatus.lora ? `+${mStatus.lora}` : ''}`,
+            )
+          : h(Text, { color: 'white' }, `${router.name}/${router.model}`),
         router.chaffCount > 0 ? h(Text, { color: 'magenta' }, ` +${router.chaffCount}chaff`) : null,
         mStatus.state === 'ready'
           ? h(Text, { color: 'green' }, ` · modal:${mStatus.gpu.toUpperCase()}[E2EE]`)
@@ -798,6 +881,14 @@ export function App({ session, initialInput, modalAutoSpawn }) {
         vStatus.registered ? h(Text, { color: 'green' }, ' · sip:REG') : null,
         session.p2pSession ? h(Text, { color: 'green' }, ` · P2P[${session.p2pSession.sas}]`) : null,
         perfSnap.tps > 0 ? h(Text, { color: 'cyan' }, ` · ${perfSnap.tps.toFixed(0)} tok/s`) : null,
+        liveSpec?.specAcceptRate != null
+          ? h(
+              Text,
+              { color: liveSpec.specAcceptRate >= 0.35 ? 'green' : 'yellow' },
+              ` · spec:${liveSpec.specAcceptRate.toFixed(1)}%` +
+                (liveSpec.specMeanAcceptLen != null ? `(${liveSpec.specMeanAcceptLen}t/pass)` : ''),
+            )
+          : null,
         h(Text, { color: 'gray' }, ` · ${agent.stats.turns}t ${agent.stats.ops}ops`),
       ),
     ),

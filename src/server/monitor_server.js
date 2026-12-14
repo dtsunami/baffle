@@ -691,6 +691,7 @@ export async function startMonitorServer({
             ok: true,
             applianceMode,
             claimed: applianceAuth.isClaimed(),
+            twoFactorEnabled: applianceAuth.isTotpEnabled(),
             authenticated: isAuthed,
             vaultUnlocked: Boolean(session?.vault?.unlocked),
             hardware: hardwareInfo,
@@ -754,12 +755,54 @@ export async function startMonitorServer({
         return;
       }
 
+      // Public `voip.ms` Inbound SMS Webhook Callback (`/api/sip/sms/webhook?token=...` or loopback):
+      // Captures SIM-swap-proof 2FA SMS text codes in <1s without carrier SIM exposure!
+      if ((req.method === 'GET' || req.method === 'POST') && pathname === '/api/sip/sms/webhook') {
+        const expectedTok =
+          session?.vault?.unlocked && session.vault.has('voipms/sms_webhook_token')
+            ? session.vault.get('voipms/sms_webhook_token')
+            : '';
+        const providedTok = u.searchParams.get('token') || String(req.headers['x-baffle-sms-token'] || '');
+        if (expectedTok && providedTok !== expectedTok) {
+          res.writeHead(401, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'Invalid SMS webhook token' }));
+          return;
+        }
+        const body = req.method === 'POST' ? await readJsonBody(req) : {};
+        const payload = {
+          id: body.id || u.searchParams.get('id') || undefined,
+          from: body.from || body.contact || u.searchParams.get('from') || '',
+          to: body.to || body.did || u.searchParams.get('to') || '',
+          message: body.message || body.text || u.searchParams.get('message') || '',
+          date: body.date || u.searchParams.get('date') || new Date().toISOString(),
+        };
+        if (session?.smsInbox && payload.message) {
+          const { record } = session.smsInbox.ingest(payload, { notify: true });
+          broadcast({ event: 'sms_2fa_received', record });
+          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: true, primaryCode: record.primaryCode, id: record.id }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, ignored: true }));
+        return;
+      }
+
       if (req.method === 'POST' && pathname === '/api/appliance/login') {
         const body = await readJsonBody(req);
-        const check = applianceAuth.verifyLogin(body.passphrase, clientIp);
+        const check = await applianceAuth.verifyLoginWith2fa(body.passphrase, clientIp, {
+          totpCode: body.totpCode || body.otp || '',
+        });
         if (!check.ok) {
           res.writeHead(check.throttled ? 429 : 401, { 'content-type': MIME['.json'] });
-          res.end(JSON.stringify({ ok: false, error: check.error, throttled: Boolean(check.throttled) }));
+          res.end(
+            JSON.stringify({
+              ok: false,
+              error: check.error,
+              throttled: Boolean(check.throttled),
+              requires2fa: Boolean(check.requires2fa),
+            }),
+          );
           return;
         }
         // Automatically unlock Argon2id `vault.enc` in RAM using the unified passphrase!
@@ -818,6 +861,10 @@ export async function startMonitorServer({
         pathname === '/v1/models' ||
         pathname === '/v1/chat/completions' ||
         pathname === '/v1/messages' ||
+        pathname === '/api/tags' ||
+        pathname === '/api/generate' ||
+        pathname === '/v2/models' ||
+        pathname === '/invocations' ||
         pathname === '/api/web/user/role_permissions' ||
         pathname === '/api/web/permissions/all';
 
@@ -965,6 +1012,7 @@ export async function startMonitorServer({
               }
             : null,
           modal: session?.modalManager?.status() || { state: 'detached' },
+          specSummary: session?.modalManager?.status()?.lastHw || null,
           forgeJobs: jobs.slice(0, 12).map(({ dir: _d, ...rest }) => rest),
           recentSessions: sessions.map(({ dir: _d, ...rest }) => rest),
         };
@@ -1344,6 +1392,72 @@ export async function startMonitorServer({
         res.writeHead(200, { 'content-type': MIME['.svg'], 'cache-control': 'no-cache' });
         res.end(svg);
         return;
+      }
+
+      if (pathname === '/api/appliance/2fa') {
+        if (req.method === 'GET') {
+          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: true, enabled: applianceAuth.isTotpEnabled() }));
+          return;
+        }
+        if (req.method === 'POST') {
+          const body = await readJsonBody(req);
+          if (body.action === 'disable') {
+            applianceAuth.disableTotp();
+            res.writeHead(200, { 'content-type': MIME['.json'] });
+            res.end(JSON.stringify({ ok: true, enabled: false }));
+            return;
+          }
+          const enrolled = await applianceAuth.enrollTotp({
+            secret: body.secret || '',
+            account: body.account || 'operator',
+            issuer: 'Baffle',
+          });
+          if (session?.vault?.unlocked) {
+            await session.vault.set('totp/baffle', enrolled.uri);
+          }
+          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              enabled: true,
+              uri: enrolled.uri,
+              secret: enrolled.secret,
+              qrSvg: renderQrSvg(enrolled.uri),
+            }),
+          );
+          return;
+        }
+      }
+
+      if (pathname === '/api/sip/sms') {
+        if (req.method === 'GET') {
+          const doPoll = u.searchParams.get('poll') === '1';
+          if (
+            doPoll &&
+            session?.vault?.unlocked &&
+            session.vault.has('voipms/api_user') &&
+            session.vault.has('voipms/api_password')
+          ) {
+            const { pollVoipmsSmsInbox } = await import('../channels/voice/voipms_sms.js');
+            const polled = await pollVoipmsSmsInbox({
+              apiUser: session.vault.get('voipms/api_user'),
+              apiPassword: session.vault.get('voipms/api_password'),
+              did: session.vault.has('sip/callerid') ? session.vault.get('sip/callerid') : '',
+              sanitizer: session.sanitizer,
+              fetchImpl,
+            });
+            session.smsInbox?.ingestBatch(polled.messages);
+          }
+          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              messages: session?.smsInbox ? session.smsInbox.list({ limit: 25 }) : [],
+            }),
+          );
+          return;
+        }
       }
 
       if (req.method === 'GET' && pathname === '/api/appliance/approvals') {

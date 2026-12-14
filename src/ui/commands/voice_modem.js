@@ -94,6 +94,11 @@ export async function handleVoiceModemCommand(cmdLower, rest, argStr, deps) {
         return true;
       }
 
+      if (sub === 'sms' || sub === '2fa' || sub === 'otp') {
+        const { handleSms2faSubcommand } = await import('./two_factor.js');
+        return handleSms2faSubcommand(rest.slice(1), argStr.replace(/^sms\s*/i, ''), deps);
+      }
+
       if (sub === 'ip' || sub === 'ddns') {
         const { detectPublicIpv4, DynamicDnsUpdater } = await import('../../appliance/ddns.js');
         const ddns = new DynamicDnsUpdater({ home: session.home, vault: session.vault });
@@ -232,6 +237,8 @@ export async function handleVoiceModemCommand(cmdLower, rest, argStr, deps) {
           await session.vault.set('sip/server', res.pop);
           await session.vault.set('sip/username', res.subUsername);
           await session.vault.set('sip/password', res.password);
+          await session.vault.set('voipms/api_user', rest[2]);
+          await session.vault.set('voipms/api_password', rest[3]);
           if (res.primaryDid) await session.vault.set('sip/callerid', res.primaryDid);
           await session.switchboard?.updateConfig({
             carrierChecklist: {

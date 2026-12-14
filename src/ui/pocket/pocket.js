@@ -14,6 +14,15 @@
  */
 import { modulateDsss, demodulateDsss, modulateCss, demodulateCss, inspectPcmSignal, derivePrngState } from '/shared/dsss_chirp.js';
 import { FountainEncoder, FountainDecoder, encodeQrMatrix } from '/shared/fountain_qr.js';
+import {
+  parseOtpAuthUri,
+  serializeVaultTotpEntry,
+  sanitizeTotpSlug,
+  computeTotp,
+  packAcousticTotpPacket,
+  extractSmsVerificationCodes,
+  formatTotpCodeDisplay,
+} from '/shared/totp.js';
 import jsQR from '/shared/jsqr.js';
 
 // Evict stale v6..v10 Service Workers if WebKit's `swcd` daemon cannot update (e.g. before Root CA
@@ -240,6 +249,8 @@ document.querySelectorAll('nav.tabbar button').forEach((btn) => {
 const urlMode = (new URLSearchParams(window.location.search).get('mode') || '').toLowerCase();
 if (urlMode === 'fountain' || urlMode === 'qr') {
   activateTab('tab-optical');
+} else if (urlMode === '2fa' || urlMode === 'totp' || urlMode === 'otp') {
+  activateTab('tab-2fa');
 } else if (urlMode === 'vault') {
   activateTab('tab-vault');
 } else if (urlMode === 'pickup') {
@@ -389,6 +400,7 @@ document.getElementById('btnUnlockVault').addEventListener('click', async () => 
     document.getElementById('vaultPass').value = '';
     renderVaultList();
     renderSessionList();
+    syncTotpUnlockUi();
   } catch {
     alert('Wrong passphrase or corrupted vault');
   }
@@ -403,6 +415,7 @@ document.getElementById('btnSaveSecret').addEventListener('click', async () => {
   document.getElementById('newSlug').value = '';
   document.getElementById('newSecret').value = '';
   renderVaultList();
+  syncTotpUnlockUi();
   log(`Saved @vault:${slug} to encrypted OPFS/IndexedDB store.`);
 });
 
@@ -413,6 +426,7 @@ document.getElementById('btnLockVault').addEventListener('click', () => {
   badge.classList.add('locked');
   vaultControls.style.display = 'none';
   vaultList.innerHTML = '';
+  syncTotpUnlockUi();
   log('Wiped decrypted keys from iPhone RAM.');
 });
 
@@ -1458,6 +1472,10 @@ document.getElementById('btnScanStart').addEventListener('click', async () => {
           const jsHit = decodeSourceWithJsQr(videoEl, videoEl.videoWidth, videoEl.videoHeight, useCenter);
           if (jsHit?.startsWith('BF1:')) {
             found = jsHit;
+          } else if (jsHit && /^otpauth:\/\//i.test(jsHit)) {
+            stopCameraScan();
+            await importOtpAuthQrIntoPocket(jsHit);
+            return;
           } else if (detector) {
             try {
               const codes = await detector.detect(qrFrameCanvas);
@@ -1465,6 +1483,11 @@ document.getElementById('btnScanStart').addEventListener('click', async () => {
                 if (c.rawValue?.startsWith('BF1:')) {
                   found = c.rawValue;
                   break;
+                }
+                if (c.rawValue && /^otpauth:\/\//i.test(c.rawValue)) {
+                  stopCameraScan();
+                  await importOtpAuthQrIntoPocket(c.rawValue);
+                  return;
                 }
               }
             } catch {
@@ -1577,6 +1600,392 @@ document.getElementById('btnStopEmit').addEventListener('click', () => {
   if (emitTimer) clearInterval(emitTimer);
   emitTimer = null;
 });
+
+// ============================================================================
+// 6. Offline iPhone 2FA Authenticator (RFC 6238), Acoustic 2FA Chirp & SMS OTPs
+// ============================================================================
+let totpScanStream = null;
+let totpScanRaf = null;
+let cachedSms2fa = [];
+
+function syncTotpUnlockUi() {
+  const gate = document.getElementById('totpUnlockGate');
+  const body = document.getElementById('totpUnlockedBody');
+  const unlocked = Boolean(ramKey);
+  if (gate) gate.style.display = unlocked ? 'none' : 'flex';
+  if (body) body.style.display = unlocked ? 'block' : 'none';
+  if (unlocked) {
+    void renderTotpCards();
+  }
+}
+
+document.getElementById('btnTotpQuickUnlock')?.addEventListener('click', () => {
+  const qp = document.getElementById('totpQuickPass');
+  const vp = document.getElementById('vaultPass');
+  if (!qp?.value) return;
+  if (vp) vp.value = qp.value;
+  qp.value = '';
+  document.getElementById('btnUnlockVault')?.click();
+});
+
+async function copyTextWithToast(text, btnEl, okLabel = '✓ Copied') {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+  }
+  if (btnEl) {
+    const prev = btnEl.textContent;
+    btnEl.textContent = okLabel;
+    setTimeout(() => {
+      btnEl.textContent = prev;
+    }, 1200);
+  }
+}
+
+async function chirpTotpCodeAcoustically(code, slug, btnEl) {
+  if (acousticBusy) return;
+  setAcousticBusy(true);
+  const prev = btnEl?.textContent || '🔊 Chirp';
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = '🔊 Beaming…';
+  }
+  try {
+    const pskStr = document.getElementById('acousticPsk')?.value || 'baffle-pocket-sync';
+    const mode = document.getElementById('acousticMode')?.value || 'dsss';
+    const pskBytes = await sha256PskBytes(pskStr);
+    const pkt = await packAcousticTotpPacket({ code, slug, pskBytes });
+    await playAcousticPayload(pkt, mode, pskStr);
+    log(`🔊 Beamed 24B Acoustic 2FA packet (${slug}) over ${mode.toUpperCase()}!`);
+    if (btnEl) btnEl.textContent = '✓ Sent';
+    setTimeout(() => {
+      if (btnEl) btnEl.textContent = prev;
+    }, 1200);
+  } catch (err) {
+    log(`Acoustic 2FA chirp error: ${err.message}`);
+    if (btnEl) btnEl.textContent = prev;
+  } finally {
+    if (btnEl) btnEl.disabled = false;
+    setAcousticBusy(false);
+  }
+}
+
+async function renderTotpCards() {
+  const listEl = document.getElementById('totpCodeList');
+  const clockEl = document.getElementById('totpClockBadge');
+  if (!listEl || !ramKey) return;
+
+  const totpEntries = Object.entries(ramVaultEntries)
+    .filter(([slug]) => slug.startsWith('totp/'))
+    .sort(([a], [b]) => a.localeCompare(b));
+
+  const remGlobal = 30 - (Math.floor(Date.now() / 1000) % 30);
+  if (clockEl) clockEl.textContent = `${remGlobal}s`;
+
+  if (!totpEntries.length) {
+    listEl.innerHTML =
+      `<div style="color:var(--muted);font-size:12.5px;padding:8px 2px">` +
+      `No 2FA seeds yet — run <code>/2fa setup</code> in Baffle and tap <b>📷 Scan 2FA QR</b> below (works 100% offline thereafter!).` +
+      `</div>`;
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const [fullSlug, rawVal] of totpEntries) {
+    const shortSlug = fullSlug.slice(5);
+    try {
+      const parsed = parseOtpAuthUri(rawVal, shortSlug);
+      const live = await computeTotp(rawVal);
+      const expiring = live.remainingSec <= 7;
+
+      const card = document.createElement('div');
+      card.className = 'totp-item';
+
+      const head = document.createElement('div');
+      head.className = 'totp-head';
+      const titleSpan = document.createElement('span');
+      titleSpan.textContent = parsed.label || shortSlug;
+      const timerSpan = document.createElement('span');
+      timerSpan.style.color = expiring ? 'var(--amber)' : 'var(--muted)';
+      timerSpan.textContent = expiring
+        ? `${live.remainingSec}s · next ${formatTotpCodeDisplay(live.nextCode)}`
+        : `${live.remainingSec}s`;
+      head.append(titleSpan, timerSpan);
+
+      const main = document.createElement('div');
+      main.className = 'totp-main';
+
+      const digitsEl = document.createElement('div');
+      digitsEl.className = `totp-digits${expiring ? ' expiring' : ''}`;
+      digitsEl.textContent = formatTotpCodeDisplay(live.code);
+      digitsEl.title = 'Tap to copy code';
+
+      const actions = document.createElement('div');
+      actions.className = 'totp-actions';
+
+      const copyBtn = document.createElement('button');
+      copyBtn.className = 'totp-mini-btn';
+      copyBtn.textContent = 'Copy';
+      const onCopy = () => copyTextWithToast(live.code, copyBtn);
+      copyBtn.addEventListener('click', onCopy);
+      digitsEl.addEventListener('click', onCopy);
+
+      const chirpBtn = document.createElement('button');
+      chirpBtn.className = 'totp-mini-btn chirp';
+      chirpBtn.textContent = '🔊 Chirp';
+      chirpBtn.addEventListener('click', () => chirpTotpCodeAcoustically(live.code, shortSlug, chirpBtn));
+
+      actions.append(copyBtn, chirpBtn);
+      main.append(digitsEl, actions);
+
+      const track = document.createElement('div');
+      track.className = 'totp-bar-track';
+      const fill = document.createElement('div');
+      fill.className = `totp-bar-fill${expiring ? ' expiring' : ''}`;
+      fill.style.width = `${Math.round(live.progress * 100)}%`;
+      track.appendChild(fill);
+
+      card.append(head, main, track);
+      frag.appendChild(card);
+    } catch {
+      /* skip malformed */
+    }
+  }
+  listEl.innerHTML = '';
+  listEl.appendChild(frag);
+}
+
+async function importOtpAuthQrIntoPocket(rawSecretOrUri, explicitLabel = '') {
+  activateTab('tab-2fa');
+  if (!ramKey) {
+    alert('Unlock your Pocket Vault first so the 2FA seed is saved encrypted!');
+    return false;
+  }
+  const parsed = parseOtpAuthUri(rawSecretOrUri, explicitLabel || 'account');
+  const slug = sanitizeTotpSlug(explicitLabel || parsed.slug);
+  const canonical = serializeVaultTotpEntry(
+    {
+      ...parsed,
+      issuer: parsed.issuer || explicitLabel || 'Baffle',
+      account: parsed.account || explicitLabel || slug,
+    },
+    slug,
+  );
+  ramVaultEntries[`totp/${slug}`] = canonical;
+  await persistVault();
+  renderVaultList();
+  await renderTotpCards();
+  log(`✓ Imported 2FA authenticator @vault:totp/${slug} (${parsed.label})!`);
+  return true;
+}
+
+function stopTotpCamera() {
+  if (totpScanRaf) cancelAnimationFrame(totpScanRaf);
+  totpScanRaf = null;
+  if (totpScanStream) {
+    totpScanStream.getTracks().forEach((t) => t.stop());
+    totpScanStream = null;
+  }
+  const vid = document.getElementById('totpQrVideo');
+  const stopBtn = document.getElementById('btnStopTotpQr');
+  if (vid) vid.style.display = 'none';
+  if (stopBtn) stopBtn.style.display = 'none';
+}
+
+document.getElementById('btnStopTotpQr')?.addEventListener('click', () => stopTotpCamera());
+
+document.getElementById('btnScanTotpQr')?.addEventListener('click', async () => {
+  const vid = document.getElementById('totpQrVideo');
+  const stEl = document.getElementById('totpScanStatus');
+  const stopBtn = document.getElementById('btnStopTotpQr');
+  try {
+    stopTotpCamera();
+    totpScanStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 960 } },
+    });
+    vid.srcObject = totpScanStream;
+    vid.style.display = 'block';
+    if (stopBtn) stopBtn.style.display = 'inline-flex';
+    if (stEl) {
+      stEl.style.display = 'block';
+      stEl.textContent = 'Point camera at /2fa setup terminal QR or any website 2FA QR…';
+    }
+    await vid.play();
+    let detector = await resolveNativeQrDetector();
+    let frameN = 0;
+    const loop = async () => {
+      if (!totpScanStream) return;
+      frameN++;
+      if (vid.readyState >= 2 && vid.videoWidth > 0) {
+        let hit = decodeSourceWithJsQr(vid, vid.videoWidth, vid.videoHeight, frameN % 2 === 0);
+        if (!hit && detector) {
+          try {
+            const codes = await detector.detect(qrFrameCanvas);
+            hit = codes[0]?.rawValue || null;
+          } catch {
+            detector = null;
+          }
+        }
+        if (hit && /^otpauth:\/\//i.test(hit)) {
+          stopTotpCamera();
+          if (stEl) stEl.textContent = '✓ 2FA QR captured & encrypted in Pocket Vault!';
+          await importOtpAuthQrIntoPocket(hit);
+          return;
+        }
+      }
+      if (totpScanStream) totpScanRaf = requestAnimationFrame(loop);
+    };
+    totpScanRaf = requestAnimationFrame(loop);
+  } catch (err) {
+    if (stEl) {
+      stEl.style.display = 'block';
+      stEl.textContent = `Camera error: ${err.message}`;
+    }
+  }
+});
+
+const totpPhotoInput = document.getElementById('totpPhotoInput');
+document.getElementById('btnPhotoTotpQr')?.addEventListener('click', () => totpPhotoInput?.click());
+totpPhotoInput?.addEventListener('change', (ev) => {
+  const file = ev.target.files?.[0];
+  if (!file) return;
+  const img = new Image();
+  const objUrl = URL.createObjectURL(file);
+  img.onload = async () => {
+    URL.revokeObjectURL(objUrl);
+    const raw = decodeSourceWithJsQr(img, img.naturalWidth, img.naturalHeight);
+    const stEl = document.getElementById('totpScanStatus');
+    if (stEl) stEl.style.display = 'block';
+    if (raw && /^otpauth:\/\//i.test(raw)) {
+      if (stEl) stEl.textContent = '✓ Photo 2FA QR imported!';
+      await importOtpAuthQrIntoPocket(raw);
+    } else if (stEl) {
+      stEl.textContent = raw ? `Not an otpauth:// QR: ${raw.slice(0, 48)}` : 'No QR detected in photo.';
+    }
+    totpPhotoInput.value = '';
+  };
+  img.src = objUrl;
+});
+
+document.getElementById('btnAddTotpManual')?.addEventListener('click', async () => {
+  const lbl = document.getElementById('totpLabelInput')?.value.trim() || '';
+  const sec = document.getElementById('totpSecretInput')?.value.trim() || '';
+  if (!sec) return;
+  try {
+    const ok = await importOtpAuthQrIntoPocket(sec, lbl || 'account');
+    if (ok) {
+      document.getElementById('totpLabelInput').value = '';
+      document.getElementById('totpSecretInput').value = '';
+    }
+  } catch (err) {
+    alert(`Invalid TOTP secret: ${err.message}`);
+  }
+});
+
+function renderSms2faCards() {
+  const wrap = document.getElementById('sms2faList');
+  if (!wrap) return;
+  if (!cachedSms2fa.length) {
+    wrap.innerHTML =
+      `<div style="color:var(--muted);font-size:12px;padding:4px 2px">` +
+      `No recent DID texts synced — tap <b>↻ Sync Rig</b> on LAN or paste any SMS below.` +
+      `</div>`;
+    return;
+  }
+  wrap.innerHTML = '';
+  for (const m of cachedSms2fa.slice(0, 8)) {
+    const card = document.createElement('div');
+    card.className = 'totp-item';
+    const head = document.createElement('div');
+    head.className = 'totp-head';
+    const who = document.createElement('span');
+    who.textContent = m.senderHint ? `${m.senderHint} (${m.fromMasked || 'SMS'})` : m.fromMasked || 'SMS';
+    const when = document.createElement('span');
+    when.style.color = 'var(--muted)';
+    when.textContent = String(m.date || '').slice(11, 19);
+    head.append(who, when);
+
+    const main = document.createElement('div');
+    main.className = 'totp-main';
+    const digits = document.createElement('div');
+    digits.className = 'totp-digits';
+    digits.style.fontSize = '22px';
+    digits.textContent = m.primaryCode || '—';
+
+    const copyBtn = document.createElement('button');
+    copyBtn.className = 'totp-mini-btn';
+    copyBtn.textContent = 'Copy';
+    if (m.primaryCode) {
+      copyBtn.addEventListener('click', () => copyTextWithToast(m.primaryCode, copyBtn));
+      digits.addEventListener('click', () => copyTextWithToast(m.primaryCode, copyBtn));
+    }
+    main.append(digits, copyBtn);
+
+    const body = document.createElement('div');
+    body.style.fontSize = '11.5px';
+    body.style.color = 'var(--muted)';
+    body.textContent = m.messageScrubbed || '';
+    card.append(head, main, body);
+    wrap.appendChild(card);
+  }
+}
+
+async function refreshSms2faFromHost() {
+  try {
+    const res = await fetch('/api/sms-2fa', { cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (Array.isArray(data.messages)) {
+      cachedSms2fa = data.messages;
+      renderSms2faCards();
+    }
+  } catch {
+    /* offline mode — keep cached list */
+  }
+}
+
+document.getElementById('btnRefreshSms2fa')?.addEventListener('click', () => refreshSms2faFromHost());
+
+document.getElementById('btnExtractSmsCode')?.addEventListener('click', async (ev) => {
+  const inp = document.getElementById('smsExtractInput');
+  const txt = inp?.value.trim() || '';
+  if (!txt) return;
+  const ex = extractSmsVerificationCodes(txt);
+  if (!ex.primaryCode) {
+    alert('No 4–8 digit verification code detected in pasted text.');
+    return;
+  }
+  cachedSms2fa = [
+    {
+      senderHint: ex.senderHint || 'Extracted',
+      fromMasked: 'Offline Paste',
+      date: new Date().toISOString(),
+      primaryCode: ex.primaryCode,
+      messageScrubbed: txt.slice(0, 120),
+    },
+    ...cachedSms2fa,
+  ];
+  inp.value = '';
+  renderSms2faCards();
+  await copyTextWithToast(ex.primaryCode, ev.currentTarget, `✓ ${ex.primaryCode}`);
+});
+
+setInterval(() => {
+  const pane = document.getElementById('tab-2fa');
+  if (pane?.classList.contains('active') && ramKey) {
+    void renderTotpCards();
+  }
+}, 1000);
+
+syncTotpUnlockUi();
+renderSms2faCards();
+void refreshSms2faFromHost();
 
 // Initial load of carried sessions metadata (including cross-port same-tab `window.name` hydration!)
 loadCarriedSessions().then((list) => {
