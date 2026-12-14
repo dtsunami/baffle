@@ -229,6 +229,10 @@ export function parseBaffleArgs(argv) {
       case '--pad-context':
         out.padContext = true;
         break;
+      case '--no-spec':
+      case '--no-speculative':
+        process.env.BAFFLE_DISABLE_SPECULATIVE = '1';
+        break;
       case '--port': {
         const rawPort = next();
         const p = Number(rawPort);
@@ -490,6 +494,8 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
       codeMode = true;
     } else if (a === '--no-code-mode') {
       codeMode = false;
+    } else if (a === '--no-spec' || a === '--no-speculative') {
+      process.env.BAFFLE_DISABLE_SPECULATIVE = '1';
     } else if (a === '--op-repeat-inject') {
       process.env.BAFFLE_OP_REPEAT_INJECT = next() || '1';
     } else if (a === '--no-op-repeat-inject') {

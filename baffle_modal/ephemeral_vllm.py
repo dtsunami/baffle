@@ -48,6 +48,7 @@ from baffle_modal.vllm_runtime import (
     is_inkling_repo,
     prepare_vllm_env,
     probe_gpu_cluster,
+    resolve_cached_draft_model_dir,
     resolve_cached_model_dir,
     resolve_chatml_stop_token_ids,
     resolve_reasoning_parser,
@@ -339,7 +340,44 @@ def _run_ephemeral_worker_impl(
 
     load_format = cache_res.get("load_format", "")
 
-    def _build_vllm_cmd(ctx_len: int, enable_dspark: bool, fp8_kv: bool = False) -> list[str]:
+    # Resolve & NVMe-stage native `DFlash2` speculative drafter (`ricursiveAI/Ripple-65B-Preview-DFlash2`,
+    # 8.08 GB BF16, 16-token parallel block drafting) when enabled and VRAM headroom >= 180 GiB (`1xB300` / `2xB200`)!
+    spec_disabled = os.environ.get("BAFFLE_DISABLE_SPECULATIVE", "").strip().lower() in ("1", "true", "yes")
+    local_draft_dir: str | None = None
+    if (
+        not spec_disabled
+        and not serving_lora  # PEFT LoRA unmerged mode is incompatible with eagle/dflash hidden-state taps; merged `/cache/merged/v4` works natively!
+        and family_spec.speculative_draft_repo
+        and total_cluster_vram_gib >= 180
+    ):
+        local_draft_dir = resolve_cached_draft_model_dir(
+            family_spec.speculative_draft_repo,
+            stage_nvme=True,
+            log_prefix="[baffle-modal]",
+        )
+        # `DFlash2` (`RicursiveDFlash2Model`) has `no_rope_layers=[4]`, so `_rope_only_sizes_cache` is False and vLLM
+        # enforces the draft's `max_position_embeddings: 131072` ceiling unless clamped — auto-align `effective_max_len`
+        # to `131072` when `DFlash2` is active so single-stream coding gets 16-token block speculation + 131k ctx!
+        if local_draft_dir and effective_max_len > 131072:
+            try:
+                d_cfg_p = Path(local_draft_dir) / "config.json"
+                d_max_pos = int(json.loads(d_cfg_p.read_text(encoding="utf-8")).get("max_position_embeddings") or 131072)
+            except (OSError, ValueError):
+                d_max_pos = 131072
+            if effective_max_len > d_max_pos:
+                print(
+                    f"[baffle-modal] Aligning ctx={effective_max_len} -> {d_max_pos} to match DFlash2 16-token speculative drafter "
+                    f"(pass --no-spec for 1M non-speculative ctx).",
+                    flush=True,
+                )
+                effective_max_len = d_max_pos
+
+    def _build_vllm_cmd(
+        ctx_len: int,
+        enable_dspark: bool,
+        fp8_kv: bool = False,
+        draft_dir: str | None = local_draft_dir,
+    ) -> list[str]:
         cmd = build_vllm_serve_cmd(
             local_model_dir=local_model_dir,
             model_repo=model_repo,
@@ -352,6 +390,7 @@ def _run_ephemeral_worker_impl(
             serving_merged=serving_merged,
             lora_name=lora_name,
             enable_dspark=enable_dspark,
+            draft_model_dir=draft_dir,
             loop_passes=loop_passes,
             fp8_kv=fp8_kv,
         )
@@ -403,13 +442,29 @@ def _run_ephemeral_worker_impl(
             tick_interval_s=60.0,
         )
 
+    spec_label = f"{family_spec.speculative_method}(k={family_spec.speculative_num_tokens})" if local_draft_dir else ("dspark" if use_dspark else "off")
     print(
         f"[baffle-modal] Launching vLLM (variant={variant}, TP={tp_size}, sm={sm_tag}, cluster_vram={total_cluster_vram_gib}GiB, "
-        f"ctx={effective_max_len}, dspark={use_dspark}, lora={lora_name or 'none'}, loops={loop_passes or 'default'}, "
+        f"ctx={effective_max_len}, spec={spec_label}, lora={lora_name or 'none'}, loops={loop_passes or 'default'}, "
         f"reasoning={chosen_reasoning_parser or 'think-tag-stream'})...",
         flush=True,
     )
-    vllm_proc, err_tail = _boot_vllm_and_wait(_build_vllm_cmd(effective_max_len, use_dspark, fp8_kv=False))
+    vllm_proc, err_tail = _boot_vllm_and_wait(
+        _build_vllm_cmd(effective_max_len, use_dspark, fp8_kv=False, draft_dir=local_draft_dir)
+    )
+
+    # Self-healing DFlash2 fallback: if speculative draft boot hits any edge-case incompatibility, retry cleanly
+    # in-container without speculation so the operator's session NEVER fails to launch!
+    if vllm_proc is None and local_draft_dir:
+        print(
+            f"[baffle-modal] ! Note: speculative drafter ({spec_label}) exited early "
+            f"({summarize_vllm_fatal_tail(err_tail)[:240]}); falling back in-container to standard non-speculative vLLM...",
+            flush=True,
+        )
+        local_draft_dir = None
+        vllm_proc, err_tail = _boot_vllm_and_wait(
+            _build_vllm_cmd(effective_max_len, use_dspark, fp8_kv=False, draft_dir=None)
+        )
 
     # Automatic self-healing KV ceiling fallback!
     if vllm_proc is None and effective_max_len > 262144:
@@ -424,7 +479,9 @@ def _run_ephemeral_worker_impl(
             flush=True,
         )
         effective_max_len = fallback_ctx
-        vllm_proc, err_tail = _boot_vllm_and_wait(_build_vllm_cmd(effective_max_len, use_dspark, fp8_kv=False))
+        vllm_proc, err_tail = _boot_vllm_and_wait(
+            _build_vllm_cmd(effective_max_len, use_dspark, fp8_kv=False, draft_dir=local_draft_dir)
+        )
 
     if vllm_proc is None:
         _sync_jit_to_volume()
@@ -811,6 +868,7 @@ def _run_ephemeral_worker_impl(
                 "lora": lora_name,
                 "servingMerged": serving_merged,
                 "dspark": bool(is_inkling_model and use_dspark),
+                "speculative": f"{family_spec.speculative_method}(k={family_spec.speculative_num_tokens})" if local_draft_dir else None,
                 "maxModelLen": effective_max_len,
                 "tp": tp_size,
                 "cachedOffline": cached_offline,
@@ -1394,15 +1452,24 @@ def main(
     model_repo = resolve_model_repo(model)
     hf_token = os.environ.get("BAFFLE_HF_TOKEN", "") or os.environ.get("HF_TOKEN", "")
 
-    # Step A: Ensure HF weights are cached in `baffle-hf-cache` on a $0-GPU CPU worker first!
-    cache_info = ensure_model_cached.remote(model_repo=model_repo, hf_token=hf_token)
+    family_spec = get_model_family_spec(model_repo)
+    no_spec = os.environ.get("BAFFLE_DISABLE_SPECULATIVE", "").strip().lower() in ("1", "true", "yes")
+
+    # Step A: Ensure HF weights (AND optional speculative drafter like `Ripple-65B-Preview-DFlash2`!)
+    # are cached in `baffle-hf-cache` on $0-GPU CPU worker(s) in parallel before allocating any GPU!
+    repos_to_cache = [model_repo]
+    if family_spec.speculative_draft_repo and not no_spec:
+        repos_to_cache.append(family_spec.speculative_draft_repo)
+    cache_results = list(
+        ensure_model_cached.starmap([(r, hf_token) for r in repos_to_cache])
+    )
+    cache_info = cache_results[0]
 
     # Step B: Emit exact GPU spin-up start marker so `ModalEphemeralManager` times pure GPU boot
     # separately from one-time HF download / Docker image build!
     print(f"BAFFLE_MODAL_GPU_SPINUP_START {json.dumps(cache_info)}", flush=True)
 
     # Dispatch container image variant via `vllm_runtime.select_worker_variant` (shared w/ `forge_distill.py`)!
-    family_spec = get_model_family_spec(model_repo)
     variant = select_worker_variant(family_spec)
     if variant == "ergo":
         base_fn = run_ephemeral_worker_ergo

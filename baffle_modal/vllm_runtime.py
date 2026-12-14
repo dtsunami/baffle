@@ -410,6 +410,39 @@ def resolve_cached_model_dir(
     }
 
 
+def resolve_cached_draft_model_dir(
+    draft_repo: str | None,
+    *,
+    stage_nvme: bool = True,
+    log_prefix: str = "[baffle-modal]",
+) -> str | None:
+    """Resolve & NVMe-stage an auxiliary speculative draft checkpoint (e.g. `ricursiveAI/Ripple-65B-Preview-DFlash2`,
+    8.08 GB BF16) from `/cache/hf/.baffle_cached_<sha>` into `/tmp/draft_model_nvme` without touching the network!
+    """
+    if not draft_repo:
+        return None
+    slug_hash = hashlib.sha256(draft_repo.encode("utf-8")).hexdigest()[:16]
+    marker = Path(f"/cache/hf/.baffle_cached_{slug_hash}")
+    if not marker.is_file():
+        return None
+    cand = marker.read_text(encoding="utf-8").strip()
+    if not cand or not Path(cand).is_dir():
+        return None
+    if stage_nvme:
+        nvme_draft_dir = Path("/tmp/draft_model_nvme")
+        nvme_parent = nvme_draft_dir.parent
+        nvme_parent.mkdir(parents=True, exist_ok=True)
+        draft_bytes = measure_directory_bytes(Path(cand))
+        try:
+            free_nvme = shutil.disk_usage(nvme_parent).free
+        except OSError:
+            free_nvme = 0
+        if 0 < draft_bytes <= (free_nvme - 16 * (1024**3)):
+            stage_dir_to_nvme_parallel(Path(cand), nvme_draft_dir, workers=8, log_prefix=f"{log_prefix} [draft]")
+            return str(nvme_draft_dir)
+    return cand
+
+
 def prepare_vllm_env(
     family_spec: ModelFamilySpec,
     setup_cuda_fn: Callable[[], tuple[Path, list[str], list[str]]] | None = None,
@@ -633,6 +666,7 @@ def build_vllm_serve_cmd(
     serving_merged: bool = False,
     lora_name: str = "",
     enable_dspark: bool = False,
+    draft_model_dir: str | None = None,
     loop_passes: int = 0,
     fp8_kv: bool = False,
     concurrency: int = 32,
@@ -810,6 +844,23 @@ def build_vllm_serve_cmd(
         base_pos = int(getattr(family_spec, "base_max_position_embeddings", 0) or 8192)
         if ctx_len > base_pos:
             cmd += ["--hf-overrides", json.dumps({"max_position_embeddings": ctx_len})]
+
+    if (
+        mode == "interactive"
+        and draft_model_dir
+        and getattr(family_spec, "speculative_method", None)
+        and int(getattr(family_spec, "speculative_num_tokens", 0) or 0) > 0
+    ):
+        cmd += [
+            "--speculative-config",
+            json.dumps(
+                {
+                    "method": family_spec.speculative_method,
+                    "model": draft_model_dir,
+                    "num_speculative_tokens": int(family_spec.speculative_num_tokens),
+                }
+            ),
+        ]
 
     if chosen_reasoning_parser:
         cmd += ["--reasoning-parser", chosen_reasoning_parser]
