@@ -337,6 +337,7 @@ export function parseBfOps(body, recoveryNotes = null) {
   // Deduplicate consecutive identical read-only ops inside the same block
   const IDEMPOTENT_READ_OPS = new Set(['read', 'list', 'grep', 'glob']);
   const dedupedResolved = [];
+  let dedupedOpCount = 0;
   for (const opObj of resolved) {
     const prev = dedupedResolved[dedupedResolved.length - 1];
     if (
@@ -345,9 +346,13 @@ export function parseBfOps(body, recoveryNotes = null) {
       IDEMPOTENT_READ_OPS.has(opObj.op) &&
       JSON.stringify(prev) === JSON.stringify(opObj)
     ) {
+      dedupedOpCount++;
       continue;
     }
     dedupedResolved.push(opObj);
+  }
+  if (dedupedOpCount > 0 && Array.isArray(recoveryNotes)) {
+    recoveryNotes.push(`deduped ${dedupedOpCount} duplicate read-only op(s)`);
   }
   return dedupedResolved;
 }
@@ -400,11 +405,18 @@ export function extractBfOps(text) {
   // Deduplicate identical JSON op sequences emitted twice in the same turn
   const dedupedOps = [];
   let prevJson = '';
+  let dedupedBlockCount = 0;
   for (const vb of validBlocks) {
     const curJson = JSON.stringify(vb.ops);
-    if (curJson === prevJson) continue;
+    if (curJson === prevJson) {
+      dedupedBlockCount++;
+      continue;
+    }
     prevJson = curJson;
     dedupedOps.push(...vb.ops);
+  }
+  if (dedupedBlockCount > 0) {
+    reasons.push(`deduped ${dedupedBlockCount} duplicate bf_ops block(s)`);
   }
 
   if (abortedCount > 0) reasons.push('restarted after aborted repeated-op block');

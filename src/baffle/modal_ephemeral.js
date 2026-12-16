@@ -666,6 +666,9 @@ export class ModalEphemeralManager {
     this.spawnStartedAt = null;
     this.activeSpawnPromise = null;
     this.speculative = null;
+    this.disableSpeculative = false;
+    this.gpuSnapshot = /^(1|true|yes)$/i.test(String(process.env.BAFFLE_MODAL_GPU_SNAPSHOT || '').trim());
+    this.gpuSnapshotActive = false;
     this.lastHw = null;
     this.maxModelLen = defaultMaxModelLenForConfig(this.model, this.gpuConfig.gpu);
     this.configuredMaxModelLen = null;
@@ -699,6 +702,7 @@ export class ModalEphemeralManager {
       model: this.model,
       lora: this.activeLora || null,
       servingMerged: Boolean(this.servingMerged),
+      gpuSnapshot: Boolean(this.gpuSnapshotActive || this.gpuSnapshot),
       speculative: this.speculative || null,
       lastHw: this.lastHw ? { ...this.lastHw } : null,
       maxModelLen: this.maxModelLen || 65536,
@@ -817,6 +821,8 @@ export class ModalEphemeralManager {
     loopPasses = 0,
     guidedProtocol = false,
     maxModelLen = undefined,
+    disableSpeculative = undefined,
+    gpuSnapshot = undefined,
     stallTimeoutMs = 900_000, // 15 min without ANY log progress = stalled; resets on active HF/vLLM progress!
     maxWallMs = 3_600_000, // 60 min absolute ceiling for huge 400B+ cold downloads
     onLog,
@@ -848,6 +854,22 @@ export class ModalEphemeralManager {
     this.maxModelLen = resolvedCtxLen;
     this.loopPasses = Number(loopPasses) || 0;
     this.guidedProtocol = Boolean(guidedProtocol);
+    const effDisableSpec =
+      disableSpeculative !== undefined
+        ? Boolean(disableSpeculative)
+        : Boolean(
+            this.disableSpeculative ||
+              /^(1|true|yes)$/i.test(String(process.env.BAFFLE_DISABLE_SPECULATIVE || '').trim()),
+          );
+    this.disableSpeculative = effDisableSpec;
+    const effGpuSnapshot =
+      gpuSnapshot !== undefined
+        ? Boolean(gpuSnapshot)
+        : Boolean(
+            this.gpuSnapshot ||
+              /^(1|true|yes)$/i.test(String(process.env.BAFFLE_MODAL_GPU_SNAPSHOT || '').trim()),
+          );
+    this.gpuSnapshot = effGpuSnapshot;
 
     const tWall0 = performance.now();
     let tGpuStart = tWall0;
@@ -856,6 +878,7 @@ export class ModalEphemeralManager {
     this.state = 'spawning';
     this.spawnStartedAt = Date.now();
     this.speculative = null;
+    this.gpuSnapshotActive = false;
     this.lastError = null;
     this.clientKeypair = await generateX25519Keypair();
 
@@ -874,6 +897,8 @@ export class ModalEphemeralManager {
         String(this.idleKillSec),
         ...(this.activeLora ? ['--lora', this.activeLora] : []),
         ...(this.loopPasses > 0 ? ['--loop-passes', String(this.loopPasses)] : []),
+        ...(effDisableSpec ? ['--disable-speculative'] : []),
+        ...(effGpuSnapshot ? ['--gpu-snapshot'] : []),
       ];
       const runner = this.modalCommand
         ? { cmd: this.modalCommand, prefixArgs: this.modalArgsPrefix || ['run', MODAL_SCRIPT] }
@@ -995,6 +1020,7 @@ export class ModalEphemeralManager {
             this.workerUrl = info.url;
             this.workerPubKey = Buffer.from(info.pubkey, 'base64');
             this.servingMerged = Boolean(info.servingMerged);
+            this.gpuSnapshotActive = Boolean(info.gpuSnapshot);
             this.speculative = info.speculative || (info.dspark ? 'dspark(k=7)' : null);
             if (typeof info.maxModelLen === 'number' && info.maxModelLen > 0) this.maxModelLen = info.maxModelLen;
             if (info.lora !== undefined) this.activeLora = info.lora || null;
@@ -1322,12 +1348,13 @@ export class ModalEphemeralManager {
           effChatTplKwargs && typeof effChatTplKwargs.enable_thinking === 'boolean'
             ? effChatTplKwargs.enable_thinking
             : undefined;
+        const disablesThinkViaEffort =
+          effReLow === 'none' || (!modelSpec.supportsReasoningEffort && effReLow === 'minimal');
         const startsInThink =
           explicitEnableThinking === false
             ? false
             : Boolean(
-                (modelSpec.promptPrefillsThink &&
-                  !(modelSpec.supportsEnableThinking && (effReLow === 'minimal' || effReLow === 'none'))) ||
+                (modelSpec.promptPrefillsThink && !(modelSpec.supportsEnableThinking && disablesThinkViaEffort)) ||
                   (modelSpec.supportsEnableThinking && explicitEnableThinking === true),
               );
         const isInkling = Boolean(modelSpec.supportsReasoningEffort);
@@ -1623,7 +1650,29 @@ export class ModalEphemeralManager {
               }
             }
           } catch (err) {
-            if ((!cycledThink && !forcedActNow && !repeatedOpsHit) || signal?.aborted) throw err;
+            if (!cycledThink && !forcedActNow && !repeatedOpsHit) {
+              if (signal?.aborted) throw err;
+              // Modal's HTTP tunnel proxy (`*.w.modal.host`) can drop a long-lived (>90s) SSE stream
+              // (`TypeError: terminated` / `UND_ERR_SOCKET`) during multi-minute `<think>` traces even
+              // while the container & vLLM remain healthy! If we were still inside `<think>` with 0 visible
+              // text, recover seamlessly in-turn by chaining Pass 2 (`prefill_thinking`) on the KV cache!
+              const errMsg = String(err?.message || err);
+              const isMidThinkTunnelDrop =
+                passTextChars === 0 &&
+                passThinkChars > 0 &&
+                !splitter.closedOnce &&
+                !splitter.sawVisibleText &&
+                Boolean(self.workerUrl && self.workerPubKey) &&
+                /terminated|socket|ECONNRESET|UND_ERR|fetch failed|premature close/i.test(errMsg);
+              if (isMidThinkTunnelDrop) {
+                forcedActNow = { steerNote: '', reason: 'tunnel_drop_recovery' };
+                abortRemoteStream(streamId);
+              } else {
+                throw err;
+              }
+            } else if (signal?.aborted) {
+              throw err;
+            }
           } finally {
             if (turnCtrlState.activePassCtrl === ctrlHandle) turnCtrlState.activePassCtrl = null;
             signal?.removeEventListener('abort', onOuterAbort);

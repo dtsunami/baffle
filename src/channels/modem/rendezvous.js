@@ -312,8 +312,85 @@ export function demodulateVoicedFormantFsk(pcm, { sampleRate = 16000 } = {}) {
  * Direct P2P Encrypted UDP Voice & `bf_ops` Session spawned once both sides exchange
  * `RendezvousTicket`s over speakerphone!
  */
+/**
+ * Parse `"host:port"` UDP relay endpoint string for symmetric-CGNAT fallback.
+ */
+export function parseRelayEndpoint(raw = '') {
+  const clean = String(raw || '').trim();
+  if (!clean) return null;
+  const idx = clean.lastIndexOf(':');
+  if (idx <= 0) return null;
+  const host = clean.slice(0, idx).trim();
+  const port = Number(clean.slice(idx + 1));
+  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return { host, port };
+}
+
+/**
+ * Zero-Knowledge Encrypted UDP Packet Relay (`startEphemeralP2pRelayServer`).
+ *
+ * Bridges two peers behind strict symmetric CGNAT (carrier LTE/5G <-> carrier LTE/5G) when
+ * direct STUN UDP hole-punching is blocked. Forwards opaque `[0xBF, 0x53, roomTag(16B), 0xBF99...]`
+ * datagrams between the two endpoints registered on `roomTag` without ever holding `txKey`/`rxKey`
+ * (which remain derived solely from the speakerphone Voiced-Formant FSK X25519 exchange!).
+ */
+export async function startEphemeralP2pRelayServer({
+  host = '0.0.0.0',
+  port = 0,
+  roomTtlMs = 30 * 60 * 1000,
+} = {}) {
+  const sock = dgram.createSocket('udp4');
+  /** @type {Map<string, { peers: { address: string, port: number, seenAt: number }[] }>} */
+  const rooms = new Map();
+
+  sock.on('message', (pkt, rinfo) => {
+    if (pkt.length < 22 || pkt[0] !== 0xbf || pkt[1] !== 0x53) return;
+    const roomHex = pkt.subarray(2, 18).toString('hex');
+    const inner = pkt.subarray(18);
+    if (inner.length < 4 || inner[0] !== 0xbf || inner[1] !== 0x99) return;
+
+    const now = Date.now();
+    let room = rooms.get(roomHex);
+    if (!room) {
+      room = { peers: [] };
+      rooms.set(roomHex, room);
+    }
+    room.peers = room.peers.filter((p) => now - p.seenAt < roomTtlMs);
+    const existing = room.peers.find((p) => p.address === rinfo.address && p.port === rinfo.port);
+    if (existing) {
+      existing.seenAt = now;
+    } else if (room.peers.length < 2) {
+      room.peers.push({ address: rinfo.address, port: rinfo.port, seenAt: now });
+    }
+
+    for (const peer of room.peers) {
+      if (peer.address !== rinfo.address || peer.port !== rinfo.port) {
+        sock.send(inner, peer.port, peer.address);
+      }
+    }
+  });
+
+  await new Promise((resolve) => sock.bind(port, host, resolve));
+  const addr = sock.address();
+  return {
+    host: addr.address,
+    port: addr.port,
+    endpoint: `${addr.address === '0.0.0.0' ? '127.0.0.1' : addr.address}:${addr.port}`,
+    activeRooms: () => rooms.size,
+    close: () =>
+      new Promise((resolve) => {
+        rooms.clear();
+        try {
+          sock.close(() => resolve());
+        } catch {
+          resolve();
+        }
+      }),
+  };
+}
+
 export class EncryptedP2pSession extends EventEmitter {
-  constructor({ sock, txKey, rxKey, peerIp, peerPort, sas }) {
+  constructor({ sock, txKey, rxKey, peerIp, peerPort, sas, relay = null, roomTag = null }) {
     super();
     this.sock = sock;
     this.txKey = Buffer.from(txKey);
@@ -321,6 +398,9 @@ export class EncryptedP2pSession extends EventEmitter {
     this.peerIp = peerIp;
     this.peerPort = peerPort;
     this.sas = sas;
+    this.relay = relay; // optional `{ host, port }` zero-knowledge CGNAT relay
+    this.roomTag = roomTag ? Buffer.from(roomTag) : null; // 16-byte deterministic room tag
+    this.viaRelay = false;
     this.seq = 0;
     this.closed = false;
 
@@ -338,9 +418,15 @@ export class EncryptedP2pSession extends EventEmitter {
           this.rxKey,
           pkt.subarray(0, 4),
         );
-        // Update peer NAT binding if Symmetric NAT roamed port
-        this.peerIp = rinfo.address;
-        this.peerPort = rinfo.port;
+        const fromRelay =
+          Boolean(this.relay) && rinfo.address === this.relay.host && rinfo.port === this.relay.port;
+        if (fromRelay) {
+          this.viaRelay = true;
+        } else {
+          // Update peer NAT binding if Symmetric NAT roamed port on direct path
+          this.peerIp = rinfo.address;
+          this.peerPort = rinfo.port;
+        }
         const kind = pkt[3];
         if (kind === 1) this.emit('punch-ack');
         else if (kind === 2) this.emit('message', JSON.parse(pt.toString('utf8')));
@@ -354,7 +440,7 @@ export class EncryptedP2pSession extends EventEmitter {
 
   #onMessage;
 
-  async #sendPacket(kind, payloadBuf) {
+  async #sendPacket(kind, payloadBuf, { useRelay = this.viaRelay } = {}) {
     if (this.closed) return;
     const box = await aeadEncrypt(payloadBuf, this.txKey, Buffer.from([0xbf, 0x99, 0, kind]));
     const cipherByte = box.cipher === 'xchacha20-poly1305' ? 1 : 2;
@@ -366,35 +452,63 @@ export class EncryptedP2pSession extends EventEmitter {
       Buffer.from(finalBox.nonce, 'base64'),
       Buffer.from(finalBox.ciphertext, 'base64'),
     ]);
+    if (useRelay && this.relay && this.roomTag) {
+      const relayPkt = Buffer.concat([Buffer.from([0xbf, 0x53]), this.roomTag, pkt]);
+      await new Promise((res, rej) =>
+        this.sock.send(relayPkt, this.relay.port, this.relay.host, (e) => (e ? rej(e) : res())),
+      );
+      return;
+    }
     await new Promise((res, rej) =>
       this.sock.send(pkt, this.peerPort, this.peerIp, (e) => (e ? rej(e) : res())),
     );
   }
 
-  /** Fire simultaneous UDP hole-punch keepalives and await authenticated peer confirmation. */
+  /**
+   * Fire simultaneous UDP hole-punch keepalives and await authenticated peer confirmation.
+   * If direct UDP hole-punching times out and a zero-knowledge `relay` (`BAFFLE_P2P_RELAY`) is
+   * configured, automatically falls back to E2EE relay forwarding!
+   */
   async punchNat({ timeoutMs = 4000 } = {}) {
-    return new Promise((resolve, reject) => {
-      let connected = false;
-      const onAck = () => {
-        if (connected) return;
-        connected = true;
-        clearInterval(iv);
-        clearTimeout(to);
-        // Send one final ACK back so peer also settles if ours arrived second
-        this.#sendPacket(1, Buffer.from('PUNCH_OK')).catch(() => {});
-        resolve({ connected: true, peer: `${this.peerIp}:${this.peerPort}`, sas: this.sas });
-      };
-      this.once('punch-ack', onAck);
-      const iv = setInterval(() => {
-        this.#sendPacket(1, Buffer.from('PUNCH')).catch(() => {});
-      }, 150);
-      this.#sendPacket(1, Buffer.from('PUNCH')).catch(() => {});
-      const to = setTimeout(() => {
-        clearInterval(iv);
-        this.off('punch-ack', onAck);
-        reject(new Error('UDP hole-punch timed out (both peers may be behind strict symmetric CGNAT)'));
-      }, timeoutMs);
-    });
+    const attempt = (useRelay, budgetMs) =>
+      new Promise((resolve, reject) => {
+        let connected = false;
+        const onAck = () => {
+          if (connected) return;
+          connected = true;
+          clearInterval(iv);
+          clearTimeout(to);
+          this.viaRelay = useRelay || this.viaRelay;
+          this.#sendPacket(1, Buffer.from('PUNCH_OK'), { useRelay: this.viaRelay }).catch(() => {});
+          resolve({
+            connected: true,
+            viaRelay: this.viaRelay,
+            peer: this.viaRelay && this.relay ? `relay:${this.relay.host}:${this.relay.port}` : `${this.peerIp}:${this.peerPort}`,
+            sas: this.sas,
+          });
+        };
+        this.once('punch-ack', onAck);
+        const iv = setInterval(() => {
+          this.#sendPacket(1, Buffer.from('PUNCH'), { useRelay }).catch(() => {});
+        }, 120);
+        this.#sendPacket(1, Buffer.from('PUNCH'), { useRelay }).catch(() => {});
+        const to = setTimeout(() => {
+          clearInterval(iv);
+          this.off('punch-ack', onAck);
+          reject(new Error('UDP hole-punch timed out (both peers may be behind strict symmetric CGNAT)'));
+        }, budgetMs);
+      });
+
+    if (!this.relay || !this.roomTag) {
+      return attempt(false, timeoutMs);
+    }
+    const directMs = Math.max(250, Math.floor(timeoutMs * 0.55));
+    const relayMs = Math.max(250, timeoutMs - directMs);
+    try {
+      return await attempt(false, directMs);
+    } catch {
+      return await attempt(true, relayMs);
+    }
   }
 
   async sendJson(obj) {
@@ -423,7 +537,12 @@ export class EncryptedP2pSession extends EventEmitter {
  * Establish mutual X25519 ECDH session keys + 2-word SAS from our ephemeral keypair and
  * a verified peer `RendezvousTicket`.
  */
-export async function completeRendezvousCrypto({ ownKeypair, peerTicket, isInitiator }) {
+export async function completeRendezvousCrypto({
+  ownKeypair,
+  peerTicket,
+  isInitiator,
+  relayEndpoint = process.env.BAFFLE_P2P_RELAY || '',
+}) {
   const peerPubKeyObj = crypto.createPublicKey({
     key: Buffer.concat([Buffer.from('302a300506032b656e032100', 'hex'), peerTicket.publicKey]),
     format: 'der',
@@ -441,9 +560,13 @@ export async function completeRendezvousCrypto({ ownKeypair, peerTicket, isIniti
   const kRespToInit = Buffer.from(
     crypto.hkdfSync('sha256', shared, Buffer.alloc(16), Buffer.from('baffle-p2p-r2i-v1'), 32),
   );
+  const roomTag = Buffer.from(
+    crypto.hkdfSync('sha256', shared, Buffer.alloc(16), Buffer.from('baffle-p2p-relay-room-v1'), 16),
+  );
   shared.fill(0);
 
   const sas = computeSasWords(ownKeypair.publicKey, peerTicket.publicKey);
+  const relay = parseRelayEndpoint(relayEndpoint);
   const sock = dgram.createSocket('udp4');
   await new Promise((r) => sock.bind(0, r));
 
@@ -454,5 +577,7 @@ export async function completeRendezvousCrypto({ ownKeypair, peerTicket, isIniti
     peerIp: peerTicket.ip,
     peerPort: peerTicket.port,
     sas,
+    relay,
+    roomTag,
   });
 }

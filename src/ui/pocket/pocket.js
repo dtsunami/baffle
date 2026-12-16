@@ -398,6 +398,9 @@ document.getElementById('btnUnlockVault').addEventListener('click', async () => 
     badge.classList.remove('locked');
     vaultControls.style.display = 'block';
     document.getElementById('vaultPass').value = '';
+    if (hasNativeSecureEnclaveBridge()) {
+      callSecureEnclaveBridge('seal', { passphrase: pass }).catch(() => {});
+    }
     renderVaultList();
     renderSessionList();
     syncTotpUnlockUi();
@@ -405,6 +408,54 @@ document.getElementById('btnUnlockVault').addEventListener('click', async () => 
     alert('Wrong passphrase or corrupted vault');
   }
 });
+
+// Optional SwiftUI Companion Shell (`ios/BafflePocketApp.swift`) FaceID Secure Enclave bridge
+const sePending = new Map();
+function hasNativeSecureEnclaveBridge() {
+  return Boolean(window.webkit?.messageHandlers?.baffleSecureEnclave?.postMessage);
+}
+window.__baffleSeResolve = (id, payload) => {
+  const cb = sePending.get(id);
+  if (cb) {
+    sePending.delete(id);
+    cb(payload || { ok: false });
+  }
+};
+function callSecureEnclaveBridge(op, extra = {}) {
+  if (!hasNativeSecureEnclaveBridge()) return Promise.resolve({ ok: false });
+  const id = `se_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  return new Promise((resolve) => {
+    const t = setTimeout(() => {
+      sePending.delete(id);
+      resolve({ ok: false, error: 'Secure Enclave timeout' });
+    }, 15_000);
+    sePending.set(id, (res) => {
+      clearTimeout(t);
+      resolve(res);
+    });
+    window.webkit.messageHandlers.baffleSecureEnclave.postMessage({ id, op, ...extra });
+  });
+}
+if (hasNativeSecureEnclaveBridge()) {
+  const faceBtn = document.getElementById('btnFaceIdUnlock');
+  if (faceBtn) {
+    callSecureEnclaveBridge('status').then((st) => {
+      if (st?.ok) faceBtn.style.display = 'inline-flex';
+    });
+    faceBtn.addEventListener('click', async () => {
+      const res = await callSecureEnclaveBridge('unwrap');
+      if (res?.ok && res.passphrase) {
+        const vp = document.getElementById('vaultPass');
+        if (vp) {
+          vp.value = res.passphrase;
+          document.getElementById('btnUnlockVault')?.click();
+        }
+      } else if (res?.error) {
+        log(`Face ID note: ${res.error}`);
+      }
+    });
+  }
+}
 
 document.getElementById('btnSaveSecret').addEventListener('click', async () => {
   const slug = document.getElementById('newSlug').value.trim().replace(/^@vault:/, '');

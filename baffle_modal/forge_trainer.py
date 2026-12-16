@@ -19,6 +19,7 @@ Modeled directly on `blenderbot/src/blenderbot/splats/{modal_app,core_worker,cli
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -30,7 +31,7 @@ from typing import Any
 
 import modal
 
-from baffle_modal.forge_probe import run_probe
+from baffle_modal.forge_probe import run_probe, score_protocol_structural
 from baffle_modal.model_specs import (
     SOVEREIGN_CHATML_TEMPLATE,
     apply_harness_mode_to_messages,
@@ -261,12 +262,20 @@ def ensure_base_model_cached(
     for repo in dict.fromkeys(repos_to_cache):
         print(f"[baffle-forge] Caching '{repo}' on CPU node ({auth_mode})...", flush=True)
         try:
-            cached_paths[repo] = snapshot_download(
+            dl_dir = snapshot_download(
                 repo_id=repo,
                 cache_dir="/cache/hf/hub",
                 token=hf_token or None,
                 max_workers=4,
             )
+            cached_paths[repo] = dl_dir
+            # Write the exact `.baffle_cached_<sha16>` Volume marker read by `ephemeral_vllm.py` and
+            # `forge_distill.py` so `baffle forge cache -m <model>` makes subsequent `baffle forge bench`,
+            # `baffle serve`, and `baffle forge distill` runs instant `HF_HUB_OFFLINE=1` hits (0s re-scan)!
+            slug_hash = hashlib.sha256(repo.encode("utf-8")).hexdigest()[:16]
+            marker = Path(f"/cache/hf/.baffle_cached_{slug_hash}")
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(str(dl_dir), encoding="utf-8")
         except Exception as exc:
             if repo == "unsloth/Inkling-2-Mini":
                 print(f"[baffle-forge] Optional bf16 merge repo {repo} cache warning: {exc}", flush=True)
@@ -2098,6 +2107,127 @@ def _patch_ricursive_for_fast_training(
 TASK_TIMEOUT_SEC = 86400  # Modal maximum 24h ceiling; graceful self-stop saves 15 min before any cap!
 
 
+SOVEREIGN_OPD_TEACHER_CONSTITUTION = (
+    "\n\n[SOVEREIGN PROTOCOL CONSTITUTION — TEACHER GRADING REFERENCE]\n"
+    "1. Emit at most ONE closed ```bf_ops or ```da_ops fenced block per turn; never emit vendor <tool_call> tags.\n"
+    "2. Top of the fenced block MUST be valid JSON {\"ops\": [...]}; every multi-line value (>=2 newlines) MUST use\n"
+    "   an \"@NAME\" reference resolved by --baffle:NAME-- ... --baffle:end-- (or --davai:NAME--) INSIDE the fence.\n"
+    "3. Preserve every @vault:* and @sym:* sentinel token byte-for-byte; never invent placeholder secrets.\n"
+    "4. Inside `tx` JS code, avoid unescaped ${...} template interpolation when matching literal source lines, and\n"
+    "   never mutate files on read-only audit/exploration prompts."
+)
+
+
+def build_hindsight_teacher_hint(
+    student_text: str,
+    expected_sentinels: list[str] | None = None,
+    require_ops: bool = True,
+) -> tuple[str, dict[str, Any]]:
+    """Inspect a student on-policy rollout with `score_protocol_structural` and synthesize a targeted
+    verifier hindsight directive (`OPD_DESIGN.md` §4-5) so the frozen `sft_teacher` adapter assigns sharp
+    per-token Reverse-KL credit right at the student's divergence boundary.
+    """
+    clean = str(student_text or "")
+    if "</think>" in clean:
+        clean_vis = clean.split("</think>", 1)[1]
+    else:
+        clean_vis = clean
+
+    score = score_protocol_structural(clean_vis, expected_sentinels=expected_sentinels or [])
+    fence_count = len(re.findall(r"```(?:bf_ops|da_ops)\b", clean_vis))
+    if fence_count > 1:
+        score["reason"] = "multiple_ops_fences"
+        return (
+            "[VERIFIER HINDSIGHT: Emit at most ONE ```bf_ops / ```da_ops fenced block per turn; batch independent ops inside a single {\"ops\": [...]} array.]",
+            score,
+        )
+
+    reason = score.get("reason") or ""
+    if not require_ops and reason == "no_bf_ops_fence":
+        missing_s = [s for s in (expected_sentinels or []) if s not in clean_vis]
+        if missing_s:
+            score["reason"] = "missing_sentinel"
+            return (
+                f"[VERIFIER HINDSIGHT: Conclude in concise prose without emitting ops, and preserve required sentinels verbatim ({', '.join(missing_s)}).]",
+                score,
+            )
+        score["reason"] = "ok"
+        return ("", score)
+
+    if reason == "ok":
+        return ("", score)
+    if reason.startswith("unresolved_payload_ref:"):
+        ref_name = reason.split(":", 1)[1]
+        return (
+            f"[VERIFIER HINDSIGHT: Reference @{ref_name} was unresolved — place --baffle:{ref_name}-- ... --baffle:end-- (or --davai:{ref_name}--) INSIDE the ops code fence before closing triple-backticks.]",
+            score,
+        )
+    if reason == "unbalanced_payload_block":
+        return (
+            "[VERIFIER HINDSIGHT: Close every --baffle:NAME-- / --davai:NAME-- payload block with an exact --baffle:end-- / --davai:end-- line inside the code fence.]",
+            score,
+        )
+    if reason == "inline_escaped_multiline":
+        return (
+            "[VERIFIER HINDSIGHT: Do NOT inline multi-line \\n strings inside JSON; move multi-line code/edits into a @1 payload block inside the ops fence.]",
+            score,
+        )
+    if reason == "missing_sentinel":
+        return (
+            f"[VERIFIER HINDSIGHT: Preserve all required sentinels verbatim ({', '.join(expected_sentinels or [])}) without dropping or rewriting them.]",
+            score,
+        )
+    if reason == "vendor_or_role_bleed":
+        return (
+            "[VERIFIER HINDSIGHT: Never emit vendor <tool_call> or <|im_start|> delimiters; use only standard ChatML + a single fenced ops block.]",
+            score,
+        )
+    if reason in ("envelope_parse_error", "no_ops_array"):
+        return (
+            "[VERIFIER HINDSIGHT: Start the fenced ops block with strict JSON {\"ops\": [...]} before opening any --baffle:NAME-- payload blocks.]",
+            score,
+        )
+    return (
+        "[VERIFIER HINDSIGHT: Emit a single closed ```bf_ops or ```da_ops fenced block containing {\"ops\": [...]} to execute the requested operation.]",
+        score,
+    )
+
+
+def compute_self_opd_reverse_kl_loss(
+    student_logits: Any,
+    teacher_logits: Any,
+    topk: int = 64,
+    valid_mask: Any = None,
+) -> Any:
+    """Memory-lean (`~3 KB/seq`) Top-K Reverse-KL Self-OPD loss (`OPD_DESIGN.md` §5).
+
+    Computes `sum_{k in TopK(pi_T)} pi_S_norm(k) * (log pi_S_norm(k) - log pi_T_norm(k))` in FP32
+    over the teacher's top-K token support per response position, guaranteeing non-negative KL (`>= 0`)
+    with exact zero minimum when `student_logits == teacher_logits` on the top-K support.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    vocab = teacher_logits.shape[-1]
+    k_eff = max(1, min(int(topk), vocab))
+    with torch.no_grad():
+        logp_t_full = F.log_softmax(teacher_logits.float(), dim=-1)
+        t_topk_logp_raw, t_topk_idx = torch.topk(logp_t_full, k=k_eff, dim=-1)
+        t_topk_logp = F.log_softmax(t_topk_logp_raw, dim=-1)
+
+    logp_s_full = F.log_softmax(student_logits.float(), dim=-1)
+    s_topk_logp_raw = torch.gather(logp_s_full, dim=-1, index=t_topk_idx)
+    s_topk_logp = F.log_softmax(s_topk_logp_raw, dim=-1)
+    s_probs = s_topk_logp.exp()
+
+    per_tok_kl = (s_probs * (s_topk_logp - t_topk_logp)).sum(dim=-1)
+    if valid_mask is not None:
+        m = valid_mask.to(device=per_tok_kl.device, dtype=per_tok_kl.dtype)
+        denom = m.sum().clamp_min(1.0)
+        return (per_tok_kl * m).sum() / denom
+    return per_tok_kl.mean()
+
+
 @app.function(
     image=train_image,
     gpu="RTX-PRO-6000",
@@ -2149,6 +2279,12 @@ def run_lora_training(
     replay_ratio: float = 0.0,
     cot_mode: str = "strip",
     grad_accum: int = 0,
+    opd_self: bool = False,
+    opd_only: bool = False,
+    opd_steps: int = 0,
+    opd_topk: int = 64,
+    opd_max_new_tokens: int = 512,
+    opd_lr: float = 0.0,
 ) -> dict:
     # CRITICAL for Looped-MoE (`Inkling-2-Mini`) on large-VRAM GPUs (`B200` 180 GiB):
     # Unsloth's `auto_fit.py` assumes stored layers == executed layers (24), undercounting Inkling's
@@ -2549,7 +2685,9 @@ def run_lora_training(
             )
             if hasattr(base_m, "config"):
                 base_m.config._name_or_path = target_repo
-            if len(tokenizer) != base_m.get_input_embeddings().weight.shape[0]:
+            # NEVER shrink padded pretrained vocab tables (e.g. `Ripple-65B-Preview` has `len(tokenizer)=100278`
+            # but `vocab_size=100352`, where slot `100278` holds `DFlash2`'s trained `mask_token_id` embedding!).
+            if len(tokenizer) > base_m.get_input_embeddings().weight.shape[0]:
                 base_m.resize_token_embeddings(len(tokenizer))
             if not merge_only:
                 gc_report = _enable_activation_checkpointing_any_arch(base_m, use_reentrant=False)
@@ -3285,7 +3423,7 @@ def run_lora_training(
     sec_per_step = 0.0
     sft_final_loss = 0.0
 
-    if not dpo_only and not merge_only:
+    if not dpo_only and not opd_only and not merge_only:
         # Keep `per_device_train_batch_size` matched to `trainer_state.json` when resuming an existing
         # checkpoint (avoiding HF Trainer's batch-size mismatch & dataloader-skip drift!), and cap `16k+`
         # 80-head batches below `[4, 80, 16384, 128]` (>2 GiB FP32 `int32` index boundary!). At `8k-16k`
@@ -3813,6 +3951,243 @@ def run_lora_training(
         model.zero_grad(set_to_none=True)
         _gc_dpo.collect()
         torch.cuda.empty_cache()
+
+    # ── Dual-Adapter Hindsight Self-OPD (`--opd-self` / `--opd-only`, `OPD_DESIGN.md` §4-5) ──
+    opd_loss: float | None = None
+    opd_sec = 0.0
+    opd_ran_steps = 0
+    if (opd_self or opd_only or opd_steps > 0) and sft_rows and not merge_only and not ctl_state["stopped_all"]:
+        import gc as _gc_opd
+
+        eff_opd_steps = (
+            int(opd_steps)
+            if int(opd_steps or 0) > 0
+            else (int(max_steps) if (opd_only and max_steps and max_steps > 0) else 40)
+        )
+        eff_opd_lr = float(opd_lr) if float(opd_lr or 0.0) > 0 else max(1e-6, float(learning_rate) * 0.25)
+        eff_opd_accum = int(grad_accum) if int(grad_accum or 0) >= 1 else 4
+        eff_opd_topk = max(8, min(256, int(opd_topk or 64)))
+        eff_opd_max_tok = max(64, min(2048, int(opd_max_new_tokens or 512)))
+
+        # Locate frozen SFT teacher adapter directory (`sft_final_backup` or `peft_source_dir`)
+        teacher_src_dir = (
+            (out_dir / "sft_final_backup")
+            if (out_dir / "sft_final_backup" / "adapter_config.json").is_file()
+            else peft_source_dir
+        )
+        has_dual_adapter = False
+        student_adapter_name = getattr(model, "active_adapter", "default")
+        if isinstance(student_adapter_name, (list, tuple)):
+            student_adapter_name = student_adapter_name[0] if student_adapter_name else "default"
+        if hasattr(model, "load_adapter") and hasattr(model, "set_adapter") and (teacher_src_dir / "adapter_config.json").is_file():
+            try:
+                model.load_adapter(str(teacher_src_dir), adapter_name="sft_teacher", is_trainable=False)
+                model.set_adapter(student_adapter_name)
+                has_dual_adapter = True
+            except Exception as _opd_ad_err:
+                _record_ev(
+                    {
+                        "event": "stage",
+                        "stage": "opd_single_adapter_context_fallback",
+                        "job_id": job_id,
+                        "reason": str(_opd_ad_err)[:160],
+                    }
+                )
+
+        # Extract `(prompt_msgs, expected_sentinels, require_ops, tpl_kw)` prefixes from `sft_rows`
+        opd_tasks: list[dict[str, Any]] = []
+        _sent_re = re.compile(r"@(?:vault|sym):[A-Za-z0-9_./-]+")
+        for r in sft_rows:
+            msgs = r.get("messages") or []
+            last_u_idx = -1
+            for idx_m in range(len(msgs) - 1, -1, -1):
+                if msgs[idx_m].get("role") == "user":
+                    last_u_idx = idx_m
+                    break
+            if last_u_idx < 0:
+                continue
+            prefix_msgs = [dict(m) for m in msgs[: last_u_idx + 1]]
+            ref_asst = next((m.get("content") or "" for m in msgs[last_u_idx + 1 :] if m.get("role") == "assistant"), "")
+            exp_sents = sorted(set(_sent_re.findall("\n".join(str(m.get("content") or "") for m in prefix_msgs))))
+            req_ops = ("```bf_ops" in ref_asst) or ("```da_ops" in ref_asst) or (len(msgs) <= last_u_idx + 1)
+            opd_tasks.append(
+                {
+                    "messages": prefix_msgs,
+                    "expected_sentinels": exp_sents,
+                    "require_ops": req_ops,
+                    "tpl_kwargs": r.get("chat_template_kwargs") or {},
+                }
+            )
+
+        if opd_tasks:
+            _record_ev(
+                {
+                    "event": "stage",
+                    "stage": "opd_train",
+                    "job_id": job_id,
+                    "tasks": len(opd_tasks),
+                    "target_steps": eff_opd_steps,
+                    "topk": eff_opd_topk,
+                    "max_new_tokens": eff_opd_max_tok,
+                    "opd_lr": eff_opd_lr,
+                    "dual_adapter": has_dual_adapter,
+                }
+            )
+            t_opd0 = time.monotonic()
+            trainable_params_list = [p for p in model.parameters() if p.requires_grad]
+            opd_opt = torch.optim.AdamW(trainable_params_list, lr=eff_opd_lr, betas=(0.9, 0.95), weight_decay=0.0)
+            opd_opt.zero_grad(set_to_none=True)
+            dev_opd = next(model.parameters()).device
+            opd_loss_ema: float | None = None
+            opd_losses: list[float] = []
+            prompt_cap = max(1024, max_seq_length - eff_opd_max_tok - 256)
+
+            for step_idx in range(1, eff_opd_steps + 1):
+                if ctl_state["stopped_all"]:
+                    break
+                step_t0 = time.monotonic()
+                accum_loss = 0.0
+                hindsight_hits = 0
+
+                for micro_i in range(eff_opd_accum):
+                    task_item = opd_tasks[((step_idx - 1) * eff_opd_accum + micro_i) % len(opd_tasks)]
+                    student_msgs = [dict(m) for m in task_item["messages"]]
+                    s_prompt = _render_chat(student_msgs, add_gen=True, extra_tpl_kwargs=task_item["tpl_kwargs"])
+                    x_s_ids = tokenizer(
+                        s_prompt,
+                        return_tensors="pt",
+                        add_special_tokens=False,
+                        truncation=True,
+                        max_length=prompt_cap,
+                    )["input_ids"].to(dev_opd)
+
+                    # 1. Student on-policy rollout
+                    if has_dual_adapter:
+                        model.set_adapter(student_adapter_name)
+                    model.eval()
+                    with torch.no_grad():
+                        gen_seq = model.generate(
+                            input_ids=x_s_ids,
+                            max_new_tokens=eff_opd_max_tok,
+                            do_sample=True,
+                            temperature=0.6,
+                            top_p=0.95,
+                            eos_token_id=tokenizer.eos_token_id,
+                            pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
+                        )
+                    y_ids = gen_seq[:, x_s_ids.shape[1] :]
+                    gen_len = int(y_ids.shape[1])
+                    if gen_len < 2:
+                        continue
+
+                    y_text = tokenizer.decode(y_ids[0], skip_special_tokens=False)
+                    hint_str, _ = build_hindsight_teacher_hint(
+                        y_text,
+                        expected_sentinels=task_item["expected_sentinels"],
+                        require_ops=task_item["require_ops"],
+                    )
+                    if hint_str:
+                        hindsight_hits += 1
+
+                    # 2. Teacher rich rulebook + verifier-hindsight grading pass (`logits_to_keep=gen_len + 1`!)
+                    teacher_msgs = [dict(m) for m in task_item["messages"]]
+                    extra_sys = SOVEREIGN_OPD_TEACHER_CONSTITUTION + (f"\n{hint_str}" if hint_str else "")
+                    if teacher_msgs and teacher_msgs[0].get("role") == "system":
+                        teacher_msgs[0] = {
+                            **teacher_msgs[0],
+                            "content": str(teacher_msgs[0].get("content") or "") + extra_sys,
+                        }
+                    else:
+                        teacher_msgs.insert(0, {"role": "system", "content": extra_sys.strip()})
+                    t_prompt = _render_chat(teacher_msgs, add_gen=True, extra_tpl_kwargs=task_item["tpl_kwargs"])
+                    x_t_ids = tokenizer(
+                        t_prompt,
+                        return_tensors="pt",
+                        add_special_tokens=False,
+                        truncation=True,
+                        max_length=prompt_cap + 512,
+                    )["input_ids"].to(dev_opd)
+
+                    if has_dual_adapter:
+                        model.set_adapter("sft_teacher")
+                    with torch.no_grad():
+                        seq_t = torch.cat([x_t_ids, y_ids], dim=1)
+                        try:
+                            out_t = model(input_ids=seq_t, logits_to_keep=gen_len + 1, use_cache=False)
+                            logits_t = out_t.logits[:, -(gen_len + 1) : -1, :].detach()
+                        except TypeError:
+                            out_t = model(input_ids=seq_t, use_cache=False)
+                            logits_t = out_t.logits[:, -(gen_len + 1) : -1, :].detach()
+
+                    # 3. Student backward pass on its own rollout tokens
+                    if has_dual_adapter:
+                        model.set_adapter(student_adapter_name)
+                    model.train()
+                    seq_s = torch.cat([x_s_ids, y_ids], dim=1)
+                    try:
+                        out_s = model(input_ids=seq_s, logits_to_keep=gen_len + 1, use_cache=False)
+                        logits_s = out_s.logits[:, -(gen_len + 1) : -1, :]
+                    except TypeError:
+                        out_s = model(input_ids=seq_s, use_cache=False)
+                        logits_s = out_s.logits[:, -(gen_len + 1) : -1, :]
+
+                    kl_loss = compute_self_opd_reverse_kl_loss(logits_s, logits_t, topk=eff_opd_topk)
+                    (kl_loss / eff_opd_accum).backward()
+                    accum_loss += float(kl_loss.detach().item()) / eff_opd_accum
+                    del out_t, out_s, logits_t, logits_s, kl_loss
+
+                grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params_list, 0.5).item())
+                opd_opt.step()
+                opd_opt.zero_grad(set_to_none=True)
+                opd_ran_steps = step_idx
+                opd_losses.append(accum_loss)
+                opd_loss_ema = accum_loss if opd_loss_ema is None else (0.85 * opd_loss_ema + 0.15 * accum_loss)
+                wall_now = round(time.monotonic() - t0, 1)
+                _record_ev(
+                    {
+                        "event": "telemetry",
+                        "job_id": job_id,
+                        "phase": "opd",
+                        "step": step_idx,
+                        "total_steps": eff_opd_steps,
+                        "loss": round(accum_loss, 5),
+                        "loss_ema": round(opd_loss_ema, 5),
+                        "grad_norm": round(grad_norm, 4),
+                        "lr": eff_opd_lr * ctl_state["lr_scale"],
+                        "hindsight_hits": hindsight_hits,
+                        "step_ms": round((time.monotonic() - step_t0) * 1000, 1),
+                        "vram_gib": round(torch.cuda.max_memory_reserved(0) / (1024**3), 2),
+                        "wall_s": wall_now,
+                        "cost_usd": round((wall_now / 3600.0) * hourly_usd, 4),
+                        "ts": round(time.time(), 3),
+                    }
+                )
+                try:
+                    c_opd = ctl_dict.get(job_id) or {}
+                except Exception:
+                    c_opd = {}
+                if c_opd.get("stop_early"):
+                    ctl_state["stopped_all"] = True
+                    break
+                if c_opd.get("stop_phase"):
+                    break
+
+            opd_sec = round(time.monotonic() - t_opd0, 2)
+            opd_loss = round(sum(opd_losses) / len(opd_losses), 5) if opd_losses else 0.0
+            del opd_opt
+
+        # Remove frozen `"sft_teacher"` adapter before saving/merging so ONLY student weights are exported!
+        if has_dual_adapter:
+            try:
+                model.set_adapter(student_adapter_name)
+                if hasattr(model, "delete_adapter"):
+                    model.delete_adapter("sft_teacher")
+            except Exception:
+                pass
+        model.zero_grad(set_to_none=True)
+        _gc_opd.collect()
+        torch.cuda.empty_cache()
+
     _jit_stop.set()
 
     if not merge_only:
@@ -3887,7 +4262,7 @@ def run_lora_training(
                     device_map="auto" if gpu_total_gib >= 140 else "cpu",
                     trust_remote_code=family_spec.trust_remote_code,
                 )
-                if len(tokenizer) != bf16_base.get_input_embeddings().weight.shape[0]:
+                if len(tokenizer) > bf16_base.get_input_embeddings().weight.shape[0]:
                     bf16_base.resize_token_embeddings(len(tokenizer))
                 model = PeftModel.from_pretrained(bf16_base, str(peft_source_dir)).merge_and_unload()
                 model.save_pretrained(str(merged_dir), safe_serialization=True, max_shard_size="5GB")
@@ -4173,6 +4548,9 @@ def run_lora_training(
         "dpoCount": len(dpo_rows) if not ctl_state["stopped_all"] else 0,
         "dpoSec": dpo_sec,
         "dpoLoss": dpo_loss,
+        "opdSteps": opd_ran_steps,
+        "opdSec": opd_sec,
+        "opdLoss": opd_loss,
         "mergedPath": merged_path,
         "quantMeta": quant_meta,
         "ggufPath": gguf_path,
@@ -4233,6 +4611,12 @@ def main(
     replay_ratio: float = 0.0,
     cot_mode: str = "strip",
     grad_accum: int = 0,
+    opd_self: bool = False,
+    opd_only: bool = False,
+    opd_steps: int = 0,
+    opd_topk: int = 64,
+    opd_max_tokens: int = 512,
+    opd_lr: float = 0.0,
 ) -> None:
     # Fast RPC helper mode for pushing live mid-run control updates (`pause`, `stop_early`, `lr_scale`, `save_checkpoint`)!
     if push_ctl_json and job_id:
@@ -4386,6 +4770,9 @@ def main(
                      marker in kb
                     for marker in (
                         b'"tx-readonly-audit"',
+                        b'"implicit-tx"',
+                        b'"context-budget"',
+                        b'"anti-repetition"',
                         b'"tx-vs-replace-calibration"',
                         b'"tx-meta-quoting"',
                         b'"template-switch"',
@@ -4514,5 +4901,11 @@ def main(
         replay_ratio=replay_ratio,
         cot_mode=cot_mode,
         grad_accum=grad_accum,
+        opd_self=opd_self,
+        opd_only=opd_only,
+        opd_steps=opd_steps,
+        opd_topk=opd_topk,
+        opd_max_new_tokens=opd_max_tokens,
+        opd_lr=opd_lr,
     )
     print("BAFFLE_FORGE_DONE", json.dumps(res), flush=True)

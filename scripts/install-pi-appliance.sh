@@ -26,6 +26,8 @@ PORT=8080
 BIND=""
 HOSTNAME_ALIAS="baffle"
 WITH_CHROMIUM="auto"
+WITH_WHISPER="auto"
+WITH_PIPER="auto"
 REPO_SRC="$(cd "$(dirname "$0")/.." && pwd)"
 INSTALL_DIR="/opt/baffle"
 STATE_DIR="/var/lib/baffle"
@@ -38,6 +40,10 @@ while [ $# -gt 0 ]; do
     --hostname) HOSTNAME_ALIAS="${2:-baffle}"; shift 2 ;;
     --with-chromium) WITH_CHROMIUM="yes"; shift ;;
     --no-chromium) WITH_CHROMIUM="no"; shift ;;
+    --with-whisper) WITH_WHISPER="yes"; shift ;;
+    --no-whisper) WITH_WHISPER="no"; shift ;;
+    --with-piper) WITH_PIPER="yes"; shift ;;
+    --no-piper) WITH_PIPER="no"; shift ;;
     -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
     *) echo "Unknown flag: $1" >&2; exit 1 ;;
   esac
@@ -129,6 +135,69 @@ cd "$INSTALL_DIR"
 npm install --omit=dev --ignore-scripts --no-audit --no-fund
 chown -R root:root "$INSTALL_DIR"
 chmod 755 "$INSTALL_DIR/bin/baffle.js" "$INSTALL_DIR/scripts/baffle-firstboot.sh"
+[ -f "$INSTALL_DIR/scripts/update-pi-appliance.sh" ] && chmod 755 "$INSTALL_DIR/scripts/update-pi-appliance.sh"
+
+# --- 3b. Optional Local Offline Speech Stack (Pi 5 `whisper.cpp` + `piper`) ---
+WHISPER_MODEL_FILE="${STATE_DIR}/models/ggml-tiny.en.bin"
+PIPER_BIN_FILE="${INSTALL_DIR}/piper/piper"
+PIPER_MODEL_FILE="${STATE_DIR}/models/piper/en_US-lessac-low.onnx"
+
+INSTALL_WHISPER=0
+if [ "$WITH_WHISPER" = "yes" ]; then
+  INSTALL_WHISPER=1
+elif [ "$WITH_WHISPER" = "auto" ] && [ "$PI_TIER" = "pi5" ] && [ "$RAM_MB" -ge 7000 ]; then
+  INSTALL_WHISPER=1
+fi
+
+if [ "$INSTALL_WHISPER" = "1" ]; then
+  install -d -m 750 -o baffle -g baffle "${STATE_DIR}/models"
+  if ! command -v whisper-cli >/dev/null 2>&1 && [ ! -x /usr/local/bin/whisper-cli ]; then
+    echo "==> [4b/6] Building/installing local whisper.cpp (whisper-cli) for offline Pi 5 call screening..."
+    if apt-get install -y --no-install-recommends git cmake g++ make >/dev/null 2>&1; then
+      TMP_W="$(mktemp -d)"
+      if git clone --depth 1 https://github.com/ggml-org/whisper.cpp.git "$TMP_W/whisper.cpp" >/dev/null 2>&1; then
+        cmake -B "$TMP_W/whisper.cpp/build" -S "$TMP_W/whisper.cpp" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF >/dev/null 2>&1 && \
+          cmake --build "$TMP_W/whisper.cpp/build" --config Release -j "$(nproc)" >/dev/null 2>&1 || true
+        if [ -x "$TMP_W/whisper.cpp/build/bin/whisper-cli" ]; then
+          install -m 755 "$TMP_W/whisper.cpp/build/bin/whisper-cli" /usr/local/bin/whisper-cli
+        fi
+      fi
+      rm -rf "$TMP_W"
+    fi
+  fi
+  if [ -x /usr/local/bin/whisper-cli ] && [ ! -s "$WHISPER_MODEL_FILE" ]; then
+    curl -fsSL -L "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin" \
+      -o "$WHISPER_MODEL_FILE" >/dev/null 2>&1 || rm -f "$WHISPER_MODEL_FILE"
+    [ -s "$WHISPER_MODEL_FILE" ] && chown baffle:baffle "$WHISPER_MODEL_FILE" && chmod 640 "$WHISPER_MODEL_FILE"
+  fi
+fi
+
+INSTALL_PIPER=0
+if [ "$WITH_PIPER" = "yes" ]; then
+  INSTALL_PIPER=1
+elif [ "$WITH_PIPER" = "auto" ] && [ "$PI_TIER" = "pi5" ] && [ "$(uname -m)" = "aarch64" ]; then
+  INSTALL_PIPER=1
+fi
+
+if [ "$INSTALL_PIPER" = "1" ]; then
+  install -d -m 750 -o baffle -g baffle "${STATE_DIR}/models/piper"
+  if [ ! -x "$PIPER_BIN_FILE" ]; then
+    echo "==> [4c/6] Provisioning local neural Piper TTS (ARM64, fallback: espeak-ng)..."
+    TMP_P="$(mktemp -d)"
+    if curl -fsSL -L "https://github.com/rhasspy/piper/releases/latest/download/piper_linux_aarch64.tar.gz" \
+      -o "$TMP_P/piper.tar.gz" >/dev/null 2>&1; then
+      tar -xzf "$TMP_P/piper.tar.gz" -C "$INSTALL_DIR" >/dev/null 2>&1 || true
+      chown -R root:root "$INSTALL_DIR/piper" 2>/dev/null || true
+    fi
+    rm -rf "$TMP_P"
+  fi
+  if [ -x "$PIPER_BIN_FILE" ] && [ ! -s "$PIPER_MODEL_FILE" ]; then
+    VOICE_BASE="https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/low/en_US-lessac-low.onnx"
+    curl -fsSL -L "$VOICE_BASE" -o "$PIPER_MODEL_FILE" >/dev/null 2>&1 || rm -f "$PIPER_MODEL_FILE"
+    curl -fsSL -L "${VOICE_BASE}.json" -o "${PIPER_MODEL_FILE}.json" >/dev/null 2>&1 || rm -f "${PIPER_MODEL_FILE}.json"
+    chown -R baffle:baffle "${STATE_DIR}/models/piper" 2>/dev/null || true
+  fi
+fi
 
 # --- 4. Bind Address & Config (`/etc/baffle/appliance.env`) ------------------
 if [ -z "$BIND" ]; then
@@ -142,6 +211,10 @@ BAFFLE_HOME=${STATE_DIR}
 BAFFLE_APPLIANCE_HOST=${BIND}
 BAFFLE_APPLIANCE_PORT=${PORT}
 BAFFLE_CHROMIUM_PATH=/usr/bin/chromium
+BAFFLE_WHISPER_BIN=/usr/local/bin/whisper-cli
+BAFFLE_WHISPER_MODEL=${WHISPER_MODEL_FILE}
+BAFFLE_PIPER_BIN=${PIPER_BIN_FILE}
+BAFFLE_PIPER_MODEL=${PIPER_MODEL_FILE}
 NODE_OPTIONS=--max-old-space-size=$( [ "$PI_TIER" = "pi5" ] && echo "1024" || echo "512" )
 EOF
   chown root:baffle "$CONF_DIR/appliance.env"

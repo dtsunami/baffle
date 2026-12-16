@@ -23,15 +23,46 @@ import { playPcm16, wavBufferToPcm16, hasBinary } from '../../audio/devices.js';
 import { recordPcm16 } from '../../audio/capture.js';
 import { DEFAULT_MANDATE } from '../../harness/policy.js';
 
+export function detectLocalPiperConfig() {
+  const binCand = process.env.BAFFLE_PIPER_BIN || '/opt/baffle/piper/piper';
+  const bin = fs.existsSync(binCand)
+    ? binCand
+    : hasBinary('piper', { args: ['--help'] })
+      ? 'piper'
+      : '';
+  if (!bin) return null;
+  for (const m of [
+    process.env.BAFFLE_PIPER_MODEL || '',
+    '/var/lib/baffle/models/piper/en_US-lessac-low.onnx',
+    path.join(os.homedir(), '.baffle', 'models', 'piper', 'en_US-lessac-low.onnx'),
+  ]) {
+    if (m && fs.existsSync(m)) return { bin, model: m };
+  }
+  return null;
+}
+
 /**
- * Synthesize `8 kHz` mono 16-bit PCM speech locally with zero cloud leakage using OS TTS
- * (`espeak-ng` on Linux/Pi, `say` on macOS, `System.Speech.Synthesis` on Windows) — or a clean
- * audible chime fallback if headless without TTS voices.
+ * Synthesize `8 kHz` mono 16-bit PCM speech locally with zero cloud leakage using local neural
+ * `piper` (when configured on Pi 5 / Linux) or OS TTS (`espeak-ng` on Linux/Pi, `say` on macOS,
+ * `System.Speech.Synthesis` on Windows) — or a clean audible chime fallback if headless.
  */
 export function synthesizeSpeech8k(text) {
   const tmpWav = path.join(os.tmpdir(), `baffle-tts-${crypto.randomBytes(5).toString('hex')}.wav`);
   try {
-    if (process.platform === 'win32') {
+    const piperCfg = detectLocalPiperConfig();
+    if (piperCfg) {
+      execFileSync(piperCfg.bin, ['--model', piperCfg.model, '--output_file', tmpWav], {
+        input: String(text),
+        encoding: 'utf8',
+        stdio: ['pipe', 'ignore', 'ignore'],
+        timeout: 12_000,
+        windowsHide: true,
+      });
+      if (fs.existsSync(tmpWav)) {
+        const parsed = wavBufferToPcm16(fs.readFileSync(tmpWav));
+        return resampleLinear(parsed.pcm, parsed.sampleRate, 8000);
+      }
+    } else if (process.platform === 'win32') {
       const safe = String(text).replace(/'/g, "''");
       const ps = [
         'Add-Type -AssemblyName System.Speech;',

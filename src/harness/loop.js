@@ -12,7 +12,7 @@ import { extractBfOps } from './parser.js';
 import { normalizeBfBatch } from './planner.js';
 import { executeBfBatch, formatBfResults } from './executor.js';
 import { opBfTx, saveBaffleTxState } from './tx.js';
-import { buildBaffleSystemPrompt, SWA_SYNTAX_ANCHOR } from './prompt.js';
+import { buildBaffleSystemPrompt, buildSwaSyntaxAnchor } from './prompt.js';
 
 const MAX_STEPS = 48;
 const MAX_REPAIRS = 2;
@@ -1016,13 +1016,14 @@ export class BaffleAgent extends EventEmitter {
             `\n\n[Note: ${consecutiveReadOnlySteps} read-only turns elapsed. Batch any final essential reads into at most ONE more turn, or stop emitting \`bf_ops\` and deliver your conclusion now.]`;
         }
 
+        const swaAnchor = buildSwaSyntaxAnchor({ codeMode: Boolean(this.cfg?.codeMode), dialect: 'bf_ops' });
         if (outcome.status === 'denied') {
           this.messages.push({
             role: 'user',
             content: [
               {
                 type: 'text',
-                text: `${formatted}\nStop or ask the operator before retrying.\n${SWA_SYNTAX_ANCHOR}`,
+                text: `${formatted}\nStop or ask the operator before retrying.\n${swaAnchor}`,
               },
             ],
           });
@@ -1034,7 +1035,7 @@ export class BaffleAgent extends EventEmitter {
                 type: 'text',
                 text:
                   `Results of your bf_ops batch — continue or state your conclusion:\n\n${formatted}\n` +
-                  (forceSynthesisNow ? convergenceHint.trimStart() : `${SWA_SYNTAX_ANCHOR}${convergenceHint}`),
+                  (forceSynthesisNow ? convergenceHint.trimStart() : `${swaAnchor}${convergenceHint}`),
               },
             ],
           });

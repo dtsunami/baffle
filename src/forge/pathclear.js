@@ -16,8 +16,19 @@
  * config would touch. Exits non-zero on any miss so it can gate a pipeline.
  */
 import { SOVEREIGN_TEACHER_POOLS, DISTILL_DATASET_PRESETS } from './distill.js';
-import { MODAL_MODEL_ALIASES, SOVEREIGN_MODEL_PROFILES, resolveHfModelId } from '../baffle/model_specs.js';
+import {
+  DEFAULT_RIPPLE_INSTRUCT_ADAPTER,
+  MODAL_MODEL_ALIASES,
+  SOVEREIGN_MODEL_PROFILES,
+  getModelSpec,
+  resolveHfModelId,
+} from '../baffle/model_specs.js';
 import { discoverLocalHfToken } from '../baffle/modal_ephemeral.js';
+import {
+  ForgeDflashController,
+  computeOneMillionContextReadiness,
+  formatOneMillionReadinessReport,
+} from './dflash.js';
 
 const HF_API = 'https://huggingface.co/api';
 
@@ -138,7 +149,12 @@ export function collectPathclearTargets({ preset = '', teachers = '', datasets: 
 
   if (teachers) {
     for (const entry of teachers.split(',').map((s) => s.trim()).filter(Boolean)) {
-      addModel(resolveHfModelId(entry.split('@')[0]), 'teachers:explicit');
+      const resolvedId = resolveHfModelId(entry.split('@')[0]);
+      addModel(resolvedId, 'teachers:explicit');
+      const sp = getModelSpec(resolvedId);
+      if (sp?.speculativeDraftModel) {
+        addModel(sp.speculativeDraftModel, `speculative:${resolvedId}`);
+      }
     }
   } else {
     for (const [poolName, pool] of Object.entries(SOVEREIGN_TEACHER_POOLS)) {
@@ -147,7 +163,10 @@ export function collectPathclearTargets({ preset = '', teachers = '', datasets: 
   }
 
   if (includeProfiles) {
-    for (const [k, p] of Object.entries(SOVEREIGN_MODEL_PROFILES)) addModel(p.id, `profile:${k}`);
+    for (const [k, p] of Object.entries(SOVEREIGN_MODEL_PROFILES)) {
+      addModel(p.id, `profile:${k}`);
+      if (p.speculativeDraftModel) addModel(p.speculativeDraftModel, `speculative:${k}`);
+    }
     for (const id of new Set(Object.values(MODAL_MODEL_ALIASES))) addModel(id, 'alias');
   }
 
@@ -258,6 +277,32 @@ export function formatPathclearReport(rep) {
   section('Teacher / base models', rep.models);
   section('Seed datasets', rep.datasets);
 
+  if (rep.context1M) {
+    lines.push(formatOneMillionReadinessReport(rep.context1M), '');
+  }
+  if (rep.modalVolumeCheck) {
+    const mv = rep.modalVolumeCheck;
+    lines.push(
+      `  Modal Volume & Safetensors Verification (${mv.ok ? 'PASS' : 'FAIL'})`,
+      `    Target Merge (/cache/merged/${mv.loraName || 'base'}) : ${mv.mergedExists ? '✓ present' : '✗ missing'}`,
+      `    Tuned Drafter (/cache/dflash/${mv.loraName || 'base'}): ${mv.tunedDflashExists ? '✓ aligned drafter present' : '· not trained yet (using stock DFlash2)'}`,
+      `    Resolved Draft Dir : ${mv.resolvedDraftDir || 'none'} (${((mv.draftTotalParams || 0) / 1e9).toFixed(2)}B params)`,
+      `    1M Patch Probe     : ${mv.draft1mPatchCheck?.patched ? `✓ ${mv.draft1mPatchCheck.previousMaxPositionEmbeddings} -> ${mv.draft1mPatchCheck.maxPositionEmbeddings}` : '· skipped'}`,
+      '',
+    );
+    if (mv.gpuProbe) {
+      const gp = mv.gpuProbe;
+      lines.push(
+        `  Live 1xB300 vLLM 1M + DFlash2 Probe (reportedMaxModelLen=${gp.reportedMaxModelLen}, boot=${gp.bootSec}s):`,
+        ...(gp.regimes || []).map(
+          (r) =>
+            `    · ${r.regime.padEnd(20)} : ${String(r.tokPerSec).padStart(5)} tok/s · accept=${r.acceptRatePct}% (${r.acceptedTokens}/${r.draftTokens}) · mean=${r.meanAcceptLen} tok/pass`,
+        ),
+        '',
+      );
+    }
+  }
+
   const s = rep.summary;
   lines.push(
     `  Summary: ${s.ok} ok · ${s.gated} gated · ${s.missing} missing · ${s.error} probe-error (of ${s.total})`,
@@ -291,27 +336,126 @@ export function parsePathclearArgs(argv = []) {
   let json = false;
   let timeoutMs = 12000;
   let useToken = true;
+  let check1M = false;
+  let ctxLen = 1048576;
+  let gpu = '1xb300';
+  let lora = DEFAULT_RIPPLE_INSTRUCT_ADAPTER;
+  let modalCheck = false;
+  let gpuProbe = false;
+  let noTui = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--preset') preset = String(argv[++i] || '').toLowerCase();
     else if (a === '--datasets' || a === '-d') datasets = argv[++i] || '';
     else if (a === '--teachers' || a === '--models' || a === '-m') teachers = argv[++i] || '';
     else if (a === '--no-profiles') includeProfiles = false;
+    else if (a === '--1m' || a === '--dflash') check1M = true;
+    else if (a === '--ctx' || a === '--max-model-len') {
+      const raw = String(argv[++i] || '1m');
+      ctxLen = /^\d+[km]$/i.test(raw)
+        ? Number(raw.slice(0, -1)) * (raw.toLowerCase().endsWith('m') ? 1048576 : 1024)
+        : Number(raw);
+      check1M = true;
+    } else if (a === '--gpu' || a === '--modal') gpu = argv[++i] || gpu;
+    else if (a === '--lora' || a === '--adapter') lora = argv[++i] ?? lora;
+    else if (a === '--base') lora = '';
+    else if (a === '--modal-check' || a === '--volume-check') {
+      check1M = true;
+      modalCheck = true;
+    } else if (a === '--gpu-probe' || a === '--live-probe') {
+      check1M = true;
+      modalCheck = true;
+      gpuProbe = true;
+    } else if (a === '--plain' || a === '--no-tui') noTui = true;
     else if (a === '--json') json = true;
     else if (a === '--timeout') timeoutMs = Math.max(1000, Number(argv[++i] || timeoutMs));
     else if (a === '--anon' || a === '--no-token') useToken = false;
   }
-  return { preset, teachers, datasets, includeProfiles, json, timeoutMs, useToken };
+  if (check1M && !teachers && !includeProfiles) {
+    teachers = 'ripple-65b-preview';
+  }
+  return {
+    preset,
+    teachers,
+    datasets,
+    includeProfiles,
+    json,
+    noTui,
+    timeoutMs,
+    useToken,
+    check1M,
+    ctxLen,
+    gpu,
+    lora,
+    modalCheck,
+    gpuProbe,
+  };
 }
 
 export async function forgePathclearCli(argv = [], { home } = {}) {
   const opts = parsePathclearArgs(argv);
   const token = opts.useToken ? discoverLocalHfToken({ home }) : '';
-  const rep = await runForgePathclear({ ...opts, token });
+  const effOpts =
+    opts.check1M && !opts.teachers
+      ? { ...opts, teachers: 'ripple-65b-preview', includeProfiles: false, datasets: '' }
+      : opts;
+  const rep = await runForgePathclear({ ...effOpts, token });
+  if (opts.check1M) {
+    const targetModel = (opts.teachers || 'ripple-65b-preview').split(',')[0].trim();
+    rep.context1M = computeOneMillionContextReadiness({
+      model: targetModel,
+      gpu: opts.gpu,
+      ctxLen: opts.ctxLen,
+      lora: opts.lora,
+    });
+    if (opts.modalCheck) {
+      const ctl = new ForgeDflashController({
+        home,
+        mode: 'pathclear',
+        model: resolveHfModelId(targetModel),
+        lora: opts.lora,
+        draftRepo: rep.context1M.draftModel,
+        draftCheckpoint: '',
+        ctxLen: opts.ctxLen,
+        gpu: opts.gpu,
+        gpuProbe: opts.gpuProbe,
+      });
+      const { shouldUseModalTui, withModalFlowTui } = await import('../ui/ModalFlowPane.js');
+      const { reapAllTrackedModalResourcesSync } = await import('../baffle/modal_reaper.js');
+      if (shouldUseModalTui({ json: opts.json, noTui: opts.noTui })) {
+        rep.modalVolumeCheck = await withModalFlowTui(
+          {
+            mode: 'dflash',
+            title: opts.gpuProbe ? 'Baffle Forge 1M + DFlash2 Live GPU Probe' : 'Baffle Forge 1M + DFlash2 Volume Check',
+            gpu: opts.gpuProbe ? opts.gpu : 'cpu',
+            model: resolveHfModelId(targetModel),
+            lora: opts.lora || 'base',
+            ctxLen: opts.ctxLen,
+            specLabel: 'dflash(k=16)',
+            dflashReadiness: rep.context1M,
+          },
+          async (store) => {
+            ctl.on('log', (l) => store.pushLog(l));
+            const res = await ctl.run();
+            if (res?.gpuProbe?.regimes) {
+              store.patch({ dflashRegimes: res.gpuProbe.regimes });
+            }
+            store.patch({ status: 'done', phase: 'complete' });
+            return res;
+          },
+          { onAbort: () => reapAllTrackedModalResourcesSync() },
+        );
+      } else {
+        ctl.on('log', (l) => process.stderr.write(`  [modal] ${l}\n`));
+        rep.modalVolumeCheck = await ctl.run();
+      }
+    }
+  }
   if (opts.json) {
     process.stdout.write(JSON.stringify(rep, null, 2) + '\n');
   } else {
     process.stdout.write(formatPathclearReport(rep));
   }
-  return rep.summary.missing > 0 ? 1 : 0;
+  const fail1M = opts.check1M && (!rep.context1M?.ok || (rep.modalVolumeCheck && !rep.modalVolumeCheck.ok));
+  return rep.summary.missing > 0 || fail1M ? 1 : 0;
 }

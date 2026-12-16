@@ -197,6 +197,8 @@ export const FAILURE_MODES = [
   'hesitant-prose-no-op',
   'leaked-cot-think-tag',
   'grep-missing-regex-flag',
+  'duplicate-ops-or-double-block',
+  'unbounded-read-flood',
   'base-runon-user-turn',
 ];
 
@@ -231,6 +233,8 @@ export const DPO_FAILURE_MODE_WEIGHTS = Object.freeze({
   'code-mode-inline-json-code': 0.92,
   'code-mode-read-string-not-array': 0.92,
   'grep-missing-regex-flag': 0.9,
+  'duplicate-ops-or-double-block': 0.9,
+  'unbounded-read-flood': 0.85,
   'code-mode-context-bloat-dump': 0.8,
   'missing-next-steps-runargs': 0.35,
   'distill-missing-next-steps-runargs': 0.35,
@@ -419,6 +423,34 @@ export function synthesizeNegativeVariant(chosenText, mode) {
         '{"ops": [{"op": "grep", "path": "src", "pattern": "paste|history|PromptHistory"}]}',
         '```',
       ].join('\n');
+
+    case 'duplicate-ops-or-double-block': {
+      if (validOps && validOps.length > 0) {
+        const repeatedOps = [...validOps, validOps[0], validOps[Math.min(1, validOps.length - 1)], validOps[0]];
+        const blk1 = `\`\`\`bf_ops\n${JSON.stringify({ ops: repeatedOps }, null, 2)}\n\`\`\``;
+        const blk2 = `\`\`\`bf_ops\n${JSON.stringify({ ops: validOps.slice(0, 2) }, null, 2)}\n\`\`\``;
+        return `${prose ? `${prose}\n\n` : ''}${blk1}\nLet me also emit that op block again to be sure:\n${blk2}`;
+      }
+      return [
+        '```bf_ops',
+        `{"ops": [{"op": "read", "path": ${JSON.stringify(firstPath)}}, {"op": "read", "path": ${JSON.stringify(firstPath)}}, {"op": "read", "path": ${JSON.stringify(firstPath)}}]}`,
+        '```',
+      ].join('\n');
+    }
+
+    case 'unbounded-read-flood': {
+      const baseDir = firstPath.includes('/') ? firstPath.slice(0, firstPath.lastIndexOf('/')) : 'src';
+      const floodOps = Array.from({ length: 18 }, (_, idx) => ({
+        op: 'read',
+        path: `${baseDir}/module_${String(idx + 1).padStart(2, '0')}.js`,
+      }));
+      return [
+        ...(prose ? [prose, ''] : []),
+        '```bf_ops',
+        JSON.stringify({ ops: floodOps }, null, 2),
+        '```',
+      ].join('\n');
+    }
 
     case 'base-runon-user-turn':
       return (
@@ -901,14 +933,31 @@ export function buildForgeDataset({
 
           // Assistant turn: inspect across all 4 harness dialects (`bf_ops`, `da_ops`, `dr_ops`, `bl_ops`)
           const multiCheck = inspectMultiHarnessTurn(cleanAssistant);
-          // Reject pathological read floods (>10 reads on the exact same file path in one batch)
+          // Reject pathological read floods & duplicate ops:
+          //   - Any duplicate unsliced `read` on the same path in one batch (or >3 sliced reads on the same path)
+          //   - >5 unsliced reads in one batch when Code Mode (`tx`) is active, or >10 unsliced reads otherwise
           let hasPathologicalReadFlood = false;
-          if (multiCheck.valid && Array.isArray(multiCheck.ops) && multiCheck.ops.length > 10) {
+          if (multiCheck.valid && Array.isArray(multiCheck.ops) && multiCheck.ops.length > 1) {
             const readCounts = {};
+            const unslicedReadPaths = new Set();
+            let unslicedReadTotal = 0;
+            const maxAllowedUnsliced = sessionUsesTx ? 5 : 10;
             for (const opItem of multiCheck.ops) {
               if (opItem?.op === 'read' && opItem.path) {
                 readCounts[opItem.path] = (readCounts[opItem.path] || 0) + 1;
-                if (readCounts[opItem.path] > 10) {
+                const isUnsliced =
+                  !Array.isArray(opItem.lines) ||
+                  opItem.lines.length < 2 ||
+                  opItem.lines[1] - opItem.lines[0] + 1 > 400;
+                if (isUnsliced) {
+                  if (unslicedReadPaths.has(opItem.path)) {
+                    hasPathologicalReadFlood = true;
+                    break;
+                  }
+                  unslicedReadPaths.add(opItem.path);
+                  unslicedReadTotal++;
+                }
+                if (readCounts[opItem.path] > 3 || unslicedReadTotal > maxAllowedUnsliced) {
                   hasPathologicalReadFlood = true;
                   break;
                 }
@@ -968,12 +1017,18 @@ export function buildForgeDataset({
           let rescuedFromInlineJson = null;
 
           // Strict SFT gate across both `bf_ops` and `da_ops` (`davai` Code-Mode `tx`!) turns:
+          // enforces context-budget read ceilings + cross-turn duplicate-read rejection on harvested turns!
           if (convertToBfOps || preserveDavaiCodeMode) {
-            let strict = scoreCompletion(finalAssistant, { requireOps: multiCheck.hasOps });
+            const verifyOpts = {
+              requireOps: multiCheck.hasOps,
+              codeMode: Boolean(sessionUsesTx),
+              priorMessages: normHistory,
+            };
+            let strict = scoreCompletion(finalAssistant, verifyOpts);
             if (strict.validProtocol && strict.breakdown.payloadDiscipline === 0 && multiCheck.hasOps) {
               const lifted = canonicalizeMultilinePayloads(finalAssistant, { dialect: targetDialect || 'bf_ops' });
               if (lifted) {
-                const recheck = scoreCompletion(lifted, { requireOps: true });
+                const recheck = scoreCompletion(lifted, { ...verifyOpts, requireOps: true });
                 if (recheck.validProtocol && recheck.breakdown.payloadDiscipline > 0 && recheck.reward >= 1.0) {
                   rescuedFromInlineJson = finalAssistant;
                   finalAssistant = lifted;
@@ -1281,13 +1336,27 @@ export function buildForgeDataset({
     // capped to `maxTx64HarvestRows` (~950) so `sft_tx_64ctx.jsonl` stays a balanced ~1,500-1,600 row corpus!
     if (tx64Fd !== null && tx64SessionRows.length > 0) {
       const scored64 = tx64SessionRows.map((r, idx) => {
-        const chars = (r.messages || []).reduce((s, m) => s + String(m?.content || '').length, 0);
+        const msgs = r.messages || [];
+        const chars = msgs.reduce((s, m) => s + String(m?.content || '').length, 0);
+        const asstTurns = msgs.filter((m) => m?.role === 'assistant').length;
         const tags = r.tags || [];
+        // Reward `tx` compression + genuine multi-turn depth (`>=3` assistant turns in 25k-165k char window)
+        // rather than 1-2 turn raw 400KB `read`-flood transcripts!
+        const depthBonus = Math.min(20, asstTurns * 4);
+        const windowBonus =
+          chars >= 35_000 && chars <= 165_000 && asstTurns >= 3
+            ? 18
+            : chars >= 25_000 && chars <= 165_000
+              ? 10
+              : chars > 165_000 && asstTurns >= 4
+                ? 8
+                : 0;
         const prio =
-          (tags.includes('tx') ? 40 : 0) +
+          (tags.includes('tx') ? 45 : 0) +
           (tags.includes('code-mode') ? 20 : 0) +
           (r.harness === 'baffle' ? 18 : 0) +
-          (chars >= 110_000 ? 30 : chars >= 55_000 ? 22 : chars >= 25_000 ? 10 : 0);
+          depthBonus +
+          windowBonus;
         return { r, prio, idx };
       });
       scored64.sort((a, b) => b.prio - a.prio || a.idx - b.idx);

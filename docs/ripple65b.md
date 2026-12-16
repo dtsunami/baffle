@@ -931,3 +931,5 @@ node .\bin\baffle.js serve --modal 1xb300 -m ripple-65b-preview --lora ripple65b
    -m ripple-65b-preview --lora ripple65b_instruct_tx_64k_v4
    · artifact #1 (powershell, 16 lines) — ctrl+a to save or copy
    · artifact #2 (powershell, 28 lines) — ctrl+a to save or copy
+
+

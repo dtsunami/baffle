@@ -73,8 +73,14 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
       }
       if (sub === 'effort' && rest[1]) {
         const eff = rest[1].toLowerCase();
-        if (!['minimal', 'low', 'medium', 'high'].includes(eff)) {
-          push({ role: 'error', text: 'Usage: /model effort <minimal | low | medium | high>' });
+        const asInt = /^\d+$/.test(eff) ? Number(eff) : NaN;
+        const validNamed = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(eff);
+        const validInt = Number.isInteger(asInt) && asInt >= 1 && asInt <= 100;
+        if (!validNamed && !validInt) {
+          push({
+            role: 'error',
+            text: 'Usage: /model effort <none | minimal | low | medium | high | xhigh | max | 1..100>',
+          });
           return true;
         }
         session.modalManager.reasoningEffort = eff;
@@ -233,7 +239,6 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
       }
       if (sub === 'eval') {
         const arm = (rest[1] || 'A1').toUpperCase() === 'A0' ? 'A0' : 'A1';
-        push({ role: 'system', text: `Running Baffle Forge Ablation Eval [${arm}] against ${session.router.name}/${session.router.model}…` });
         const suite = rest.includes('--extended') || rest.includes('--all')
           ? 'extended'
           : rest.includes('--code-mode')
@@ -241,20 +246,83 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
             : rest.includes('--core')
               ? 'core'
               : 'full';
-        const rep = await runForgeEval({
-          adapter: session.router,
-          arm,
-          suite,
-          padContext: rest.includes('--pad-context'),
-          evalBothCot: rest.includes('--eval-both-cot'),
-        });
-        push({
-          role: 'system',
-          text: formatForgeEvalCard(rep, {
-            lora: session.modalManager?.activeLora || null,
-            color: false,
-          }),
-        });
+        let flowStore = null;
+        if (deps.openModalFlowPane) {
+          const { createModalFlowStore } = await import('../ModalFlowPane.js');
+          flowStore = createModalFlowStore({
+            mode: 'eval',
+            title: `Baffle Forge Eval [${arm}/${suite}]`,
+            phase: 'running evaluation suite',
+            model: session.router.model,
+            lora: session.modalManager?.activeLora || '',
+            gpu: session.modalManager?.isReady() ? session.modalManager.gpuConfig.gpu : session.router.name,
+            verbose: rest.includes('--verbose') || rest.includes('-V'),
+          });
+          deps.openModalFlowPane(flowStore);
+        } else {
+          push({ role: 'system', text: `Running Baffle Forge Ablation Eval [${arm}] against ${session.router.name}/${session.router.model}…` });
+        }
+        try {
+          const rep = await runForgeEval({
+            adapter: session.router,
+            arm,
+            suite,
+            padContext: rest.includes('--pad-context'),
+            evalBothCot: rest.includes('--eval-both-cot'),
+            onProgress: flowStore
+              ? (ev) => {
+                  if (ev.type === 'suite-start') {
+                    flowStore.patch({ taskTotal: ev.totalTasks, taskDone: 0, taskRows: [] });
+                  } else if (ev.type === 'task-start') {
+                    flowStore.patch({
+                      phase: `evaluating ${ev.id}`,
+                      activeTask: {
+                        id: ev.id,
+                        index: ev.index,
+                        total: ev.total,
+                        bucketTokens: ev.bucketTokens,
+                        thinkingChars: 0,
+                        textChars: 0,
+                        preview: '',
+                        ttftMs: null,
+                        tokPerSec: 0,
+                      },
+                    });
+                  } else if (ev.type === 'task-stream') {
+                    flowStore.patch((prev) => ({
+                      activeTask: prev.activeTask
+                        ? {
+                            ...prev.activeTask,
+                            ttftMs: ev.ttftMs,
+                            tokPerSec: ev.tokPerSec,
+                            thinkingChars: ev.thinkingChars,
+                            textChars: ev.textChars,
+                            preview: ev.preview,
+                          }
+                        : null,
+                    }));
+                  } else if (ev.type === 'task-done') {
+                    flowStore.patch((prev) => ({
+                      taskDone: ev.index,
+                      activeTask: null,
+                      taskRows: [...prev.taskRows, ev.row],
+                    }));
+                  }
+                }
+              : undefined,
+          });
+          deps.closeModalFlowPane?.();
+          push({
+            role: 'system',
+            text: formatForgeEvalCard(rep, {
+              lora: session.modalManager?.activeLora || null,
+              color: false,
+              verbose: rest.includes('--verbose') || rest.includes('-V'),
+            }),
+          });
+        } finally {
+          deps.closeModalFlowPane?.();
+        }
         return true;
       }
       if (sub === 'jobs' || sub === 'list') {
@@ -295,6 +363,9 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
             d.dpo
               ? `  DPO (${d.dpo.steps} steps): loss ${d.dpo.firstLoss} -> ${d.dpo.lastLoss} · margin=${d.dpo.lastRewardMargin ?? '-'} · acc=${d.dpo.lastRewardAcc ?? '-'}`
               : '  DPO: none',
+            ...(d.opd
+              ? [`  OPD (${d.opd.steps} steps): loss ${d.opd.firstLoss} -> ${d.opd.lastLoss} (EMA ${d.opd.lastEma}) · steady ${d.opd.steadyStepMs}ms/it`]
+              : []),
           ].join('\n'),
         });
         return true;
@@ -322,7 +393,7 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
         push({ role: 'system', text: `✓ Pushed live control to ${jid}: ${JSON.stringify(ack)}` });
         return true;
       }
-      if (['train', 'resume', 'merge', 'inspect', 'cache', 'push'].includes(sub)) {
+      if (['train', 'resume', 'merge', 'inspect', 'cache', 'push', 'opd'].includes(sub)) {
         const parsed = parseForgeTrainArgs(rest.slice(1), {
           sub,
           home: session.cfg.home,
@@ -384,20 +455,22 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
         const { MODAL_GPU_CONFIGS, defaultGpuForModel, getModelSpec, resolveHfModelId } = await import(
           '../../baffle/modal_ephemeral.js'
         );
+        const useSnapshot = rest.includes('--gpu-snapshot') || rest.includes('--snapshot');
+        const pos = rest.slice(1).filter((x) => !x.startsWith('-'));
         let gpu;
         let model;
         let lora;
-        if (rest[1] && MODAL_GPU_CONFIGS[rest[1].toLowerCase()]) {
-          gpu = rest[1].toLowerCase();
-          model = rest[2] || undefined;
-          lora = rest[3] || undefined;
-        } else if (rest[2] && MODAL_GPU_CONFIGS[rest[2].toLowerCase()]) {
-          model = rest[1] || undefined;
-          gpu = rest[2].toLowerCase();
-          lora = rest[3] || undefined;
+        if (pos[0] && MODAL_GPU_CONFIGS[pos[0].toLowerCase()]) {
+          gpu = pos[0].toLowerCase();
+          model = pos[1] || undefined;
+          lora = pos[2] || undefined;
+        } else if (pos[1] && MODAL_GPU_CONFIGS[pos[1].toLowerCase()]) {
+          model = pos[0] || undefined;
+          gpu = pos[1].toLowerCase();
+          lora = pos[2] || undefined;
         } else {
-          model = rest[1] || undefined;
-          lora = rest[2] || undefined;
+          model = pos[0] || undefined;
+          lora = pos[1] || undefined;
         }
         const targetModel = model ? resolveHfModelId(model) : session.modalManager.model;
         const targetGpu = gpu || (model ? defaultGpuForModel(targetModel) : session.modalManager.gpuConfig.gpu);
@@ -408,13 +481,14 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
           undefined;
         push({
           role: 'system',
-          text: `Spawning ephemeral E2EE Modal cluster [${targetGpu.toUpperCase()}] for ${targetModel}${effLora && effLora !== 'none' && effLora !== 'base' ? ` (checkpoint: ${effLora})` : ''}…`,
+          text: `Spawning ephemeral E2EE Modal cluster [${targetGpu.toUpperCase()}${useSnapshot ? ' · GPU-SNAPSHOT' : ''}] for ${targetModel}${effLora && effLora !== 'none' && effLora !== 'base' ? ` (checkpoint: ${effLora})` : ''}…`,
         });
         const logSink = deps.pushModalLog || ((l) => push({ role: 'dim', text: `  [modal] ${l}` }));
         const st = await session.modalManager.spawn({
           gpu,
           model,
           lora,
+          ...(useSnapshot ? { gpuSnapshot: true } : {}),
           onLog: logSink,
         });
         const ckptBadge = st.lora ? ` · ${st.servingMerged ? 'merged' : 'lora'}=${st.lora}` : '';

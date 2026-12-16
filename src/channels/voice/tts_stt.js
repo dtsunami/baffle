@@ -116,13 +116,35 @@ export function vetoAgentUtterance(text, mandate = DEFAULT_MANDATE, opts = {}) {
 }
 
 /**
- * Detect available local offline STT binaries (`whisper-cli`, `whisper-cpp`, `whisper`).
+ * Detect available local offline STT binaries (`BAFFLE_WHISPER_BIN`, `/usr/local/bin/whisper-cli`,
+ * `whisper-cli`, `whisper-cpp`, `faster-whisper`, `whisper`).
  */
 export function detectLocalSttBinary() {
-  for (const bin of ['whisper-cli', 'whisper-cpp', 'whisper']) {
-    if (hasBinary(bin)) return bin;
+  const envBin = String(process.env.BAFFLE_WHISPER_BIN || '').trim();
+  if (envBin && fs.existsSync(envBin)) return envBin;
+  for (const abs of ['/usr/local/bin/whisper-cli', '/opt/baffle/bin/whisper-cli']) {
+    if (fs.existsSync(abs)) return abs;
+  }
+  for (const bin of ['whisper-cli', 'whisper-cpp', 'faster-whisper', 'whisper']) {
+    if (hasBinary(bin, { args: ['--help'] })) return bin;
   }
   return null;
+}
+
+/**
+ * Resolve local `whisper.cpp` GGML model path (`BAFFLE_WHISPER_MODEL` or `/var/lib/baffle/models/ggml-tiny.en.bin`).
+ */
+export function detectLocalWhisperModel(explicitPath = '') {
+  for (const cand of [
+    explicitPath,
+    process.env.BAFFLE_WHISPER_MODEL || '',
+    '/var/lib/baffle/models/ggml-tiny.en.bin',
+    path.join(os.homedir(), '.baffle', 'models', 'ggml-tiny.en.bin'),
+  ]) {
+    const clean = String(cand || '').trim();
+    if (clean && fs.existsSync(clean)) return clean;
+  }
+  return '';
 }
 
 /**
@@ -167,12 +189,14 @@ export async function transcribePcm8k(pcm8k, opts = {}) {
   } else {
     // 2. Local offline `whisper.cpp` CLI if present
     const localBin = detectLocalSttBinary();
-    if (localBin && (!opts.whisperModelPath || fs.existsSync(opts.whisperModelPath))) {
+    const explicitMissing = Boolean(opts.whisperModelPath && !fs.existsSync(opts.whisperModelPath));
+    const resolvedModel = explicitMissing ? '' : detectLocalWhisperModel(opts.whisperModelPath);
+    if (localBin && !explicitMissing) {
       const tmpWav = path.join(os.tmpdir(), `baffle-stt-${crypto.randomBytes(5).toString('hex')}.wav`);
       try {
         fs.writeFileSync(tmpWav, pcm16ToWavBuffer(pcm8k, 8000));
-        const args = opts.whisperModelPath
-          ? ['-m', opts.whisperModelPath, '-f', tmpWav, '-nt', '-np']
+        const args = resolvedModel
+          ? ['-m', resolvedModel, '-f', tmpWav, '-nt', '-np']
           : ['-f', tmpWav, '-nt'];
         const out = execFileSync(localBin, args, {
           encoding: 'utf8',

@@ -29,6 +29,94 @@ export const VENDOR_TOOL_BLEED_RE =
 
 export const LEAKED_THINK_TAG_RE = /<\/?think>/i;
 
+export const MAX_CODE_MODE_UNSLICED_READS = 5;
+export const MAX_STATIC_UNSLICED_READS = 10;
+export const MAX_CODE_MODE_READ_BYTES = 48_000;
+export const MAX_STATIC_READ_BYTES = 120_000;
+export const MAX_SLICED_READ_LINES = 400;
+export const MAX_TX_RETURN_CHARS = 16_000;
+
+const VERIFIER_ABORTED_SENTINEL = ['// [aborted:', ' repeated op]'].join('');
+const VERIFIER_READ_ONLY_OPS = new Set(['read', 'list', 'grep', 'glob']);
+
+function canonicalizeOpKey(op) {
+  if (!op || typeof op !== 'object') return String(op);
+  if (Array.isArray(op)) return `[${op.map(canonicalizeOpKey).join(',')}]`;
+  const keys = Object.keys(op).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalizeOpKey(op[k])}`).join(',')}}`;
+}
+
+function normalizeTrackPath(p) {
+  return String(p || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '');
+}
+
+/**
+ * Extract full-file reads currently live in `priorMessages` (invalidated by subsequent mutations)
+ * plus file paths mentioned in `[earlier bf_results compacted...]` stubs.
+ *
+ * @param {Array<{role?: string, content?: any}>} [priorMessages]
+ */
+export function extractPriorReadContext(priorMessages = []) {
+  const liveFullReads = new Set();
+  const compactedPaths = new Set();
+  if (!Array.isArray(priorMessages)) return { liveFullReads, compactedPaths };
+
+  for (const m of priorMessages) {
+    const raw =
+      typeof m?.content === 'string'
+        ? m.content
+        : Array.isArray(m?.content)
+          ? m.content.map((c) => (typeof c === 'string' ? c : c?.text || '')).join('\n')
+          : '';
+    if (!raw) continue;
+
+    if (m.role === 'assistant' && /`{3}(?:bf_ops|da_ops|dr_ops|bl_ops)\b/.test(raw)) {
+      const ex = extractBfOps(raw);
+      if (!ex.parseError && Array.isArray(ex.ops)) {
+        for (const op of ex.ops) {
+          if (op.op === 'tx' || op.op === 'shell') {
+            liveFullReads.clear();
+          } else if (
+            (op.op === 'write' || op.op === 'replace' || op.op === 'delete') &&
+            typeof op.path === 'string'
+          ) {
+            liveFullReads.delete(normalizeTrackPath(op.path));
+          } else if (op.op === 'move') {
+            if (op.from) liveFullReads.delete(normalizeTrackPath(op.from));
+            if (op.to) liveFullReads.delete(normalizeTrackPath(op.to));
+          }
+        }
+      }
+      continue;
+    }
+
+    if (m.role === 'user') {
+      const isCompactedStub = /\[earlier (?:bf|da|dr|bl)_results compacted/i.test(raw);
+      const readLineRe = /^\s*\[\d+\]\s+read:\s+([^\r\n]+?)(?:\s+lines\s+(\d+)-(\d+)\s+of\s+(\d+))?\s*$/gm;
+      let rm;
+      while ((rm = readLineRe.exec(raw)) !== null) {
+        const rel = normalizeTrackPath(rm[1]);
+        if (!rel) continue;
+        if (isCompactedStub) {
+          compactedPaths.add(rel);
+          liveFullReads.delete(rel);
+        } else {
+          const from = rm[2] ? Number(rm[2]) : 1;
+          const to = rm[3] ? Number(rm[3]) : 0;
+          const tot = rm[4] ? Number(rm[4]) : 0;
+          if (!rm[2] || (from === 1 && tot > 0 && to >= tot)) {
+            liveFullReads.add(rel);
+          }
+        }
+      }
+    }
+  }
+  return { liveFullReads, compactedPaths };
+}
+
 /**
  * Detect multi-line string values (> 2 lines) stuffed inline inside the raw JSON envelope
  * instead of using `@NAME` payload blocks (catches both inline `replace` AND 1,000-line inline `write`!).
@@ -256,6 +344,7 @@ function verifyTxAgainstFiles(op, files) {
     const sandbox = new Sandbox({ cwd: tmpDir });
     const { staged, rawReturn } = evaluateBfTx(op, {
       sandbox,
+      vault: { unlocked: true, has: () => true },
       txState: {},
       txTimeoutMs: 2500,
       dryRun: true,
@@ -383,6 +472,11 @@ export function scoreCompletion(completionText, ctx = {}) {
   }
 
   const singleBlock = opBlocks[0];
+  if (singleBlock.body && singleBlock.body.includes(VERIFIER_ABORTED_SENTINEL)) {
+    breakdown.penalty = -1.0;
+    reasons.push('aborted repeated-op block in completion');
+    return finalizeScore(breakdown, reasons, { validProtocol: false, emittedOps: true, cotLeak });
+  }
   if (singleBlock.unterminated) {
     breakdown.penalty = -1.0;
     reasons.push('unterminated bf_ops code fence');
@@ -423,7 +517,7 @@ export function scoreCompletion(completionText, ctx = {}) {
     reasons.push('used inline escaped multi-line JSON string instead of @NAME payload');
   }
 
-  // 3. Workspace truth, byte-exact `replace`, `tx` Code-Mode execution & grounded assertions (+0.30)
+  // 3. Workspace truth, byte-exact `replace`, `tx` Code-Mode execution, anti-repetition & context-budget discipline (+0.30)
   let workingFiles = { ...files };
   const fileKeys = Object.keys(files);
   let allPathsValid = true;
@@ -431,6 +525,25 @@ export function scoreCompletion(completionText, ctx = {}) {
   let totalReplaceHunks = 0;
   let txExecOutputs = '';
   const serializedOpsContent = JSON.stringify(norm.ops);
+
+  if (extracted.recovered && /deduped \d+ duplicate/.test(extracted.recovered)) {
+    allToolSemanticsValid = false;
+    reasons.push(`duplicate read-only op in batch (${extracted.recovered})`);
+  }
+
+  const priorCtx = extractPriorReadContext(ctx.priorMessages);
+  if (Array.isArray(ctx.alreadyReadPaths)) {
+    for (const p of ctx.alreadyReadPaths) priorCtx.liveFullReads.add(normalizeTrackPath(p));
+  }
+  if (Array.isArray(ctx.compactedStubPaths)) {
+    for (const p of ctx.compactedStubPaths) priorCtx.compactedPaths.add(normalizeTrackPath(p));
+  }
+
+  const seenReadOnlyInBatch = new Set();
+  const liveReadsInTurn = new Set(priorCtx.liveFullReads);
+  let unslicedReadCount = 0;
+  let compactedWholeReReadCount = 0;
+  let projectedReadBytes = 0;
 
   if (ctx.requireTx && !emittedTx) {
     allToolSemanticsValid = false;
@@ -448,6 +561,60 @@ export function scoreCompletion(completionText, ctx = {}) {
   }
 
   for (const op of norm.ops) {
+    if (VERIFIER_READ_ONLY_OPS.has(op.op)) {
+      const sig = canonicalizeOpKey(op);
+      if (seenReadOnlyInBatch.has(sig)) {
+        allToolSemanticsValid = false;
+        if (!reasons.some((r) => r.startsWith('duplicate read-only op in batch'))) {
+          reasons.push(`duplicate read-only op in batch: ${op.op} ${op.path || op.pattern || ''}`.trim());
+        }
+      }
+      seenReadOnlyInBatch.add(sig);
+    } else if (op.op === 'tx' || op.op === 'shell') {
+      seenReadOnlyInBatch.clear();
+      liveReadsInTurn.clear();
+    } else if (
+      (op.op === 'write' || op.op === 'replace' || op.op === 'delete') &&
+      typeof op.path === 'string'
+    ) {
+      seenReadOnlyInBatch.clear();
+      liveReadsInTurn.delete(normalizeTrackPath(op.path));
+    } else if (op.op === 'move') {
+      seenReadOnlyInBatch.clear();
+      if (op.from) liveReadsInTurn.delete(normalizeTrackPath(op.from));
+      if (op.to) liveReadsInTurn.delete(normalizeTrackPath(op.to));
+    }
+
+    if (op.op === 'read' && typeof op.path === 'string') {
+      const normRel = normalizeTrackPath(op.path);
+      const isUnsliced =
+        !Array.isArray(op.lines) ||
+        op.lines.length < 2 ||
+        op.lines[1] - op.lines[0] + 1 > MAX_SLICED_READ_LINES;
+      if (isUnsliced) {
+        unslicedReadCount++;
+        if (ctx.enforcePriorReadDedup !== false && liveReadsInTurn.has(normRel)) {
+          allToolSemanticsValid = false;
+          if (!reasons.some((r) => r.startsWith('redundant re-read of'))) {
+            reasons.push(`redundant re-read of "${op.path}" already in context`);
+          }
+        }
+        if (priorCtx.compactedPaths.has(normRel)) {
+          compactedWholeReReadCount++;
+        }
+      }
+      if (fileKeys.length > 0 && op.path in workingFiles) {
+        const body = String(workingFiles[op.path] || '');
+        if (!Array.isArray(op.lines)) {
+          projectedReadBytes += Buffer.byteLength(body, 'utf8');
+        } else {
+          const allLines = body.split(/\r?\n/);
+          const slice = allLines.slice(Math.max(0, op.lines[0] - 1), Math.min(allLines.length, op.lines[1])).join('\n');
+          projectedReadBytes += Buffer.byteLength(slice, 'utf8');
+        }
+      }
+    }
+
     if (ctx.forbidFileMutations && (op.op === 'write' || op.op === 'replace' || op.op === 'delete' || op.op === 'move')) {
       allToolSemanticsValid = false;
       reasons.push(`unrequested file mutation via "${op.op}" on read-only prompt`);
@@ -482,6 +649,13 @@ export function scoreCompletion(completionText, ctx = {}) {
               allToolSemanticsValid = false;
               reasons.push('unrequested file mutation inside tx on read-only prompt');
             }
+          }
+          const maxTxChars = ctx.maxTxReturnChars ?? MAX_TX_RETURN_CHARS;
+          if (txRun.rawReturnStr.length > maxTxChars) {
+            allToolSemanticsValid = false;
+            reasons.push(
+              `context-budget exceeded: tx return payload (${txRun.rawReturnStr.length} chars) exceeds ${maxTxChars}-char compact summary ceiling`,
+            );
           }
           workingFiles = txRun.postFiles;
           txExecOutputs += `\n${txRun.rawReturnStr}`;
@@ -529,6 +703,43 @@ export function scoreCompletion(completionText, ctx = {}) {
         allToolSemanticsValid = false;
         reasons.push('used "cd <dir> &&" in shell cmd instead of dedicated "cwd" field');
       }
+    }
+  }
+
+  const enforceContextBudget = ctx.enforceContextBudget !== false;
+  if (enforceContextBudget) {
+    const maxUnslicedReads =
+      typeof ctx.maxUnslicedReads === 'number'
+        ? ctx.maxUnslicedReads
+        : ctx.codeMode
+          ? MAX_CODE_MODE_UNSLICED_READS
+          : MAX_STATIC_UNSLICED_READS;
+    const maxReadBytes =
+      typeof ctx.maxReadBytes === 'number'
+        ? ctx.maxReadBytes
+        : ctx.codeMode
+          ? MAX_CODE_MODE_READ_BYTES
+          : MAX_STATIC_READ_BYTES;
+
+    if (unslicedReadCount > maxUnslicedReads) {
+      allToolSemanticsValid = false;
+      reasons.push(
+        ctx.codeMode
+          ? `context-budget exceeded: batched ${unslicedReadCount} unsliced read ops (max ${maxUnslicedReads} with Code Mode enabled — filter/summarize in tx first)`
+          : `context-budget exceeded: batched ${unslicedReadCount} unsliced read ops (max ${maxUnslicedReads} per batch — use grep/glob or targeted [min, max] line ranges)`,
+      );
+    }
+    if (projectedReadBytes > maxReadBytes) {
+      allToolSemanticsValid = false;
+      reasons.push(
+        `context-budget exceeded: projected read payload (${projectedReadBytes} bytes) exceeds ${maxReadBytes}-byte turn budget`,
+      );
+    }
+    if (compactedWholeReReadCount > 2) {
+      allToolSemanticsValid = false;
+      reasons.push(
+        `post-compaction context flood: re-read ${compactedWholeReReadCount} whole files from compacted stub instead of targeted [min, max] line ranges or tx`,
+      );
     }
   }
 

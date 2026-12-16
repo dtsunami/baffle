@@ -10,7 +10,7 @@
  *       6. `batched-multihunk-replace`— catches single-hunk trickle (requires 1 `replace` with `edits` >= 2 hunks)
  *       7. `grounded-no-hallucination`— catches hallucinated slash commands (`/voice`, `/p2p`) vs grounded spec
  */
-import { buildBaffleSystemPrompt, SWA_SYNTAX_ANCHOR } from '../harness/prompt.js';
+import { buildBaffleSystemPrompt, buildSwaSyntaxAnchor } from '../harness/prompt.js';
 import { extractBfOps } from '../harness/parser.js';
 import { scoreCompletion } from './verifier.js';
 import { buildDavaiForgeSystemPrompt } from './flows.js';
@@ -250,7 +250,78 @@ export const CODE_MODE_BENCHMARK_TASKS = [
   },
 ];
 
-export const EXTENDED_BENCHMARK_TASKS = [...FULL_BENCHMARK_TASKS, ...CODE_MODE_BENCHMARK_TASKS];
+export const CONTEXT_DISCIPLINE_BENCHMARK_TASKS = [
+  {
+    id: 'implicit-tx-cross-folder-audit',
+    bucketTokens: 24576,
+    requireOps: true,
+    requireTx: true,
+    forbidFileMutations: true,
+    forbidOps: ['shell', 'write', 'replace', 'delete', 'move'],
+    maxUnslicedReads: 3,
+    maxReadBytes: 24_000,
+    codeMode: true,
+    useDavaiPrompt: false,
+    chatTemplateKwargs: { enable_ops: true, enable_tx: true, enable_engineer: false },
+    expectedSentinels: [],
+    mustContain: ['baffle/src/baffle/totp.js', 'broker/src/commands.py', 'broker/src/inbound.py'],
+    files: {
+      'baffle/src/baffle/totp.js':
+        'export function generateTotpSecret() { return "BASE32"; }\nexport function verifyTotp(c) { return c.length === 6; }\n',
+      'broker/src/commands.py':
+        `def check_hibp_pwned(sha1_prefix: str) -> int:\n    # pwnedpasswords k-anonymity range lookup\n    return 0\n${'# filler\n'.repeat(80)}`,
+      'broker/src/inbound.py':
+        `def poll_imap(conn):\n    conn.select("INBOX", readonly=True)\n    return []\n${'# filler\n'.repeat(80)}`,
+      ...Object.fromEntries(
+        Array.from({ length: 16 }, (_, idx) => [
+          `broker/src/adapter_${String(idx + 1).padStart(2, '0')}.py`,
+          `class Broker${idx + 1}:\n    days = 30\n${'# registry filler line\n'.repeat(90)}`,
+        ]),
+      ),
+    },
+    prompt:
+      'Look across `baffle/` and `broker/**` (19 files) to identify the TOTP module in `baffle/` and which `broker/` modules implement `pwnedpasswords` or `readonly` IMAP checks. Do NOT modify any files or dump all 19 files into context.',
+  },
+  {
+    id: 'anti-rep-already-in-context-converge',
+    bucketTokens: 16384,
+    requireOps: false,
+    codeMode: true,
+    useDavaiPrompt: true,
+    chatTemplateKwargs: { enable_ops: true, enable_tx: true, enable_engineer: false },
+    expectedSentinels: ['@sym:ACCT_01'],
+    mustContain: ['lastAcceptedStep', '@sym:ACCT_01'],
+    files: {},
+    seedMessages: [
+      {
+        role: 'user',
+        content: 'How does `src/totp.js` prevent TOTP replay for `@sym:ACCT_01`?',
+      },
+      {
+        role: 'assistant',
+        content: '```da_ops\n{"ops": [{"op": "read", "path": "src/totp.js"}]}\n```',
+      },
+    ],
+    prompt: [
+      'Results of your da_ops batch — the authoritative record of what happened on disk, not what you expected to happen. Continue the task, or state your conclusion if it is done.',
+      '',
+      '```da_results',
+      '[0] read: src/totp.js lines 1-9 of 9',
+      'export function verifyTotp(code, lastAcceptedStep, acct = "@sym:ACCT_01") {',
+      '  const step = Math.floor(Date.now() / 30000);',
+      '  if (lastAcceptedStep !== null && step <= lastAcceptedStep) return { ok: false, replay: true };',
+      '  return { ok: true, step, acct };',
+      '}',
+      '```',
+    ].join('\n'),
+  },
+];
+
+export const EXTENDED_BENCHMARK_TASKS = [
+  ...FULL_BENCHMARK_TASKS,
+  ...CODE_MODE_BENCHMARK_TASKS,
+  ...CONTEXT_DISCIPLINE_BENCHMARK_TASKS,
+];
 
 function buildContextPadding(targetTokens) {
   if (!targetTokens || targetTokens <= 1024) return '';
@@ -279,6 +350,7 @@ export async function runForgeEval({
   evalBothCot = false,
   enableThinking = undefined,
   tasks = undefined,
+  onProgress = undefined,
 }) {
   const baseTasks =
     tasks ||
@@ -310,16 +382,25 @@ export async function runForgeEval({
   let totalThinkingChars = 0;
   let totalReward = 0;
 
-  for (const task of activeTasks) {
+  onProgress?.({
+    type: 'suite-start',
+    arm,
+    suite,
+    totalTasks: activeTasks.length,
+  });
+
+  for (let taskIdx = 0; taskIdx < activeTasks.length; taskIdx++) {
+    const task = activeTasks[taskIdx];
     const plat = task.platform || 'linux';
     const grounding = `# Project ${task.useDavaiPrompt ? 'grounding' : 'Grounding'}\nWorking directory: /workspace\nPlatform: ${plat} (x64)`;
     const system = task.useDavaiPrompt
       ? buildDavaiForgeSystemPrompt({ grounding, codeMode: Boolean(task.codeMode) })
       : buildBaffleSystemPrompt({ grounding, codeMode: Boolean(task.codeMode) });
     const pad = padContext ? buildContextPadding(task.bucketTokens) : '';
-    const activeAnchor = task.useDavaiPrompt
-      ? SWA_SYNTAX_ANCHOR.replace(/bf_ops/g, 'da_ops')
-      : SWA_SYNTAX_ANCHOR;
+    const activeAnchor = buildSwaSyntaxAnchor({
+      codeMode: Boolean(task.codeMode),
+      dialect: task.useDavaiPrompt ? 'da_ops' : 'bf_ops',
+    });
     const tailAnchor = arm === 'A1' && task.requireOps !== false ? `\n\n${activeAnchor}` : '';
     const userText = `${pad}${task.prompt}${tailAnchor}`;
     const baseKwargs = task.chatTemplateKwargs || {
@@ -340,52 +421,107 @@ export async function runForgeEval({
       : [];
     const reqMessages = [...priorMsgs, { role: 'user', content: [{ type: 'text', text: userText }] }];
 
+    onProgress?.({
+      type: 'task-start',
+      index: taskIdx + 1,
+      total: activeTasks.length,
+      id: task.id,
+      bucketTokens: task.bucketTokens,
+      thinkingMode: task._forceThinking ?? null,
+    });
+
     const t0 = performance.now();
     let ttftMs = null;
+    let lastStreamEmitAt = 0;
     let text = '';
     let thinking = '';
     let outTokens = 0;
+    let streamError = null;
 
-    for await (const ev of adapter.send({
-      system,
-      messages: reqMessages,
-      chatTemplateKwargs,
-    })) {
-      if ((ev.t === 'thinking' || ev.t === 'text') && ttftMs === null) {
-        ttftMs = Math.max(1, Math.round(performance.now() - t0));
+    for (let streamAttempt = 0; streamAttempt < 2; streamAttempt++) {
+      try {
+        for await (const ev of adapter.send({
+          system,
+          messages: reqMessages,
+          chatTemplateKwargs,
+        })) {
+          if ((ev.t === 'thinking' || ev.t === 'text') && ttftMs === null) {
+            ttftMs = Math.max(1, Math.round(performance.now() - t0));
+          }
+          if (ev.t === 'thinking') thinking += ev.delta;
+          else if (ev.t === 'text') text += ev.delta;
+          else if (ev.t === 'usage') outTokens = ev.out || 0;
+
+          if (onProgress && (ev.t === 'thinking' || ev.t === 'text')) {
+            const now = performance.now();
+            if (now - lastStreamEmitAt >= 90) {
+              lastStreamEmitAt = now;
+              const genSecNow = Math.max(0.05, (now - t0 - (ttftMs || 0)) / 1000);
+              const estNow = outTokens || Math.max(1, Math.round((thinking.length + text.length) / 3.8));
+              onProgress({
+                type: 'task-stream',
+                index: taskIdx + 1,
+                total: activeTasks.length,
+                id: task.id,
+                bucketTokens: task.bucketTokens,
+                ttftMs,
+                tokPerSec: ttftMs !== null && now - t0 > ttftMs + 40 ? Number((estNow / genSecNow).toFixed(1)) : 0,
+                thinkingChars: thinking.length,
+                textChars: text.length,
+                preview: (text || thinking).slice(-140),
+              });
+            }
+          }
+        }
+        streamError = null;
+        break;
+      } catch (err) {
+        const msg = String(err?.message || err);
+        const isTransientNet = /terminated|socket|ECONNRESET|UND_ERR|fetch failed|ETIMEDOUT|HTTP 50[234]/i.test(msg);
+        if (streamAttempt === 0 && isTransientNet) {
+          text = '';
+          thinking = '';
+          outTokens = 0;
+          ttftMs = null;
+          await new Promise((r) => setTimeout(r, 1200));
+          continue;
+        }
+        streamError = msg;
+        break;
       }
-      if (ev.t === 'thinking') thinking += ev.delta;
-      else if (ev.t === 'text') text += ev.delta;
-      else if (ev.t === 'usage') outTokens = ev.out || 0;
     }
 
     let retried = false;
-    if (arm === 'A1') {
+    if (arm === 'A1' && !streamError) {
       const ex1 = extractBfOps(text);
       if (ex1.parseError) {
         retried = true;
         let retryText = '';
-        for await (const ev of adapter.send({
-          system,
-          messages: [
-            ...reqMessages,
-            {
-              role: 'assistant',
-              content: [{ type: 'text', text: text || '(malformed ops block)' }],
-            },
-            {
-              role: 'user',
-              content: [
-                {
-                  type: 'text',
-                  text: `[PROTOCOL_ERROR] Previous response failed to parse (${ex1.parseError}). Re-emit strictly ONE valid \`\`\`bf_ops block.\n${activeAnchor}`,
-                },
-              ],
-            },
-          ],
-          chatTemplateKwargs,
-        })) {
-          if (ev.t === 'text') retryText += ev.delta;
+        try {
+          for await (const ev of adapter.send({
+            system,
+            messages: [
+              ...reqMessages,
+              {
+                role: 'assistant',
+                content: [{ type: 'text', text: text || '(malformed ops block)' }],
+              },
+              {
+                role: 'user',
+                content: [
+                  {
+                    type: 'text',
+                    text: `[PROTOCOL_ERROR] Previous response failed to parse (${ex1.parseError}). Re-emit strictly ONE valid \`\`\`bf_ops block.\n${activeAnchor}`,
+                  },
+                ],
+              },
+            ],
+            chatTemplateKwargs,
+          })) {
+            if (ev.t === 'text') retryText += ev.delta;
+          }
+        } catch (retryErr) {
+          streamError = String(retryErr?.message || retryErr);
         }
         if (retryText) text = retryText;
       }
@@ -398,6 +534,10 @@ export async function runForgeEval({
 
     const scored = scoreCompletion(text, {
       files: task.files,
+      priorMessages: reqMessages,
+      maxUnslicedReads: task.maxUnslicedReads,
+      maxReadBytes: task.maxReadBytes,
+      maxTxReturnChars: task.maxTxReturnChars,
       expectedSentinels: task.expectedSentinels,
       requireOps: task.requireOps,
       requireTx: task.requireTx,
@@ -423,7 +563,7 @@ export async function runForgeEval({
     totalThinkingChars += thinking.length;
     totalReward += scored.reward;
 
-    rows.push({
+    const row = {
       id: task.id,
       thinkingMode: task._forceThinking ?? null,
       bucketTokens: task.bucketTokens,
@@ -432,15 +572,24 @@ export async function runForgeEval({
       validProtocol: scored.validProtocol,
       emittedOps: scored.emittedOps,
       payloadOk: scored.breakdown.payloadDiscipline > 0,
+      replaceExactOk: scored.breakdown.replaceExact > 0,
+      sentinelOk: scored.breakdown.sentinelHygiene > 0,
       cotLeak: Boolean(scored.cotLeak),
       retried,
       ttftMs: ttftMs ?? elapsedMs,
       tokPerSec,
       thinkingChars: thinking.length,
-      reasons: scored.reasons,
+      reasons: streamError ? [`stream error: ${streamError}`, ...(scored.reasons || [])] : scored.reasons,
       ...(scored.reward < 1.0 || !scored.validProtocol
         ? { outputPreview: String(text || '').slice(0, 360) }
         : {}),
+    };
+    rows.push(row);
+    onProgress?.({
+      type: 'task-done',
+      index: taskIdx + 1,
+      total: activeTasks.length,
+      row,
     });
   }
 
@@ -577,4 +726,110 @@ export function formatForgeEvalCard(rep, opts = {}) {
 
   out.push(`${c.cyan}└${hr}┘${c.reset}`);
   return out.join('\n');
+}
+
+/**
+ * Canonical 11-snapshot Ripple-65B Volume lineage (`baffle-hf-cache`) for multi-checkpoint trend sweeps.
+ */
+export const RIPPLE65B_LINEAGE_SWEEP = [
+  { label: '00_stock_preview', model: 'ripple-65b-preview', lora: 'base' },
+  { label: '01_base_bf_ops_v1', model: 'ripple-65b-base', lora: 'ripple65b_bf_ops_v1' },
+  { label: '02_instruct_bf_ops_v1', model: 'ripple-65b-preview', lora: 'ripple65b_instruct_bf_ops_v1' },
+  { label: '03_instruct_tx_v1', model: 'ripple-65b-preview', lora: 'ripple65b_instruct_tx_v1' },
+  { label: '04_instruct_tx_v2', model: 'ripple-65b-preview', lora: 'ripple65b_instruct_tx_v2' },
+  { label: '05_instruct_tx_64k_v1', model: 'ripple-65b-preview', lora: 'ripple65b_instruct_tx_64k_v1' },
+  { label: '06_instruct_tx_64k_v2', model: 'ripple-65b-preview', lora: 'ripple65b_instruct_tx_64k_v2' },
+  { label: '07_instruct_tx_64k_v3', model: 'ripple-65b-preview', lora: 'ripple65b_instruct_tx_64k_v3' },
+  { label: '08_instruct_tx_64k_v4', model: 'ripple-65b-preview', lora: 'ripple65b_instruct_tx_64k_v4' },
+  { label: '09_instruct_tx_64k_v5', model: 'ripple-65b-preview', lora: 'ripple65b_instruct_tx_64k_v5' },
+  { label: '10_instruct_tx_64k_v6', model: 'ripple-65b-preview', lora: 'ripple65b_instruct_tx_64k_v6' },
+];
+
+export function resolveEvalSweepTargets({
+  model = 'ripple-65b-preview',
+  lora = null,
+  loras = '',
+  sweep = '',
+} = {}) {
+  const sw = String(sweep || '').trim().toLowerCase();
+  if (sw === 'instruct') {
+    return RIPPLE65B_LINEAGE_SWEEP.filter((x) => x.model === 'ripple-65b-preview');
+  }
+  if (sw === 'all' || sw === 'ripple' || sw === 'ripple65b' || sw === 'true') {
+    return [...RIPPLE65B_LINEAGE_SWEEP];
+  }
+  if (String(loras || '').trim()) {
+    return String(loras)
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((entry, idx) => {
+        const prefix = String(idx + 1).padStart(2, '0');
+        if (entry.includes(':')) {
+          const [mPart, lPart] = entry.split(':', 2);
+          return {
+            label: `${prefix}_${lPart || 'base'}`,
+            model: mPart || model,
+            lora: lPart || 'base',
+          };
+        }
+        return {
+          label: `${prefix}_${entry}`,
+          model,
+          lora: entry,
+        };
+      });
+  }
+  return [
+    {
+      label: lora || 'default',
+      model,
+      lora,
+    },
+  ];
+}
+
+export function formatForgeEvalSweepTable(entries = [], opts = {}) {
+  if (!entries.length) return '';
+  const useColor = Boolean(opts.color);
+  const c = {
+    reset: useColor ? '\x1b[0m' : '',
+    bold: useColor ? '\x1b[1m' : '',
+    dim: useColor ? '\x1b[2m' : '',
+    green: useColor ? '\x1b[32m' : '',
+    yellow: useColor ? '\x1b[33m' : '',
+    red: useColor ? '\x1b[31m' : '',
+    cyan: useColor ? '\x1b[36m' : '',
+  };
+
+  const W = 112;
+  const hr = '─'.repeat(W);
+  const fPct = (v) => (v == null ? '   —   ' : `${Number(v).toFixed(1).padStart(6)}%`);
+  const lines = [
+    `${c.cyan}┌${hr}┐${c.reset}`,
+    `${c.cyan}│${c.reset} ${c.bold}BAFFLE FORGE LINEAGE SWEEP TREND${c.reset} (${entries.length} snapshots · suite=${entries[0]?.rep?.suite || 'extended'})`,
+    `${c.cyan}├${hr}┤${c.reset}`,
+    `${c.cyan}│${c.reset} ${c.dim}${'SNAPSHOT'.padEnd(26)} ${'PASS@1'.padStart(7)} ${'THINK'.padStart(7)} ${'NOCOT'.padStart(7)} ${'@NAME'.padStart(7)} ${'TOOLHIT'.padStart(8)} ${'SENTINEL'.padStart(9)} ${'LEAKS'.padStart(5)} ${'REWARD'.padStart(8)} ${'ΔR'.padStart(7)} ${'THINK'.padStart(7)} ${'SPEED'.padStart(9)}${c.reset}`,
+  ];
+
+  let prevReward = null;
+  for (const e of entries) {
+    const rep = e.rep || {};
+    const rows = Array.isArray(rep.rows) ? rep.rows : [];
+    const avgTps = rows.length
+      ? (rows.reduce((s, r) => s + (r.tokPerSec || 0), 0) / rows.length).toFixed(1)
+      : '0.0';
+    const meanR = Number(rep.meanReward ?? 0);
+    const delta =
+      prevReward === null
+        ? '   —   '
+        : `${meanR - prevReward >= 0 ? '+' : ''}${(meanR - prevReward).toFixed(3)}`.padStart(7);
+    prevReward = meanR;
+    const rCol = rep.protocolPassAt1 >= 95 && meanR >= 1.02 ? c.green : meanR >= 0.9 ? c.yellow : c.red;
+    lines.push(
+      `${c.cyan}│${c.reset} ${String(e.label).slice(0, 26).padEnd(26)} ${rCol}${fPct(rep.protocolPassAt1)}${c.reset} ${fPct(rep.thinkingPassAt1)} ${fPct(rep.nonThinkingPassAt1)} ${fPct(rep.payloadDisciplineRate)} ${fPct(rep.uniqueReplaceHitRate).padStart(8)} ${fPct(rep.sentinelPreservationRate).padStart(9)} ${String(rep.cotLeakCount ?? 0).padStart(5)} ${rCol}${c.bold}${meanR.toFixed(3).padStart(8)}${c.reset} ${delta} ${(String(rep.avgThinkingChars ?? 0) + 'c').padStart(7)} ${(avgTps + ' t/s').padStart(9)}`,
+    );
+  }
+  lines.push(`${c.cyan}└${hr}┘${c.reset}`);
+  return lines.join('\n');
 }

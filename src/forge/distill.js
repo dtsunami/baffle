@@ -169,14 +169,23 @@ export const SOVEREIGN_TEACHER_POOLS = {
     { model: 'BAAI/AREX-2', gpu: '1xb200' },
     { model: 'thinkingmachines/Inkling-2-Mini', gpu: '1xb200' },
   ],
-  // Frontier DeepSeek-V4.1-Flash + Qwen3.8/AREX-2 + Inkling-2-Mini architectural diversity!
+  // Frontier DeepSeek-V4.1-Flash-1214 + Qwen3.8/AREX-2 + Inkling-2-Mini architectural diversity!
   diverse: [
-    { model: 'deepseek-ai/DeepSeek-V4.1-Flash-1017', gpu: '4xh100' },
+    { model: 'deepseek-ai/DeepSeek-V4.1-Flash-1214', gpu: '4xh100' },
     { model: 'BAAI/AREX-2', gpu: '1xb200' },
     { model: 'thinkingmachines/Inkling-2-Mini', gpu: '1xb200' },
   ],
-  // Pure DeepSeek-V4.1-Flash multi-sample (temperature/seed diversity on 1 warm cluster)
-  deepseek: [{ model: 'deepseek-ai/DeepSeek-V4.1-Flash-1017', gpu: '4xh100' }],
+  // Pure DeepSeek-V4.1-Flash-1214 multi-sample (parallel-batching RL teacher @ temp=1.0, top_p=1.0, low effort)
+  deepseek: [{ model: 'deepseek-ai/DeepSeek-V4.1-Flash-1214', gpu: '4xh100' }],
+  // Blackwell 4xB200 DeepSeek-V4.1-Flash-1214 high-throughput sweep (~132 tok/s/stream, 64-way batching)
+  deepseek_b200: [{ model: 'deepseek-ai/DeepSeek-V4.1-Flash-1214', gpu: '4xb200' }],
+  // Amazon-FMR/Ergo 1.1T MoE (55B active, MXFP4, TP=4 + EP) deep reasoning teacher on 4xB200
+  ergo: [{ model: 'Amazon-FMR/Ergo', gpu: '4xb200' }],
+  // Dual-frontier Best-of-K + natural cDPO sweep pairing DeepSeek-V4.1-Flash-1214 and Ergo 1.1T on 4xB200
+  frontier: [
+    { model: 'deepseek-ai/DeepSeek-V4.1-Flash-1214', gpu: '4xb200' },
+    { model: 'Amazon-FMR/Ergo', gpu: '4xb200' },
+  ],
 };
 
 const CHAT_PERSONAS = [
@@ -1056,6 +1065,7 @@ export function parseForgeDistillArgs(argv = [], { home = resolveBaffleHome() } 
   let engineerRate = 0.35;
   let append = true;
   let rebuildDataset = true;
+  let noTui = false;
   let dryRun = false;
   let stageOnly = false;
   let validateFile = '';
@@ -1093,6 +1103,7 @@ export function parseForgeDistillArgs(argv = [], { home = resolveBaffleHome() } 
     else if (a === '--out-dpo') outDpo = argv[++i] || outDpo;
     else if (a === '--overwrite') append = false;
     else if (a === '--no-merge-dataset') rebuildDataset = false;
+    else if (a === '--plain' || a === '--no-tui') noTui = true;
     else if (a === '--dry-run') dryRun = true;
     else if (a === '--stage-only' || a === '--seeds-only') stageOnly = true;
     else if (a === '--validate') {
@@ -1182,6 +1193,7 @@ export function parseForgeDistillArgs(argv = [], { home = resolveBaffleHome() } 
     engineerRate,
     append,
     rebuildDataset,
+    noTui,
     dryRun,
     stageOnly,
     validateFile,

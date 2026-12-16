@@ -62,6 +62,7 @@ export function summarizeForgeTelemetry(jobDir) {
   const meta = fs.existsSync(metaFile) ? JSON.parse(fs.readFileSync(metaFile, 'utf8')) : {};
   const sftTicks = [];
   const dpoTicks = [];
+  const opdTicks = [];
   const probeTicks = [];
   if (fs.existsSync(telemFile)) {
     for (const ln of fs.readFileSync(telemFile, 'utf8').split(/\r?\n/)) {
@@ -70,6 +71,7 @@ export function summarizeForgeTelemetry(jobDir) {
         const ev = JSON.parse(ln);
         if (ev.event === 'telemetry') {
           if (ev.phase === 'dpo') dpoTicks.push(ev);
+          else if (ev.phase === 'opd') opdTicks.push(ev);
           else sftTicks.push(ev);
         } else if (ev.event === 'probe') {
           probeTicks.push(ev);
@@ -118,6 +120,7 @@ export function summarizeForgeTelemetry(jobDir) {
     meta,
     sft: statSeries(sftTicks),
     dpo: statSeries(dpoTicks),
+    opd: statSeries(opdTicks),
     probe: probeSeries,
     probeTicks,
   };
@@ -202,6 +205,12 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
   let addSteps = 0;
   let gradAccum = 0;
   let dpoOnly = false;
+  let opdSelf = sub === 'opd';
+  let opdOnly = sub === 'opd';
+  let opdSteps = 0;
+  let opdTopk = 64;
+  let opdMaxTokens = 512;
+  let opdLr = 0;
   let mergeOnly = sub === 'merge';
   let inspectOnly = sub === 'inspect';
   let cacheOnly = sub === 'cache';
@@ -308,7 +317,21 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
     else if (a === '--smoke') smokeSteps = 5;
     else if (a === '--grad-accum' || a === '--gradient-accumulation-steps') gradAccum = Math.max(0, Number(argv[++i] || 0));
     else if (a === '--dpo-only') dpoOnly = true;
-    else if (a === '--merge-only') {
+    else if (a === '--opd-self' || a === '--self-opd') opdSelf = true;
+    else if (a === '--opd-only') {
+      opdSelf = true;
+      opdOnly = true;
+      noDpo = true;
+    } else if (a === '--opd-steps') {
+      opdSelf = true;
+      opdSteps = Math.max(1, Number(argv[++i] || 40));
+    } else if (a === '--opd-topk') {
+      opdTopk = Math.max(8, Math.min(256, Number(argv[++i] || 64)));
+    } else if (a === '--opd-max-tokens') {
+      opdMaxTokens = Math.max(64, Number(argv[++i] || 512));
+    } else if (a === '--opd-lr') {
+      opdLr = Math.max(0, Number(argv[++i] || 0));
+    } else if (a === '--merge-only') {
       mergeOnly = true;
       resumeAdapter = true;
       merge16bit = true;
@@ -423,6 +446,12 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
     addSteps,
     gradAccum,
     dpoOnly,
+    opdSelf,
+    opdOnly,
+    opdSteps,
+    opdTopk,
+    opdMaxTokens,
+    opdLr,
     mergeOnly,
     sftOnlyBackup,
     dpoBeta,
@@ -483,7 +512,7 @@ export function formatForgeDryRunSummary(ctl) {
     `Baffle Forge LoRA SFT + DPO Trainer\n` +
     `  Base Model : ${ctl.baseModel} (family=${getModelSpec(ctl.baseModel).family || 'auto'}, 4bit=${ctl.loadIn4bitMode})\n` +
     `  Adapter    : /cache/loras/${ctl.adapterName}${ctl.fromAdapter ? ` (branched from /cache/loras/${ctl.fromAdapter}/sft_final_backup!)` : ctl.sftOnlyBackup ? '/sft_final_backup [UNWRAP DPO -> SFT-ONLY]' : ''} (rank=${ctl.loraRank}, maxSeq=${ctl.maxSeqLength}, lr=${ctl.learningRate}${ctl.gradAccum > 0 ? `, gradAccum=${ctl.gradAccum}` : ''})\n` +
-    `  GPU        : ${ctl.pushOnly ? 'CPU-8core' : ctl.gpu}${modeTag}${ctl.resumeAdapter ? ' [RESUME]' : ''}${ctl.dpoOnly ? ` [DPO-ONLY · loss=${ctl.dpoLossType} · smooth=${ctl.dpoLabelSmoothing} · rpo=${ctl.dpoRpoAlpha} · beta=${ctl.dpoBeta} · lr=${ctl.dpoLr} · maxMargin=${ctl.dpoMaxMargin}${ctl.noHesitantDpo ? ' · syntax-only' : ''}]` : ''}\n` +
+    `  GPU        : ${ctl.pushOnly ? 'CPU-8core' : ctl.gpu}${modeTag}${ctl.resumeAdapter ? ' [RESUME]' : ''}${ctl.dpoOnly ? ` [DPO-ONLY · loss=${ctl.dpoLossType} · smooth=${ctl.dpoLabelSmoothing} · rpo=${ctl.dpoRpoAlpha} · beta=${ctl.dpoBeta} · lr=${ctl.dpoLr} · maxMargin=${ctl.dpoMaxMargin}${ctl.noHesitantDpo ? ' · syntax-only' : ''}]` : ''}${ctl.opdSelf ? ` [SELF-OPD${ctl.opdOnly ? '-ONLY' : ''} · topK=${ctl.opdTopk} · steps=${ctl.opdSteps || ctl.smokeSteps || 40} · maxTok=${ctl.opdMaxTokens}]` : ''}\n` +
     `  Exports    : merge16bit=${ctl.merge16bit} (-> /cache/merged/${targetMergedLabel}) · gguf=${ctl.exportGguf || 'none'}${ctl.pushToHub ? ` · hub=${ctl.pushToHub} (${ctl.pushPublic ? 'public' : 'private'})` : ''}\n` +
     `  SFT Data   : ${sftDesc}\n` +
     `  DPO Data   : ${dpoDesc}\n` +
@@ -526,6 +555,12 @@ export class ForgeTrainController extends EventEmitter {
     this.addSteps = Number(opts.addSteps || 0);
     this.gradAccum = Math.max(0, Number(opts.gradAccum || 0));
     this.dpoOnly = Boolean(opts.dpoOnly);
+    this.opdSelf = Boolean(opts.opdSelf || opts.opdOnly || Number(opts.opdSteps || 0) > 0);
+    this.opdOnly = Boolean(opts.opdOnly);
+    this.opdSteps = Math.max(0, Number(opts.opdSteps || 0));
+    this.opdTopk = Math.max(8, Number(opts.opdTopk || 64));
+    this.opdMaxTokens = Math.max(64, Number(opts.opdMaxTokens || 512));
+    this.opdLr = Math.max(0, Number(opts.opdLr || 0));
     this.mergeOnly = Boolean(opts.mergeOnly);
     this.sftOnlyBackup = Boolean(opts.sftOnlyBackup);
     this.fromAdapter = opts.fromAdapter || '';
@@ -564,6 +599,7 @@ export class ForgeTrainController extends EventEmitter {
     this.modelInfo = null;
     this.sftTicks = [];
     this.dpoTicks = [];
+    this.opdTicks = [];
     this.probeTicks = [];
     this.logs = [];
     this.doneMeta = null;
@@ -571,12 +607,21 @@ export class ForgeTrainController extends EventEmitter {
   }
 
   snapshot() {
-    // `dpo_train` flips BEFORE the first DPO telemetry tick lands (TRL re-tokenizes the preference pairs, then
-    // step 1 takes ~60s), so fall back to the SFT series instead of nulling step/VRAM/$ out from under the UI.
+    // `dpo_train` / `opd_train` flip BEFORE the first telemetry tick lands, so fall back cleanly to prior phase ticks.
+    const opdActive = this.stage.startsWith('opd') || (this.opdTicks.length && this.state !== 'idle');
     const dpoActive = this.stage.startsWith('dpo') || (this.dpoTicks.length && this.state !== 'idle');
-    const activeTicks = dpoActive && this.dpoTicks.length ? this.dpoTicks : this.sftTicks;
+    const activeTicks =
+      opdActive && this.opdTicks.length
+        ? this.opdTicks
+        : dpoActive && this.dpoTicks.length
+          ? this.dpoTicks
+          : this.sftTicks;
     const latest = activeTicks[activeTicks.length - 1] || null;
-    const lastAnyTick = this.dpoTicks[this.dpoTicks.length - 1] || this.sftTicks[this.sftTicks.length - 1] || null;
+    const lastAnyTick =
+      this.opdTicks[this.opdTicks.length - 1] ||
+      this.dpoTicks[this.dpoTicks.length - 1] ||
+      this.sftTicks[this.sftTicks.length - 1] ||
+      null;
     return {
       jobId: this.jobId,
       adapterName: this.adapterName,
@@ -675,6 +720,10 @@ export class ForgeTrainController extends EventEmitter {
         this.#pushLog(
           `▶ Robust DPO [${lossTag}${smTag}]: ${ev.pairs} pairs${wNote} · steps=${ev.target_steps ?? '—'} · beta=${ev.beta} · lr=${ev.dpo_lr} · maxMargin=${ev.max_margin}`,
         );
+      } else if (ev.stage === 'opd_train') {
+        this.#pushLog(
+          `▶ Hindsight Self-OPD [topK=${ev.topk} · dualAdapter=${ev.dual_adapter}]: ${ev.tasks} tasks · steps=${ev.target_steps} · lr=${ev.opd_lr}`,
+        );
       } else if (ev.stage === 'dpo_margin_guard_stop') {
         this.#pushLog(
           `✓ Robust DPO margin guard: EMA margin ${ev.margin_ema} >= cap ${ev.cap} at step ${ev.step} ` +
@@ -690,8 +739,9 @@ export class ForgeTrainController extends EventEmitter {
       }
     } else if (ev.event === 'telemetry') {
       this.state = 'running';
-      this.stage = ev.phase === 'dpo' ? 'dpo_train' : 'sft_train';
+      this.stage = ev.phase === 'dpo' ? 'dpo_train' : ev.phase === 'opd' ? 'opd_train' : 'sft_train';
       if (ev.phase === 'dpo') this.dpoTicks = [...this.dpoTicks, ev];
+      else if (ev.phase === 'opd') this.opdTicks = [...this.opdTicks, ev];
       else this.sftTicks = [...this.sftTicks, ev];
     } else if (ev.event === 'probe') {
       this.probeTicks = [...this.probeTicks, ev];
@@ -769,6 +819,12 @@ export class ForgeTrainController extends EventEmitter {
       ...(this.addSteps > 0 ? ['--add-steps', String(this.addSteps)] : []),
       ...(this.gradAccum > 0 ? ['--grad-accum', String(this.gradAccum)] : []),
       ...(this.dpoOnly ? ['--dpo-only'] : []),
+      ...(this.opdSelf ? ['--opd-self'] : []),
+      ...(this.opdOnly ? ['--opd-only'] : []),
+      ...(this.opdSteps > 0 ? ['--opd-steps', String(this.opdSteps)] : []),
+      ...(this.opdSelf && this.opdTopk !== 64 ? ['--opd-topk', String(this.opdTopk)] : []),
+      ...(this.opdSelf && this.opdMaxTokens !== 512 ? ['--opd-max-tokens', String(this.opdMaxTokens)] : []),
+      ...(this.opdSelf && this.opdLr > 0 ? ['--opd-lr', String(this.opdLr)] : []),
       ...(this.mergeOnly ? ['--merge-only'] : []),
       ...(this.sftOnlyBackup ? ['--sft-only-backup'] : []),
       ...(this.fromAdapter ? ['--from-adapter', this.fromAdapter] : []),

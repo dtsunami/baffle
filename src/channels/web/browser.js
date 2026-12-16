@@ -19,16 +19,49 @@ import { screenUntrustedInput } from '../../baffle/injection_guard.js';
 
 const DEFAULT_MAX_SNAPSHOT_CHARS = 32_000;
 
-function detectSystemChromium() {
+export function detectSystemChromium() {
   if (process.env.BAFFLE_CHROMIUM_PATH && fs.existsSync(process.env.BAFFLE_CHROMIUM_PATH)) {
     return process.env.BAFFLE_CHROMIUM_PATH;
   }
   if (process.platform === 'linux') {
-    for (const candidate of ['/usr/bin/chromium', '/usr/bin/chromium-browser']) {
+    for (const candidate of ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome-stable']) {
       if (fs.existsSync(candidate)) return candidate;
+    }
+  } else if (process.platform === 'darwin') {
+    for (const candidate of [
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+    ]) {
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  } else if (process.platform === 'win32') {
+    const pf = process.env.PROGRAMFILES || 'C:\\Program Files';
+    const pfx86 = process.env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)';
+    const localApp = process.env.LOCALAPPDATA || '';
+    for (const candidate of [
+      `${pf}\\Google\\Chrome\\Application\\chrome.exe`,
+      `${pfx86}\\Google\\Chrome\\Application\\chrome.exe`,
+      localApp ? `${localApp}\\Google\\Chrome\\Application\\chrome.exe` : '',
+      `${pf}\\Microsoft\\Edge\\Application\\msedge.exe`,
+      `${pfx86}\\Microsoft\\Edge\\Application\\msedge.exe`,
+    ]) {
+      if (candidate && fs.existsSync(candidate)) return candidate;
     }
   }
   return undefined;
+}
+
+export async function loadPlaywrightDriver() {
+  for (const pkgName of ['playwright', 'playwright-core']) {
+    try {
+      const mod = await import(pkgName);
+      if (mod?.chromium) return { driver: mod, packageName: pkgName };
+    } catch {
+      /* try next */
+    }
+  }
+  return null;
 }
 
 export class EphemeralWebChannel {
@@ -62,17 +95,21 @@ export class EphemeralWebChannel {
       return this.page;
     }
 
-    let pw;
-    try {
-      pw = await import('playwright');
-    } catch {
+    const loaded = await loadPlaywrightDriver();
+    if (!loaded) {
       throw new Error(
-        'Playwright is not installed yet — run `npm i -D playwright && npx playwright install chromium` (or install `/usr/bin/chromium` on Raspberry Pi OS) to enable `browse.*` web maneuvers.',
+        'Playwright driver is not installed — run `npm install playwright-core` (and install `/usr/bin/chromium` on Raspberry Pi OS or Chrome/Edge locally) to enable `browse.*` web maneuvers.',
       );
     }
 
     const executablePath = detectSystemChromium();
-    this.browser = await pw.chromium.launch({
+    if (!executablePath && loaded.packageName === 'playwright-core') {
+      throw new Error(
+        'No local Chromium/Chrome/Edge binary found for `playwright-core` — set `BAFFLE_CHROMIUM_PATH`, install `/usr/bin/chromium` (Pi OS), or run `npx playwright install chromium`.',
+      );
+    }
+
+    this.browser = await loaded.driver.chromium.launch({
       headless: this.headless,
       ...(executablePath ? { executablePath } : {}),
       args: ['--disable-dev-shm-usage', '--disable-gpu'],

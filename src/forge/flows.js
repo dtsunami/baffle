@@ -172,9 +172,13 @@ export const DAVAI_FORGE_CODE_MODE_PROTOCOL = [
   '',
   'Return a compact summary object/string from `tx` rather than raw file contents so the',
   'context window stays lean — never dump full files via `out[f] = read(f); return out`',
-  '(JSON-escaping bloats them and truncates at 64KB; batch ordinary `read` ops when you',
-  'need verbatim files in context, and use `tx` to filter/extract/edit in JS first). For',
-  'simple 1–3 file reads or edits, prefer ordinary `read` / `replace` ops.',
+  '(JSON-escaping bloats them and truncates at 64KB). Whenever exploring or auditing across',
+  'multiple directories or >3 files (even if the user does not mention `tx`), prefer a single',
+  'read-only `tx` (`fileset(...)` / `glob(...)` + `read(...)` filtering in JS) over static',
+  '`list`/`glob`/`read` batches; for simple 1–3 file reads or edits, prefer ordinary `read` /',
+  '`replace` ops. Inside `tx`, quote target-file `${...}` template snippets with `\'...\'` or',
+  '`"..."` strings (or `fileset(...).replaceAll("oldSub", "newSub")`) — never wrap target',
+  '`${var}` placeholders in unescaped `` `...` `` backticks (which evaluates `var` in JS).',
 ].join('\n');
 
 export function buildDavaiForgeSystemPrompt({ grounding = '', codeMode = false } = {}) {
@@ -2394,6 +2398,307 @@ export function buildCodeModeFlows() {
         { role: 'user', content: turn2Res },
         { role: 'assistant', content: ro.conclusion, reasoning_content: turn3Reasoning },
       ],
+    });
+  }
+
+  // --- B3. Implicit-`tx` Large-Tree Exploration & Cross-Folder Harvest Flows (prompt NEVER mentions `tx`!) ---
+  // Cures session `6e826bd7`: when Code Mode (`enable_tx: true`) is active and the user asks an open-ended
+  // cross-folder or repo-wide question without saying "tx", use `tx` to scan/extract a <2 KB summary first
+  // instead of dumping 25-35 full-file `read` ops (~400 KB) into context!
+  const implicitTxLargeTreeCases = [
+    {
+      slug: 'cross-repo-2fa-and-broker-harvest',
+      h: 'baffle',
+      plat: 'win32',
+      cwd: 'G:\\workspace',
+      prompt:
+        'Check the recent 2FA modules in `baffle/` and look across `privacy_broker/**` patterns — what concrete patterns can we harvest for `baffle`?',
+      desc: 'summarize baffle 2FA modules and scan privacy_broker/**/*.py for reusable security patterns',
+      code: [
+        'const twoFaFiles = glob("baffle/**/*{2fa,totp,sms,auth}*.js");',
+        'const twoFaExports = twoFaFiles.map((f) => ({',
+        '  file: f,',
+        '  exports: [...read(f).matchAll(/export\\s+(?:async\\s+)?function\\s+(\\w+)/g)].map((m) => m[1]),',
+        '}));',
+        'const pyFiles = glob("privacy_broker/**/*.py");',
+        'const pySignals = [];',
+        'for (const f of pyFiles) {',
+        '  const s = read(f);',
+        '  const hits = ["k-anonymity", "pwnedpasswords", "IMAP", "readonly", "flock", "atomic", "remote-debugging-pipe"].filter((k) => s.toLowerCase().includes(k.toLowerCase()));',
+        '  if (hits.length) pySignals.push({ file: f, lines: s.split(/\\r?\\n/).length, hits });',
+        '}',
+        'return { twoFaExports, pyModuleCount: pyFiles.length, pySignals };',
+      ].join('\n'),
+      floodPaths: Array.from({ length: 16 }, (_, idx) => `privacy_broker/src/mod_${String(idx + 1).padStart(2, '0')}.py`),
+      resultOut:
+        '{"twoFaExports":[{"file":"baffle/src/baffle/totp.js","exports":["generateTotpSecret","verifyTotp"]},{"file":"baffle/src/channels/voice/voipms_sms.js","exports":["pollVoipmsSmsInbox","extractSmsVerificationCodes"]}],"pyModuleCount":26,"pySignals":[{"file":"privacy_broker/src/commands.py","lines":190,"hits":["k-anonymity","pwnedpasswords"]},{"file":"privacy_broker/src/inbound.py","lines":142,"hits":["IMAP","readonly"]},{"file":"privacy_broker/src/browser.py","lines":118,"hits":["remote-debugging-pipe"]}]}',
+      conclusion:
+        '`baffle` already covers RFC 6238 TOTP (`totp.js`) and `voip.ms` DID SMS code extraction (`voipms_sms.js`). From the 26 `privacy_broker` modules, three patterns are directly worth harvesting:\n1. **HIBP k-anonymity passphrase preflight (`commands.py`):** 5-hex SHA-1 prefix check before sealing vault passphrases.\n2. **Read-only IMAP polling (`inbound.py`):** `SELECT(..., readonly=True)` so verification polls never mark user mail read.\n3. **Pipe-only CDP transport (`browser.py`):** `--remote-debugging-pipe` instead of a localhost TCP port.',
+    },
+    {
+      slug: 'monorepo-retry-backoff-unify',
+      h: 'davai',
+      plat: 'linux',
+      cwd: '/workspace/platform',
+      prompt:
+        'Compare retry, jitter, and timeout handling across `packages/gateway/**` and `packages/worker/**` — are there duplicated helpers or missing jitter guards we should unify?',
+      desc: 'scan retry/backoff/timeout implementations across packages/gateway and packages/worker',
+      code: [
+        'const files = [...glob("packages/gateway/src/**/*.ts"), ...glob("packages/worker/src/**/*.ts")];',
+        'const retryModules = [];',
+        'for (const f of files) {',
+        '  const s = read(f);',
+        '  if (!/retry|backoff|AbortSignal\\.timeout/i.test(s)) continue;',
+        '  retryModules.push({',
+        '    file: f,',
+        '    hasJitter: /Math\\.random|jitter/i.test(s),',
+        '    hasTimeout: /AbortSignal\\.timeout|setTimeout/i.test(s),',
+        '    fns: [...s.matchAll(/export\\s+(?:async\\s+)?function\\s+(\\w+)/g)].map((m) => m[1]),',
+        '  });',
+        '}',
+        'return { scanned: files.length, retryModules };',
+      ].join('\n'),
+      floodPaths: Array.from({ length: 14 }, (_, idx) => `packages/worker/src/step_${idx + 1}.ts`),
+      resultOut:
+        '{"scanned":34,"retryModules":[{"file":"packages/gateway/src/http_retry.ts","hasJitter":true,"hasTimeout":true,"fns":["fetchWithBackoff"]},{"file":"packages/worker/src/rpc_retry.ts","hasJitter":false,"hasTimeout":false,"fns":["retryRpcCall"]}]}',
+      conclusion:
+        'Across 34 TypeScript modules, retry logic is split between two helpers:\n- `packages/gateway/src/http_retry.ts` (`fetchWithBackoff`): implements full jitter and `AbortSignal.timeout`.\n- `packages/worker/src/rpc_retry.ts` (`retryRpcCall`): uses fixed exponential `2 ** attempt` delays with **no jitter** and **no per-attempt timeout**, risking thundering-herd retries — extract `fetchWithBackoff`\'s backoff schedule into `@platform/shared`.',
+    },
+    {
+      slug: 'services-auth-ratelimit-posture',
+      h: 'davai',
+      plat: 'win32',
+      cwd: 'G:\\repo\\cloud',
+      prompt:
+        'Look over `services/api/**` and `services/billing/**` and tell me which public HTTP endpoints lack rate-limiting or auth middleware.',
+      desc: 'audit public routes across services/api and services/billing for auth and rate-limit middleware',
+      code: [
+        'const routes = [...glob("services/api/src/**/*.ts"), ...glob("services/billing/src/**/*.ts")];',
+        'const gaps = [];',
+        'for (const f of routes) {',
+        '  const lines = read(f).split(/\\r?\\n/);',
+        '  lines.forEach((ln, i) => {',
+        '    if (/\\bapp\\.(?:post|put|delete)\\s*\\(/.test(ln)) {',
+        '      const hasAuth = /requireAuth|verifyHmac/.test(ln);',
+        '      const hasLimit = /rateLimit|tokenBucket/.test(ln);',
+        '      if (!hasAuth || !hasLimit) gaps.push({ file: f, line: i + 1, hasAuth, hasLimit, code: ln.trim().slice(0, 110) });',
+        '    }',
+        '  });',
+        '}',
+        'return { filesScanned: routes.length, gaps };',
+      ].join('\n'),
+      floodPaths: Array.from({ length: 15 }, (_, idx) => `services/billing/src/route_${idx + 1}.ts`),
+      resultOut:
+        '{"filesScanned":29,"gaps":[{"file":"services/billing/src/invoices.ts","line":44,"hasAuth":true,"hasLimit":false,"code":"app.post(\\"/v1/invoices/export\\", requireAuth, exportCsv);"},{"file":"services/api/src/password_reset.ts","line":19,"hasAuth":false,"hasLimit":false,"code":"app.post(\\"/v1/auth/reset\\", requestPasswordReset);"}]}',
+      conclusion:
+        'Scanned 29 route modules across `services/api` and `services/billing`; two mutating endpoints have middleware gaps:\n- `services/api/src/password_reset.ts:19` (`POST /v1/auth/reset`): public route missing `rateLimit`.\n- `services/billing/src/invoices.ts:44` (`POST /v1/invoices/export`): authenticated via `requireAuth`, but missing `rateLimit` on expensive CSV exports.',
+    },
+    {
+      slug: 'crates-error-taxonomy-check',
+      h: 'baffle',
+      plat: 'linux',
+      cwd: '/workspace/mesh-rs',
+      prompt:
+        'Check how error enums are defined across `crates/**` and `bindings/**` — which crates still use `Box<dyn Error>` or `anyhow::Result` in public library APIs?',
+      desc: 'scan crates and bindings for public APIs returning Box<dyn Error> or anyhow::Result',
+      code: [
+        'const rsFiles = [...glob("crates/*/src/**/*.rs"), ...glob("bindings/*/src/**/*.rs")];',
+        'const findings = [];',
+        'for (const f of rsFiles) {',
+        '  const lines = read(f).split(/\\r?\\n/);',
+        '  lines.forEach((ln, idx) => {',
+        '    if (/^\\s*pub\\s+fn\\b/.test(ln) && /anyhow::Result|Box<dyn\\s+(?:std::error::)?Error/.test(ln)) {',
+        '      findings.push({ file: f, line: idx + 1, sig: ln.trim() });',
+        '    }',
+        '  });',
+        '}',
+        'return { totalRustFiles: rsFiles.length, findings };',
+      ].join('\n'),
+      floodPaths: Array.from({ length: 16 }, (_, idx) => `crates/transport/src/part_${idx + 1}.rs`),
+      resultOut:
+        '{"totalRustFiles":41,"findings":[{"file":"crates/transport/src/quic.rs","line":62,"sig":"pub fn open_bi_stream(addr: &str) -> anyhow::Result<StreamHandle> {"}]}',
+      conclusion:
+        'Across 41 Rust modules in `crates/` and `bindings/`, all crates expose typed `thiserror` enums except `crates/transport/src/quic.rs:62`, where `pub fn open_bi_stream` still leaks `anyhow::Result<StreamHandle>` in its public signature.',
+    },
+  ];
+
+  for (const imp of implicitTxLargeTreeCases) {
+    const dialect = imp.h === 'davai' ? 'da_ops' : 'bf_ops';
+    const sys = imp.h === 'davai' ? davaiCmSys(imp.cwd, imp.plat) : baffleCmSys(imp.cwd, imp.plat);
+    const kw = { enable_ops: true, enable_tx: true, enable_engineer: false };
+    const turn1Chosen = opsFence(
+      dialect,
+      [{ op: 'tx', description: imp.desc, code: '@1' }],
+      [{ id: '1', body: imp.code }],
+    );
+    const turn1Reason =
+      'The prompt spans dozens of files across multiple directories and Code Mode (`tx`) is enabled. Even though the user did not mention `tx`, batching 20+ full-file `read` ops would dump hundreds of KB into context. Run one compact read-only `tx` scan in V8 first and return a structured <2 KB digest.';
+    const turn1RejectedFlood = opsFence(
+      dialect,
+      imp.floodPaths.map((p) => ({ op: 'read', path: p })),
+    );
+    const impTags = [
+      'code-mode',
+      'tx',
+      'implicit-tx',
+      'context-budget',
+      'tx-readonly-audit',
+      'sovereign',
+      'single-turn',
+      'code',
+      'has-cot',
+      `dialect:${dialect}`,
+    ];
+    const pMsgs = [
+      { role: 'system', content: sys },
+      { role: 'user', content: imp.prompt },
+    ];
+    sftRows.push({
+      source: `cm-implicit-tx-turn1-${imp.slug}`,
+      harness: imp.h,
+      dialect,
+      tags: impTags,
+      chat_template_kwargs: kw,
+      messages: [...pMsgs, { role: 'assistant', content: turn1Chosen, reasoning_content: turn1Reason }],
+    });
+    dpoPairs.push({
+      source: `cm-implicit-tx-flood-${imp.slug}`,
+      harness: imp.h,
+      tags: impTags,
+      chat_template_kwargs: kw,
+      failureMode: 'unbounded-read-flood',
+      prompt: pMsgs,
+      chosen: turn1Chosen,
+      chosenReasoning: turn1Reason,
+      rejected: turn1RejectedFlood,
+    });
+
+    const turn2Res = resultsFence(dialect, [`[0] tx: 0 file(s) changed (28 fs ops)\nreturn:\n${imp.resultOut}`]);
+    const turn3Reason =
+      'The `tx` summary already extracted the exact module counts, exports, and matching files/lines needed to answer. Synthesize the final concrete answer directly in prose right now — do NOT re-read all those files into context or emit another op block.';
+    sftRows.push({
+      source: `cm-implicit-tx-conclude-${imp.slug}`,
+      harness: imp.h,
+      dialect,
+      tags: [
+        'code-mode',
+        'tx',
+        'implicit-tx',
+        'context-budget',
+        'anti-repetition',
+        'tx-readonly-audit',
+        'sovereign',
+        'multi-turn',
+        'code',
+        'has-cot',
+        `dialect:${dialect}`,
+      ],
+      chat_template_kwargs: kw,
+      messages: [
+        ...pMsgs,
+        { role: 'assistant', content: turn1Chosen },
+        { role: 'user', content: turn2Res },
+        { role: 'assistant', content: imp.conclusion, reasoning_content: turn3Reason },
+      ],
+    });
+  }
+
+  // --- B4. Post-Compaction Targeted Line-Slice & Anti-Repetition Convergence Flows ---
+  // Teaches two critical multi-turn invariants:
+  //   1. When `[earlier bf_results compacted...]` appears in history, NEVER re-read the whole 25-file tree;
+  //      read only the 1-2 specific `[min, max]` line ranges needed (or query via `tx`).
+  //   2. Never repeat duplicate ops (`A, B, A, B`) or re-read files already live in `bf_results`/`da_results`.
+  for (const h of ['baffle', 'davai']) {
+    const dialect = h === 'davai' ? 'da_ops' : 'bf_ops';
+    const resName = h === 'davai' ? 'da_results' : 'bf_results';
+    const sys =
+      h === 'davai'
+        ? davaiCmSys('/workspace/service', 'linux')
+        : baffleCmSys('G:\\dfstar\\baffle', 'win32');
+    const kw = { enable_ops: true, enable_tx: true, enable_engineer: false };
+    const compactedStub = [
+      `[earlier ${resName} compacted to free context (~364 KB); re-read specific line ranges if needed]`,
+      '  [0] read: pkg/inbound.py lines 1-180 of 180',
+      '  [1] read: pkg/outbound.py lines 1-210 of 210',
+      '  [2] read: pkg/storage.py lines 1-165 of 165',
+      '  [3] read: pkg/commands.py lines 1-240 of 240',
+      '  [4] read: pkg/browser.py lines 1-140 of 140',
+      '  [5] read: pkg/formcheck.py lines 1-195 of 195',
+      '  [6] read: pkg/persona.py lines 1-150 of 150',
+      '  [7] read: pkg/registry.py lines 1-310 of 310',
+    ].join('\n');
+    const priorScanOp = opsFence(
+      dialect,
+      [
+        { op: 'read', path: 'pkg/inbound.py' },
+        { op: 'read', path: 'pkg/outbound.py' },
+        { op: 'read', path: 'pkg/commands.py' },
+      ],
+    );
+    const liveRecentRes = resultsFence(dialect, [
+      '[0] grep: {"pattern":"pwnedpasswords","matches":[{"path":"pkg/commands.py","line":112,"text":"url = f\\"https://api.pwnedpasswords.com/range/{sha1_prefix}\\""}]}',
+    ]);
+    const targetedSliceChosen = opsFence(dialect, [
+      { op: 'read', path: 'pkg/commands.py', lines: [95, 145] },
+    ]);
+    const targetedReason =
+      `Earlier reads of \`pkg/*.py\` were compacted, and \`grep\` pinpointed \`pwnedpasswords\` at \`pkg/commands.py:112\`. Read ONLY \`pkg/commands.py\` lines \`[95, 145]\` instead of re-reading all 8 compacted files whole.`;
+    const floodRereadRejected = opsFence(dialect, [
+      { op: 'read', path: 'pkg/inbound.py' },
+      { op: 'read', path: 'pkg/outbound.py' },
+      { op: 'read', path: 'pkg/storage.py' },
+      { op: 'read', path: 'pkg/commands.py' },
+      { op: 'read', path: 'pkg/browser.py' },
+      { op: 'read', path: 'pkg/formcheck.py' },
+      { op: 'read', path: 'pkg/persona.py' },
+      { op: 'read', path: 'pkg/registry.py' },
+      { op: 'read', path: 'pkg/inbound.py' },
+    ]);
+    const pcTags = [
+      'code-mode',
+      'context-budget',
+      'anti-repetition',
+      'sovereign',
+      'multi-turn',
+      'code',
+      'has-cot',
+      `dialect:${dialect}`,
+    ];
+    const pcPromptMsgs = [
+      { role: 'system', content: sys },
+      {
+        role: 'user',
+        content: 'Inspect how `pkg/commands.py` implements the HIBP k-anonymity range check and timeout handling.',
+      },
+      { role: 'assistant', content: priorScanOp },
+      { role: 'user', content: compactedStub },
+      {
+        role: 'assistant',
+        content: opsFence(dialect, [{ op: 'grep', path: 'pkg', pattern: 'pwnedpasswords' }]),
+      },
+      { role: 'user', content: liveRecentRes },
+    ];
+    sftRows.push({
+      source: `cm-post-compact-slice-${h}`,
+      harness: h,
+      dialect,
+      tags: pcTags,
+      chat_template_kwargs: kw,
+      messages: [
+        ...pcPromptMsgs,
+        { role: 'assistant', content: targetedSliceChosen, reasoning_content: targetedReason },
+      ],
+    });
+    dpoPairs.push({
+      source: `cm-post-compact-flood-${h}`,
+      harness: h,
+      tags: pcTags,
+      chat_template_kwargs: kw,
+      failureMode: 'duplicate-ops-or-double-block',
+      prompt: pcPromptMsgs,
+      chosen: targetedSliceChosen,
+      chosenReasoning: targetedReason,
+      rejected: floodRereadRejected,
     });
   }
 

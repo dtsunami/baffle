@@ -26,7 +26,7 @@ USAGE
   baffle doctor [--json]           check environment, keys, vault, sandbox, audit chain & audio (also /doctor)
       --fix [-y]                   print a fix command for each failing check and run it only on explicit "y"
   baffle model teardown [--all|--dry-run|--json|<ap-...>]  destroy active Modal app instances (also baffle modal ...)
-  baffle forge <profiles|pathclear|dataset|validate|distill|rollout|cache|inspect|train|resume|merge|quantize|eval|jobs|diag>  Sovereign LoRA SFT/RFT/cDPO CLI
+  baffle forge <profiles|pathclear|dflash|dataset|validate|distill|rollout|cache|inspect|train|resume|merge|quantize|eval|jobs|diag>  Sovereign LoRA SFT/RFT/cDPO CLI
 
 OPTIONS
   -p, --print              headless stdout mode (no TUI)
@@ -37,6 +37,7 @@ OPTIONS
   -m, --model <id>         override model id (e.g. inkling-2-mini | deepseek-v4.1-flash-1017)
       --provider <name>    anthropic | openrouter | gemini | openai | grok | ollama | llamacpp
       --modal [gpu]        spawn ephemeral E2EE Modal cluster (1xb200 | 4xh100 | 4xb200) on launch!
+      --gpu-snapshot       enable Modal TP=1 GPU memory snapshot + post-restore X25519 key minting (~25-40s warm boot)
       --ctx <tokens>       override Modal vLLM --max-model-len (Inkling-2-Mini default: 262144 on B200, up to 1048576 / 1M!)
       --sovereign          block all 3rd-party cloud APIs (allow ONLY local or E2EE Modal)
       --obfuscate <level>  off | pii | full-ast (default: pii)
@@ -213,6 +214,26 @@ export function parseBaffleArgs(argv) {
       case '--lora':
         out.lora = next();
         break;
+      case '--loras':
+        out.loras = next() || '';
+        break;
+      case '--sweep':
+        out.sweep = argv[i + 1] && !argv[i + 1].startsWith('-') ? next() : 'all';
+        break;
+      case '--out-dir':
+      case '--save-dir':
+        out.outDir = next() || '';
+        break;
+      case '--plain':
+      case '--no-tui':
+        out.noTui = true;
+        break;
+      case '--think-budget': {
+        const rawTb = next();
+        out.thinkBudget = rawTb;
+        out.overrides.BAFFLE_THINK_BUDGET = String(rawTb || '');
+        break;
+      }
       case '--ctx':
       case '--max-model-len': {
         const rawCtx = next();
@@ -231,7 +252,17 @@ export function parseBaffleArgs(argv) {
         break;
       case '--no-spec':
       case '--no-speculative':
+        out.noSpec = true;
+        out.overrides.BAFFLE_DISABLE_SPECULATIVE = '1';
         process.env.BAFFLE_DISABLE_SPECULATIVE = '1';
+        break;
+      case '--gpu-snapshot':
+        out.gpuSnapshot = true;
+        out.overrides.BAFFLE_MODAL_GPU_SNAPSHOT = '1';
+        break;
+      case '--no-gpu-snapshot':
+        out.gpuSnapshot = false;
+        out.overrides.BAFFLE_MODAL_GPU_SNAPSHOT = '0';
         break;
       case '--port': {
         const rawPort = next();
@@ -427,6 +458,9 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
   let attachDavai = undefined; // default: auto-attach Ink davai REPL when interactive TTY & sibling ../davai exists!
   let codeMode = true;
   let yolo = false;
+  let noSpec = false;
+  let gpuSnapshot = undefined;
+  let noTui = false;
   let resume = undefined;
   let davaiCwd = process.cwd();
   const promptWords = [];
@@ -495,7 +529,14 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
     } else if (a === '--no-code-mode') {
       codeMode = false;
     } else if (a === '--no-spec' || a === '--no-speculative') {
+      noSpec = true;
       process.env.BAFFLE_DISABLE_SPECULATIVE = '1';
+    } else if (a === '--gpu-snapshot') {
+      gpuSnapshot = true;
+    } else if (a === '--no-gpu-snapshot') {
+      gpuSnapshot = false;
+    } else if (a === '--plain' || a === '--no-tui') {
+      noTui = true;
     } else if (a === '--op-repeat-inject') {
       process.env.BAFFLE_OP_REPEAT_INJECT = next() || '1';
     } else if (a === '--no-op-repeat-inject') {
@@ -520,6 +561,7 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
     '../src/server/openai_bridge.js'
   );
   const { resolveBaffleHome } = await import('../src/session/bootstrap.js');
+  const { shouldUseModalTui, withModalFlowTui } = await import('../src/ui/ModalFlowPane.js');
 
   const hfModel = resolveHfModelId(model);
   const chosenGpu = gpu || defaultGpuForModel(hfModel);
@@ -530,10 +572,11 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
     defaultGpu: chosenGpu,
     idleKillSec,
   });
+  if (noSpec) manager.disableSpeculative = true;
 
   let bridge = null;
   let cleanedUp = false;
-  const cleanup = async () => {
+  const cleanup = async ({ quiet = false } = {}) => {
     if (cleanedUp) return;
     cleanedUp = true;
     removeActiveBridgeFile(baffleHome);
@@ -542,9 +585,9 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
     } catch {
       /* ignore */
     }
-    stderr.write('\n  [baffle serve] Tearing down ephemeral Modal GPU cluster…\n');
+    if (!quiet) stderr.write('\n  [baffle serve] Tearing down ephemeral Modal GPU cluster…\n');
     await manager.kill();
-    stderr.write('  [baffle serve] ✓ Cleanly stopped.\n');
+    if (!quiet) stderr.write('  [baffle serve] ✓ Cleanly stopped.\n');
   };
 
   const davaiStartPath = path.resolve(HERE, '..', '..', 'davai', 'src', 'ui', 'start.js');
@@ -552,6 +595,7 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
   const hasSiblingDavai = fs.existsSync(davaiStartPath) && fs.existsSync(davaiBaffleCfgPath);
   const interactiveTty = Boolean(stdout === process.stdout && process.stdout.isTTY && process.stdin.isTTY);
   const useCombinedInk = attachDavai !== undefined ? attachDavai : interactiveTty && hasSiblingDavai;
+  const useServeTui = shouldUseModalTui({ stdout, noTui });
 
   const ringLogs = [];
   const bridgeListeners = new Set();
@@ -585,6 +629,121 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
       notifyBridgeUi();
     }
   };
+
+  if (useServeTui) {
+    try {
+      return await withModalFlowTui(
+        {
+          mode: 'job',
+          title: 'Baffle E2EE Modal Bridge',
+          gpu: chosenGpu,
+          model: hfModel,
+          lora: lora || '',
+          ctxLen: maxModelLen || null,
+          specLabel: noSpec ? 'off' : '',
+        },
+        async (store, { unmountNow }) => {
+          manager.onTelemetry((ev) => {
+            if (ev.event === 'turn_complete' && ev.hw) {
+              bridgeLink.lastHw = ev.hw;
+              store.patch({ hw: ev.hw });
+              notifyBridgeUi();
+            } else if (ev.event === 'hw_telemetry') {
+              bridgeLink.lastHw = ev;
+              store.patch({ hw: ev });
+              notifyBridgeUi();
+            }
+          });
+
+          const st = await manager.spawn({
+            model: hfModel,
+            gpu: chosenGpu,
+            lora,
+            maxModelLen,
+            disableSpeculative: noSpec,
+            gpuSnapshot,
+            onLog: (line) => {
+              recordWorkerLog(line);
+              store.pushLog(line);
+            },
+          });
+
+          bridge = await startOpenAiBridge({
+            modalManager: manager,
+            host,
+            port,
+            apiKey,
+            modelAlias: model,
+          });
+          bridgeLink.baseURL = bridge.baseURL;
+
+          const bridgeMeta = {
+            baseURL: bridge.baseURL,
+            apiKey: bridge.apiKey,
+            model,
+            hfModel: st.model,
+            lora: st.lora || null,
+            gpu: st.gpu,
+            maxModelLen: st.maxModelLen,
+            workerUrl: st.workerUrl,
+            pubkeyBase64: st.workerPubKeyBase64,
+            pid: process.pid,
+            startedAt: new Date().toISOString(),
+          };
+          writeActiveBridgeFile(baffleHome, bridgeMeta);
+
+          if (useCombinedInk && hasSiblingDavai) {
+            const { pathToFileURL } = await import('node:url');
+            const [{ startTui }, { resolveBaffleOverrides }] = await Promise.all([
+              import(pathToFileURL(davaiStartPath).href),
+              import(pathToFileURL(davaiBaffleCfgPath).href),
+            ]);
+            const existingOverrides = {
+              ...(codeMode ? { DAVAI_CODE_MODE: 'true' } : {}),
+              ...(yolo ? { DAVAI_YOLO: 'true' } : {}),
+            };
+            const overrides = await resolveBaffleOverrides({
+              baffleArg: bridge.baseURL,
+              existingOverrides,
+              baffleHome,
+            });
+            // Hand terminal over cleanly from Modal spin-up pane to linked davai Ink REPL!
+            unmountNow();
+            stdout.write(
+              `\n  ✓ Baffle E2EE Bridge READY in ${((st.timings.spinupTotalMs || 0) / 1000).toFixed(1)}s — attaching linked davai Ink REPL…\n`,
+            );
+            return await startTui({
+              input: promptWords.join(' ').trim(),
+              cwd: davaiCwd,
+              overrides,
+              resume,
+              bridgeLink,
+            });
+          }
+
+          store.patch({
+            status: 'ready',
+            phase: `serving E2EE OpenAI /v1 (${((st.timings.spinupTotalMs || 0) / 1000).toFixed(1)}s boot)`,
+            lora: st.lora || '',
+            ctxLen: st.maxModelLen,
+            specLabel: st.speculative || 'off',
+            bridgeUrl: bridge.baseURL,
+          });
+
+          await new Promise((resolve) => {
+            process.once('SIGINT', resolve);
+            process.once('SIGTERM', resolve);
+            if (process.platform === 'win32') process.once('SIGBREAK', resolve);
+          });
+          return 0;
+        },
+        { onAbort: () => cleanup({ quiet: true }) },
+      );
+    } finally {
+      await cleanup();
+    }
+  }
+
   manager.onTelemetry((ev) => {
     if (ev.event === 'turn_complete' && ev.hw) {
       bridgeLink.lastHw = ev.hw;
@@ -623,6 +782,8 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
       gpu: chosenGpu,
       lora,
       maxModelLen,
+      disableSpeculative: noSpec,
+      gpuSnapshot,
       onLog: (line) => {
         lastServeLogAt = Date.now();
         recordWorkerLog(line);
@@ -712,6 +873,33 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
 }
 
 export async function runApplianceCli(argv = [], { stdout = process.stdout, stderr = process.stderr } = {}) {
+  if (argv[0] === 'update' || argv[0] === 'upgrade') {
+    const { spawnSync } = await import('node:child_process');
+    const updaterScript = path.resolve(HERE, '..', 'scripts', 'update-pi-appliance.sh');
+    let srcDir = path.resolve(HERE, '..');
+    let dryRun = false;
+    for (let i = 1; i < argv.length; i++) {
+      const a = argv[i];
+      if (a === '--dry-run' || a === '-n') dryRun = true;
+      else if (a === '--src') srcDir = path.resolve(argv[++i] || srcDir);
+      else if (a === '-h' || a === '--help') {
+        stdout.write(`Usage: baffle appliance update [--src <dir>] [--dry-run]\n`);
+        return 0;
+      } else throw new UsageError(`Unknown flag for \`baffle appliance update\`: ${a}`);
+    }
+    if (dryRun || process.platform !== 'linux') {
+      stdout.write(
+        `Baffle Pi Appliance Atomic Rollback-Safe Update Plan\n` +
+          `  Script : ${updaterScript}\n` +
+          `  Source : ${srcDir} -> /opt/baffle.next -> /opt/baffle (rollback: /opt/baffle.prev)\n` +
+          `  Run on Pi 4 / Pi 5: sudo bash ${updaterScript} --src ${srcDir}\n`,
+      );
+      return 0;
+    }
+    const res = spawnSync('bash', [updaterScript, '--src', srcDir], { stdio: 'inherit' });
+    return res.status ?? 1;
+  }
+
   let host = process.env.BAFFLE_APPLIANCE_HOST || '0.0.0.0';
   let port = Number(process.env.BAFFLE_APPLIANCE_PORT || 8080);
   let cwd = process.cwd();
@@ -720,7 +908,8 @@ export async function runApplianceCli(argv = [], { stdout = process.stdout, stde
     const a = argv[i];
     if (a === '-h' || a === '--help') {
       stdout.write(
-        `Usage: baffle appliance [--port 8080] [--host 0.0.0.0] [-C <dir>]\n\n` +
+        `Usage: baffle appliance [--port 8080] [--host 0.0.0.0] [-C <dir>]\n` +
+          `       baffle appliance update [--src <dir>] [--dry-run]\n\n` +
           `Starts Baffle in persistent 24/7 Home Appliance mode (Pi 4 / Pi 5 / Home Server):\n` +
           `  - Serves the VS Code + Jupyter + Pi-hole style Home App at / (and /app.html)\n` +
           `  - Enforces first-boot 1-click passphrase claim & HttpOnly LAN session cookies\n` +
@@ -834,16 +1023,53 @@ async function main() {
         : opts.maxTokens
           ? [BENCH_PROMPTS.short, { ...BENCH_PROMPTS.long, maxTokens: opts.maxTokens }]
           : null;
-      process.stdout.write(
-        `Baffle Forge Model Benchmark — ${targets.length} model(s), sequential ephemeral Modal spawns\n` +
-          targets.map((t) => `  ${t.model} @ ${t.gpu}`).join('\n') +
-          `\n  Prompts: ${opts.shortOnly ? `short-ack only (${opts.maxTokens || BENCH_PROMPTS.short.maxTokens} max tokens)` : `short-ack + long-decode (${longMaxTok} max tokens)`}\n`,
-      );
       const sweep = new ModelBenchSweep({
         targets,
         cooldownMs: opts.cooldownMs,
         prompts: benchPrompts,
       });
+      const { shouldUseModalTui, withModalFlowTui } = await import('../src/ui/ModalFlowPane.js');
+      if (shouldUseModalTui({ json: opts.json, noTui: opts.noTui })) {
+        const rows = await withModalFlowTui(
+          {
+            mode: 'bench',
+            title: 'Baffle Forge Multi-Model Benchmark',
+            subtitle: `${targets.length} model(s)`,
+            benchTotal: targets.length,
+          },
+          async (store) => {
+            sweep.on('target-start', (info) => {
+              store.patch({
+                benchIndex: info.index,
+                model: info.model,
+                gpu: info.gpu,
+                phase: 'allocating Modal container',
+              });
+            });
+            sweep.on('log', (l) => store.pushLog(l));
+            sweep.on('row', (row) => {
+              store.patch((prev) => ({ benchRows: [...prev.benchRows, row] }));
+            });
+            const outRows = await sweep.run();
+            store.patch({ status: 'done', phase: 'benchmark sweep complete' });
+            return outRows;
+          },
+          {
+            onAbort: () => {
+              sweep.aborted = true;
+              reapAllTrackedModalResourcesSync();
+            },
+          },
+        );
+        process.stdout.write(formatBenchReport(rows));
+        return rows.every((r) => r.instantiated) ? 0 : 1;
+      }
+
+      process.stdout.write(
+        `Baffle Forge Model Benchmark — ${targets.length} model(s), sequential ephemeral Modal spawns\n` +
+          targets.map((t) => `  ${t.model} @ ${t.gpu}`).join('\n') +
+          `\n  Prompts: ${opts.shortOnly ? `short-ack only (${opts.maxTokens || BENCH_PROMPTS.short.maxTokens} max tokens)` : `short-ack + long-decode (${longMaxTok} max tokens)`}\n`,
+      );
       const benchSig = () => {
         sweep.aborted = true;
         reapAllTrackedModalResourcesSync();
@@ -914,8 +1140,11 @@ async function main() {
               'sft_instruct.jsonl',
               'sft_tx_64ctx.jsonl',
               'sft_onpolicy_rft.jsonl',
+              'sft_distilled.jsonl',
               'sft_onpolicy_rft_v3.jsonl',
               'sft_onpolicy_rft_v4.jsonl',
+              'sft_onpolicy_rft_v5.jsonl',
+              'sft_onpolicy_rft_v6.jsonl',
               'dpo_pairs.jsonl',
               'dpo_onpolicy.jsonl',
             ]
@@ -975,15 +1204,38 @@ async function main() {
       }
       process.stdout.write(formatForgeDistillDryRun(cfg));
       const ctl = new ForgeDistillController(cfg);
+      const { shouldUseModalTui, withModalFlowTui } = await import('../src/ui/ModalFlowPane.js');
+      const useDistillTui = shouldUseModalTui({ dryRun: cfg.dryRun, noTui: cfg.noTui });
       const distSig = () => {
         reapAllTrackedModalResourcesSync();
         process.exit(130);
       };
-      process.once('SIGINT', distSig);
-      process.once('SIGTERM', distSig);
-      ctl.on('log', (line) => process.stderr.write(`  [modal] ${line}\n`));
+      if (!useDistillTui) {
+        process.once('SIGINT', distSig);
+        process.once('SIGTERM', distSig);
+        ctl.on('log', (line) => process.stderr.write(`  [modal] ${line}\n`));
+      }
       try {
-        const res = await ctl.run();
+        const res = useDistillTui
+          ? await withModalFlowTui(
+              {
+                mode: 'job',
+                title: cfg.stageOnly
+                  ? 'Baffle Forge HF Seed Stager ($0 CPU)'
+                  : 'Baffle Forge Sovereign Multi-Teacher Distiller',
+                subtitle: `${cfg.count} prompts`,
+                model: cfg.stageOnly ? `${cfg.sources.length} HF corpora` : cfg.teachers.map((t) => t.model.split('/').pop()).join(','),
+                gpu: cfg.stageOnly ? 'cpu' : cfg.teachers.map((t) => t.gpu).join(','),
+              },
+              async (store) => {
+                ctl.on('log', (line) => store.pushLog(line));
+                const outRes = await ctl.run();
+                store.patch({ status: 'done', phase: 'distillation complete' });
+                return outRes;
+              },
+              { onAbort: () => reapAllTrackedModalResourcesSync() },
+            )
+          : await ctl.run();
         if (res.staged) {
           const mixLines = Object.entries(res.bySource)
             .sort((a, b) => b[1] - a[1])
@@ -1184,7 +1436,7 @@ async function main() {
       process.stdout.write(JSON.stringify(summarizeForgeTelemetry(target.dir), null, 2) + '\n');
       return 0;
     }
-    if (['train', 'resume', 'merge', 'inspect', 'cache', 'push'].includes(sub)) {
+    if (['train', 'resume', 'merge', 'inspect', 'cache', 'push', 'opd'].includes(sub)) {
       const {
         ForgeTrainController,
         parseForgeTrainArgs,
@@ -1250,7 +1502,37 @@ async function main() {
         }
       }
 
-      // Non-TTY / `--plain` / `cache` / `inspect` live-streaming mode (streams BOTH tqdm/container logs AND events!)
+      // Utility Modal operations (`cache` | `inspect` | `push`): clean Ink TUI on interactive TTYs!
+      const { shouldUseModalTui, withModalFlowTui } = await import('../src/ui/ModalFlowPane.js');
+      if (shouldUseModalTui({ noTui: parsed.noTui })) {
+        const opTitle = parsed.pushOnly
+          ? `Baffle Forge Hub Uploader (${parsed.pushToHub})`
+          : parsed.cacheOnly
+            ? 'Baffle Forge Volume Weight Pre-Cacher ($0 CPU)'
+            : 'Baffle Forge Architecture & Linear Module Inspector';
+        await withModalFlowTui(
+          {
+            mode: 'job',
+            title: opTitle,
+            model: parsed.baseModel,
+            lora: parsed.cacheOnly ? (parsed.fromAdapter || '') : (parsed.adapterName || ''),
+            gpu: parsed.pushOnly || parsed.cacheOnly ? 'cpu' : parsed.gpu,
+          },
+          async (store) => {
+            ctl.on('log', (line) => store.pushLog(line));
+            ctl.on('event', (ev) => {
+              if (ev.event === 'stage' && ev.stage) store.patch({ phase: ev.stage.replace(/_/g, ' ') });
+            });
+            await ctl.start();
+            store.patch({ status: 'done', phase: 'complete' });
+          },
+          { onAbort: () => ctl.hardKill() },
+        );
+        process.stdout.write(`BAFFLE_FORGE_DONE ${JSON.stringify(ctl.doneMeta)}\n`);
+        return 0;
+      }
+
+      // Non-TTY / `--plain` live-streaming fallback
       const plainSig = () => {
         ctl.hardKill().finally(() => process.exit(130));
       };
@@ -1285,17 +1567,22 @@ async function main() {
         setModalPythonCmd,
         trackModalChildPid,
         untrackModalChildPid,
+        trackModalAppId,
+        untrackModalAppId,
         reapAllTrackedModalResourcesSync,
       } = await import('../src/baffle/modal_reaper.js');
+      const { shouldUseModalTui, withModalFlowTui } = await import('../src/ui/ModalFlowPane.js');
       let adapterName = 'inkling2_26b_bf_ops_v1';
       let gpu = 'RTX-PRO-6000';
       let force = false;
+      let noTui = false;
       const qArgs = rawArgv.slice(2);
       for (let i = 0; i < qArgs.length; i++) {
         const a = qArgs[i];
         if (a === '--adapter') adapterName = qArgs[++i] || adapterName;
         else if (a === '--gpu') gpu = qArgs[++i] || gpu;
         else if (a === '--force') force = true;
+        else if (a === '--plain' || a === '--no-tui') noTui = true;
         else if (!a.startsWith('-')) adapterName = a;
       }
       const quantScript = path.join(HERE, '..', 'baffle_modal', 'inkling_quant.py');
@@ -1311,6 +1598,59 @@ async function main() {
         gpu,
         ...(force ? ['--force'] : []),
       ];
+
+      if (shouldUseModalTui({ noTui })) {
+        const code = await withModalFlowTui(
+          {
+            mode: 'job',
+            title: 'Baffle Forge Inkling2 NVFP4 + MXFP8 Quantizer',
+            gpu,
+            model: 'thinkingmachines/Inkling-2-Mini',
+            lora: adapterName,
+          },
+          async (store) => {
+            let appId = null;
+            return await new Promise((resolve, reject) => {
+              const child = spawn(runner.cmd, fullArgs, {
+                stdio: ['ignore', 'pipe', 'pipe'],
+                windowsHide: true,
+                env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+              });
+              if (child.pid) trackModalChildPid(child.pid);
+              const onChunk = (buf) => {
+                for (const ln of String(buf).split(/[\r\n]+/)) {
+                  const clean = ln.trim();
+                  if (!clean) continue;
+                  const m = /\b(ap-[A-Za-z0-9]{12,})\b/.exec(clean);
+                  if (m && !appId) {
+                    appId = m[1];
+                    trackModalAppId(appId);
+                  }
+                  store.pushLog(clean);
+                }
+              };
+              child.stdout.on('data', onChunk);
+              child.stderr.on('data', onChunk);
+              child.on('error', reject);
+              child.on('close', (c) => {
+                if (child.pid) untrackModalChildPid(child.pid);
+                if (appId) untrackModalAppId(appId);
+                store.patch({
+                  status: (c ?? 0) === 0 ? 'done' : 'error',
+                  phase: (c ?? 0) === 0 ? 'quantization complete' : `exited with code ${c}`,
+                });
+                resolve(c ?? 0);
+              });
+            });
+          },
+          { onAbort: () => reapAllTrackedModalResourcesSync() },
+        );
+        if (code === 0) {
+          process.stdout.write(`✓ Quantized /cache/merged/${adapterName} -> NVFP4+MXFP8 on Modal ${gpu}\n`);
+        }
+        return code;
+      }
+
       process.stdout.write(`[forge quantize] Converting /cache/merged/${adapterName} -> Inkling2 NVFP4+MXFP8 on Modal ${gpu}…\n`);
       const quantSig = () => {
         reapAllTrackedModalResourcesSync();
@@ -1339,73 +1679,287 @@ async function main() {
       }
     }
     if (sub === 'eval') {
-      const { formatForgeEvalCard } = await import('../src/forge/index.js');
+      const {
+        formatForgeEvalCard,
+        formatForgeEvalSweepTable,
+        resolveEvalSweepTargets,
+      } = await import('../src/forge/index.js');
+      const { shouldUseModalTui, withModalFlowTui } = await import('../src/ui/ModalFlowPane.js');
+      const { reapAllTrackedModalResourcesSync } = await import('../src/baffle/modal_reaper.js');
+
       const hasArmWord = rawArgv[2] && !rawArgv[2].startsWith('-');
       const arm = hasArmWord && rawArgv[2].toUpperCase() === 'A0' ? 'A0' : 'A1';
       const rawTail = rawArgv.slice(hasArmWord ? 3 : 2);
       const parsedEvalArgs = parseBaffleArgs(rawTail);
-      let loraArg = null;
-      for (let i = 0; i < rawTail.length; i++) {
-        if (rawTail[i] === '--lora') loraArg = rawTail[++i] || null;
-      }
-      const s = await createBaffleSession({ overrides: parsedEvalArgs.overrides });
-      const evalSig = async (sig) => {
-        await s.teardown(`eval-signal:${sig}`);
-        process.exit(130);
-      };
-      process.once('SIGINT', evalSig);
-      process.once('SIGTERM', evalSig);
-      try {
-        let spinupSec = null;
-        if (parsedEvalArgs.modalGpu) {
-          const targetModel = parsedEvalArgs.overrides.BAFFLE_MODEL || 'ripple-65b-preview';
-          const effEvalGpu = parsedEvalArgs.modalGpu === 'auto' ? undefined : parsedEvalArgs.modalGpu;
-          process.stderr.write(
-            `[forge eval] Spawning ephemeral Modal ${(effEvalGpu || s.modalManager.gpuConfig.gpu).toUpperCase()} for ${targetModel}${loraArg ? ` (lora=${loraArg})` : ''}…\n`,
-          );
-          const st = await s.modalManager.spawn({
+      const suite = rawTail.includes('--extended') || rawTail.includes('--all')
+        ? 'extended'
+        : rawTail.includes('--code-mode')
+          ? 'code-mode'
+          : rawTail.includes('--core')
+            ? 'core'
+            : 'full';
+      const baseModelArg = parsedEvalArgs.overrides.BAFFLE_MODEL || 'ripple-65b-preview';
+      const targets = resolveEvalSweepTargets({
+        model: baseModelArg,
+        lora: parsedEvalArgs.lora ?? null,
+        loras: parsedEvalArgs.loras || '',
+        sweep: parsedEvalArgs.sweep || '',
+      });
+      const outDir = parsedEvalArgs.outDir ? path.resolve(parsedEvalArgs.outDir) : null;
+      if (outDir) fs.mkdirSync(outDir, { recursive: true });
+
+      const useEvalTui = shouldUseModalTui({
+        json: Boolean(parsedEvalArgs.json),
+        noTui: Boolean(parsedEvalArgs.noTui),
+      });
+
+      let activeSession = null;
+      const evaluateAllTargets = async (store = null) => {
+        const completed = [];
+        for (let ti = 0; ti < targets.length; ti++) {
+          const target = targets[ti];
+          const cachedReportFile = outDir ? path.join(outDir, `${target.label}.json`) : null;
+          if (cachedReportFile && fs.existsSync(cachedReportFile)) {
+            try {
+              const cachedRep = JSON.parse(fs.readFileSync(cachedReportFile, 'utf8'));
+              const entry = {
+                label: target.label,
+                model: target.model,
+                lora: target.lora || 'base',
+                spinupSec: cachedRep.spinupSec ?? null,
+                rep: cachedRep,
+                resumedFromDisk: true,
+              };
+              completed.push(entry);
+              store?.patch({
+                targetIndex: ti + 1,
+                completedTargets: [...completed],
+                phase: `loaded cached ${target.label}.json`,
+              });
+              continue;
+            } catch {
+              /* re-run corrupt JSON */
+            }
+          }
+
+          if (ti > 0 && parsedEvalArgs.modalGpu) {
+            store?.patch({ phase: 'cooldown 4s while Modal releases previous GPU…' });
+            await new Promise((r) => setTimeout(r, 4000));
+          }
+
+          const targetOverrides = {
+            ...parsedEvalArgs.overrides,
+            ...(target.model ? { BAFFLE_MODEL: target.model, BAFFLE_MODAL_MODEL: target.model } : {}),
+          };
+          const s = await createBaffleSession({ overrides: targetOverrides });
+          activeSession = s;
+
+          const effEvalGpu =
+            parsedEvalArgs.modalGpu === 'auto'
+              ? s.modalManager.gpuConfig.gpu
+              : parsedEvalArgs.modalGpu || s.router.name;
+
+          store?.patch({
+            targetIndex: ti + 1,
+            model: target.model,
+            lora: target.lora || s.modalManager?.activeLora || 'default',
             gpu: effEvalGpu,
-            model: targetModel,
-            lora: loraArg,
-            onLog: (l) => process.stderr.write(`  [modal] ${l}\n`),
+            ctxLen: parsedEvalArgs.maxModelLen || s.modalManager?.maxModelLen || null,
+            specLabel: parsedEvalArgs.noSpec ? 'off' : '',
+            phase: parsedEvalArgs.modalGpu ? 'allocating Modal container' : 'running evaluation suite',
+            taskDone: 0,
+            taskRows: [],
+            activeTask: null,
+            appId: null,
           });
-          spinupSec = (st.timings.spinupTotalMs || 0) / 1000;
-          process.stderr.write(
-            `[forge eval] ✓ E2EE worker ready in ${spinupSec.toFixed(1)}s — running [${arm}] benchmark…\n`,
-          );
+
+          try {
+            let spinupSec = null;
+            if (parsedEvalArgs.modalGpu) {
+              const spawnGpu = parsedEvalArgs.modalGpu === 'auto' ? undefined : parsedEvalArgs.modalGpu;
+              if (!store) {
+                process.stderr.write(
+                  `[forge eval] Spawning ephemeral Modal ${(spawnGpu || s.modalManager.gpuConfig.gpu).toUpperCase()} for ${target.model}${target.lora ? ` (lora=${target.lora})` : ''}…\n`,
+                );
+              }
+              const st = await s.modalManager.spawn({
+                gpu: spawnGpu,
+                model: target.model,
+                lora: target.lora,
+                maxModelLen: parsedEvalArgs.maxModelLen,
+                disableSpeculative: Boolean(parsedEvalArgs.noSpec),
+                onLog: (l) => {
+                  if (store) store.pushLog(l);
+                  else process.stderr.write(`  [modal] ${l}\n`);
+                },
+              });
+              spinupSec = (st.timings.spinupTotalMs || 0) / 1000;
+              if (store) {
+                store.patch({
+                  phase: `E2EE worker ready (${spinupSec.toFixed(1)}s) — running [${arm}/${suite}]`,
+                  lora: st.lora || (target.lora === 'base' ? 'base' : ''),
+                  ctxLen: st.maxModelLen,
+                  specLabel: st.speculative || 'off',
+                });
+              } else {
+                process.stderr.write(
+                  `[forge eval] ✓ E2EE worker ready in ${spinupSec.toFixed(1)}s — running [${arm}] benchmark…\n`,
+                );
+              }
+            }
+
+            const rep = await runForgeEval({
+              adapter: s.router,
+              arm,
+              suite,
+              padContext: Boolean(parsedEvalArgs.padContext),
+              evalBothCot: Boolean(parsedEvalArgs.evalBothCot),
+              onProgress: store
+                ? (ev) => {
+                    if (ev.type === 'suite-start') {
+                      store.patch({ taskTotal: ev.totalTasks, taskDone: 0, taskRows: [] });
+                    } else if (ev.type === 'task-start') {
+                      store.patch({
+                        phase: `evaluating ${ev.id}`,
+                        activeTask: {
+                          id: ev.id,
+                          index: ev.index,
+                          total: ev.total,
+                          bucketTokens: ev.bucketTokens,
+                          thinkingChars: 0,
+                          textChars: 0,
+                          preview: '',
+                          ttftMs: null,
+                          tokPerSec: 0,
+                        },
+                      });
+                    } else if (ev.type === 'task-stream') {
+                      store.patch((prev) => ({
+                        activeTask: prev.activeTask
+                          ? {
+                              ...prev.activeTask,
+                              ttftMs: ev.ttftMs,
+                              tokPerSec: ev.tokPerSec,
+                              thinkingChars: ev.thinkingChars,
+                              textChars: ev.textChars,
+                              preview: ev.preview,
+                            }
+                          : null,
+                      }));
+                    } else if (ev.type === 'task-done') {
+                      store.patch((prev) => ({
+                        taskDone: ev.index,
+                        activeTask: null,
+                        taskRows: [...prev.taskRows, ev.row],
+                      }));
+                    }
+                  }
+                : undefined,
+            });
+
+            const resolvedLora = s.modalManager?.activeLora || (target.lora === 'base' ? 'base' : target.lora) || null;
+            const enrichedRep = { ...rep, spinupSec, lora: resolvedLora, snapshotLabel: target.label };
+            if (cachedReportFile) {
+              fs.writeFileSync(cachedReportFile, JSON.stringify(enrichedRep, null, 2) + '\n', 'utf8');
+            }
+            completed.push({
+              label: target.label,
+              model: target.model,
+              lora: resolvedLora,
+              spinupSec,
+              rep: enrichedRep,
+            });
+            store?.patch({
+              completedTargets: [...completed],
+              phase: `completed ${target.label} (tearing down GPU…)`,
+            });
+          } finally {
+            await s.teardown('forge-eval');
+            activeSession = null;
+          }
         }
-        const suite = rawTail.includes('--extended') || rawTail.includes('--all')
-          ? 'extended'
-          : rawTail.includes('--code-mode')
-            ? 'code-mode'
-            : rawTail.includes('--core')
-              ? 'core'
-              : 'full';
-        const rep = await runForgeEval({
-          adapter: s.router,
-          arm,
-          suite,
-          padContext: rawTail.includes('--pad-context'),
-          evalBothCot: rawTail.includes('--eval-both-cot'),
-        });
-        if (parsedEvalArgs.json) {
-          process.stdout.write(JSON.stringify(rep, null, 2) + '\n');
-        } else {
+        return completed;
+      };
+
+      let completedEntries = [];
+      if (useEvalTui) {
+        completedEntries = await withModalFlowTui(
+          {
+            mode: 'eval',
+            title:
+              targets.length > 1
+                ? `Baffle Forge Lineage Sweep [${arm}/${suite}]`
+                : `Baffle Forge Eval [${arm}/${suite}]`,
+            subtitle: targets.length > 1 ? `${targets.length} snapshots` : '',
+            arm,
+            suite,
+            targetTotal: targets.length,
+            verbose: Boolean(parsedEvalArgs.verbose),
+          },
+          async (store) => {
+            const out = await evaluateAllTargets(store);
+            store.patch({ status: 'done', phase: 'evaluation complete' });
+            return out;
+          },
+          {
+            onAbort: async () => {
+              if (activeSession) await activeSession.teardown('eval-abort');
+              reapAllTrackedModalResourcesSync();
+            },
+          },
+        );
+      } else {
+        const evalSig = async (sig) => {
+          if (activeSession) await activeSession.teardown(`eval-signal:${sig}`);
+          reapAllTrackedModalResourcesSync();
+          process.exit(130);
+        };
+        process.once('SIGINT', evalSig);
+        process.once('SIGTERM', evalSig);
+        try {
+          completedEntries = await evaluateAllTargets(null);
+        } finally {
+          process.off('SIGINT', evalSig);
+          process.off('SIGTERM', evalSig);
+        }
+      }
+
+      if (outDir && completedEntries.length > 1) {
+        fs.writeFileSync(
+          path.join(outDir, 'sweep_summary.json'),
+          JSON.stringify({ arm, suite, count: completedEntries.length, snapshots: completedEntries }, null, 2) + '\n',
+          'utf8',
+        );
+      }
+
+      if (parsedEvalArgs.json) {
+        const payload =
+          completedEntries.length === 1
+            ? completedEntries[0].rep
+            : { arm, suite, count: completedEntries.length, snapshots: completedEntries };
+        process.stdout.write(JSON.stringify(payload, null, 2) + '\n');
+      } else {
+        for (const entry of completedEntries) {
           process.stdout.write(
             '\n' +
-              formatForgeEvalCard(rep, {
-                spinupSec,
-                lora: loraArg || s.modalManager?.activeLora || null,
+              formatForgeEvalCard(entry.rep, {
+                spinupSec: entry.spinupSec,
+                lora: entry.lora,
                 color: Boolean(process.stdout.isTTY),
                 verbose: Boolean(parsedEvalArgs.verbose),
               }) +
               '\n',
           );
         }
-      } finally {
-        process.off('SIGINT', evalSig);
-        process.off('SIGTERM', evalSig);
-        await s.teardown('forge-eval');
+        if (completedEntries.length > 1) {
+          process.stdout.write(
+            '\n' +
+              formatForgeEvalSweepTable(completedEntries, {
+                color: Boolean(process.stdout.isTTY),
+              }) +
+              '\n',
+          );
+        }
       }
       return 0;
     }
@@ -1416,6 +1970,7 @@ async function main() {
         ForgeRolloutController,
         validateForgeJsonlFile,
       } = await import('../src/forge/index.js');
+      const { shouldUseModalTui, withModalFlowTui } = await import('../src/ui/ModalFlowPane.js');
       const { reapAllTrackedModalResourcesSync } = await import('../src/baffle/modal_reaper.js');
       const home = resolveBaffleHome();
       const cfg = parseForgeRolloutArgs(rawArgv.slice(2), { home });
@@ -1423,16 +1978,42 @@ async function main() {
       if (cfg.dryRun) return 0;
 
       const ctl = new ForgeRolloutController(cfg);
+      const useRolloutTui = shouldUseModalTui({ dryRun: cfg.dryRun, noTui: cfg.noTui });
       const rollSig = () => {
         ctl.abort();
         reapAllTrackedModalResourcesSync();
         process.exit(130);
       };
-      process.once('SIGINT', rollSig);
-      process.once('SIGTERM', rollSig);
-      ctl.on('log', (line) => process.stderr.write(`  [modal] ${line}\n`));
+      if (!useRolloutTui) {
+        process.once('SIGINT', rollSig);
+        process.once('SIGTERM', rollSig);
+        ctl.on('log', (line) => process.stderr.write(`  [modal] ${line}\n`));
+      }
       try {
-        const res = await ctl.run();
+        const res = useRolloutTui
+          ? await withModalFlowTui(
+              {
+                mode: 'job',
+                title: 'Baffle Forge On-Policy Execution-Verified Rollouts (Phase 3 RFT)',
+                subtitle: `${cfg.count} tasks × K=${cfg.samples}`,
+                gpu: cfg.gpu,
+                model: cfg.model,
+                lora: cfg.lora || 'base',
+              },
+              async (store) => {
+                ctl.on('log', (line) => store.pushLog(line));
+                const outRes = await ctl.run();
+                store.patch({ status: 'done', phase: 'rollout verification complete' });
+                return outRes;
+              },
+              {
+                onAbort: () => {
+                  ctl.abort();
+                  reapAllTrackedModalResourcesSync();
+                },
+              },
+            )
+          : await ctl.run();
         const val = fs.existsSync(res.outBlended) && res.blendedV3Total > 0 ? validateForgeJsonlFile(res.outBlended) : null;
         const failStr = Object.entries(res.failureReasons || {})
           .sort((a, b) => b[1] - a[1])
@@ -1454,8 +2035,114 @@ async function main() {
         process.off('SIGTERM', rollSig);
       }
     }
+    if (sub === 'dflash' || sub === 'dflash2') {
+      const {
+        parseForgeDflashArgs,
+        formatForgeDflashDryRun,
+        computeOneMillionContextReadiness,
+        ForgeDflashController,
+      } = await import('../src/forge/index.js');
+      const { shouldUseModalTui, withModalFlowTui } = await import('../src/ui/ModalFlowPane.js');
+      const { reapAllTrackedModalResourcesSync } = await import('../src/baffle/modal_reaper.js');
+      const home = resolveBaffleHome();
+      const cfg = parseForgeDflashArgs(rawArgv.slice(2), { home });
+      if (!cfg.json) {
+        process.stdout.write(formatForgeDflashDryRun(cfg));
+      }
+      if (cfg.dryRun) {
+        if (cfg.json) process.stdout.write(JSON.stringify(cfg, null, 2) + '\n');
+        return 0;
+      }
+      if (cfg.mode === 'train' && (!cfg.sftFile || !fs.existsSync(cfg.sftFile))) {
+        process.stderr.write(`Missing SFT file ${cfg.sftFile} — run \`baffle forge dataset\` or \`baffle forge rollout\` first.\n`);
+        return 1;
+      }
+      const ctl = new ForgeDflashController(cfg);
+      const useDflashTui = shouldUseModalTui({
+        dryRun: cfg.dryRun,
+        json: cfg.json,
+        noTui: cfg.noTui,
+      });
+      const dfSig = () => {
+        reapAllTrackedModalResourcesSync();
+        process.exit(130);
+      };
+      if (!useDflashTui) {
+        process.once('SIGINT', dfSig);
+        process.once('SIGTERM', dfSig);
+        ctl.on('log', (line) => process.stderr.write(`  [modal] ${line}\n`));
+        ctl.on('event', (ev) => {
+          if (ev.event === 'telemetry') {
+            process.stdout.write(
+              `  [DFLASH ${ev.step}/${ev.total_steps}] loss=${ev.loss} (ema=${ev.loss_ema}) ‖∇‖=${ev.grad_norm} ${ev.step_ms}ms/it vram=${ev.vram_gib}GiB\n`,
+            );
+          } else if (ev.event === 'stage') {
+            process.stdout.write(`  [dflash:${ev.stage}] ${JSON.stringify(ev)}\n`);
+          }
+        });
+      }
+      try {
+        const res = useDflashTui
+          ? await withModalFlowTui(
+              {
+                mode: 'dflash',
+                title:
+                  cfg.mode === 'train'
+                    ? `Baffle Forge DFlash2 (k=16) Alignment -> /cache/dflash/${cfg.outName}`
+                    : cfg.gpuProbe
+                      ? 'Baffle Forge 1M + DFlash2 Live GPU Probe'
+                      : 'Baffle Forge 1M + DFlash2 Volume Preflight',
+                gpu: cfg.mode === 'train' || cfg.gpuProbe ? cfg.gpu : 'cpu',
+                model: cfg.model,
+                lora: cfg.lora || 'base',
+                ctxLen: cfg.ctxLen,
+                specLabel: 'dflash(k=16)',
+                dflashReadiness: computeOneMillionContextReadiness({
+                  model: cfg.model,
+                  gpu: cfg.gpu,
+                  ctxLen: cfg.ctxLen,
+                  lora: cfg.lora,
+                }),
+              },
+              async (store) => {
+                ctl.on('log', (line) => store.pushLog(line));
+                ctl.on('event', (ev) => {
+                  if (ev.event === 'telemetry') {
+                    store.patch((prev) => ({
+                      phase: `training step ${ev.step}/${ev.total_steps}`,
+                      dflashTicks: [...prev.dflashTicks, ev],
+                    }));
+                  } else if (ev.event === 'stage' && ev.stage) {
+                    store.patch({ phase: ev.stage.replace(/_/g, ' ') });
+                  }
+                });
+                const outRes = await ctl.run();
+                if (outRes?.gpuProbe?.regimes) {
+                  store.patch({ dflashRegimes: outRes.gpuProbe.regimes });
+                }
+                store.patch({ status: 'done', phase: 'complete' });
+                return outRes;
+              },
+              { onAbort: () => reapAllTrackedModalResourcesSync() },
+            )
+          : await ctl.run();
+        if (cfg.json) {
+          process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+        } else if (cfg.mode === 'train') {
+          process.stdout.write(
+            `\n✓ DFlash2 (k=16) aligned drafter saved to ${res.outDir} (loss_ema=${res.finalLossEma}, max_pos=${res.maxPositionEmbeddings}, ${res.elapsedSec}s)\n`,
+          );
+        } else {
+          process.stdout.write(`\n✓ DFlash2 + 1M Modal Volume check complete: ${JSON.stringify(res, null, 2)}\n`);
+        }
+        return res?.ok === false ? 1 : 0;
+      } finally {
+        process.off('SIGINT', dfSig);
+        process.off('SIGTERM', dfSig);
+      }
+    }
     process.stderr.write(
-      'Usage: baffle forge <profiles | pathclear | bench | dataset [outDir] | validate [files...] | distill | rollout | cache | inspect | train | resume | merge | push | quantize | eval [A0|A1] | jobs | diag>\n',
+      'Usage: baffle forge <profiles | pathclear | dflash | bench | dataset [outDir] | validate [files...] | distill | rollout | cache | inspect | train | resume | merge | push | quantize | eval [A0|A1] | jobs | diag>\n',
     );
     return 2;
   }

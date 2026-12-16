@@ -2,11 +2,13 @@
   "name": "baffle",
   "version": "0.1.0",
   "description": "Cross-platform ephemeral security-focused agentic harness, sentinel vault, E2EE open-weight router, and zero-friction SIP/modem runtime (bf_ops).",
+  "license": "AGPL-3.0-or-later AND Apache-2.0",
   "type": "module",
   "bin": {
     "baffle": "./bin/baffle.js"
   },
   "files": [
+    "LICENSE",
     "bin",
     "src",
     "baffle_modal",
@@ -40,6 +42,7 @@
     "libsodium-wrappers-sumo": "^0.7.15",
     "openai": "^6.10.0",
     "picomatch": "^4.0.3",
+    "playwright-core": "^1.56.0",
     "react": "^19.2.0"
   },
   "devDependencies": {

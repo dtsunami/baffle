@@ -81,13 +81,12 @@ Full port of davai's `useLineEditor` hook + `tokenizeRawInput` + `applyEditorEve
 | `/breadcrumbs` | `src/ui/commands.js` | Flight-recorder — baffle has audit chain instead |
 | `/events` | `src/ui/commands.js` | Harness event tracking |
 | `/prompts` | `src/agent/promptfork.js` | Prompt layer fork/diff — baffle has no prompt fork system |
-| Shell mode (Ctrl+S) | `src/ui/commands.js` | Direct shell execution — baffle has `shell` op with approval gate |
-| Code Mode tx REPL (Ctrl+X) | `src/ui/commands.js` | JS tx REPL — baffle has no equivalent concept |
+| Shell mode (Ctrl+S) | `src/ui/commands.js` | Direct shell execution — baffle routes shell strictly through the approval-gated `shell` op |
 | `HighlightedInput` syntax highlighting | `src/ui/highlight.jsx` | Visual polish; current inverse-cursor render is functional |
 | `PerfHud` component | `src/ui/PerfHud.jsx` | Dedicated throughput HUD |
 
 ## Design Notes
 
 - Baffle's editor render uses a simple inverse-cursor `Text` rather than davai's syntax-highlighted `HighlightedInput`. Functionally equivalent for a single-line-focused ops REPL; highlighting can be added later if desired.
-- Baffle does NOT port davai's shell mode / Code Mode — baffle's security model routes shell through the approval-gated `shell` op instead.
+- Baffle ports Code Mode (`src/harness/tx.js` + `src/ui/TxPane.js` via `Ctrl+X` / `/tx` with sentinel-safe hydration), while intentionally NOT porting direct `Ctrl+S` shell mode so all shell execution stays routed through the approval-gated `shell` op.
 - History records the original prompt text (with paste placeholders), matching davai. On replay across sessions, stale paste placeholders are left visible (known limitation, same as davai).

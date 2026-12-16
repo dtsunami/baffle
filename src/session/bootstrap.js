@@ -31,7 +31,7 @@ import { Sandbox } from '../harness/sandbox.js';
 import { Journal } from '../harness/journal.js';
 import { formatBfResults } from '../harness/executor.js';
 import { TX_STATE_FILE, saveBaffleTxState, restoreBaffleTxSession } from '../harness/tx.js';
-import { buildBaffleSystemPrompt, SWA_SYNTAX_ANCHOR } from '../harness/prompt.js';
+import { buildBaffleSystemPrompt, buildSwaSyntaxAnchor } from '../harness/prompt.js';
 import { BaffleAgent, compactMessagesInPlace, stripResidualThinkTags } from '../harness/loop.js';
 import { VoiceManager } from '../channels/voice/transport.js';
 import { AdversarialSwitchboard } from '../channels/voice/switchboard.js';
@@ -248,6 +248,28 @@ export async function createBaffleSession(opts = {}) {
     defaultGpu: effModalGpu,
     vault,
   });
+  const overrideMaxLen = Number(opts.overrides?.BAFFLE_MAX_MODEL_LEN || 0);
+  if (Number.isInteger(overrideMaxLen) && overrideMaxLen >= 4096) {
+    modalManager.configuredMaxModelLen = overrideMaxLen;
+    modalManager.maxModelLen = overrideMaxLen;
+  }
+  if (/^(1|true|yes)$/i.test(String(opts.overrides?.BAFFLE_DISABLE_SPECULATIVE || process.env.BAFFLE_DISABLE_SPECULATIVE || '').trim())) {
+    modalManager.disableSpeculative = true;
+  }
+  if (/^(1|true|yes)$/i.test(String(opts.overrides?.BAFFLE_MODAL_GPU_SNAPSHOT || process.env.BAFFLE_MODAL_GPU_SNAPSHOT || '').trim())) {
+    modalManager.gpuSnapshot = true;
+  }
+  if (opts.overrides?.BAFFLE_THINK_BUDGET !== undefined) {
+    const rawTb = String(opts.overrides.BAFFLE_THINK_BUDGET).trim();
+    modalManager.control({
+      action: 'set_budgets',
+      thinkBudget: /^(?:0|off|none|false)$/i.test(rawTb)
+        ? 0
+        : /^(?:auto|max|inf|)$/i.test(rawTb)
+          ? 'auto'
+          : Number(rawTb),
+    });
+  }
 
   // Build available ZDR sharding pool from all configured API keys
   const availableTargets = Object.entries(cfg.keys)
@@ -383,10 +405,11 @@ export async function createBaffleSession(opts = {}) {
             results: Array.isArray(ev.results) ? ev.results : [],
             errors: Array.isArray(ev.errors) ? ev.errors : [],
           });
+          const swaAnchor = buildSwaSyntaxAnchor({ codeMode: Boolean(cfg.codeMode), dialect: 'bf_ops' });
           const msgText =
             ev.status === 'denied'
-              ? `${formatted}\nStop or ask the operator before retrying.\n${SWA_SYNTAX_ANCHOR}`
-              : `Results of your bf_ops batch — continue or state your conclusion:\n\n${formatted}\n${SWA_SYNTAX_ANCHOR}`;
+              ? `${formatted}\nStop or ask the operator before retrying.\n${swaAnchor}`
+              : `Results of your bf_ops batch — continue or state your conclusion:\n\n${formatted}\n${swaAnchor}`;
           appendRoleMerged('user', msgText);
           restoredOpsResults++;
         }

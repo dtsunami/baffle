@@ -805,7 +805,11 @@ def _run_batch_vllm_impl(
                         base_temp = item.get("temperature")
                         if not isinstance(base_temp, (int, float)):
                             base_temp = family_spec.default_temperature or 0.3
-                        temp = float(base_temp) if (s_i == 0 or samples_per_teacher == 1) else min(0.85, float(base_temp) + 0.15 * s_i)
+                        temp = (
+                            float(base_temp)
+                            if (s_i == 0 or samples_per_teacher == 1)
+                            else min(max(0.85, float(base_temp)), float(base_temp) + 0.15 * s_i)
+                        )
                         payload = build_vllm_chat_payload(
                             model=eff_served_model,
                             messages=item["messages"],
@@ -813,6 +817,7 @@ def _run_batch_vllm_impl(
                             max_tokens=max_tokens,
                             temperature=temp,
                             stop_token_ids=stop_token_ids,
+                            reasoning_effort=str(item.get("reasoning_effort") or "low"),
                             chat_template_kwargs=item.get("chat_template_kwargs"),
                             mode="batch",
                             explicit_max_tokens=explicit_max_tokens,

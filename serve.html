@@ -259,6 +259,7 @@
             <option value="arex-2">BAAI/AREX-2 (27.2B Qwen3.8 3:1 Gated DeltaNet Hybrid)</option>
             <option value="qwen3.8-27b">Qwen/Qwen3.8-27B (27.2B 3:1 Gated DeltaNet Hybrid)</option>
             <option value="gemma-4-31b">google/gemma-4-31b-it (31B Dense)</option>
+            <option value="deepseek-v4.1-flash-1214">deepseek-ai/DeepSeek-V4.1-Flash-1214 (763B Parallel-Agentic MoE + MLA)</option>
             <option value="deepseek-v4.1-flash-1017">deepseek-ai/DeepSeek-V4.1-Flash-1017 (MoE + MLA)</option>
             <option value="deepseek-r1">deepseek-ai/DeepSeek-R1 (671B Reasoning MoE)</option>
           </select>
@@ -452,7 +453,8 @@ const MODELS = {
   'arex-2':                 { hf: 'BAAI/AREX-2',                            totalB: 27.2,   activeB: 27.2, layers: 16, kvH: 8, hd: 128, looped: false, moe: false, hybridDeltaNet: true },
   'qwen3.8-27b':            { hf: 'Qwen/Qwen3.8-27B',                       totalB: 27.2,   activeB: 27.2, layers: 16, kvH: 8, hd: 128, looped: false, moe: false, hybridDeltaNet: true },
   'gemma-4-31b':            { hf: 'google/gemma-4-31b-it',                  totalB: 31.0,   activeB: 31.0, layers: 60, kvH: 8, hd: 128, looped: false, moe: false },
-  'deepseek-v4.1-flash-1017': { hf: 'deepseek-ai/DeepSeek-V4.1-Flash-1017', totalB: 540.0,  activeB: 37.0, layers: 61, kvH: 1, hd: 576, looped: false, moe: true, mla: true },
+  'deepseek-v4.1-flash-1214': { hf: 'deepseek-ai/DeepSeek-V4.1-Flash-1214', totalB: 763.0,  activeB: 37.0, layers: 40, kvH: 1, hd: 576, looped: false, moe: true, mla: true },
+  'deepseek-v4.1-flash-1017': { hf: 'deepseek-ai/DeepSeek-V4.1-Flash-1017', totalB: 763.0,  activeB: 37.0, layers: 40, kvH: 1, hd: 576, looped: false, moe: true, mla: true },
   'deepseek-r1':            { hf: 'deepseek-ai/DeepSeek-R1',                totalB: 671.0,  activeB: 37.0, layers: 61, kvH: 1, hd: 576, looped: false, moe: true, mla: true },
 };
 
@@ -462,7 +464,7 @@ const PRESETS = {
   'ripple-2xb200':    { gpu: 'b200', tp: '2', model: 'ripple-65b', lora: 'ripple65b_bf_ops_v1', wbits: '16', kvbits: 'auto', loops: '3', ctx: '65536', seqs: '16', chunk: '512', spec: 'none', speck: '5', uva: '0', rparser: 'deepseek_r1' },
   'ergo-4xb200':      { gpu: 'b200', tp: '4', model: 'ergo', lora: '', wbits: '4', kvbits: 'auto', loops: '3', ctx: '65536', seqs: '32', chunk: '2048', spec: 'none', speck: '5', uva: '0', rparser: 'ergo' },
   'arex2-b200':       { gpu: 'b200', tp: '1', model: 'arex-2', lora: 'arex2_27b_bf_ops_v1', wbits: '16', kvbits: 'auto', loops: '3', ctx: '131072', seqs: '16', chunk: '512', spec: 'none', speck: '5', uva: '0', rparser: 'qwen3' },
-  'deepseek-4xb200':  { gpu: 'b200', tp: '4', model: 'deepseek-v4.1-flash-1017', lora: '', wbits: '4', kvbits: 'auto', loops: '3', ctx: '65536', seqs: '32', chunk: '2048', spec: 'dspark', speck: '5', uva: '0', rparser: 'deepseek_r1' },
+  'deepseek-4xb200':  { gpu: 'b200', tp: '4', model: 'deepseek-v4.1-flash-1214', lora: '', wbits: '4', kvbits: 'auto', loops: '3', ctx: '65536', seqs: '32', chunk: '2048', spec: 'dspark', speck: '5', uva: '0', rparser: 'deepseek_r1' },
 };
 
 function updateAll() {

@@ -699,11 +699,29 @@ export async function handleVoiceModemCommand(cmdLower, rest, argStr, deps) {
         push({ role: 'system', text: `✓ Marked 2-word SAS "${v.sas}" verified with peer!` });
         return true;
       }
+      if (sub === 'relay') {
+        const ep = rest[1] || '';
+        if (!ep) {
+          push({
+            role: 'info',
+            text: `CGNAT zero-knowledge UDP relay: ${process.env.BAFFLE_P2P_RELAY || 'none (direct STUN hole-punch only)'}\nUsage: /rendezvous relay <host:port | off>`,
+          });
+          return true;
+        }
+        if (ep.toLowerCase() === 'off' || ep.toLowerCase() === 'none') {
+          delete process.env.BAFFLE_P2P_RELAY;
+          push({ role: 'system', text: '✓ Disabled CGNAT UDP relay fallback (direct P2P only).' });
+        } else {
+          process.env.BAFFLE_P2P_RELAY = ep;
+          push({ role: 'system', text: `✓ Configured zero-knowledge CGNAT UDP relay fallback: ${ep}` });
+        }
+        return true;
+      }
       if (sub === 'status') {
         push({
           role: 'system',
           text: session.p2pSession
-            ? `Active P2P Encrypted SRTP Line -> ${session.p2pSession.peerIp}:${session.p2pSession.peerPort} · SAS: ${session.p2pSession.sas}` +
+            ? `Active P2P Encrypted SRTP Line -> ${session.p2pSession.peerIp}:${session.p2pSession.peerPort}${session.p2pSession.viaRelay ? ' [via CGNAT relay]' : ''} · SAS: ${session.p2pSession.sas}` +
               (session.srtpChannel ? ` (verified=${session.srtpChannel.sasVerified}, codec=${session.srtpChannel.codec})` : '')
             : 'No active rendezvous line. Place cell call on speakerphone and run `/rendezvous init` (Alice) & `/rendezvous join` (Bob).',
         });

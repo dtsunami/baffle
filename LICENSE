@@ -1,0 +1,27 @@
+Baffle Dual-Tiered Sovereignty License
+======================================
+
+Copyright (c) 2026 The Countervailing Stack / Baffle Contributors
+
+`baffle` is dual-licensed by subsystem as defined in `README.md` §5 Stage 2:
+
+1. Declarative Maneuver Library (`maneuvers/*.yaml`) & Protocol Specification (`bf_ops`):
+   Licensed under the **Apache License, Version 2.0** (`SPDX-License-Identifier: Apache-2.0`).
+   Community cancellation paths, statutory erasure/dispute templates, and protocol definitions
+   may be freely shared, remixed, and contributed without copyleft friction.
+   Full text: https://www.apache.org/licenses/LICENSE-2.0
+
+2. Runtime, Harness, Appliance Daemon, Active Deception Engine & Modal Workers
+   (`bin/`, `src/`, `baffle_modal/`, `scripts/`, `ios/`, `*.html`):
+   Licensed under the **GNU Affero General Public License v3.0 or later**
+   (`SPDX-License-Identifier: AGPL-3.0-or-later`).
+
+   This program is free software: you can redistribute it and/or modify it under the terms of
+   the GNU Affero General Public License as published by the Free Software Foundation, either
+   version 3 of the License, or (at your option) any later version.
+
+   This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+   without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+   See the GNU Affero General Public License for more details.
+
+   Full text: https://www.gnu.org/licenses/agpl-3.0.txt

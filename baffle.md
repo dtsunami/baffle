@@ -296,29 +296,29 @@ baffle/
 ## 8. Phased Implementation Plan & Handoff
 
 ### Phase 1: Cross-Platform Core, Vault & Sentinel Replay (`davai` $\rightarrow$ `baffle`)
-- [ ] Complete `G:\dfstar\baffle` (`"type": "module"`, Node 22+, zero native `node-gyp` dependencies; verify `npm test` on Windows first, CI matrix on `windows-latest`, `macos-latest`, `ubuntu-24.04-arm`).
-- [ ] Port `davai` `src/{config,providers,context,session,ui}` and `src/agent/{parser,journal,sandbox}` with `bf_ops` / `--baffle:NAME--` tags and sequential irreversible-op splitting.
-- [ ] Implement `vault/secretbox.js` + `baffle/{sanitizer,keymap}.js`:
-  * Prove that running a session writes **zero** raw secrets/PII into `transcript.jsonl` (only `@vault:*` and `@sym:*` sentinels), while `baffle --resume <id>` + vault passphrase cleanly re-hydrates the entire session for the agent and operator.
-- [ ] Add `router.js` (multi-provider turn rotation + OpenRouter `data_collection: "deny"`) and `modal/ephemeral_vllm.py` (`/modal spawn` $\rightarrow$ X25519 encrypted turns $\rightarrow$ `/modal kill` + `atexit` container destruction).
+- [x] Complete `G:\dfstar\baffle` (`"type": "module"`, Node 22+, zero native `node-gyp` dependencies; verified `npm test` on Windows + CI matrix on `windows-latest`, `macos-latest`, `ubuntu-latest`, `ubuntu-24.04-arm`).
+- [x] Port `davai` `src/{config,providers,context,session,ui}` and `src/harness/{parser,journal,sandbox,tx}` with `bf_ops` / `--baffle:NAME--` tags, transactional Copy-on-Write JS `tx` (`TxPane.js`), and sequential irreversible-op splitting.
+- [x] Implement `vault/secretbox.js` + `baffle/{sanitizer,keymap}.js`:
+  * Proved that running a session writes **zero** raw secrets/PII into `transcript.jsonl` (only `@vault:*` and `@sym:*` sentinels), while `baffle --resume <id>` + vault passphrase cleanly re-hydrates the entire session for the agent and operator.
+- [x] Add `router.js` (multi-provider turn rotation + OpenRouter `data_collection: "deny"`) and `baffle_modal/ephemeral_vllm.py` (`/modal spawn [--gpu-snapshot]` $\rightarrow$ X25519 encrypted turns $\rightarrow$ `/modal kill` + synchronous `modal_reaper.js` container destruction).
 
 ### Phase 2: Encrypted Modem, Acoustic iPhone "Baffle Pocket" Keyring & Session Sync
-- [ ] Implement `channels/modem/frame.js` (`0xBF01` + XChaCha20-Poly1305 PSK + Reed-Solomon `(255,223)` FEC + replay window) and `dsp_wasm.js` (`pstn-qpsk`, `bt-bpsk`, `voiced-formant-fsk`, `ggwave` WASM, and `Codec2` WASM voice compression).
-- [ ] Build **`src/ui/pocket/` ("Baffle Pocket" Offline iOS PWA)** + `acoustic_sync.js`:
-  * Zero-install offline Home-Screen web app using iOS WebAudio (`echoCancellation: false, noiseSuppression: false, autoGainControl: false`), WASM `ggwave` + `libsodium`, and encrypted `OPFS` / `IndexedDB` storage (plus optional `ios/` SwiftUI Secure Enclave shell).
-  * **Pure-Acoustic Key/Keymap Beam:** Chirp `@vault:*` keys and per-session `keymap.enc` (`< 2 KB`) directly between Windows $\leftrightarrow$ iPhone $\leftrightarrow$ Mac/Pi in ~2 seconds with zero network contact!
-  * **Two-Stage Bulk Session Sync:** Chirp a 1.2-second `0xBF59` ephemeral X25519 + SHA-256 ticket acoustically, then pull the Zstd-compressed, sentinel-redacted `transcript.jsonl` bundle over local LAN or encrypted zero-knowledge dead-drop—enabling seamless session handoff across PC, Mac, and Pi using your iPhone as the physical cryptographic courier!
-- [ ] Implement `audio/devices.js` using FFmpeg (`dshow`/`wasapi` on Windows, `avfoundation` on macOS, `pulse`/`alsa` on Linux/Pi) to route audio to/from any paired Bluetooth speaker (`DCR010`) or headset.
+- [x] Implement `channels/modem/frame.js` (`0xBF01` + XChaCha20-Poly1305 PSK + Reed-Solomon `(255,223)` FEC + replay window) and `dsp_wasm.js` (`pstn-qpsk`, `bt-bpsk`, `pstn-afsk`, `acoustic-fsk` 16-MFSK, and pure-JS LPC-10 `VoiceDrop` compression).
+- [x] Build **`src/ui/pocket/` ("Baffle Pocket" Offline iOS PWA)** + `acoustic_sync.js` + `coupler_workflow.js`:
+  * Zero-install offline Home-Screen web app using iOS WebAudio (`echoCancellation: false, noiseSuppression: false, autoGainControl: false`), pure-JS DSSS/CSS + Fountain-QR, and encrypted `IndexedDB` WebCrypto vault (plus `ios/BafflePocketApp.swift` SwiftUI Secure Enclave + FaceID shell).
+  * **Pure-Acoustic Key/Keymap Beam & 2FA (`0xBF2F`):** Chirp `@vault:*` keys, per-session `keymap.enc` (`< 2 KB`), and RFC 6238 2FA codes directly between Windows $\leftrightarrow$ iPhone $\leftrightarrow$ Mac/Pi in ~2 seconds with zero network contact!
+  * **Two-Stage Bulk Session Sync:** Chirp a 1.2-second `0xBF59` ephemeral ticket acoustically, then pull/re-seal the `0xBF5A` sentinel-redacted fleet archive over local LAN coupler—enabling seamless session handoff across PC, Mac, and Pi using your iPhone as the physical cryptographic courier!
+- [x] Implement `audio/devices.js` using FFmpeg (`dshow`/`wasapi` on Windows, `avfoundation` on macOS, `pulse`/`alsa` on Linux/Pi) to route audio to/from any paired Bluetooth speaker (`DCR010`) or headset.
 
 ### Phase 3: Ephemeral SIP Voice Line, Speakerphone-to-SRTP Rendezvous & `orata` Bridge
-- [ ] Build `channels/voice/sip_direct.js` (pure-JS SIP `REGISTER`/`INVITE`/`BYE` + RFC 2833 DTMF + `8 kHz` $\mu$-law RTP + `Expires: 0` clean unregister on process exit) for instant PSTN voice/modem lines on Win/Mac/Pi.
-- [ ] Build **`channels/modem/rendezvous.js` + `sip_srtp_p2p.js` (`werift` pure-JS ICE/STUN/DTLS-SRTP):**
-  * Test the **Speakerphone Cellular Call Upgrade**: place a normal cell call, turn on speakerphone on both ends, run `/rendezvous`, exchange 64-byte voiced-formant FSK tickets (~3.5s each way), UDP hole-punch direct P2P `48 kHz` encrypted Opus, verify the 2-word SAS, and hang up the cell call!
-- [ ] Add `ivr_hold.js` (cached DTMF menus + zero-token FFT hold-music detector), cascaded STT $\rightarrow$ mandate veto $\rightarrow$ TTS, `/sip takeover`, and `asterisk_audiosocket.js` (`orata` Pi bridge).
+- [x] Build `channels/voice/sip_direct.js` (pure-JS SIP `REGISTER`/`INVITE`/`BYE` + RFC 2833 DTMF + `8 kHz` $\mu$-law RTP + 2-leg RTP cell-whisper hairpin + `Expires: 0` clean unregister on process exit) for instant PSTN voice/modem lines on Win/Mac/Pi.
+- [x] Build **`channels/modem/rendezvous.js` + `sip_srtp_p2p.js` (pure-JS STUN + X25519/XChaCha20 SRTP + optional zero-knowledge CGNAT UDP relay fallback):**
+  * **Speakerphone Cellular Call Upgrade:** Exchange 86-byte RS-protected voiced-formant FSK tickets (~3.5s each way), UDP hole-punch direct P2P encrypted `pcm16-16k` / `ulaw-8k` / `voicedrop` (with automatic zero-knowledge relay fallback across symmetric CGNAT), verify the 2-word SAS, and hang up the cell call!
+- [x] Add `ivr_hold.js` (cached DTMF menus + zero-token FFT hold-music detector), cascaded STT (`whisper.cpp`) $\rightarrow$ mandate veto $\rightarrow$ TTS (`piper` / `espeak-ng` / OS TTS), `/sip takeover`, and `asterisk_audiosocket.js` (`orata` Pi bridge).
 
 ### Phase 4: Adversarial Web & Statutory Email Maneuvers (`countervail` Integration)
-- [ ] Port `countervail`'s YAML Maneuver + Standing Mandate engine, Playwright accessibility-tree channel, catch-all statutory email channel, and untrusted-input prompt-injection guard (`injection_guard.js`).
-- [ ] Ship initial maneuver pack (`cancel-subscription`, `gdpr-ccpa-erasure`, `dispute-junk-fee`, `operator-phone-errand`) with sentinel-scrubbed SHA-256 receipts.
+- [x] Port `countervail`'s YAML Maneuver + Standing Mandate engine, `playwright-core` accessibility-tree channel (`browser.js`), catch-all statutory email channel (`statutory.js`), and untrusted-input prompt-injection guard (`injection_guard.js`).
+- [x] Ship initial Apache-2.0 maneuver pack (`cancel-subscription`, `gdpr-ccpa-erasure`, `dispute-junk-fee`, `operator-phone-errand`) with sentinel-scrubbed SHA-256 receipts, plus Pi 4 / Pi 5 appliance installer & rollback-safe updater (`scripts/install-pi-appliance.sh`, `scripts/update-pi-appliance.sh`).
 
 ---
 

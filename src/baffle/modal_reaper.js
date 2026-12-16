@@ -18,6 +18,7 @@ export const BAFFLE_EPHEMERAL_DESCRIPTIONS = new Set([
   'baffle-ephemeral-e2ee',
   'baffle-forge-ephemeral',
   'baffle-forge-distill',
+  'baffle-forge-dflash',
   'baffle-inkling-quant',
 ]);
 
@@ -32,6 +33,7 @@ export function isBaffleModalApp(row) {
     low.includes('ephemeral_vllm.py') ||
     low.includes('forge_trainer.py') ||
     low.includes('forge_distill.py') ||
+    low.includes('forge_dflash.py') ||
     low.includes('inkling_quant.py')
   );
 }

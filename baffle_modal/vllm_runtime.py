@@ -283,6 +283,208 @@ def resolve_sharded_state_dir(
     return None
 
 
+def _read_safetensors_header(sf_path: Path) -> tuple[dict[str, Any], int]:
+    import struct
+
+    with open(sf_path, "rb") as f:
+        raw_len = f.read(8)
+        if len(raw_len) < 8:
+            raise ValueError(f"Truncated safetensors header in {sf_path}")
+        (hlen,) = struct.unpack("<Q", raw_len)
+        hdr = json.loads(f.read(hlen).decode("utf-8"))
+    return hdr, 8 + hlen
+
+
+def repair_merged_vocab_tail_from_base(
+    merged_dir: Path,
+    base_dir: Path,
+    *,
+    hf_vol: Any | None = None,
+    log_prefix: str = "[baffle-modal]",
+) -> dict[str, Any]:
+    """Restore truncated unreferenced tail vocabulary rows (`[len(tokenizer) : base_vocab_size]`) on merged
+    checkpoints where `forge_trainer.py` previously called `resize_token_embeddings(len(tokenizer))`!
+
+    Why this is critical for `Ripple-65B-Preview` + `DFlash2`:
+      - `Ripple-65B-Preview` has `len(tokenizer) == 100,278` (`0..100277`) but `config.vocab_size == 100,352`,
+        and `Ripple-65B-Preview-DFlash2` stores its trained parallel-drafting `mask_token_id = 100278` embedding
+        inside row `100278` of the target model's shared `model.embed_tokens.weight` + `lm_head.weight`!
+      - Shrinking `vocab_size` to `100,278` during PEFT merge zeroed out `embed_tokens[100278]` via vLLM's
+        `VocabParallelEmbedding` OOB mask, causing `0 / 3,056` (`0%`) speculative draft acceptance across all regimes.
+      - Pure-stdlib binary safetensors splicing appends the exact 74 untouched base BF16 rows (`740 KiB`) in ~1s
+        with zero `torch` / GPU overhead and commits the repaired shard to `baffle-hf-cache` once.
+    """
+    import struct
+
+    m_cfg_p = Path(merged_dir) / "config.json"
+    b_cfg_p = Path(base_dir) / "config.json"
+    if not m_cfg_p.is_file() or not b_cfg_p.is_file():
+        return {"repaired": False, "reason": "missing_config"}
+
+    m_cfg = json.loads(m_cfg_p.read_text(encoding="utf-8"))
+    b_cfg = json.loads(b_cfg_p.read_text(encoding="utf-8"))
+    m_vocab = int(m_cfg.get("vocab_size") or 0)
+    b_vocab = int(b_cfg.get("vocab_size") or 0)
+    if b_vocab <= 0 or m_vocab >= b_vocab:
+        return {"repaired": False, "vocabSize": m_vocab}
+
+    def _locate_shards(root: Path) -> dict[str, Path]:
+        idx_p = root / "model.safetensors.index.json"
+        if idx_p.is_file():
+            wm = json.loads(idx_p.read_text(encoding="utf-8")).get("weight_map", {})
+            return {k: root / v for k, v in wm.items() if k in ("model.embed_tokens.weight", "lm_head.weight")}
+        single = root / "model.safetensors"
+        if single.is_file():
+            return {"model.embed_tokens.weight": single, "lm_head.weight": single}
+        return {}
+
+    m_map = _locate_shards(Path(merged_dir))
+    b_map = _locate_shards(Path(base_dir))
+    target_keys = [k for k in ("model.embed_tokens.weight", "lm_head.weight") if k in m_map and k in b_map]
+    if not target_keys:
+        return {"repaired": False, "reason": "missing_vocab_tensors"}
+
+    # Group keys by merged shard so a single-file checkpoint (`model.safetensors`) updates both tensors in 1 pass
+    by_m_shard: dict[Path, list[str]] = {}
+    for tk in target_keys:
+        if m_map[tk].is_file() and b_map[tk].is_file():
+            by_m_shard.setdefault(m_map[tk], []).append(tk)
+
+    added_bytes_total = 0
+    repaired_tensors: list[str] = []
+
+    for m_shard, tkeys in by_m_shard.items():
+        m_hdr, m_data_start = _read_safetensors_header(m_shard)
+        tail_specs: dict[str, tuple[Path, int, int, int]] = {}
+        for tk in tkeys:
+            if tk not in m_hdr:
+                continue
+            b_shard = Path(os.path.realpath(b_map[tk]))
+            b_hdr, b_data_start = _read_safetensors_header(b_shard)
+            if tk not in b_hdr:
+                continue
+            m_info = m_hdr[tk]
+            b_info = b_hdr[tk]
+            m_shape = list(m_info.get("shape") or [])
+            b_shape = list(b_info.get("shape") or [])
+            if (
+                len(m_shape) != 2
+                or len(b_shape) != 2
+                or m_shape[1] != b_shape[1]
+                or m_info.get("dtype") != b_info.get("dtype")
+                or m_shape[0] >= b_shape[0]
+            ):
+                continue
+            b_s, b_e = int(b_info["data_offsets"][0]), int(b_info["data_offsets"][1])
+            m_s, m_e = int(m_info["data_offsets"][0]), int(m_info["data_offsets"][1])
+            row_bytes = (b_e - b_s) // int(b_shape[0])
+            if (b_e - b_s) != int(b_shape[0]) * row_bytes or (m_e - m_s) != int(m_shape[0]) * row_bytes:
+                continue
+            tail_file_off = b_data_start + b_s + int(m_shape[0]) * row_bytes
+            tail_byte_len = (int(b_shape[0]) - int(m_shape[0])) * row_bytes
+            tail_specs[tk] = (b_shard, tail_file_off, tail_byte_len, int(b_shape[0]))
+
+        if not tail_specs:
+            continue
+
+        ordered_items = sorted(
+            ((k, v) for k, v in m_hdr.items() if k != "__metadata__"),
+            key=lambda kv: int(kv[1]["data_offsets"][0]),
+        )
+        new_hdr: dict[str, Any] = {}
+        if "__metadata__" in m_hdr:
+            new_hdr["__metadata__"] = m_hdr["__metadata__"]
+
+        cur_off = 0
+        copy_plan: list[tuple[int, int, tuple[Path, int, int] | None]] = []
+        for k, v in ordered_items:
+            old_s, old_e = int(v["data_offsets"][0]), int(v["data_offsets"][1])
+            old_len = old_e - old_s
+            if k in tail_specs:
+                b_shard, tail_off, tail_len, new_rows = tail_specs[k]
+                new_len = old_len + tail_len
+                new_hdr[k] = {
+                    "dtype": v["dtype"],
+                    "shape": [new_rows, int(v["shape"][1])],
+                    "data_offsets": [cur_off, cur_off + new_len],
+                }
+                copy_plan.append((m_data_start + old_s, old_len, (b_shard, tail_off, tail_len)))
+                cur_off += new_len
+                added_bytes_total += tail_len
+                repaired_tensors.append(k)
+            else:
+                new_hdr[k] = {
+                    "dtype": v["dtype"],
+                    "shape": v["shape"],
+                    "data_offsets": [cur_off, cur_off + old_len],
+                }
+                copy_plan.append((m_data_start + old_s, old_len, None))
+                cur_off += old_len
+
+        hdr_bytes = json.dumps(new_hdr, separators=(",", ":")).encode("utf-8")
+        pad_n = (8 - (len(hdr_bytes) % 8)) % 8
+        if pad_n:
+            hdr_bytes += b" " * pad_n
+
+        tmp_shard = m_shard.with_name(f".{m_shard.name}.vocab_repair.tmp")
+        chunk_sz = 8 * 1024 * 1024
+        with open(m_shard, "rb") as rf, open(tmp_shard, "wb") as wf:
+            wf.write(struct.pack("<Q", len(hdr_bytes)))
+            wf.write(hdr_bytes)
+            for src_off, src_len, extra_tail in copy_plan:
+                rf.seek(src_off)
+                rem = src_len
+                while rem > 0:
+                    buf = rf.read(min(chunk_sz, rem))
+                    if not buf:
+                        raise IOError(f"Unexpected EOF reading {m_shard} at {src_off}")
+                    wf.write(buf)
+                    rem -= len(buf)
+                if extra_tail is not None:
+                    b_sh_p, t_off, t_len = extra_tail
+                    with open(b_sh_p, "rb") as bf:
+                        bf.seek(t_off)
+                        t_buf = bf.read(t_len)
+                        if len(t_buf) != t_len:
+                            raise IOError(f"Unexpected EOF reading tail rows from {b_sh_p}")
+                        wf.write(t_buf)
+        os.replace(tmp_shard, m_shard)
+
+    if not repaired_tensors:
+        return {"repaired": False, "vocabSize": m_vocab}
+
+    m_cfg["vocab_size"] = b_vocab
+    m_cfg_p.write_text(json.dumps(m_cfg, indent=2) + "\n", encoding="utf-8")
+
+    idx_p = Path(merged_dir) / "model.safetensors.index.json"
+    if idx_p.is_file():
+        try:
+            idx_obj = json.loads(idx_p.read_text(encoding="utf-8"))
+            if isinstance(idx_obj.get("metadata"), dict) and "total_size" in idx_obj["metadata"]:
+                idx_obj["metadata"]["total_size"] = int(idx_obj["metadata"]["total_size"]) + added_bytes_total
+                idx_p.write_text(json.dumps(idx_obj, indent=2) + "\n", encoding="utf-8")
+        except (OSError, ValueError):
+            pass
+
+    if hf_vol is not None:
+        try:
+            hf_vol.commit()
+        except Exception:
+            pass
+
+    print(
+        f"{log_prefix} Repaired merged checkpoint vocab_size {m_vocab} -> {b_vocab} "
+        f"({repaired_tensors}, +{added_bytes_total}B tail restored for DFlash2 mask_token_id!).",
+        flush=True,
+    )
+    return {
+        "repaired": True,
+        "previousVocabSize": m_vocab,
+        "newVocabSize": b_vocab,
+        "repairedTensors": repaired_tensors,
+    }
+
+
 def resolve_cached_model_dir(
     model_repo: str,
     hf_vol: Any | None = None,
@@ -343,7 +545,9 @@ def resolve_cached_model_dir(
     serving_merged = bool(merged_dir and merged_dir.is_dir())
     serving_lora = bool(not serving_merged and lora_peft_dir and lora_peft_dir.is_dir())
 
+    base_snapshot_dir = local_model_dir
     if serving_merged and merged_dir is not None:
+        repair_merged_vocab_tail_from_base(merged_dir, Path(base_snapshot_dir), hf_vol=hf_vol, log_prefix=log_prefix)
         local_model_dir = str(merged_dir)
         print(f"{log_prefix} Resolved merged fine-tuned checkpoint: {merged_dir}", flush=True)
     elif serving_lora and lora_peft_dir is not None:
@@ -410,22 +614,87 @@ def resolve_cached_model_dir(
     }
 
 
+def align_draft_config_max_position_embeddings(
+    draft_dir: str | Path | None,
+    target_ctx_len: int,
+    *,
+    log_prefix: str = "[baffle-modal]",
+) -> dict[str, Any]:
+    """Raise an NVMe-staged SWA + NoPE speculative drafter's `max_position_embeddings` (e.g. `DFlash2`
+    `131,072 -> 1,048,576`) so vLLM's `DraftModelSpeculatorConfig.max_model_len` does NOT clamp 1M target context!
+
+    Why this is architecturally exact for `RicursiveDFlash2Model`:
+      - Layers 0..3 use `sliding_attention` (`sliding_window=4096`) with standard dynamic FP32 RoPE (`theta=10000`),
+        so relative attention offsets stay strictly `<= 4096` while `cos_sin_cache` expands to `[1048576, 128]` (~256 MiB).
+      - Layer 4 uses `_NoRope` (`no_rope_layers=[4]`), which applies zero positional rotation.
+      - Because `no_rope_layers` is non-empty, vLLM's `_rope_only_sizes_cache()` returns `False` and refuses to
+        auto-raise `draft.max_position_embeddings` unless `config.json` itself declares `>= target_ctx_len`.
+    """
+    if not draft_dir or int(target_ctx_len or 0) <= 0:
+        return {"patched": False, "reason": "no_draft_or_ctx"}
+    d_path = Path(draft_dir)
+    cfg_p = d_path / "config.json"
+    if not cfg_p.is_file():
+        return {"patched": False, "reason": "missing_config_json"}
+    try:
+        cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"patched": False, "reason": "unreadable_config_json"}
+
+    cur_max = int(cfg.get("max_position_embeddings") or 0)
+    if cur_max >= target_ctx_len:
+        return {"patched": False, "maxPositionEmbeddings": cur_max}
+
+    has_swa_nope = bool(cfg.get("no_rope_layers")) and bool(cfg.get("sliding_window") or cfg.get("use_sliding_window"))
+    is_writable_nvme = str(d_path).startswith("/tmp/") or os.environ.get("BAFFLE_PATCH_DRAFT_CTX_INPLACE") == "1"
+    if not has_swa_nope:
+        return {"patched": False, "reason": "not_swa_nope_drafter", "maxPositionEmbeddings": cur_max}
+    if not is_writable_nvme:
+        return {"patched": False, "reason": "readonly_volume_path", "maxPositionEmbeddings": cur_max}
+
+    cfg["max_position_embeddings"] = int(target_ctx_len)
+    cfg_p.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    print(
+        f"{log_prefix} Extended DFlash2 SWA+NoPE draft max_position_embeddings {cur_max} -> {target_ctx_len} (1M speculative ctx unlocked).",
+        flush=True,
+    )
+    return {"patched": True, "previousMaxPositionEmbeddings": cur_max, "maxPositionEmbeddings": int(target_ctx_len)}
+
+
 def resolve_cached_draft_model_dir(
     draft_repo: str | None,
     *,
+    lora_name: str = "",
+    draft_checkpoint: str = "",
     stage_nvme: bool = True,
     log_prefix: str = "[baffle-modal]",
 ) -> str | None:
-    """Resolve & NVMe-stage an auxiliary speculative draft checkpoint (e.g. `ricursiveAI/Ripple-65B-Preview-DFlash2`,
-    8.08 GB BF16) from `/cache/hf/.baffle_cached_<sha>` into `/tmp/draft_model_nvme` without touching the network!
+    """Resolve & NVMe-stage an auxiliary speculative draft checkpoint into `/tmp/draft_model_nvme`!
+
+    Resolution precedence:
+      1. Explicit fine-tuned Volume drafter `/cache/dflash/<draft_checkpoint>` (if `draft_checkpoint` passed)
+      2. Paired fine-tuned Volume drafter `/cache/dflash/<lora_name>` (e.g. `DFlash2` aligned to `ripple65b_instruct_tx_64k_v4`!)
+      3. Cached HuggingFace drafter `/cache/hf/.baffle_cached_<sha>` (`ricursiveAI/Ripple-65B-Preview-DFlash2`)
     """
-    if not draft_repo:
-        return None
-    slug_hash = hashlib.sha256(draft_repo.encode("utf-8")).hexdigest()[:16]
-    marker = Path(f"/cache/hf/.baffle_cached_{slug_hash}")
-    if not marker.is_file():
-        return None
-    cand = marker.read_text(encoding="utf-8").strip()
+    cand: str = ""
+    for slug in (draft_checkpoint.strip(), lora_name.strip()):
+        if not slug:
+            continue
+        vol_dflash = Path(f"/cache/dflash/{slug}")
+        if (vol_dflash / "config.json").is_file() and any(vol_dflash.glob("*.safetensors")):
+            cand = str(vol_dflash)
+            print(f"{log_prefix} Matched fine-tuned Volume DFlash2 drafter: {vol_dflash}", flush=True)
+            break
+
+    if not cand:
+        if not draft_repo:
+            return None
+        slug_hash = hashlib.sha256(draft_repo.encode("utf-8")).hexdigest()[:16]
+        marker = Path(f"/cache/hf/.baffle_cached_{slug_hash}")
+        if not marker.is_file():
+            return None
+        cand = marker.read_text(encoding="utf-8").strip()
+
     if not cand or not Path(cand).is_dir():
         return None
     if stage_nvme:
@@ -462,7 +731,7 @@ def prepare_vllm_env(
     """
     vllm_env = dict(os.environ if base_env is None else base_env)
     vllm_env.pop("PYTORCH_CUDA_ALLOC_CONF", None)
-    if getattr(family_spec, "allow_long_max_model_len", False):
+    if getattr(family_spec, "allow_long_max_model_len", False) or getattr(family_spec, "speculative_draft_repo", None):
         vllm_env.setdefault("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
 
     variant = select_worker_variant(family_spec)
@@ -1014,9 +1283,19 @@ def build_vllm_chat_payload(
     eff_messages = messages if uses_sovereign_jinja else apply_harness_mode_to_messages(messages, norm_harness_kw)
 
     chat_tpl_kw: dict[str, Any] = {}
-    eff_re = str(reasoning_effort or "").strip().lower()
+    raw_re = (
+        chat_template_kwargs.get("reasoning_effort")
+        if isinstance(chat_template_kwargs, dict) and chat_template_kwargs.get("reasoning_effort") is not None
+        else reasoning_effort
+    )
+    eff_re = str(raw_re if raw_re is not None else "").strip().lower()
     if family_spec.supports_reasoning_effort_kwarg:
-        chat_tpl_kw["reasoning_effort"] = eff_re or "low"
+        if isinstance(raw_re, int) and not isinstance(raw_re, bool) and 1 <= raw_re <= 100:
+            chat_tpl_kw["reasoning_effort"] = raw_re
+        elif eff_re.isdigit() and 1 <= int(eff_re) <= 100:
+            chat_tpl_kw["reasoning_effort"] = int(eff_re)
+        else:
+            chat_tpl_kw["reasoning_effort"] = eff_re or "low"
     elif family_spec.supports_enable_thinking_kwarg:
         if eff_re in ("minimal", "none"):
             chat_tpl_kw["enable_thinking"] = False

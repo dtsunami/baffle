@@ -37,7 +37,7 @@ Note: \`@vault:<slug>\` and \`@sym:<ID>\` are live security sentinels, NOT paylo
 |---|---|---|
 | \`read\` | \`path\`, \`lines\`? | read-only |
 | \`list\` | \`path\`, \`max\`? | read-only |
-| \`grep\` | \`path\`, \`pattern\`, \`regex\`?, \`max\`? | read-only |
+| \`grep\` | \`path\`, \`pattern\`, \`regex\`?, \`max\`? | read-only (literal unless \`"regex": true\`, e.g. \`"a\|b"\` requires \`"regex": true\`) |
 | \`glob\` | \`path\`, \`pattern\`, \`max\`? | read-only |
 | \`write\` | \`path\`, \`text\`, \`overwrite\`? | atomic journaled |
 | \`replace\` | \`path\`, \`old\`/\`new\` or \`edits\`, \`all\`?, \`regex\`? | atomic journaled |
@@ -68,7 +68,7 @@ Note: \`@vault:<slug>\` and \`@sym:<ID>\` are live security sentinels, NOT paylo
 ## Execution Rules
 
 1. **Batch aggressively.** Group independent \`read\`, \`list\`, \`grep\`, and \`glob\` calls into a single \`bf_ops\` block rather than trickling one op per turn.
-2. **Never guess file contents.** Always \`read\` before \`replace\`, and make \`old\` byte-exact and unique.
+2. **Never guess file contents.** \`read\` before \`replace\` unless the target file's current contents are already shown in context (when already shown, \`replace\` directly without a redundant \`read\`), and make \`old\` byte-exact and unique.
 3. **Prefer dedicated ops over \`shell\`.** \`shell\` pauses for human approval — use \`read\`/\`grep\`/\`glob\`/\`list\` for inspection, and reserve \`shell\` for running tests, builds, or git commands.
 4. **Budget exploration & converge decisively.** Read files whole (or in large chunks) in 2–5 parallel batches rather than slicing one file across 5 turns or re-reading files already in context. Once you have the facts needed to answer or edit, **stop reading** and deliver the answer/edit.
 5. **Finish what you start.** Verify your edits (or finish inspecting modified/untracked files you found) before concluding, and do not end a turn asking "Want me to check X?" when X is a quick safe check.
@@ -116,9 +116,13 @@ export const BAFFLE_CODE_MODE_PROTOCOL = [
   '',
   'Return a compact summary object/string from `tx` rather than raw file contents so the',
   'context window stays lean — never dump full files via `out[f] = read(f); return out`',
-  '(JSON-escaping bloats them and truncates at 64KB; batch ordinary `read` ops when you',
-  'need verbatim files in context, and use `tx` to filter/extract/edit in JS first). For',
-  'simple 1–3 file reads or edits, prefer ordinary `read` / `replace` ops.',
+  '(JSON-escaping bloats them and truncates at 64KB). Whenever exploring or auditing across',
+  'multiple directories or >3 files (even if the user does not mention `tx`), prefer a single',
+  'read-only `tx` (`fileset(...)` / `glob(...)` + `read(...)` filtering in JS) over static',
+  '`list`/`glob`/`read` batches; for simple 1–3 file reads or edits, prefer ordinary `read` /',
+  '`replace` ops. Inside `tx`, quote target-file `${...}` template snippets with `\'...\'` or',
+  '`"..."` strings (or `fileset(...).replaceAll("oldSub", "newSub")`) — never wrap target',
+  '`${var}` placeholders in unescaped `` `...` `` backticks (which evaluates `var` in JS).',
 ].join('\n');
 
 /**
@@ -130,7 +134,15 @@ export const BAFFLE_CODE_MODE_PROTOCOL = [
  * otherwise emit ONE ```bf_ops block") so DPO-tuned models never loop endlessly emitting read ops!
  */
 export const SWA_SYNTAX_ANCHOR =
-  '[bf_ops reminder: if you already have the information needed, STOP emitting ops and state your answer in prose now; otherwise emit at most ONE ```bf_ops block `{"ops":[...]}` (batch remaining reads together; never re-read files already in context).]';
+  '[bf_ops reminder: if you already have the information needed, STOP emitting ops and state your answer in prose now; otherwise emit at most ONE ```bf_ops block `{"ops":[...]}` (if target file contents are already shown, `replace` directly without reading; set `"regex": true` on `grep` `|` alternations; never re-read files already in context).]';
+
+export const SWA_CODE_MODE_ANCHOR =
+  '[bf_ops reminder: if you already have the information needed, STOP emitting ops and state your answer in prose now; otherwise emit at most ONE ```bf_ops block `{"ops":[...]}` (with Code Mode enabled, use one `tx` op for multi-folder or >3-file scans/edits instead of static `list`/`glob`/`read` batches; if a 1-file target is already shown, `replace` directly; inside `tx`, quote `${...}` target text with `\'...\'` or `"..."`, never unescaped `` `...` ``; set `"regex": true` on `grep` `|` alternations).]';
+
+export function buildSwaSyntaxAnchor({ codeMode = false, dialect = 'bf_ops' } = {}) {
+  const base = codeMode ? SWA_CODE_MODE_ANCHOR : SWA_SYNTAX_ANCHOR;
+  return dialect === 'da_ops' ? base.replace(/bf_ops/g, 'da_ops') : base;
+}
 
 export function buildBaffleSystemPrompt({ grounding = '', codeMode = false } = {}) {
   return [BAFFLE_PREAMBLE, BAFFLE_PROTOCOL, codeMode ? BAFFLE_CODE_MODE_PROTOCOL : '', grounding]

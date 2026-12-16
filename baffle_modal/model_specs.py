@@ -189,8 +189,10 @@ MODEL_ALIASES: dict[str, str] = {
     "qwen3-30b-a3b": "Qwen/Qwen3-30B-A3B",
     "qwen3-32b": "Qwen/Qwen3-32B",
     "gemma-4-31b": "google/gemma-4-31b-it",
+    "deepseek-v4.1-flash-1214": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
     "deepseek-v4.1-flash-1017": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-    "deepseek-v4.1-flash": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    "deepseek-v4.1-flash": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    "deepseek-flash": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
     "deepseek-r1": "deepseek-ai/DeepSeek-R1",
     "deepseek-v3": "deepseek-ai/DeepSeek-V3",
     "kimi-k3.1-pro": "moonshotai/Kimi-K3.1-Pro",
@@ -425,9 +427,11 @@ FAMILY_SPECS: dict[str, ModelFamilySpec] = {
         speculative_draft_repo="ricursiveAI/Ripple-65B-Preview-DFlash2",
         speculative_method="dflash",
         speculative_num_tokens=16,
-        default_ctx_140g=262144,
+        default_ctx_140g=1048576,
         default_ctx_75g=65536,
         default_ctx_small=32768,
+        allow_long_max_model_len=True,
+        base_max_position_embeddings=2097152,
     ),
     # `Amazon-FMR/Ergo` — 1.1T MoE (256 routed experts/layer, 8 active + 1 shared), 55B active/token.
     # The default HF repo ships MXFP4 (626 GB); `-mxfp8` is 1.17 TB and `-bf16` is 2.22 TB.
@@ -468,10 +472,16 @@ FAMILY_SPECS: dict[str, ModelFamilySpec] = {
         use_unsloth_auto_lora_modules=True,
         instruction_part="<｜User｜>",
         response_part="<｜Assistant｜>",
+        supports_reasoning_effort_kwarg=True,
         use_nightly_vllm=False,
         reasoning_parser_candidates=("deepseek_v41", "deepseek_v4", "deepseek_v3", "deepseek_r1"),
-        default_temperature=0.2,
-        default_max_tokens=16384,
+        # DeepSeek-V4.1-Flash-1214 official card & Jinja template (`encoding/encoding.py`):
+        # calibrated for `temperature=1.0`, `top_p=1.0`, and accepts both `enable_thinking: bool`
+        # and `reasoning_effort` (`"none"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"` or int `1..100`).
+        default_temperature=1.0,
+        default_top_p=1.0,
+        supports_enable_thinking_kwarg=True,
+        default_max_tokens=32768,
         default_ctx_140g=65536,
         default_ctx_75g=32768,
         default_ctx_small=32768,

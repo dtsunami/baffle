@@ -840,13 +840,13 @@ describe('3. Post-Training SFT & Contrastive cDPO Flows (Engineer Next-Steps + C
     const { evaluateRolloutCandidate, sanitizeReplayAssistantTurn, parseForgeTrainArgs, ForgeTrainController } =
       await import('../src/forge/index.js');
 
-    expect(DEFAULT_RIPPLE_INSTRUCT_ADAPTER).toBe('ripple65b_instruct_tx_64k_v4');
-    expect(getModelSpec('ripple-65b-preview').defaultAdapter).toBe('ripple65b_instruct_tx_64k_v4');
+    expect(DEFAULT_RIPPLE_INSTRUCT_ADAPTER).toBe('ripple65b_instruct_tx_64k_v6');
+    expect(getModelSpec('ripple-65b-preview').defaultAdapter).toBe('ripple65b_instruct_tx_64k_v6');
     expect(getModelSpec('ripple-65b-preview').defaultServeGpu).toBe('1xb300');
 
-    const defaultRoV4 = parseForgeRolloutArgs([]);
-    expect(defaultRoV4.lora).toBe('ripple65b_instruct_tx_64k_v4');
-    expect(defaultRoV4.outBlended).toContain('sft_onpolicy_rft_v4.jsonl');
+    const defaultRoV6 = parseForgeRolloutArgs([]);
+    expect(defaultRoV6.lora).toBe('ripple65b_instruct_tx_64k_v6');
+    expect(defaultRoV6.outBlended).toContain('sft_onpolicy_rft_v7.jsonl');
 
     // 2-line inline `\n` on `replace` is rejected as an RFT winner (`perfect === false`), while `@NAME` passes!
     const allTasks = buildRolloutTasks({ count: 0 });

@@ -39,6 +39,7 @@ from baffle_modal.model_specs import (
     resolve_model_repo,
 )
 from baffle_modal.vllm_runtime import (
+    align_draft_config_max_position_embeddings,
     boot_vllm_and_wait_healthy,
     build_vllm_chat_payload,
     build_vllm_serve_cmd,
@@ -273,6 +274,7 @@ def _run_ephemeral_worker_impl(
     hf_token: str = "",
     lora_name: str = "",
     loop_passes: int = 0,
+    disable_speculative: bool = False,
 ) -> None:
     import httpx
     import uvicorn
@@ -342,7 +344,11 @@ def _run_ephemeral_worker_impl(
 
     # Resolve & NVMe-stage native `DFlash2` speculative drafter (`ricursiveAI/Ripple-65B-Preview-DFlash2`,
     # 8.08 GB BF16, 16-token parallel block drafting) when enabled and VRAM headroom >= 180 GiB (`1xB300` / `2xB200`)!
-    spec_disabled = os.environ.get("BAFFLE_DISABLE_SPECULATIVE", "").strip().lower() in ("1", "true", "yes")
+    spec_disabled = bool(disable_speculative) or os.environ.get("BAFFLE_DISABLE_SPECULATIVE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
     local_draft_dir: str | None = None
     if (
         not spec_disabled
@@ -350,24 +356,26 @@ def _run_ephemeral_worker_impl(
         and family_spec.speculative_draft_repo
         and total_cluster_vram_gib >= 180
     ):
+        draft_ckpt_override = os.environ.get("BAFFLE_DFLASH_CHECKPOINT", "").strip()
         local_draft_dir = resolve_cached_draft_model_dir(
             family_spec.speculative_draft_repo,
+            lora_name=lora_name,
+            draft_checkpoint=draft_ckpt_override,
             stage_nvme=True,
             log_prefix="[baffle-modal]",
         )
-        # `DFlash2` (`RicursiveDFlash2Model`) has `no_rope_layers=[4]`, so `_rope_only_sizes_cache` is False and vLLM
-        # enforces the draft's `max_position_embeddings: 131072` ceiling unless clamped — auto-align `effective_max_len`
-        # to `131072` when `DFlash2` is active so single-stream coding gets 16-token block speculation + 131k ctx!
+        # Extend staged NVMe `DFlash2` SWA-4096 + NoPE `max_position_embeddings` up to `effective_max_len` (e.g. `1,048,576`)
+        # instead of clamping `1xB300` down to `131,072`! Only clamp if `local_draft_dir` fell back to read-only `/cache/hf`.
         if local_draft_dir and effective_max_len > 131072:
-            try:
-                d_cfg_p = Path(local_draft_dir) / "config.json"
-                d_max_pos = int(json.loads(d_cfg_p.read_text(encoding="utf-8")).get("max_position_embeddings") or 131072)
-            except (OSError, ValueError):
-                d_max_pos = 131072
-            if effective_max_len > d_max_pos:
+            align_res = align_draft_config_max_position_embeddings(
+                local_draft_dir,
+                effective_max_len,
+                log_prefix="[baffle-modal]",
+            )
+            d_max_pos = int(align_res.get("maxPositionEmbeddings") or 131072)
+            if not align_res.get("patched") and effective_max_len > d_max_pos:
                 print(
-                    f"[baffle-modal] Aligning ctx={effective_max_len} -> {d_max_pos} to match DFlash2 16-token speculative drafter "
-                    f"(pass --no-spec for 1M non-speculative ctx).",
+                    f"[baffle-modal] Aligning ctx={effective_max_len} -> {d_max_pos} (unpatched drafter config ceiling).",
                     flush=True,
                 )
                 effective_max_len = d_max_pos
@@ -498,7 +506,6 @@ def _run_ephemeral_worker_impl(
     pub_key_b64 = base64.b64encode(bytes(priv_key.public_key)).decode("ascii")
     unseal_box = SealedBox(priv_key)
     last_activity = [time.monotonic()]
-
     first_turn_jit_synced = [False]
 
     def kill_everything() -> None:
@@ -512,6 +519,11 @@ def _run_ephemeral_worker_impl(
             pass
         os._exit(0)
 
+    def _on_first_turn_done() -> None:
+        if not first_turn_jit_synced[0]:
+            first_turn_jit_synced[0] = True
+            threading.Thread(target=_sync_jit_to_volume, daemon=True).start()
+
     def watchdog() -> None:
         while True:
             time.sleep(10)
@@ -520,359 +532,19 @@ def _run_ephemeral_worker_impl(
 
     threading.Thread(target=watchdog, daemon=True).start()
 
-    api = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
-
-    def unseal_json(body: dict) -> dict:
-        raw = unseal_box.decrypt(base64.b64decode(body["payload"]))
-        return json.loads(raw.decode("utf-8"))
-
-    def seal_stream_event(event_obj: dict, reply_key: bytes, seq: int) -> bytes:
-        pt = json.dumps(event_obj, separators=(",", ":")).encode("utf-8")
-        aad = f"baffle-stream-seq:{seq}".encode("ascii")
-        nonce = nacl_random(24)
-        ct = crypto_aead_xchacha20poly1305_ietf_encrypt(pt, aad, nonce, reply_key)
-        env = {
-            "seq": seq,
-            "cipher": "xchacha20-poly1305",
-            "nonce": base64.b64encode(nonce).decode("ascii"),
-            "ciphertext": base64.b64encode(ct).decode("ascii"),
-        }
-        return (json.dumps(env, separators=(",", ":")) + "\n").encode("utf-8")
-
-    # IMPORTANT: Because `from __future__ import annotations` is active, NEVER annotate nested route
-    # params with locally-imported `Request` / `StreamingResponse` (FastAPI evaluates stringified
-    # annotations against module globals, turning unresolved `req: Request` into a `422` query param!).
-    # Built-in `body: dict` + `response_model=None` resolves in Python builtins 100% cleanly!
-    def _sample_vllm_and_gpu_metrics() -> dict:
-        """Sample container-private vLLM `/metrics` (KV cache, prefix hits, preemptions, spec-decode)
-        plus NVML / nvidia-smi SM & HBM controller utilization for E2EE hardware replay!
-        """
-        snap: dict = {
-            "ts": round(time.time(), 4),
-            "monoMs": round(time.monotonic() * 1000, 2),
-            "model": model_repo,
-            "tp": tp_size,
-            "sm": sm_tag,
-        }
-        try:
-            r_m = httpx.get("http://127.0.0.1:8001/metrics", timeout=0.6)
-            if r_m.status_code == 200:
-                v_map: dict[str, float] = {}
-                for ln in r_m.text.splitlines():
-                    if not ln or ln.startswith("#"):
-                        continue
-                    parts = ln.split()
-                    if len(parts) < 2:
-                        continue
-                    raw_name = parts[0].split("{", 1)[0]
-                    try:
-                        val = float(parts[-1])
-                    except ValueError:
-                        continue
-                    v_map[raw_name] = v_map.get(raw_name, 0.0) + val
-                snap["kvUsagePct"] = round(
-                    (v_map.get("vllm:gpu_cache_usage_perc", v_map.get("vllm:kv_cache_usage_perc", 0.0))) * 100.0, 2
-                )
-                snap["runningReqs"] = int(v_map.get("vllm:num_requests_running", 0))
-                snap["waitingReqs"] = int(v_map.get("vllm:num_requests_waiting", 0))
-                snap["preemptions"] = int(v_map.get("vllm:num_preemptions_total", 0))
-                pf_q = v_map.get("vllm:gpu_prefix_cache_queries_total", v_map.get("vllm:prefix_cache_queries_total", 0.0))
-                pf_h = v_map.get("vllm:gpu_prefix_cache_hits_total", v_map.get("vllm:prefix_cache_hits_total", 0.0))
-                snap["prefixHitPct"] = round((pf_h / pf_q) * 100.0, 2) if pf_q > 0 else 0.0
-                sd_steps = v_map.get(
-                    "vllm:spec_decode_num_drafts_total",
-                    v_map.get("vllm:spec_decode_num_drafts", 0.0),
-                )
-                sd_d = v_map.get(
-                    "vllm:spec_decode_num_draft_tokens_total",
-                    v_map.get("vllm:spec_decode_num_draft_tokens", 0.0),
-                )
-                sd_a = v_map.get(
-                    "vllm:spec_decode_num_accepted_tokens_total",
-                    v_map.get("vllm:spec_decode_num_accepted_tokens", 0.0),
-                )
-                snap["specDraftSteps"] = int(sd_steps)
-                snap["specDraftTokens"] = int(sd_d)
-                snap["specAcceptedTokens"] = int(sd_a)
-                snap["specAcceptRate"] = round(sd_a / sd_d, 3) if sd_d > 0 else None
-                # Expected tokens emitted per target verification pass (`1 + accepted / draft_steps`):
-                # critical for `k=16` block drafters like DFlash2 where e.g. 38% per-slot acceptance = 7.1 tok/step!
-                snap["specMeanAcceptLen"] = round(1.0 + (sd_a / sd_steps), 2) if sd_steps > 0 else None
-                snap["promptTokTotal"] = int(v_map.get("vllm:prompt_tokens_total", 0))
-                snap["genTokTotal"] = int(v_map.get("vllm:generation_tokens_total", 0))
-        except Exception:
-            pass
-
-        try:
-            smi = subprocess.run(
-                [
-                    "nvidia-smi",
-                    "--query-gpu=utilization.gpu,utilization.memory,memory.used,memory.total,power.draw",
-                    "--format=csv,noheader,nounits",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=0.5,
-                check=False,
-            )
-            if smi.returncode == 0 and smi.stdout.strip():
-                rows = [r.split(",") for r in smi.stdout.strip().splitlines() if r.strip()]
-                sm_u = [float(x[0]) for x in rows if len(x) >= 4]
-                mem_u = [float(x[1]) for x in rows if len(x) >= 4]
-                used_mib = sum(float(x[2]) for x in rows if len(x) >= 4)
-                tot_mib = sum(float(x[3]) for x in rows if len(x) >= 4)
-                watts = sum(float(x[4]) for x in rows if len(x) >= 5 and x[4].strip() not in ("[N/A]", "N/A"))
-                if sm_u:
-                    snap["smUtilPct"] = round(sum(sm_u) / len(sm_u), 1)
-                    snap["hbmBwUtilPct"] = round(sum(mem_u) / len(mem_u), 1)
-                    snap["vramUsedGiB"] = round(used_mib / 1024.0, 2)
-                    snap["vramTotalGiB"] = round(tot_mib / 1024.0, 2)
-                    snap["powerW"] = round(watts, 1)
-        except Exception:
-            pass
-        return snap
-
-    @api.post("/e2ee/heartbeat", response_model=None)
-    async def heartbeat(body: dict):
-        _ = unseal_json(body)
-        last_activity[0] = time.monotonic()
-        return {"ok": True}
-
-    @api.post("/e2ee/telemetry", response_model=None)
-    async def telemetry(body: dict):
-        inner = unseal_json(body)
-        last_activity[0] = time.monotonic()
-        reply_key = base64.b64decode(inner["replyKey"])
-        snap = await asyncio.to_thread(_sample_vllm_and_gpu_metrics)
-        pt = json.dumps(snap, separators=(",", ":")).encode("utf-8")
-        nonce = nacl_random(24)
-        ct = crypto_aead_xchacha20poly1305_ietf_encrypt(pt, b"baffle-telemetry:0", nonce, reply_key)
-        return {
-            "seq": 0,
-            "cipher": "xchacha20-poly1305",
-            "nonce": base64.b64encode(nonce).decode("ascii"),
-            "ciphertext": base64.b64encode(ct).decode("ascii"),
-        }
-
-    active_stream_tasks: dict[str, asyncio.Task] = {}
-
-    async def _cancel_vllm_streams(exclude_id: str = "", target_id: str = "") -> int:
-        """Immediately tear down active container-local `127.0.0.1:8001` httpx streams so vLLM aborts
-        cancelled/preempted sequences in <1ms instead of letting zombie generations clog `max_num_seqs`!
-        """
-        targets: list[asyncio.Task] = []
-        if target_id:
-            t = active_stream_tasks.pop(target_id, None)
-            if t is not None:
-                targets.append(t)
-        else:
-            for sid in list(active_stream_tasks.keys()):
-                if sid != exclude_id:
-                    t = active_stream_tasks.pop(sid, None)
-                    if t is not None:
-                        targets.append(t)
-        for t in targets:
-            if not t.done():
-                t.cancel()
-        if targets:
-            await asyncio.gather(*targets, return_exceptions=True)
-        return len(targets)
-
-    @api.post("/e2ee/abort", response_model=None)
-    async def abort_stream(body: dict):
-        inner = unseal_json(body)
-        last_activity[0] = time.monotonic()
-        sid = str(inner.get("streamId") or "")
-        cancelled = await _cancel_vllm_streams(target_id=sid)
-        return {"ok": True, "cancelled": cancelled}
-
-    @api.post("/e2ee/shutdown", response_model=None)
-    async def shutdown(body: dict):
-        _ = unseal_json(body)
-        await _cancel_vllm_streams()
-        threading.Timer(0.1, kill_everything).start()
-        return {"ok": True}
-
-    @api.post("/e2ee/chat/stream", response_model=None)
-    async def chat_stream(body: dict):
-        last_activity[0] = time.monotonic()
-        inner = unseal_json(body)
-        reply_key = base64.b64decode(inner["replyKey"])
-        stream_id = str(inner.get("streamId") or f"s-{time.monotonic_ns()}")
-        if inner.get("cancelPrior", True):
-            await _cancel_vllm_streams(exclude_id=stream_id)
-
-        vllm_payload = build_vllm_chat_payload(
-            model=model_repo if serving_merged else (inner.get("lora") or model_repo),
-            messages=inner["messages"],
-            family_spec=family_spec,
-            max_tokens=inner.get("max_tokens"),
-            temperature=inner.get("temperature"),
-            top_p=inner.get("top_p"),
-            top_k=inner.get("top_k"),
-            presence_penalty=inner.get("presence_penalty"),
-            bad_words=inner.get("bad_words"),
-            stop_token_ids=stop_token_ids,
-            reasoning_effort=inner.get("reasoning_effort", "low"),
-            chat_template_kwargs=inner.get("chat_template_kwargs"),
-            stream=True,
-            guided_protocol=bool(inner.get("guidedProtocol")),
-            mode="interactive",
-            ctx_len=effective_max_len,
-        )
-
-        q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=64)
-
-        async def _pump_vllm() -> None:
-            seq = 0
-            req_t0 = time.monotonic()
-            prev_tok_t = req_t0
-            first_tok_emitted = False
-            vllm_finish_reason: str | None = None
-            try:
-                async with httpx.AsyncClient(timeout=None) as client:
-                    active_payload = dict(vllm_payload)
-                    for _attempt in range(2):
-                        async with client.stream(
-                            "POST",
-                            "http://127.0.0.1:8001/v1/chat/completions",
-                            json=active_payload,
-                        ) as resp:
-                            if resp.status_code >= 400:
-                                err_body = (await resp.aread()).decode("utf-8", errors="replace")
-                                clamped = (
-                                    clamp_max_tokens_from_400(err_body)
-                                    if (_attempt == 0 and resp.status_code == 400)
-                                    else None
-                                )
-                                if clamped is not None and clamped < int(active_payload.get("max_tokens", 8192)):
-                                    active_payload["max_tokens"] = clamped
-                                    continue
-                                await q.put(
-                                    seal_stream_event(
-                                        {
-                                            "t": "error",
-                                            "status": resp.status_code,
-                                            "message": f"vLLM HTTP {resp.status_code}: {err_body[:600]}",
-                                        },
-                                        reply_key,
-                                        seq,
-                                    )
-                                )
-                                return
-                            async for raw_line in resp.aiter_lines():
-                                now_t = time.monotonic()
-                                last_activity[0] = now_t
-                                if not raw_line.startswith("data: "):
-                                    continue
-                                data_str = raw_line[6:].strip()
-                                if data_str == "[DONE]":
-                                    # Archive first-request Triton/FlashInfer JIT kernels once after Turn 1!
-                                    if not first_turn_jit_synced[0]:
-                                        first_turn_jit_synced[0] = True
-                                        threading.Thread(target=_sync_jit_to_volume, daemon=True).start()
-                                    hw_end = await asyncio.to_thread(_sample_vllm_and_gpu_metrics)
-                                    await q.put(
-                                        seal_stream_event(
-                                            {
-                                                "t": "telem",
-                                                "elapsedMs": round((now_t - req_t0) * 1000, 2),
-                                                **hw_end,
-                                            },
-                                            reply_key,
-                                            seq,
-                                        )
-                                    )
-                                    seq += 1
-                                    stop_reason = "max_tokens" if vllm_finish_reason == "length" else "end_turn"
-                                    await q.put(seal_stream_event({"t": "stop", "reason": stop_reason}, reply_key, seq))
-                                    seq += 1
-                                    break
-                                chunk = json.loads(data_str)
-                                if chunk.get("usage"):
-                                    u = chunk["usage"]
-                                    await q.put(
-                                        seal_stream_event(
-                                            {
-                                                "t": "usage",
-                                                "in": u.get("prompt_tokens", 0),
-                                                "out": u.get("completion_tokens", 0),
-                                            },
-                                            reply_key,
-                                            seq,
-                                        )
-                                    )
-                                    seq += 1
-                                choices = chunk.get("choices") or []
-                                if not choices:
-                                    continue
-                                if choices[0].get("finish_reason"):
-                                    vllm_finish_reason = choices[0]["finish_reason"]
-                                delta = choices[0].get("delta") or {}
-                                reasoning = delta.get("reasoning_content") or delta.get("reasoning")
-                                content = delta.get("content")
-                                if reasoning or content:
-                                    itl_ms = round((now_t - (req_t0 if not first_tok_emitted else prev_tok_t)) * 1000, 3)
-                                    first_tok_emitted = True
-                                    prev_tok_t = now_t
-                                else:
-                                    itl_ms = 0.0
-                                if reasoning:
-                                    await q.put(
-                                        seal_stream_event(
-                                            {"t": "thinking", "delta": reasoning, "itlMs": itl_ms},
-                                            reply_key,
-                                            seq,
-                                        )
-                                    )
-                                    seq += 1
-                                if content:
-                                    await q.put(
-                                        seal_stream_event(
-                                            {"t": "text", "delta": content, "itlMs": itl_ms},
-                                            reply_key,
-                                            seq,
-                                        )
-                                    )
-                                    seq += 1
-                            break
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                try:
-                    q.put_nowait(
-                        seal_stream_event(
-                            {"t": "error", "status": 502, "message": f"vLLM stream error: {exc}"},
-                            reply_key,
-                            seq,
-                        )
-                    )
-                except asyncio.QueueFull:
-                    pass
-            finally:
-                active_stream_tasks.pop(stream_id, None)
-                try:
-                    q.put_nowait(None)
-                except asyncio.QueueFull:
-                    pass
-
-        pump_task = asyncio.create_task(_pump_vllm())
-        active_stream_tasks[stream_id] = pump_task
-
-        async def event_generator():
-            try:
-                while True:
-                    item = await q.get()
-                    if item is None:
-                        break
-                    yield item
-            finally:
-                active_stream_tasks.pop(stream_id, None)
-                if not pump_task.done():
-                    pump_task.cancel()
-                    await asyncio.gather(pump_task, return_exceptions=True)
-
-        return StreamingResponse(event_generator(), media_type="application/x-ndjson")
+    api = create_e2ee_fastapi_app(
+        unseal_box=unseal_box,
+        model_repo=model_repo,
+        family_spec=family_spec,
+        serving_merged=serving_merged,
+        effective_max_len=effective_max_len,
+        stop_token_ids=stop_token_ids,
+        tp_size=tp_size,
+        sm_tag=sm_tag,
+        last_activity=last_activity,
+        on_shutdown=kill_everything,
+        on_first_turn_done=_on_first_turn_done,
+    )
 
     # 4. Open Modal Tunnel INSIDE the GPU container and print authenticated E2EE handshake + phase timings!
     with modal.forward(8000) as tunnel:
@@ -912,8 +584,11 @@ def run_ephemeral_worker(
     hf_token: str = "",
     lora_name: str = "",
     loop_passes: int = 0,
+    disable_speculative: bool = False,
 ) -> None:
-    _run_ephemeral_worker_impl(model_repo, tp_size, max_model_len, idle_kill_sec, hf_token, lora_name, loop_passes)
+    _run_ephemeral_worker_impl(
+        model_repo, tp_size, max_model_len, idle_kill_sec, hf_token, lora_name, loop_passes, disable_speculative
+    )
 
 
 # `Amazon-FMR/Ergo` ships `model_type: ergo` / `ErgoForCausalLM` with NO `auto_map` and NO `.py`
@@ -966,8 +641,11 @@ def run_ephemeral_worker_ergo(
     hf_token: str = "",
     lora_name: str = "",
     loop_passes: int = 0,
+    disable_speculative: bool = False,
 ) -> None:
-    _run_ephemeral_worker_impl(model_repo, tp_size, max_model_len, idle_kill_sec, hf_token, lora_name, loop_passes)
+    _run_ephemeral_worker_impl(
+        model_repo, tp_size, max_model_len, idle_kill_sec, hf_token, lora_name, loop_passes, disable_speculative
+    )
 
 
 @app.function(
@@ -986,8 +664,11 @@ def run_ephemeral_worker_nightly(
     hf_token: str = "",
     lora_name: str = "",
     loop_passes: int = 0,
+    disable_speculative: bool = False,
 ) -> None:
-    _run_ephemeral_worker_impl(model_repo, tp_size, max_model_len, idle_kill_sec, hf_token, lora_name, loop_passes)
+    _run_ephemeral_worker_impl(
+        model_repo, tp_size, max_model_len, idle_kill_sec, hf_token, lora_name, loop_passes, disable_speculative
+    )
 
 
 def _setup_cuda13_toolkit() -> tuple[Path, list[str], list[str]]:
@@ -1314,6 +995,388 @@ _SNAPSHOT_CLS_KWARGS: dict = {
 }
 
 
+E2EE_REQUIRED_ROUTES: tuple[str, ...] = (
+    "/e2ee/heartbeat",
+    "/e2ee/telemetry",
+    "/e2ee/abort",
+    "/e2ee/shutdown",
+    "/e2ee/chat/stream",
+)
+
+
+def create_e2ee_fastapi_app(
+    *,
+    unseal_box: Any,
+    model_repo: str,
+    family_spec: Any,
+    serving_merged: bool,
+    effective_max_len: int,
+    stop_token_ids: list[int] | None = None,
+    tp_size: int = 1,
+    sm_tag: str = "gpu",
+    last_activity: list[float] | None = None,
+    on_shutdown: Any = None,
+    on_first_turn_done: Any = None,
+    vllm_port: int = 8001,
+) -> Any:
+    """Construct the complete FastAPI E2EE server shared across standard ephemeral workers
+    (`_run_ephemeral_worker_impl`) and GPU-memory-snapshotted workers (`SnapshotE2eeWorker`).
+    """
+    import httpx
+    from fastapi import FastAPI
+    from fastapi.responses import StreamingResponse
+    from nacl.bindings import crypto_aead_xchacha20poly1305_ietf_encrypt
+    from nacl.utils import random as nacl_random
+
+    activity = last_activity if last_activity is not None else [time.monotonic()]
+    shutdown_cb = on_shutdown if callable(on_shutdown) else (lambda: os._exit(0))
+    api = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+
+    def unseal_json(body: dict) -> dict:
+        raw = unseal_box.decrypt(base64.b64decode(body["payload"]))
+        return json.loads(raw.decode("utf-8"))
+
+    def seal_stream_event(event_obj: dict, reply_key: bytes, seq: int) -> bytes:
+        pt = json.dumps(event_obj, separators=(",", ":")).encode("utf-8")
+        aad = f"baffle-stream-seq:{seq}".encode("ascii")
+        nonce = nacl_random(24)
+        ct = crypto_aead_xchacha20poly1305_ietf_encrypt(pt, aad, nonce, reply_key)
+        env = {
+            "seq": seq,
+            "cipher": "xchacha20-poly1305",
+            "nonce": base64.b64encode(nonce).decode("ascii"),
+            "ciphertext": base64.b64encode(ct).decode("ascii"),
+        }
+        return (json.dumps(env, separators=(",", ":")) + "\n").encode("utf-8")
+
+    # IMPORTANT: Because `from __future__ import annotations` is active, NEVER annotate nested route
+    # params with locally-imported `Request` / `StreamingResponse` (FastAPI evaluates stringified
+    # annotations against module globals, turning unresolved `req: Request` into a `422` query param!).
+    # Built-in `body: dict` + `response_model=None` resolves in Python builtins 100% cleanly!
+    def _sample_vllm_and_gpu_metrics() -> dict:
+        snap: dict = {
+            "ts": round(time.time(), 4),
+            "monoMs": round(time.monotonic() * 1000, 2),
+            "model": model_repo,
+            "tp": tp_size,
+            "sm": sm_tag,
+        }
+        try:
+            r_m = httpx.get(f"http://127.0.0.1:{vllm_port}/metrics", timeout=0.6)
+            if r_m.status_code == 200:
+                v_map: dict[str, float] = {}
+                for ln in r_m.text.splitlines():
+                    if not ln or ln.startswith("#"):
+                        continue
+                    parts = ln.split()
+                    if len(parts) < 2:
+                        continue
+                    raw_name = parts[0].split("{", 1)[0]
+                    try:
+                        val = float(parts[-1])
+                    except ValueError:
+                        continue
+                    v_map[raw_name] = v_map.get(raw_name, 0.0) + val
+                snap["kvUsagePct"] = round(
+                    (v_map.get("vllm:gpu_cache_usage_perc", v_map.get("vllm:kv_cache_usage_perc", 0.0))) * 100.0, 2
+                )
+                snap["runningReqs"] = int(v_map.get("vllm:num_requests_running", 0))
+                snap["waitingReqs"] = int(v_map.get("vllm:num_requests_waiting", 0))
+                snap["preemptions"] = int(v_map.get("vllm:num_preemptions_total", 0))
+                pf_q = v_map.get("vllm:gpu_prefix_cache_queries_total", v_map.get("vllm:prefix_cache_queries_total", 0.0))
+                pf_h = v_map.get("vllm:gpu_prefix_cache_hits_total", v_map.get("vllm:prefix_cache_hits_total", 0.0))
+                snap["prefixHitPct"] = round((pf_h / pf_q) * 100.0, 2) if pf_q > 0 else 0.0
+                sd_steps = v_map.get(
+                    "vllm:spec_decode_num_drafts_total",
+                    v_map.get("vllm:spec_decode_num_drafts", 0.0),
+                )
+                sd_d = v_map.get(
+                    "vllm:spec_decode_num_draft_tokens_total",
+                    v_map.get("vllm:spec_decode_num_draft_tokens", 0.0),
+                )
+                sd_a = v_map.get(
+                    "vllm:spec_decode_num_accepted_tokens_total",
+                    v_map.get("vllm:spec_decode_num_accepted_tokens", 0.0),
+                )
+                snap["specDraftSteps"] = int(sd_steps)
+                snap["specDraftTokens"] = int(sd_d)
+                snap["specAcceptedTokens"] = int(sd_a)
+                snap["specAcceptRate"] = round(sd_a / sd_d, 3) if sd_d > 0 else None
+                snap["specMeanAcceptLen"] = round(1.0 + (sd_a / sd_steps), 2) if sd_steps > 0 else None
+                snap["promptTokTotal"] = int(v_map.get("vllm:prompt_tokens_total", 0))
+                snap["genTokTotal"] = int(v_map.get("vllm:generation_tokens_total", 0))
+        except Exception:
+            pass
+
+        try:
+            smi = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=utilization.gpu,utilization.memory,memory.used,memory.total,power.draw",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=0.5,
+                check=False,
+            )
+            if smi.returncode == 0 and smi.stdout.strip():
+                rows = [r.split(",") for r in smi.stdout.strip().splitlines() if r.strip()]
+                sm_u = [float(x[0]) for x in rows if len(x) >= 4]
+                mem_u = [float(x[1]) for x in rows if len(x) >= 4]
+                used_mib = sum(float(x[2]) for x in rows if len(x) >= 4)
+                tot_mib = sum(float(x[3]) for x in rows if len(x) >= 4)
+                watts = sum(float(x[4]) for x in rows if len(x) >= 5 and x[4].strip() not in ("[N/A]", "N/A"))
+                if sm_u:
+                    snap["smUtilPct"] = round(sum(sm_u) / len(sm_u), 1)
+                    snap["hbmBwUtilPct"] = round(sum(mem_u) / len(mem_u), 1)
+                    snap["vramUsedGiB"] = round(used_mib / 1024.0, 2)
+                    snap["vramTotalGiB"] = round(tot_mib / 1024.0, 2)
+                    snap["powerW"] = round(watts, 1)
+        except Exception:
+            pass
+        return snap
+
+    @api.post("/e2ee/heartbeat", response_model=None)
+    async def heartbeat(body: dict):
+        _ = unseal_json(body)
+        activity[0] = time.monotonic()
+        return {"ok": True}
+
+    @api.post("/e2ee/telemetry", response_model=None)
+    async def telemetry(body: dict):
+        inner = unseal_json(body)
+        activity[0] = time.monotonic()
+        reply_key = base64.b64decode(inner["replyKey"])
+        snap = await asyncio.to_thread(_sample_vllm_and_gpu_metrics)
+        pt = json.dumps(snap, separators=(",", ":")).encode("utf-8")
+        nonce = nacl_random(24)
+        ct = crypto_aead_xchacha20poly1305_ietf_encrypt(pt, b"baffle-telemetry:0", nonce, reply_key)
+        return {
+            "seq": 0,
+            "cipher": "xchacha20-poly1305",
+            "nonce": base64.b64encode(nonce).decode("ascii"),
+            "ciphertext": base64.b64encode(ct).decode("ascii"),
+        }
+
+    active_stream_tasks: dict[str, asyncio.Task] = {}
+
+    async def _cancel_vllm_streams(exclude_id: str = "", target_id: str = "") -> int:
+        targets: list[asyncio.Task] = []
+        if target_id:
+            t = active_stream_tasks.pop(target_id, None)
+            if t is not None:
+                targets.append(t)
+        else:
+            for sid in list(active_stream_tasks.keys()):
+                if sid != exclude_id:
+                    t = active_stream_tasks.pop(sid, None)
+                    if t is not None:
+                        targets.append(t)
+        for t in targets:
+            if not t.done():
+                t.cancel()
+        if targets:
+            await asyncio.gather(*targets, return_exceptions=True)
+        return len(targets)
+
+    @api.post("/e2ee/abort", response_model=None)
+    async def abort_stream(body: dict):
+        inner = unseal_json(body)
+        activity[0] = time.monotonic()
+        sid = str(inner.get("streamId") or "")
+        cancelled = await _cancel_vllm_streams(target_id=sid)
+        return {"ok": True, "cancelled": cancelled}
+
+    @api.post("/e2ee/shutdown", response_model=None)
+    async def shutdown(body: dict):
+        _ = unseal_json(body)
+        await _cancel_vllm_streams()
+        threading.Timer(0.1, shutdown_cb).start()
+        return {"ok": True}
+
+    @api.post("/e2ee/chat/stream", response_model=None)
+    async def chat_stream(body: dict):
+        activity[0] = time.monotonic()
+        inner = unseal_json(body)
+        reply_key = base64.b64decode(inner["replyKey"])
+        stream_id = str(inner.get("streamId") or f"s-{time.monotonic_ns()}")
+        if inner.get("cancelPrior", True):
+            await _cancel_vllm_streams(exclude_id=stream_id)
+
+        vllm_payload = build_vllm_chat_payload(
+            model=model_repo if serving_merged else (inner.get("lora") or model_repo),
+            messages=inner["messages"],
+            family_spec=family_spec,
+            max_tokens=inner.get("max_tokens"),
+            temperature=inner.get("temperature"),
+            top_p=inner.get("top_p"),
+            top_k=inner.get("top_k"),
+            presence_penalty=inner.get("presence_penalty"),
+            bad_words=inner.get("bad_words"),
+            stop_token_ids=stop_token_ids,
+            reasoning_effort=inner.get("reasoning_effort", "low"),
+            chat_template_kwargs=inner.get("chat_template_kwargs"),
+            stream=True,
+            guided_protocol=bool(inner.get("guidedProtocol")),
+            mode="interactive",
+            ctx_len=effective_max_len,
+        )
+
+        q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=64)
+
+        async def _pump_vllm() -> None:
+            seq = 0
+            req_t0 = time.monotonic()
+            prev_tok_t = req_t0
+            first_tok_emitted = False
+            vllm_finish_reason: str | None = None
+            try:
+                async with httpx.AsyncClient(timeout=None) as client:
+                    active_payload = dict(vllm_payload)
+                    for _attempt in range(2):
+                        async with client.stream(
+                            "POST",
+                            f"http://127.0.0.1:{vllm_port}/v1/chat/completions",
+                            json=active_payload,
+                        ) as resp:
+                            if resp.status_code >= 400:
+                                err_body = (await resp.aread()).decode("utf-8", errors="replace")
+                                clamped = (
+                                    clamp_max_tokens_from_400(err_body)
+                                    if (_attempt == 0 and resp.status_code == 400)
+                                    else None
+                                )
+                                if clamped is not None and clamped < int(active_payload.get("max_tokens", 8192)):
+                                    active_payload["max_tokens"] = clamped
+                                    continue
+                                await q.put(
+                                    seal_stream_event(
+                                        {
+                                            "t": "error",
+                                            "status": resp.status_code,
+                                            "message": f"vLLM HTTP {resp.status_code}: {err_body[:600]}",
+                                        },
+                                        reply_key,
+                                        seq,
+                                    )
+                                )
+                                return
+                            async for raw_line in resp.aiter_lines():
+                                now_t = time.monotonic()
+                                activity[0] = now_t
+                                if not raw_line.startswith("data: "):
+                                    continue
+                                data_str = raw_line[6:].strip()
+                                if data_str == "[DONE]":
+                                    if callable(on_first_turn_done):
+                                        on_first_turn_done()
+                                    hw_end = await asyncio.to_thread(_sample_vllm_and_gpu_metrics)
+                                    await q.put(
+                                        seal_stream_event(
+                                            {
+                                                "t": "telem",
+                                                "elapsedMs": round((now_t - req_t0) * 1000, 2),
+                                                **hw_end,
+                                            },
+                                            reply_key,
+                                            seq,
+                                        )
+                                    )
+                                    seq += 1
+                                    stop_reason = "max_tokens" if vllm_finish_reason == "length" else "end_turn"
+                                    await q.put(seal_stream_event({"t": "stop", "reason": stop_reason}, reply_key, seq))
+                                    seq += 1
+                                    break
+                                chunk = json.loads(data_str)
+                                if chunk.get("usage"):
+                                    u = chunk["usage"]
+                                    await q.put(
+                                        seal_stream_event(
+                                            {
+                                                "t": "usage",
+                                                "in": u.get("prompt_tokens", 0),
+                                                "out": u.get("completion_tokens", 0),
+                                            },
+                                            reply_key,
+                                            seq,
+                                        )
+                                    )
+                                    seq += 1
+                                choices = chunk.get("choices") or []
+                                if not choices:
+                                    continue
+                                if choices[0].get("finish_reason"):
+                                    vllm_finish_reason = choices[0]["finish_reason"]
+                                delta = choices[0].get("delta") or {}
+                                reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                                content = delta.get("content")
+                                if reasoning or content:
+                                    itl_ms = round((now_t - (req_t0 if not first_tok_emitted else prev_tok_t)) * 1000, 3)
+                                    first_tok_emitted = True
+                                    prev_tok_t = now_t
+                                else:
+                                    itl_ms = 0.0
+                                if reasoning:
+                                    await q.put(
+                                        seal_stream_event(
+                                            {"t": "thinking", "delta": reasoning, "itlMs": itl_ms},
+                                            reply_key,
+                                            seq,
+                                        )
+                                    )
+                                    seq += 1
+                                if content:
+                                    await q.put(
+                                        seal_stream_event(
+                                            {"t": "text", "delta": content, "itlMs": itl_ms},
+                                            reply_key,
+                                            seq,
+                                        )
+                                    )
+                                    seq += 1
+                            break
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                try:
+                    q.put_nowait(
+                        seal_stream_event(
+                            {"t": "error", "status": 502, "message": f"vLLM stream error: {exc}"},
+                            reply_key,
+                            seq,
+                        )
+                    )
+                except asyncio.QueueFull:
+                    pass
+            finally:
+                active_stream_tasks.pop(stream_id, None)
+                try:
+                    q.put_nowait(None)
+                except asyncio.QueueFull:
+                    pass
+
+        pump_task = asyncio.create_task(_pump_vllm())
+        active_stream_tasks[stream_id] = pump_task
+
+        async def event_generator():
+            try:
+                while True:
+                    item = await q.get()
+                    if item is None:
+                        break
+                    yield item
+            finally:
+                active_stream_tasks.pop(stream_id, None)
+                if not pump_task.done():
+                    pump_task.cancel()
+                    await asyncio.gather(pump_task, return_exceptions=True)
+
+        return StreamingResponse(event_generator(), media_type="application/x-ndjson")
+
+    return api
+
+
 class _SnapshotE2eeWorkerDef:
     """GPU-Memory-Snapshotted E2EE Worker (`enable_gpu_snapshot=True` + vLLM `--enable-sleep-mode`).
     Generates its ephemeral X25519 keypair strictly inside `@modal.enter(snap=False)` *post-restore*!
@@ -1330,6 +1393,7 @@ class _SnapshotE2eeWorkerDef:
         self.priv_key = None
         self.pub_key_b64 = ""
         self.unseal_box = None
+        self.wake_ms = 0
         cache_res = resolve_cached_model_dir(
             self.model_repo,
             hf_vol,
@@ -1340,14 +1404,23 @@ class _SnapshotE2eeWorkerDef:
         )
         self.local_model_dir = cache_res["local_model_dir"]
         self.serving_merged = cache_res["serving_merged"]
+        self.serving_lora = cache_res["serving_lora"]
+        self.cached_offline = cache_res["cached_offline"]
+        self.hf_cache_ms = cache_res["hf_cache_ms"]
         self.family_spec = get_model_family_spec(self.model_repo)
         _, sm_tag, total_vram = probe_gpu_cluster(1)
+        self.sm_tag = sm_tag
         vllm_env = prepare_vllm_env(self.family_spec, _setup_cuda13_toolkit, sm_tag=sm_tag)
         vllm_env["VLLM_SERVER_DEV_MODE"] = "1"
         eff_ctx, offload_gb = compute_effective_ctx_and_offload(
             self.model_repo, self.family_spec, total_vram, requested_ctx=self.max_model_len
         )
         self.effective_max_len = eff_ctx
+        self.stop_token_ids = resolve_chatml_stop_token_ids(
+            self.local_model_dir,
+            self.family_spec,
+            lora_dir=Path(f"/cache/loras/{self.lora_name}") if self.serving_lora and self.lora_name else None,
+        )
         cmd = build_vllm_serve_cmd(
             local_model_dir=self.local_model_dir,
             model_repo=self.model_repo,
@@ -1370,31 +1443,48 @@ class _SnapshotE2eeWorkerDef:
     def wake_and_mint_post_restore_keys(self) -> None:
         import httpx
 
+        t_wake0 = time.monotonic()
         httpx.post("http://127.0.0.1:8001/wake_up", timeout=30.0)
+        self.wake_ms = round((time.monotonic() - t_wake0) * 1000)
         # Mint fresh ephemeral RAM-only X25519 keypair POST-RESTORE!
         self.priv_key, self.pub_key_b64, self.unseal_box = build_post_restore_ephemeral_keypair()
 
     @modal.method()
     def serve_tunnel(self, idle_kill_sec: int = 300) -> None:
         import uvicorn
-        from fastapi import FastAPI
 
-        if not self.priv_key or not self.pub_key_b64:
+        if not self.priv_key or not self.pub_key_b64 or not self.unseal_box:
             self.priv_key, self.pub_key_b64, self.unseal_box = build_post_restore_ephemeral_keypair()
-        api = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
         last_activity = [time.monotonic()]
 
-        @api.post("/e2ee/heartbeat", response_model=None)
-        async def _hb(body: dict):
-            _ = self.unseal_box.decrypt(base64.b64decode(body["payload"]))
-            last_activity[0] = time.monotonic()
-            return {"ok": True}
+        def _kill_snapshot_instance() -> None:
+            try:
+                if getattr(self, "vllm_proc", None) is not None:
+                    self.vllm_proc.terminate()
+            except Exception:
+                pass
+            os._exit(0)
 
-        @api.post("/e2ee/shutdown", response_model=None)
-        async def _sd(body: dict):
-            _ = self.unseal_box.decrypt(base64.b64decode(body["payload"]))
-            threading.Timer(0.1, lambda: os._exit(0)).start()
-            return {"ok": True}
+        def _watchdog() -> None:
+            while True:
+                time.sleep(10)
+                if time.monotonic() - last_activity[0] > idle_kill_sec:
+                    _kill_snapshot_instance()
+
+        threading.Thread(target=_watchdog, daemon=True).start()
+
+        api = create_e2ee_fastapi_app(
+            unseal_box=self.unseal_box,
+            model_repo=self.model_repo,
+            family_spec=self.family_spec,
+            serving_merged=self.serving_merged,
+            effective_max_len=self.effective_max_len,
+            stop_token_ids=getattr(self, "stop_token_ids", None),
+            tp_size=1,
+            sm_tag=getattr(self, "sm_tag", "gpu"),
+            last_activity=last_activity,
+            on_shutdown=_kill_snapshot_instance,
+        )
 
         with modal.forward(8000) as tunnel:
             print(
@@ -1409,6 +1499,9 @@ class _SnapshotE2eeWorkerDef:
                         "gpuSnapshot": True,
                         "maxModelLen": self.effective_max_len,
                         "tp": 1,
+                        "cachedOffline": getattr(self, "cached_offline", True),
+                        "hfCacheMs": getattr(self, "hf_cache_ms", 0),
+                        "vllmInitMs": getattr(self, "wake_ms", 0),
                     }
                 ),
                 flush=True,
@@ -1429,6 +1522,7 @@ def main(
     idle_kill_sec: int = 300,
     lora: str = "",
     loop_passes: int = 0,
+    disable_speculative: bool = False,
     verify_jit_only: bool = False,
     export_sharded: bool = False,
     gpu_snapshot: bool = False,
@@ -1437,6 +1531,9 @@ def main(
         res = verify_cuda_jit_cpu.remote()
         print("CUDA_JIT_OK", json.dumps(res), flush=True)
         return
+
+    if getattr(app, "app_id", None):
+        print(f"BAFFLE_MODAL_APP_ID {app.app_id}", flush=True)
 
     if export_sharded:
         modal_gpu, tp_size = resolve_gpu_preset(gpu)
@@ -1460,16 +1557,21 @@ def main(
                 idle_kill_sec=idle_kill_sec
             )
             return
-
-    if getattr(app, "app_id", None):
-        print(f"BAFFLE_MODAL_APP_ID {app.app_id}", flush=True)
+        print(
+            f"[baffle-modal] Note: --gpu-snapshot requires TP=1 (got {gpu} -> TP={tp_size}); using standard multi-GPU worker.",
+            flush=True,
+        )
 
     modal_gpu, tp_size = resolve_gpu_preset(gpu)
     model_repo = resolve_model_repo(model)
     hf_token = os.environ.get("BAFFLE_HF_TOKEN", "") or os.environ.get("HF_TOKEN", "")
 
     family_spec = get_model_family_spec(model_repo)
-    no_spec = os.environ.get("BAFFLE_DISABLE_SPECULATIVE", "").strip().lower() in ("1", "true", "yes")
+    no_spec = bool(disable_speculative) or os.environ.get("BAFFLE_DISABLE_SPECULATIVE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
 
     # Step A: Ensure HF weights (AND optional speculative drafter like `Ripple-65B-Preview-DFlash2`!)
     # are cached in `baffle-hf-cache` on $0-GPU CPU worker(s) in parallel before allocating any GPU!
@@ -1503,4 +1605,5 @@ def main(
         hf_token="",  # Weights are cached; GPU container needs ZERO HF token!
         lora_name=lora,
         loop_passes=loop_passes,
+        disable_speculative=no_spec,
     )

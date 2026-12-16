@@ -48,5 +48,7 @@ jobs:
       - name: Run full Vitest cross-platform suite
         run: npm test
 
-      - name: Verify read-only `baffle doctor` diagnostics
-        run: node ./bin/baffle.js doctor --cwd . || true
+      - name: Verify read-only `baffle doctor` diagnostics (local zero-egress posture)
+        env:
+          BAFFLE_PROVIDER: ollama
+        run: node ./bin/baffle.js doctor --cwd .

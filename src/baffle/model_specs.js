@@ -6,7 +6,7 @@
  */
 
 export const DEFAULT_INKLING_ADAPTER = 'inkling2_26b_bf_ops_v2';
-export const DEFAULT_RIPPLE_INSTRUCT_ADAPTER = 'ripple65b_instruct_tx_64k_v4';
+export const DEFAULT_RIPPLE_INSTRUCT_ADAPTER = 'ripple65b_instruct_tx_64k_v6';
 export const DEFAULT_SOVEREIGN_MODAL_MODEL = 'ripple-65b-preview';
 
 export const MODAL_MODEL_ALIASES = {
@@ -33,8 +33,10 @@ export const MODAL_MODEL_ALIASES = {
   'qwen3-30b-a3b': 'Qwen/Qwen3-30B-A3B',
   'qwen3-32b': 'Qwen/Qwen3-32B',
   'gemma-4-31b': 'google/gemma-4-31b-it',
+  'deepseek-v4.1-flash-1214': 'deepseek-ai/DeepSeek-V4.1-Flash-1214',
   'deepseek-v4.1-flash-1017': 'deepseek-ai/DeepSeek-V4.1-Flash-1017',
-  'deepseek-v4.1-flash': 'deepseek-ai/DeepSeek-V4.1-Flash-1017',
+  'deepseek-v4.1-flash': 'deepseek-ai/DeepSeek-V4.1-Flash-1214',
+  'deepseek-flash': 'deepseek-ai/DeepSeek-V4.1-Flash-1214',
   'deepseek-r1': 'deepseek-ai/DeepSeek-R1',
   'deepseek-v3': 'deepseek-ai/DeepSeek-V3',
   'kimi-k3.1-pro': 'moonshotai/Kimi-K3.1-Pro',
@@ -242,20 +244,29 @@ export const SOVEREIGN_MODEL_PROFILES = {
     strengths: 'Strong local agentic browsing loops; MoE offload friendly on 16GB setups via llama.cpp',
   },
   'deepseek-v4.1-flash': {
-    id: 'deepseek-ai/DeepSeek-V4.1-Flash-1017',
+    id: 'deepseek-ai/DeepSeek-V4.1-Flash-1214',
     family: 'deepseek_frontier',
-    architecture: '475 GiB MXFP4 MoE + MXFP8 MLA + 128-tok SWA upper layers',
+    license: 'MIT',
+    architecture: '763B MoE (384 experts/layer, 6 active + 1 shared, ~510 GB FP8 + FP4 experts + MLA, 1M ctx)',
+    totalParams: '763B',
+    activeParams: '~37B per token',
+    diskFootprint: '~510 GB (FP8 + FP4 experts, identical deepseek_v41 config to 1017)',
     recommendedGpu: '4xb200 (native HBM3e) or 4xh100 (non-MoE UVA offload)',
     defaultTrainGpu: 'B200',
     defaultServeGpu: '4xh100',
-    defaultTemperature: 0.2,
-    supportsReasoningEffort: false,
-    strengths: 'Frontier escalation tier (132.5 tok/s on 4xB200)',
+    defaultTemperature: 1.0,
+    defaultTopP: 1.0,
+    defaultMaxTokens: 32768,
+    promptPrefillsThink: true,
+    supportsEnableThinking: true,
+    supportsReasoningEffort: true,
+    strengths:
+      '61.1 Terminal-Bench 4.1 · 83.3 OSWorld · RL-aligned parallel multi-tool batching (low effort matches 1017 max in <1/3 time; 132.5 tok/s on 4xB200)',
   },
 };
 
-export function resolveHfModelId(raw = 'deepseek-v4.1-flash-1017') {
-  const s = String(raw || 'deepseek-v4.1-flash-1017').trim();
+export function resolveHfModelId(raw = 'deepseek-v4.1-flash') {
+  const s = String(raw || 'deepseek-v4.1-flash').trim();
   return MODAL_MODEL_ALIASES[s.toLowerCase()] || s;
 }
 

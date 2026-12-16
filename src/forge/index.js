@@ -3,9 +3,14 @@
  */
 export {
   scoreCompletion,
+  extractPriorReadContext,
   hasOperatorNextStepsBlock,
   verifyTxCodePayload,
   VENDOR_TOOL_BLEED_RE,
+  MAX_CODE_MODE_UNSLICED_READS,
+  MAX_STATIC_UNSLICED_READS,
+  MAX_CODE_MODE_READ_BYTES,
+  MAX_STATIC_READ_BYTES,
 } from './verifier.js';
 export {
   buildDavaiForgeSystemPrompt,
@@ -51,9 +56,13 @@ export {
 export {
   runForgeEval,
   formatForgeEvalCard,
+  formatForgeEvalSweepTable,
+  resolveEvalSweepTargets,
+  RIPPLE65B_LINEAGE_SWEEP,
   BENCHMARK_TASKS,
   FULL_BENCHMARK_TASKS,
   CODE_MODE_BENCHMARK_TASKS,
+  CONTEXT_DISCIPLINE_BENCHMARK_TASKS,
   EXTENDED_BENCHMARK_TASKS,
 } from './eval.js';
 export {
@@ -73,6 +82,13 @@ export {
   parsePathclearArgs,
   forgePathclearCli,
 } from './pathclear.js';
+export {
+  computeOneMillionContextReadiness,
+  formatOneMillionReadinessReport,
+  parseForgeDflashArgs,
+  formatForgeDflashDryRun,
+  ForgeDflashController,
+} from './dflash.js';
 export {
   buildRolloutTasks,
   evaluateRolloutCandidate,

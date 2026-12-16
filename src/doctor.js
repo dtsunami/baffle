@@ -356,7 +356,62 @@ export async function runDoctor(opts = {}) {
     add('crypto', 'fail', `libsodium failed to load: ${err?.message || err}`, 'reinstall dependencies: npm install');
   }
 
-  // 17. Adversarial SIP Shield & Maneuver Pack (strictly read-only — creates zero dirs/files!)
+  // 17. Ephemeral Web Channel (`playwright-core` / `playwright` + local Chromium/Chrome/Edge)
+  try {
+    const { detectSystemChromium, loadPlaywrightDriver } = await import('./channels/web/browser.js');
+    const pw = await loadPlaywrightDriver();
+    const chromiumBin = detectSystemChromium();
+    if (pw && (chromiumBin || pw.packageName === 'playwright')) {
+      add(
+        'web-browser',
+        'ok',
+        `driver=${pw.packageName} · browser=${chromiumBin || 'playwright-bundled'}`,
+      );
+    } else if (pw) {
+      add(
+        'web-browser',
+        'warn',
+        `driver=${pw.packageName} present, but no local Chromium/Chrome/Edge binary detected`,
+        'install `/usr/bin/chromium` (Pi OS) or Chrome/Edge, or set BAFFLE_CHROMIUM_PATH for `browse.*` ops',
+      );
+    } else {
+      add(
+        'web-browser',
+        'warn',
+        `playwright-core not installed${chromiumBin ? ` (browser=${chromiumBin} detected)` : ''}`,
+        'run `npm install` to enable local `browse.*` accessibility-tree maneuvers',
+      );
+    }
+  } catch (err) {
+    add('web-browser', 'warn', `probe could not complete: ${err?.message || err}`);
+  }
+
+  // 18. Local Offline Voice Speech Stack (STT `whisper.cpp` + TTS `piper` / OS TTS)
+  probe('voice-speech', () => {
+    const envWhisper = String(process.env.BAFFLE_WHISPER_BIN || '').trim();
+    const sttBin =
+      (envWhisper && fs.existsSync(envWhisper) && envWhisper) ||
+      (['/usr/local/bin/whisper-cli', '/opt/baffle/bin/whisper-cli'].find((p) => fs.existsSync(p)) || '') ||
+      (['whisper-cli', 'whisper-cpp', 'faster-whisper', 'whisper'].find((b) => binProbe(b, { args: ['--help'] })) || '');
+    const piperBinCand = process.env.BAFFLE_PIPER_BIN || '/opt/baffle/piper/piper';
+    const hasPiper = fs.existsSync(piperBinCand) || binProbe('piper', { args: ['--help'] });
+    const ttsBackend = hasPiper
+      ? 'piper-neural'
+      : process.platform === 'win32'
+        ? 'win-system-speech'
+        : process.platform === 'darwin' && binProbe('say', { args: ['-v', '?'] })
+          ? 'macos-say'
+          : binProbe('espeak-ng')
+            ? 'espeak-ng'
+            : 'chime-fallback';
+    add(
+      'voice-speech',
+      'ok',
+      `tts=${ttsBackend} · local-stt=${sttBin ? path.basename(sttBin) : 'none (DTMF gate active; install whisper.cpp for offline AI call screening)'}`,
+    );
+  });
+
+  // 19. Adversarial SIP Shield & Maneuver Pack (strictly read-only — creates zero dirs/files!)
   probe('sip-shield', () => {
     const maneuversDir = path.join(ROOT, 'maneuvers');
     const mCount = fs.existsSync(maneuversDir)

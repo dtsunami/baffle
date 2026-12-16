@@ -14,6 +14,12 @@ import { handleSlashCommand } from './commands.js';
 import { useLineEditor } from './editor.js';
 import { FountainQrPane } from './FountainQrPane.js';
 import { ForgeTrainPane } from './ForgeTrainPane.js';
+import {
+  ModalFlowPane,
+  inferModalPhase,
+  extractSubProgress,
+  renderProgressBar,
+} from './ModalFlowPane.js';
 import { TxPane, formatPreviewBlock, truncateInline } from './TxPane.js';
 import { SipSwitchboardPane } from './SipSwitchboardPane.js';
 
@@ -171,6 +177,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
   const [specPaneOpen, setSpecPaneOpen] = useState(false);
   const [fountainState, setFountainState] = useState(null);
   const [forgeController, setForgeController] = useState(null);
+  const [modalFlowStore, setModalFlowStore] = useState(null);
   const [txPaneOpen, setTxPaneOpen] = useState(false);
   const [sipPaneOpen, setSipPaneOpen] = useState(false);
   const [txMode, setTxMode] = useState(false);
@@ -445,10 +452,19 @@ export function App({ session, initialInput, modalAutoSpawn }) {
   }, [push, session.switchboard]);
 
   useInput((ch, key) => {
-    if (key.ctrl && ch === 'l' && !approval && !fountainState && !forgeController && !txPaneOpen && !sipPaneOpen) {
+    if (
+      key.ctrl &&
+      ch === 'l' &&
+      !approval &&
+      !fountainState &&
+      !forgeController &&
+      !modalFlowStore &&
+      !txPaneOpen &&
+      !sipPaneOpen
+    ) {
       setShowModalLogs((v) => !v);
     }
-    if (key.ctrl && ch === 'c' && !forgeController && !txPaneOpen && !sipPaneOpen) {
+    if (key.ctrl && ch === 'c' && !forgeController && !modalFlowStore && !txPaneOpen && !sipPaneOpen) {
       if (busy) {
         agent.cancel();
       } else if (!composerHasTextRef.current) {
@@ -493,6 +509,8 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           toggleModalLogs: () => setShowModalLogs((v) => !v),
           openFountainPane: (st) => setFountainState(st),
           openForgePane: (ctl) => setForgeController(ctl),
+          openModalFlowPane: (st) => setModalFlowStore(st),
+          closeModalFlowPane: () => setModalFlowStore(null),
           openTxPane: () => setTxPaneOpen(true),
           openSipPane: () => setSipPaneOpen(true),
           onReplay: (replayText) => submitLineRef.current(replayText),
@@ -537,7 +555,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
 
   const editor = useLineEditor({
     initialHistory: session.history?.all() ?? [],
-    isActive: !approval && !fountainState && !forgeController && !txPaneOpen && !sipPaneOpen,
+    isActive: !approval && !fountainState && !forgeController && !modalFlowStore && !txPaneOpen && !sipPaneOpen,
     multiline: true,
     enableHistory: true,
     enableSearch: true,
@@ -609,21 +627,8 @@ export function App({ session, initialInput, modalAutoSpawn }) {
     return `${m}:${String(s % 60).padStart(2, '0')}`;
   };
 
-  const inferSpawnPhase = (logs) => {
-    for (let i = logs.length - 1; i >= 0; i--) {
-      const l = logs[i];
-      if (/Capturing CUDA graphs|cudagraph/i.test(l)) return 'capturing CUDA graphs';
-      if (/flashinfer\.jit|Building JIT/i.test(l)) return 'compiling FlashInfer JIT (cached after 1st run)';
-      if (/\[dflash_head\].*compile/i.test(l)) return 'torch.compile DFlash2 drafter';
-      if (/torch\.compile|Compiling a graph/i.test(l)) return 'torch.compile backbone';
-      if (/Loading weights|model weights loaded|Safetensors/i.test(l)) return 'loading safetensors into HBM';
-      if (/Staging|draft_model_nvme|model_nvme/i.test(l)) return 'staging weights to local NVMe';
-      if (/Launching vLLM/i.test(l)) return 'starting vLLM engine';
-      if (/Pre-caching|Fetching/i.test(l)) return 'CPU pre-caching weights ($0 GPU)';
-    }
-    return 'allocating Modal container';
-  };
-  const spawnPhase = mStatus.state === 'spawning' ? inferSpawnPhase(modalLogs) : '';
+  const spawnPhase = mStatus.state === 'spawning' ? inferModalPhase(modalLogs) : '';
+  const spawnSubProgress = mStatus.state === 'spawning' ? extractSubProgress(modalLogs) : null;
   const roleColors = {
     user: 'cyan',
     assistant: 'white',
@@ -706,7 +711,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
         })
       : null,
     // Segregated Live Modal Engine Telemetry Overlay (keeps chat scrollback 100% clean; Ctrl+L toggles!)
-    showModalLogs && modalLogs.length > 0 && !forgeController
+    showModalLogs && modalLogs.length > 0 && !forgeController && !modalFlowStore
       ? h(
           Box,
           {
@@ -735,6 +740,13 @@ export function App({ session, initialInput, modalAutoSpawn }) {
                 ),
             h(Text, { color: 'gray' }, 'Ctrl+L hide/show · /modal logs'),
           ),
+          spawnSubProgress && spawnSubProgress.total > 0
+            ? h(
+                Text,
+                { color: 'cyan' },
+                `  [${renderProgressBar(spawnSubProgress.done, spawnSubProgress.total, 20)}] ${spawnSubProgress.label}`,
+              )
+            : null,
           ...modalLogs.slice(mStatus.state === 'ready' ? -4 : -10).map((ln, idx) =>
             h(
               Text,
@@ -743,6 +755,12 @@ export function App({ session, initialInput, modalAutoSpawn }) {
             ),
           ),
         )
+      : null,
+    modalFlowStore
+      ? h(ModalFlowPane, {
+          store: modalFlowStore,
+          onAbort: () => setModalFlowStore(null),
+        })
       : null,
     forgeController
       ? h(ForgeTrainPane, {
@@ -808,7 +826,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           h(Text, { color: 'gray' }, '  (press Esc or run another turn to dismiss)'),
         )
       : null,
-    !approval && !fountainState && !forgeController && !txPaneOpen && !sipPaneOpen
+    !approval && !fountainState && !forgeController && !modalFlowStore && !txPaneOpen && !sipPaneOpen
       ? h(
           Box,
           { flexDirection: 'column', paddingX: 1, marginTop: 1 },

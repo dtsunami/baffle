@@ -243,6 +243,7 @@ export class ModelBenchSweep extends EventEmitter {
         this.emit('log', `[bench] cooldown ${this.cooldownMs / 1000}s so Modal releases previous GPUs…`);
         await new Promise((r) => setTimeout(r, this.cooldownMs));
       }
+      this.emit('target-start', { index: i + 1, total: this.targets.length, model, gpu });
       this.emit('log', `\n── [${i + 1}/${this.targets.length}] ${model} @ ${gpu} ──`);
       const row = await benchmarkModel({
         model,
@@ -322,6 +323,7 @@ export function parseBenchArgs(argv = []) {
   let models = '';
   let pool = '';
   let json = false;
+  let noTui = false;
   let cooldownMs = 6000;
   let shortOnly = false;
   let maxTokens = null;
@@ -329,6 +331,7 @@ export function parseBenchArgs(argv = []) {
     const a = argv[i];
     if (a === '--models' || a === '-m') models = argv[++i] || '';
     else if (a === '--pool' || a === '--teachers') pool = argv[++i] || '';
+    else if (a === '--plain' || a === '--no-tui') noTui = true;
     else if (a === '--json') json = true;
     else if (a === '--cooldown') cooldownMs = Math.max(0, Number(argv[++i] || 6000));
     else if (a === '--short') shortOnly = true;
@@ -338,5 +341,5 @@ export function parseBenchArgs(argv = []) {
     }
   }
   if (!models && !pool) pool = 'fast';
-  return { models, pool, json, cooldownMs, shortOnly, maxTokens };
+  return { models, pool, json, noTui, cooldownMs, shortOnly, maxTokens };
 }

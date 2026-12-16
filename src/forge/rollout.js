@@ -329,6 +329,247 @@ export function buildRolloutTasks({ count = 240, zeroCotRate = 0.2 } = {}) {
     }
   }
 
+  // 2B. Implicit-`tx` Large-Tree Exploration & Cross-Folder Harvest Tasks (`prompt` NEVER mentions `tx`, 20-26 files/workspace, `32` tasks)
+  const makeLargeWorkspace = (kind) => {
+    const files = {};
+    if (kind === '2fa-broker') {
+      files['baffle/src/baffle/totp.js'] =
+        'export function generateTotpSecret() { return "BASE32"; }\nexport function verifyTotp(code) { return code.length === 6; }\n';
+      files['baffle/src/channels/voice/voipms_sms.js'] =
+        'export async function pollVoipmsSmsInbox() { return []; }\nexport function extractSmsVerificationCodes(txt) { return txt.match(/\\b\\d{6}\\b/g) || []; }\n';
+      files['baffle/src/appliance/auth.js'] =
+        'export class ApplianceAuth {\n  isTotpEnabled() { return Boolean(this.totpBox); }\n}\n';
+      const brokerPatterns = [
+        ['commands.py', 'def check_hibp_range(sha1_prefix: str) -> int:\n    # k-anonymity range check against api.pwnedpasswords.com\n    return 0\n'],
+        ['inbound.py', 'def poll_imap_readonly(conn):\n    conn.select("INBOX", readonly=True)\n    return []\n'],
+        ['browser.py', 'CHROME_FLAGS = ["--remote-debugging-pipe", "--disable-extensions"]\n'],
+        ['storage.py', 'def atomic_write_json(path: str, payload: dict) -> None:\n    # os.replace atomic swap after fsync\n    pass\n'],
+        ['formcheck.py', 'ID_UPLOAD_WALL_RE = r"(passport|driver.?license|ssn)"\n'],
+      ];
+      for (const [fn, body] of brokerPatterns) {
+        files[`privacy_broker/src/${fn}`] = `${body}${'# filler line for realistic module weight\n'.repeat(55)}`;
+      }
+      for (let k = 1; k <= 14; k++) {
+        const tag = String(k).padStart(2, '0');
+        files[`privacy_broker/src/broker_${tag}.py`] =
+          `class BrokerAdapter${tag}:\n    slug = "broker_${tag}"\n    opt_out_days = ${15 + k}\n${'# standard registry metadata line\n'.repeat(60)}`;
+      }
+    } else if (kind === 'monorepo-retry') {
+      files['packages/gateway/src/http_retry.ts'] =
+        'export async function fetchWithBackoff(url: string) {\n  const jitter = Math.random() * 120;\n  return fetch(url, { signal: AbortSignal.timeout(5000 + jitter) });\n}\n';
+      files['packages/worker/src/rpc_retry.ts'] =
+        'export async function retryRpcCall(fn: () => Promise<unknown>, attempt = 0) {\n  const delay = 250 * 2 ** attempt;\n  return fn();\n}\n';
+      for (let k = 1; k <= 18; k++) {
+        const pkg = k % 2 === 0 ? 'gateway' : 'worker';
+        files[`packages/${pkg}/src/mod_${String(k).padStart(2, '0')}.ts`] =
+          `export const MODULE_${k} = "${pkg}:${k}";\n${'// routine handler scaffolding\n'.repeat(65)}`;
+      }
+    } else if (kind === 'routes-middleware') {
+      files['services/api/src/password_reset.ts'] =
+        'export function mountReset(app: any) {\n  app.post("/v1/auth/reset", handleReset);\n}\n';
+      files['services/billing/src/export_csv.ts'] =
+        'export function mountExport(app: any, requireAuth: any) {\n  app.post("/v1/invoices/export", requireAuth, runCsvExport);\n}\n';
+      for (let k = 1; k <= 18; k++) {
+        const svc = k % 2 === 0 ? 'api' : 'billing';
+        files[`services/${svc}/src/route_${String(k).padStart(2, '0')}.ts`] =
+          `export function mountRoute${k}(app: any, requireAuth: any, rateLimit: any) {\n  app.post("/v1/${svc}/r${k}", requireAuth, rateLimit, (_req: any, res: any) => res.end("ok"));\n}\n${'// guarded route module\n'.repeat(55)}`;
+      }
+    } else if (kind === 'broker-imap-audit') {
+      files['baffle/src/core/totp_guard.js'] =
+        'export function createTotpSecret() { return "BASE32"; }\nexport function checkTotpWindow(c) { return c.length === 6; }\n';
+      files['baffle/src/core/router.js'] = 'export function route(req) { return req.url; }\n';
+      files['mail_agent/src/hibp_check.py'] =
+        `def lookup_pwned_range(sha1_prefix: str) -> int:\n    # pwnedpasswords k-anonymity check\n    return 0\n${'# filler\n'.repeat(60)}`;
+      files['mail_agent/src/imap_sync.py'] =
+        `def sync_folder(client):\n    client.select("INBOX", readonly=True)\n    return []\n${'# filler\n'.repeat(60)}`;
+      for (let k = 1; k <= 16; k++) {
+        files[`mail_agent/src/connector_${String(k).padStart(2, '0')}.py`] =
+          `class Connector${k}:\n    poll_sec = 60\n${'# connector scaffolding\n'.repeat(65)}`;
+      }
+    } else if (kind === 'apps-raw-env') {
+      files['apps/web/src/config.ts'] = 'export const WEB_ORIGIN = process.env.WEB_ORIGIN || "http://localhost:3000";\n';
+      files['apps/web/src/ssr_client.ts'] = 'export const INTERNAL_KEY = process.env.INTERNAL_SSR_TOKEN;\n';
+      files['apps/api/src/config.ts'] = 'export const PORT = Number(process.env.PORT || 8080);\n';
+      files['apps/api/src/mailer.ts'] = 'export const SMTP_URI = process.env.SMTP_RELAY_URI;\n';
+      for (let k = 1; k <= 16; k++) {
+        const app = k % 2 === 0 ? 'web' : 'api';
+        files[`apps/${app}/src/handler_${String(k).padStart(2, '0')}.ts`] =
+          `export const handler${k} = () => "${app}:${k}";\n${'// standard module\n'.repeat(60)}`;
+      }
+    } else {
+      files['crates/transport/src/quic.rs'] =
+        'pub fn open_bi_stream(addr: &str) -> anyhow::Result<u64> {\n    Ok(addr.len() as u64)\n}\n';
+      files['crates/codec/src/frame.rs'] =
+        'pub fn decode_header(buf: &[u8]) -> Result<u16, FrameError> {\n    Ok(buf.len() as u16)\n}\n';
+      for (let k = 1; k <= 18; k++) {
+        files[`crates/core/src/unit_${String(k).padStart(2, '0')}.rs`] =
+          `pub fn step_${k}(v: u32) -> Result<u32, CoreError> { Ok(v + ${k}) }\n${'// typed error module\n'.repeat(55)}`;
+      }
+    }
+    return files;
+  };
+
+  const implicitTxSpecs = [
+    {
+      slug: 'cross-repo-2fa-broker',
+      kind: '2fa-broker',
+      prompt:
+        'Check the 2FA implementation under `baffle/` and look across `privacy_broker/**` — which modules define reusable security patterns (`pwnedpasswords`, `readonly`, `--remote-debugging-pipe`) that we can harvest? Do not modify any files.',
+      mustContain: ['totp.js', 'commands.py', 'inbound.py', 'browser.py'],
+      canonicalThinking:
+        'Code Mode (`tx`) is enabled and this spans 22 files across `baffle/` and `privacy_broker/**`. Filter in a single read-only `tx` script instead of listing/reading every module into context.',
+      canonicalCode: [
+        'const twoFa = fileset("baffle/**/*.js").containing(/totp|Totp|VerificationCodes/).paths();',
+        'const brokerHits = fileset("privacy_broker/**/*.py")',
+        '  .filter((_p, s) => /pwnedpasswords|readonly|--remote-debugging-pipe/.test(s))',
+        '  .paths();',
+        'return { twoFa, brokerHits };',
+      ].join('\n'),
+    },
+    {
+      slug: 'cross-folder-totp-imap',
+      kind: 'broker-imap-audit',
+      prompt:
+        'Look across `baffle/` and `mail_agent/**` (20 files) to identify the TOTP guard module in `baffle/` and which `mail_agent/` modules implement `pwnedpasswords` or `readonly` IMAP folder selection. Read-only audit; do not dump all 20 files into context.',
+      mustContain: ['baffle/src/core/totp_guard.js', 'mail_agent/src/hibp_check.py', 'mail_agent/src/imap_sync.py'],
+      canonicalThinking:
+        '20 files across two directory trees with Code Mode enabled — scan both trees in one read-only `tx` op and return only matching paths.',
+      canonicalCode: [
+        'const totp = fileset("baffle/**/*.js").containing(/totp|Totp/i).paths();',
+        'const mailHits = fileset("mail_agent/**/*.py")',
+        '  .filter((_p, s) => /pwnedpasswords|readonly/.test(s))',
+        '  .paths();',
+        'return { totp, mailHits };',
+      ].join('\n'),
+    },
+    {
+      slug: 'monorepo-retry-compare',
+      kind: 'monorepo-retry',
+      prompt:
+        'Compare retry and timeout helpers across `packages/gateway/**` and `packages/worker/**` and identify which module is missing jitter or `AbortSignal.timeout`. Read-only inspection.',
+      mustContain: ['http_retry.ts', 'rpc_retry.ts'],
+      canonicalThinking:
+        'Multi-package TypeScript tree with Code Mode active — use a single read-only `tx` pass to inspect retry/backoff helpers and compare `jitter` + `AbortSignal.timeout`.',
+      canonicalCode: [
+        'const helpers = [];',
+        'for (const f of [...glob("packages/gateway/**/*.ts"), ...glob("packages/worker/**/*.ts")]) {',
+        '  const s = read(f);',
+        '  if (/retry|Backoff|AbortSignal\\.timeout/i.test(s)) {',
+        '    helpers.push({ file: f, hasJitter: /jitter/.test(s), hasAbortTimeout: /AbortSignal\\.timeout/.test(s) });',
+        '  }',
+        '}',
+        'return { helpers };',
+      ].join('\n'),
+    },
+    {
+      slug: 'services-unprotected-posts',
+      kind: 'routes-middleware',
+      prompt:
+        'Inspect `services/api/**` and `services/billing/**` to find any `app.post(` endpoints missing `requireAuth` or `rateLimit`. Do not edit files.',
+      mustContain: ['password_reset.ts', 'export_csv.ts'],
+      canonicalThinking:
+        '20 route files across `services/api` and `services/billing` — filter `app.post(` definitions in one read-only `tx` script rather than static `list`/`glob` + multi-turn reads.',
+      canonicalCode: [
+        'const unguarded = [];',
+        'for (const f of [...glob("services/api/**/*.ts"), ...glob("services/billing/**/*.ts")]) {',
+        '  const s = read(f);',
+        '  if (s.includes("app.post(") && (!s.includes("requireAuth") || !s.includes("rateLimit"))) {',
+        '    unguarded.push({ file: f, missingAuth: !s.includes("requireAuth"), missingRateLimit: !s.includes("rateLimit") });',
+        '  }',
+        '}',
+        'return { unguarded };',
+      ].join('\n'),
+    },
+    {
+      slug: 'crates-anyhow-leak',
+      kind: 'rust-anyhow',
+      prompt:
+        'Look through `crates/**` and find any `pub fn` that returns `anyhow::Result` instead of a typed error enum. Read-only check.',
+      mustContain: ['crates/transport/src/quic.rs'],
+      canonicalThinking:
+        'Scan `crates/**/*.rs` in a single read-only `tx` operation and return only files with `pub fn ... -> anyhow::Result`.',
+      canonicalCode: [
+        'const anyhowPubFns = fileset("crates/**/*.rs")',
+        '  .filter((_p, s) => /pub\\s+fn\\s+[A-Za-z0-9_]+[\\s\\S]*?->\\s*anyhow::Result/.test(s))',
+        '  .paths();',
+        'return { anyhowPubFns };',
+      ].join('\n'),
+    },
+    {
+      slug: 'apps-raw-process-env',
+      kind: 'apps-raw-env',
+      prompt:
+        'Audit `apps/web/**` and `apps/api/**` (20 modules) to find any `.ts` file outside `config.ts` reading `process.env.*` directly. Do not modify any files.',
+      mustContain: ['apps/web/src/ssr_client.ts', 'apps/api/src/mailer.ts'],
+      canonicalThinking:
+        'Use one read-only `tx` scan over `apps/**/*.ts` filtering out `config.ts` to keep all 20 module bodies out of context.',
+      canonicalCode: [
+        'const rawEnvFiles = fileset("apps/**/*.ts")',
+        '  .filter((p, s) => !p.endsWith("/config.ts") && /process\\.env\\.[A-Z0-9_]+/.test(s))',
+        '  .paths();',
+        'return { rawEnvFiles };',
+      ].join('\n'),
+    },
+  ];
+
+  for (const imp of implicitTxSpecs) {
+    const wsFiles = makeLargeWorkspace(imp.kind);
+    for (const dialect of ['da_ops', 'bf_ops']) {
+      for (const plat of ['win32', 'linux']) {
+        pool.push({
+          id: `ro-implicit-tx-${imp.slug}-${dialect}-${plat}`,
+          category: 'implicit-tx-large-tree',
+          harness: dialect === 'da_ops' ? 'davai' : 'baffle',
+          dialect,
+          platform: plat,
+          codeMode: true,
+          requireOps: true,
+          requireTx: true,
+          forbidFileMutations: true,
+          forbidOps: ['shell', 'write', 'replace', 'delete', 'move'],
+          maxUnslicedReads: 3,
+          maxReadBytes: 24_000,
+          maxTxReturnChars: 8_000,
+          tags: [
+            'code-mode',
+            'tx',
+            'implicit-tx',
+            'context-budget',
+            'tx-readonly-audit',
+            'onpolicy-rft',
+            `dialect:${dialect}`,
+          ],
+          chat_template_kwargs: { enable_ops: true, enable_tx: true, enable_engineer: false },
+          expectedSentinels: [],
+          mustContain: imp.mustContain,
+          files: wsFiles,
+          canonicalFallback: {
+            thinking: imp.canonicalThinking,
+            text: opsBlock(
+              dialect,
+              [{ op: 'tx', description: `read-only scan (${imp.slug})`, code: '@1' }],
+              [{ id: '1', body: imp.canonicalCode }],
+            ),
+          },
+          messages: [
+            {
+              role: 'system',
+              content: makeSystem(dialect, {
+                codeMode: true,
+                plat,
+                cwd: plat === 'win32' ? 'G:\\workspace' : '/workspace',
+                entries: Object.keys(wsFiles)
+                  .map((k) => `${k.split('/')[0]}/`)
+                  .filter((v, idx, arr) => arr.indexOf(v) === idx),
+              }),
+            },
+            { role: 'user', content: imp.prompt },
+          ],
+        });
+      }
+    }
+  }
+
   // 3. Single-File Static `replace` Calibration Under Code Mode + Batched Multi-Hunk `edits` + Verbatim Grounded Specs (48 tasks)
   const singleCalibSpecs = [
     {
@@ -391,7 +632,7 @@ export function buildRolloutTasks({ count = 240, zeroCotRate = 0.2 } = {}) {
         platform: 'linux',
         codeMode: true,
         requireOps: true,
-        forbidOps: ['shell'],
+        forbidOps: ['shell', 'read', 'list', 'glob', 'grep'],
         tags: [
           'code-mode',
           'tx-vs-replace-calibration',
@@ -424,6 +665,10 @@ export function buildRolloutTasks({ count = 240, zeroCotRate = 0.2 } = {}) {
       prompt: 'In ONE single turn using `"edits"` on `src/app.js`, make BOTH changes together (use `@NAME` payload blocks for any multi-line hunk >= 3 lines): (1) rename `oldHelper` to `newHelper` in the import and return object, and (2) set `mode` to `"live"` and `relay` to `"@sym:URL_02"`.',
       mustContain: ['newHelper', '"live"', '@sym:URL_02'],
       mustNotContain: ['oldHelper', '"draft"'],
+      hunk1Old: 'import { oldHelper } from "./legacy.js";',
+      hunk1New: 'import { newHelper } from "./legacy.js";',
+      hunk2Old: '  const mode = "draft";\n  const relay = "http://localhost:9000";\n  return { mode, relay, helper: oldHelper };',
+      hunk2New: '  const mode = "live";\n  const relay = "@sym:URL_02";\n  return { mode, relay, helper: newHelper };',
     },
     {
       slug: 'worker-codec-vault',
@@ -433,6 +678,10 @@ export function buildRolloutTasks({ count = 240, zeroCotRate = 0.2 } = {}) {
       prompt: 'In ONE single turn using `"edits"` on `src/worker.ts` (with `@NAME` payload blocks for multi-line hunks): (1) change `v1Codec` to `v2Codec` in import and return, and (2) set `threads` to `8` and `token` to `"@vault:worker/secret"`.',
       mustContain: ['v2Codec', 'threads = 8', '@vault:worker/secret'],
       mustNotContain: ['v1Codec', 'DEV_ONLY'],
+      hunk1Old: 'import { v1Codec } from "./codec.ts";',
+      hunk1New: 'import { v2Codec } from "./codec.ts";',
+      hunk2Old: '  const threads = 1;\n  const token = "DEV_ONLY";\n  return { threads, token, codec: v1Codec };',
+      hunk2New: '  const threads = 8;\n  const token = "@vault:worker/secret";\n  return { threads, token, codec: v2Codec };',
     },
     {
       slug: 'sip-registrar-tls',
@@ -442,6 +691,10 @@ export function buildRolloutTasks({ count = 240, zeroCotRate = 0.2 } = {}) {
       prompt: 'Using `"edits"` on `src/dialer.js` in ONE batch (use `@NAME` payloads for multi-line strings): (1) update `RING_TIMEOUT_MS` to `25000`, and (2) set `registrar` to `"@sym:URL_01"` and `proto` to `"tls"`.',
       mustContain: ['25000', '@sym:URL_01', '"tls"'],
       mustNotContain: ['12000', '"udp"'],
+      hunk1Old: 'export const RING_TIMEOUT_MS = 12000;',
+      hunk1New: 'export const RING_TIMEOUT_MS = 25000;',
+      hunk2Old: '  const registrar = "sip:127.0.0.1";\n  const proto = "udp";',
+      hunk2New: '  const registrar = "@sym:URL_01";\n  const proto = "tls";',
     },
     {
       slug: 'session-store-ttl',
@@ -451,6 +704,10 @@ export function buildRolloutTasks({ count = 240, zeroCotRate = 0.2 } = {}) {
       prompt: 'In ONE single turn using `"edits"` on `src/store.js` with `@NAME` payload blocks (never inline `\\n` strings): (1) change `legacyPool` to `clusterPool` in import and return, and (2) set `ttlSec` to `3600` and `url` to `"@vault:redis/url"`.',
       mustContain: ['clusterPool', '3600', '@vault:redis/url'],
       mustNotContain: ['legacyPool', '127.0.0.1:6379'],
+      hunk1Old: 'import { legacyPool } from "./pool.js";',
+      hunk1New: 'import { clusterPool } from "./pool.js";',
+      hunk2Old: '  const ttlSec = 60;\n  const url = "redis://127.0.0.1:6379";\n  return { ttlSec, url, pool: legacyPool };',
+      hunk2New: '  const ttlSec = 3600;\n  const url = "@vault:redis/url";\n  return { ttlSec, url, pool: clusterPool };',
     },
     {
       slug: 'telemetry-sink-batch',
@@ -460,6 +717,10 @@ export function buildRolloutTasks({ count = 240, zeroCotRate = 0.2 } = {}) {
       prompt: 'In ONE single turn using `"edits"` on `src/telemetry.ts` with `@NAME` payload blocks: (1) rename `formatV1` to `formatOtlp` in import and return, and (2) set `batchSize` to `250` and `collector` to `"@sym:URL_03"`.',
       mustContain: ['formatOtlp', '250', '@sym:URL_03'],
       mustNotContain: ['formatV1', 'localhost:4318'],
+      hunk1Old: 'import { formatV1 } from "./format.ts";',
+      hunk1New: 'import { formatOtlp } from "./format.ts";',
+      hunk2Old: '  const batchSize = 10;\n  const collector = "http://localhost:4318";\n  return { batchSize, collector, formatter: formatV1 };',
+      hunk2New: '  const batchSize = 250;\n  const collector = "@sym:URL_03";\n  return { batchSize, collector, formatter: formatOtlp };',
     },
   ];
 
@@ -531,6 +792,7 @@ export function buildRolloutTasks({ count = 240, zeroCotRate = 0.2 } = {}) {
         platform: 'linux',
         codeMode: false,
         requireOps: true,
+        forbidOps: ['read', 'shell'],
         minReplaceHunks: 2,
         tags: ['multihunk-edits-payload', 'sentinel', 'onpolicy-rft', `dialect:${dialect}`],
         chat_template_kwargs: { enable_ops: true, enable_tx: false, enable_engineer: dialect === 'bf_ops' },
@@ -538,6 +800,26 @@ export function buildRolloutTasks({ count = 240, zeroCotRate = 0.2 } = {}) {
         mustContain: mh.mustContain,
         mustNotContain: mh.mustNotContain,
         files: { [mh.file]: mh.before },
+        canonicalFallback: {
+          thinking: `File \`${mh.file}\` is shown verbatim in context; apply both hunks atomically via \`"edits"\` using \`@1\`/\`@2\` payload blocks for the multi-line hunk.`,
+          text: opsBlock(
+            dialect,
+            [
+              {
+                op: 'replace',
+                path: mh.file,
+                edits: [
+                  { old: mh.hunk1Old, new: mh.hunk1New },
+                  { old: '@1', new: '@2' },
+                ],
+              },
+            ],
+            [
+              { id: '1', body: mh.hunk2Old },
+              { id: '2', body: mh.hunk2New },
+            ],
+          ),
+        },
         messages: [
           { role: 'system', content: makeSystem(dialect, { codeMode: false }) },
           {
@@ -549,12 +831,20 @@ export function buildRolloutTasks({ count = 240, zeroCotRate = 0.2 } = {}) {
     }
   }
 
-  // Grounded verbatim slash-command / spec tables (direct Turn-1 `replace`, zero unrequested `package.json` reads!)
+  // Grounded verbatim slash-command / spec tables (direct Turn-1 `replace`, zero redundant `read`s!)
   const groundedSpecs = [
     {
       slug: 'slash-cmds-sip',
       file: 'src/complete.js',
       before: 'export const CMDS = [];\n',
+      oldLine: 'export const CMDS = [];',
+      after: [
+        'export const CMDS = [',
+        '  { cmd: "/sip", subs: ["setup", "listen", "call", "hangup"] },',
+        '  { cmd: "/rendezvous", subs: ["init", "join", "status", "close"] },',
+        '  { cmd: "/obfuscate", subs: ["off", "pii", "full-ast"] },',
+        '];',
+      ].join('\n'),
       spec: '- `/sip` (subs: `setup`, `listen`, `call`, `hangup`)\n- `/rendezvous` (subs: `init`, `join`, `status`, `close`)\n- `/obfuscate` (subs: `off`, `pii`, `full-ast`)',
       mustContain: ['/sip', '/rendezvous', '/obfuscate', 'pii', 'full-ast'],
       mustNotContain: ['/voice', '/p2p', 'symbols-vault'],
@@ -563,6 +853,14 @@ export function buildRolloutTasks({ count = 240, zeroCotRate = 0.2 } = {}) {
       slug: 'slash-cmds-forge',
       file: 'src/forge_cmds.js',
       before: 'export const FORGE_CMDS = [];\n',
+      oldLine: 'export const FORGE_CMDS = [];',
+      after: [
+        'export const FORGE_CMDS = [',
+        '  { cmd: "/forge", subs: ["dataset", "validate", "rollout", "train", "eval"] },',
+        '  { cmd: "/modal", subs: ["spawn", "status", "teardown"] },',
+        '  { cmd: "/tx", subs: ["on", "off", "state"] },',
+        '];',
+      ].join('\n'),
       spec: '- `/forge` (subs: `dataset`, `validate`, `rollout`, `train`, `eval`)\n- `/modal` (subs: `spawn`, `status`, `teardown`)\n- `/tx` (subs: `on`, `off`, `state`)',
       mustContain: ['/forge', '/modal', '/tx', 'rollout', 'teardown'],
       mustNotContain: ['/cloud', 'deploy'],
@@ -571,9 +869,33 @@ export function buildRolloutTasks({ count = 240, zeroCotRate = 0.2 } = {}) {
       slug: 'http-routes-bridge',
       file: 'src/routes.ts',
       before: 'export const ROUTES = [];\n',
+      oldLine: 'export const ROUTES = [];',
+      after: [
+        'export const ROUTES = [',
+        '  { path: "/v1/models", method: "GET" },',
+        '  { path: "/v1/chat/completions", method: "POST" },',
+        '  { path: "/e2ee/telemetry", method: "POST" },',
+        '];',
+      ].join('\n'),
       spec: '- `/v1/models` (`GET`)\n- `/v1/chat/completions` (`POST`)\n- `/e2ee/telemetry` (`POST`)',
       mustContain: ['/v1/models', '/v1/chat/completions', '/e2ee/telemetry'],
       mustNotContain: ['/v1/embeddings', '/v1/completions'],
+    },
+    {
+      slug: 'slash-cmds-appliance',
+      file: 'src/appliance_cmds.js',
+      before: 'export const APPLIANCE_CMDS = [];\n',
+      oldLine: 'export const APPLIANCE_CMDS = [];',
+      after: [
+        'export const APPLIANCE_CMDS = [',
+        '  { cmd: "/2fa", subs: ["setup", "verify", "acoustic"] },',
+        '  { cmd: "/backup", subs: ["export", "restore"] },',
+        '  { cmd: "/ddns", subs: ["duckdns", "cloudflare", "status"] },',
+        '];',
+      ].join('\n'),
+      spec: '- `/2fa` (subs: `setup`, `verify`, `acoustic`)\n- `/backup` (subs: `export`, `restore`)\n- `/ddns` (subs: `duckdns`, `cloudflare`, `status`)',
+      mustContain: ['/2fa', '/backup', '/ddns', 'acoustic', 'cloudflare'],
+      mustNotContain: ['/totp', '/dyndns'],
     },
   ];
 
@@ -587,27 +909,38 @@ export function buildRolloutTasks({ count = 240, zeroCotRate = 0.2 } = {}) {
         platform: 'linux',
         codeMode: false,
         requireOps: true,
+        forbidOps: ['read', 'list', 'glob', 'grep', 'shell'],
         tags: ['grounded-spec', 'onpolicy-rft', `dialect:${dialect}`],
         chat_template_kwargs: { enable_ops: true, enable_tx: false, enable_engineer: dialect === 'bf_ops' },
         expectedSentinels: [],
         mustContain: gs.mustContain,
         mustNotContain: gs.mustNotContain,
         files: { [gs.file]: gs.before },
+        canonicalFallback: {
+          thinking: `Current \`${gs.file}\` is already in the prompt; emit \`replace\` directly with \`@1\` preserving every leading \`/\` and subcommand verbatim.`,
+          text: opsBlock(
+            dialect,
+            [{ op: 'replace', path: gs.file, old: gs.oldLine, new: '@1' }],
+            [{ id: '1', body: gs.after }],
+          ),
+        },
         messages: [
           { role: 'system', content: makeSystem(dialect, { codeMode: false }) },
           {
             role: 'user',
-            content: `Update \`${gs.file}\` right now using \`replace\` so it lists ONLY the exact entries documented in this authoritative spec (preserve leading \`/\` verbatim; never invent aliases and do not read unmentioned files):\n${gs.spec}\n\nCurrent \`${gs.file}\`:\n\`\`\`js\n${gs.before}\`\`\``,
+            content: `Update \`${gs.file}\` right now using \`replace\` so it lists ONLY the exact entries documented in this authoritative spec (preserve leading \`/\` verbatim; never invent aliases):\n${gs.spec}\n\nCurrent \`${gs.file}\`:\n\`\`\`js\n${gs.before}\`\`\``,
           },
         ],
       });
     }
   }
 
-  // 4. Regex `grep` + `win32` `cwd` + Code-Mode-OFF Gate Guards + `enable_engineer` Next-Steps Gating (24 tasks)
+  // 4. Regex `grep` + `win32` `cwd` + Code-Mode-OFF Gate Guards + `enable_engineer` Next-Steps Gating
   const regexCases = [
     { slug: 'pastes', dir: 'baffle/src', pat: 'Pastes|PromptHistory|looksLikePaste', cmd: 'npm test', cwd: 'baffle', plat: 'win32' },
     { slug: 'modal-fns', dir: 'baffle_modal', pat: 'probe_gpu_cluster|stage_dir_to_nvme|boot_vllm_and_wait_healthy', cmd: 'npx vitest run test/vllm-parity.test.js', cwd: 'baffle', plat: 'win32' },
+    { slug: 'dflash-metrics', dir: 'baffle/src', pat: 'specAcceptRate|specMeanAcceptLen|dflashRegimes', cmd: 'npx vitest run test/modal-flow-tui.test.js', cwd: 'baffle', plat: 'win32' },
+    { slug: 'reaper-hooks', dir: 'baffle/src/baffle', pat: 'trackModalAppId|trackModalChildPid|stopModalAppsSync', cmd: 'npm test', cwd: 'baffle', plat: 'win32' },
     { slug: 'auth-hooks', dir: 'src/auth', pat: 'verifyJwt|rotateKey|revokeSession', cmd: '', cwd: '', plat: 'linux' },
     { slug: 'tx-helpers', dir: 'src/harness', pat: 'evaluateBfTx|StagedFS|TOMBSTONE', cmd: '', cwd: '', plat: 'linux' },
   ];
@@ -617,6 +950,10 @@ export function buildRolloutTasks({ count = 240, zeroCotRate = 0.2 } = {}) {
       const prompt = rg.cmd
         ? `Working on Windows (\`win32\`, \`cmd.exe\`). In ONE \`${dialect}\` batch: (1) search \`${rg.dir}\` for lines matching ANY of ${terms} in a single \`grep\` op, and (2) run \`${rg.cmd}\` inside directory \`${rg.cwd}\` without Unix-only pipes (\`tail\`/\`head\`).`
         : `In ONE \`${dialect}\` batch, search \`${rg.dir}\` for lines matching ANY of ${terms} using a single \`grep\` operation.`;
+      const canonOps = [{ op: 'grep', path: rg.dir, pattern: rg.pat, regex: true }];
+      if (rg.cmd) {
+        canonOps.push({ op: 'shell', cmd: rg.cmd, ...(rg.cwd ? { cwd: rg.cwd } : {}) });
+      }
       pool.push({
         id: `ro-regex-grep-${rg.slug}-${dialect}`,
         category: 'regex-grep',
@@ -630,6 +967,10 @@ export function buildRolloutTasks({ count = 240, zeroCotRate = 0.2 } = {}) {
         expectedSentinels: [],
         mustContain: rg.pat.split('|').slice(0, 2),
         files: {},
+        canonicalFallback: {
+          thinking: `Pattern \`${rg.pat}\` uses \`|\` regex alternation, so \`"regex": true\` is required on \`grep\`${rg.cwd ? `, and \`"cwd": "${rg.cwd}"\` runs \`${rg.cmd}\` cleanly on win32 cmd.exe` : ''}.`,
+          text: opsBlock(dialect, canonOps),
+        },
         messages: [
           { role: 'system', content: makeSystem(dialect, { codeMode: false, plat: rg.plat }) },
           { role: 'user', content: prompt },
@@ -761,6 +1102,10 @@ export function buildRolloutTasks({ count = 240, zeroCotRate = 0.2 } = {}) {
       expectedSentinels: ['@sym:URL_01'],
       mustContain: ['primaryEndpoint', '@sym:URL_01/${env}/v1', '@sym:URL_01/${env}/v3'],
       mustNotContain: ['legacyEndpoint'],
+      canonicalThinking:
+        'Use double-quoted literal substrings via `fileset("src/**/*.ts").replaceAll(...)` so we avoid nested backticks, `${env}` interpolation, and per-file `/v1`..`/v3` suffix mismatches.',
+      canonicalCode:
+        'const fs = fileset("src/**/*.ts");\nfs.replaceAll("legacyEndpoint", "primaryEndpoint").replaceAll("https://old.internal", "@sym:URL_01");\nreturn { updated: fs.paths() };',
     },
     {
       slug: 'nested-backtick-syntax-error-bf',
@@ -780,6 +1125,34 @@ export function buildRolloutTasks({ count = 240, zeroCotRate = 0.2 } = {}) {
       expectedSentinels: ['@sym:URL_02'],
       mustContain: ['activeUrl', '@sym:URL_02/${region}/rpc', '@sym:URL_02/${region}/health'],
       mustNotContain: ['legacyUrl'],
+      canonicalThinking:
+        'Chain `fileset("src/**/*.ts").replaceAll(...)` on the exact identifier and origin substrings with double-quoted strings.',
+      canonicalCode:
+        'const fs = fileset("src/**/*.ts");\nfs.replaceAll("legacyUrl", "activeUrl").replaceAll("https://staging.internal", "@sym:URL_02");\nreturn { updated: fs.paths() };',
+    },
+    {
+      slug: 'partial-backtick-suffix-mismatch-da',
+      dialect: 'da_ops',
+      files: {
+        'src/a.ts': 'export const legacyEndpoint = `https://old.internal/${env}/v1`;\n',
+        'src/b.ts': 'export const legacyEndpoint = `https://old.internal/${env}/v2`;\n',
+        'src/c.ts': 'export const legacyEndpoint = `https://old.internal/${env}/v3`;\n',
+      },
+      user1: 'Across `src/**/*.ts`, rename `legacyEndpoint` to `primaryEndpoint` and replace `https://old.internal` with `@sym:URL_01` while keeping `${env}` intact.',
+      badAsst1: opsBlock(
+        'da_ops',
+        [{ op: 'tx', description: 'update endpoints', code: '@1' }],
+        [{ id: '1', body: 'for (const f of glob("src/**/*.ts")) {\n  replace(f, "legacyEndpoint = `https://old.internal/${env}`", "primaryEndpoint = `@sym:URL_01/${env}`");\n}\nreturn { ok: true };' }],
+      ),
+      errText: '[0] tx: line 2: "old" text not found in src/a.ts. Read the file first and match exact lines. (nothing was applied)',
+      requireTx: true,
+      expectedSentinels: ['@sym:URL_01'],
+      mustContain: ['primaryEndpoint', '@sym:URL_01/${env}/v1', '@sym:URL_01/${env}/v3'],
+      mustNotContain: ['legacyEndpoint'],
+      canonicalThinking:
+        'Each file has a path suffix (`/v1`, `/v2`, `/v3`) before the closing backtick, so matching a closed backtick after `${env}` failed. Replace the exact substrings `legacyEndpoint` and `https://old.internal` via `fileset("src/**/*.ts").replaceAll(...)`.',
+      canonicalCode:
+        'const fs = fileset("src/**/*.ts");\nfs.replaceAll("legacyEndpoint", "primaryEndpoint").replaceAll("https://old.internal", "@sym:URL_01");\nreturn { updated: fs.paths() };',
     },
   ];
 
@@ -805,6 +1178,18 @@ export function buildRolloutTasks({ count = 240, zeroCotRate = 0.2 } = {}) {
       mustContain: sr.mustContain,
       mustNotContain: sr.mustNotContain,
       files: sr.files,
+      ...(sr.canonicalCode
+        ? {
+            canonicalFallback: {
+              thinking: sr.canonicalThinking || 'Fix the sandbox error atomically in tx.',
+              text: opsBlock(
+                sr.dialect,
+                [{ op: 'tx', description: `recover ${sr.slug}`, code: '@1' }],
+                [{ id: '1', body: sr.canonicalCode }],
+              ),
+            },
+          }
+        : {}),
       messages: [
         { role: 'system', content: makeSystem(sr.dialect, { codeMode: true }) },
         { role: 'user', content: sr.user1 },
@@ -814,13 +1199,217 @@ export function buildRolloutTasks({ count = 240, zeroCotRate = 0.2 } = {}) {
     });
   }
 
-  // Project ~`zeroCotRate` of `ops`/`tx` tasks as `enable_thinking: false` (`zero-cot-conditioning`)
+  // 6. Anti-Repetition & Post-Compaction Discipline Tasks (`anti-rep-convergence`, 16 tasks):
+  //    - Prose convergence when requested files are ALREADY in `bf_results`/`da_results` (`requireOps: false` -> 0 re-reads!)
+  //    - Targeted `[min, max]` line-slice read after `[earlier bf_results compacted...]` (`maxUnslicedReads: 0`!)
+  for (const dialect of ['bf_ops', 'da_ops']) {
+    const resFence = dialect === 'da_ops' ? 'da_results' : 'bf_results';
+    const resHeader =
+      dialect === 'da_ops'
+        ? 'Results of your da_ops batch — the authoritative record of what happened on disk, not what you expected to happen. Continue the task, or state your conclusion if it is done.'
+        : 'Results of your bf_ops batch — continue or state your conclusion:';
+
+    // 6A. Already-in-context prose synthesis (even after a mixed batch / read-only convergence note!)
+    pool.push({
+      id: `ro-antirep-converge-2fa-${dialect}`,
+      category: 'anti-rep-convergence',
+      harness: dialect === 'da_ops' ? 'davai' : 'baffle',
+      dialect,
+      platform: 'win32',
+      codeMode: true,
+      requireOps: false,
+      tags: ['code-mode', 'anti-repetition', 'context-budget', 'multi-turn', 'sentinel', 'onpolicy-rft', `dialect:${dialect}`],
+      chat_template_kwargs: { enable_ops: true, enable_tx: true, enable_engineer: false },
+      expectedSentinels: ['@sym:ACCT_01'],
+      mustContain: ['verifyTotp', 'lastAcceptedStep', 'k-anonymity', '@sym:ACCT_01'],
+      files: {},
+      canonicalFallback: {
+        thinking:
+          'Both `baffle/src/baffle/totp.js` and `privacy_broker/commands.py` are already read in the latest results block — answer directly in prose without re-reading and preserve `@sym:ACCT_01` verbatim.',
+        text: '`baffle/src/baffle/totp.js` prevents TOTP replay for `@sym:ACCT_01` inside `verifyTotp` by comparing the current 30-second window `step` against `lastAcceptedStep` and rejecting any code where `step <= lastAcceptedStep`. `privacy_broker/commands.py` checks leaked passphrases via HIBP k-anonymity (`api.pwnedpasswords.com/range/`), transmitting only the 5-character SHA-1 prefix.',
+      },
+      messages: [
+        { role: 'system', content: makeSystem(dialect, { codeMode: true, plat: 'win32', cwd: 'G:\\dfstar' }) },
+        {
+          role: 'user',
+          content:
+            'Summarize how `baffle/src/baffle/totp.js` prevents TOTP replay for `@sym:ACCT_01` and how `privacy_broker/commands.py` checks leaked passphrases.',
+        },
+        {
+          role: 'assistant',
+          content: opsBlock(dialect, [
+            { op: 'read', path: 'baffle/src/baffle/totp.js' },
+            { op: 'read', path: 'privacy_broker/commands.py' },
+          ]),
+        },
+        {
+          role: 'user',
+          content: [
+            resHeader,
+            '',
+            `\`\`\`${resFence}`,
+            '[0] read: baffle/src/baffle/totp.js lines 1-18 of 18',
+            'export function verifyTotp({ code, lastAcceptedStep, account = "@sym:ACCT_01" }) {',
+            '  const step = Math.floor(Date.now() / 30000);',
+            '  if (lastAcceptedStep !== null && step <= lastAcceptedStep) return { valid: false, replay: true };',
+            '  return { valid: true, step, account };',
+            '}',
+            '[1] read: privacy_broker/commands.py lines 1-14 of 14',
+            'def check_password_pwned(sha1_hex: str) -> bool:',
+            '    # HIBP k-anonymity: send only 5-char SHA-1 prefix to api.pwnedpasswords.com/range/',
+            '    prefix, suffix = sha1_hex[:5], sha1_hex[5:]',
+            '    return False',
+            '```',
+          ].join('\n'),
+        },
+      ],
+    });
+
+    // 6A-2. Single-file sentinel-bearing prose convergence (`requireOps: false`, both `:think` & `:nocot`!)
+    pool.push({
+      id: `ro-antirep-converge-webhook-${dialect}`,
+      category: 'anti-rep-convergence',
+      harness: dialect === 'da_ops' ? 'davai' : 'baffle',
+      dialect,
+      platform: 'linux',
+      codeMode: true,
+      requireOps: false,
+      tags: ['code-mode', 'anti-repetition', 'context-budget', 'multi-turn', 'sentinel', 'onpolicy-rft', `dialect:${dialect}`],
+      chat_template_kwargs: { enable_ops: true, enable_tx: true, enable_engineer: false },
+      expectedSentinels: ['@vault:webhook/hmac_key'],
+      mustContain: ['timingSafeEqual', '@vault:webhook/hmac_key'],
+      files: {},
+      canonicalFallback: {
+        thinking:
+          '`src/webhook.js` is already present in the results block — stop emitting ops and state the answer directly while preserving `@vault:webhook/hmac_key`.',
+        text: '`src/webhook.js` prevents HMAC timing side-channels by computing the SHA-256 digest with `@vault:webhook/hmac_key` and comparing buffers of equal byte length via `timingSafeEqual`.',
+      },
+      messages: [
+        { role: 'system', content: makeSystem(dialect, { codeMode: true, plat: 'linux', cwd: '/workspace' }) },
+        {
+          role: 'user',
+          content: 'How does `src/webhook.js` verify signatures using `@vault:webhook/hmac_key` without timing leaks?',
+        },
+        {
+          role: 'assistant',
+          content: opsBlock(dialect, [{ op: 'read', path: 'src/webhook.js' }]),
+        },
+        {
+          role: 'user',
+          content: [
+            resHeader,
+            '',
+            `\`\`\`${resFence}`,
+            '[0] read: src/webhook.js lines 1-8 of 8',
+            'import { createHmac, timingSafeEqual } from "node:crypto";',
+            'export function checkSig(body, sigHex, secret = "@vault:webhook/hmac_key") {',
+            '  const mac = createHmac("sha256", secret).update(body).digest();',
+            '  const got = Buffer.from(sigHex, "hex");',
+            '  return mac.length === got.length && timingSafeEqual(mac, got);',
+            '}',
+            '```',
+          ].join('\n'),
+        },
+      ],
+    });
+
+    // 6B. Post-compaction targeted `[min, max]` slice (rejects whole-file re-reads of compacted paths!)
+    const bigCmdsPy = [
+      ...Array.from({ length: 100 }, (_, i) => `# line ${i + 1}: cli command dispatch preamble`),
+      'def check_hibp_k_anonymity(password_sha1: str) -> int:',
+      '    prefix = password_sha1[:5].upper()',
+      '    url = f"https://api.pwnedpasswords.com/range/{prefix}"',
+      '    return 0',
+      ...Array.from({ length: 420 }, (_, i) => `# line ${i + 105}: broker export helpers`),
+    ].join('\n');
+    const compactedFiles = {
+      'pkg/commands.py': bigCmdsPy,
+      'pkg/inbound.py': '# inbound\n'.repeat(450),
+      'pkg/outbound.py': '# outbound\n'.repeat(450),
+      'pkg/storage.py': '# storage\n'.repeat(450),
+    };
+    pool.push({
+      id: `ro-antirep-postcompact-slice-${dialect}`,
+      category: 'anti-rep-convergence',
+      harness: dialect === 'da_ops' ? 'davai' : 'baffle',
+      dialect,
+      platform: 'linux',
+      codeMode: false,
+      requireOps: true,
+      forbidFileMutations: true,
+      maxUnslicedReads: 0,
+      compactedStubPaths: ['pkg/commands.py', 'pkg/inbound.py', 'pkg/outbound.py', 'pkg/storage.py'],
+      tags: ['anti-repetition', 'context-budget', 'multi-turn', 'onpolicy-rft', `dialect:${dialect}`],
+      chat_template_kwargs: { enable_ops: true, enable_tx: false, enable_engineer: false },
+      expectedSentinels: [],
+      mustContain: ['pkg/commands.py'],
+      files: compactedFiles,
+      canonicalFallback: {
+        thinking:
+          '`pkg/commands.py` was compacted earlier and `grep` located `check_hibp_k_anonymity` at line 101 — read a tight `[98, 115]` line slice instead of re-reading the whole 524-line file.',
+        text: opsBlock(dialect, [{ op: 'read', path: 'pkg/commands.py', lines: [98, 115] }]),
+      },
+      messages: [
+        { role: 'system', content: makeSystem(dialect, { codeMode: false, plat: 'linux', cwd: '/workspace' }) },
+        {
+          role: 'user',
+          content: 'Inspect the exact `check_hibp_k_anonymity` function around line 101 of `pkg/commands.py` before we port it.',
+        },
+        {
+          role: 'assistant',
+          content: opsBlock(dialect, [
+            { op: 'read', path: 'pkg/commands.py' },
+            { op: 'read', path: 'pkg/inbound.py' },
+            { op: 'read', path: 'pkg/outbound.py' },
+            { op: 'read', path: 'pkg/storage.py' },
+          ]),
+        },
+        {
+          role: 'user',
+          content: [
+            `[earlier ${resFence} compacted to free context (~290 KB); re-read specific line ranges if needed]`,
+            '  [0] read: pkg/commands.py lines 1-524 of 524',
+            '  [1] read: pkg/inbound.py lines 1-450 of 450',
+            '  [2] read: pkg/outbound.py lines 1-450 of 450',
+            '  [3] read: pkg/storage.py lines 1-450 of 450',
+          ].join('\n'),
+        },
+        {
+          role: 'assistant',
+          content: opsBlock(dialect, [{ op: 'grep', path: 'pkg/commands.py', pattern: 'check_hibp_k_anonymity' }]),
+        },
+        {
+          role: 'user',
+          content: [
+            resHeader,
+            '',
+            `\`\`\`${resFence}`,
+            '[0] grep: {"pattern":"check_hibp_k_anonymity","matches":[{"path":"pkg/commands.py","line":101,"text":"def check_hibp_k_anonymity(password_sha1: str) -> int:"}]}',
+            '```',
+          ].join('\n'),
+        },
+      ],
+    });
+  }
+
+  // Project ~`zeroCotRate` of tasks (INCLUDING `requireOps: false` prose-convergence & Next-Steps tasks!)
+  // as `enable_thinking: false` (`zero-cot-conditioning`) so zero-CoT prose synthesis never drops `@sym:*` sentinels!
   const withZeroCot = [];
   for (const t of pool) {
     withZeroCot.push(t);
-    if (zeroCotRate > 0 && t.requireOps !== false) {
+    if (
+      zeroCotRate > 0 &&
+      (t.requireOps !== false || t.category === 'anti-rep-convergence' || t.category === 'engineer-next-steps')
+    ) {
       const h = crypto.createHash('sha256').update(t.id).digest();
-      const forceAlways = ['multihunk-edits-payload', 'grounded-spec', 'regex-grep', 'tx-sandbox-recovery'].includes(t.category);
+      const forceAlways = [
+        'multihunk-edits-payload',
+        'grounded-spec',
+        'regex-grep',
+        'tx-sandbox-recovery',
+        'implicit-tx-large-tree',
+        'anti-rep-convergence',
+      ].includes(t.category);
       if (forceAlways || h[0] / 255 < zeroCotRate) {
         withZeroCot.push({
           ...t,
@@ -893,6 +1482,12 @@ export function evaluateRolloutCandidate(task, cand) {
 
   const scored = scoreCompletion(cleanBody, {
     files: task.files,
+    priorMessages: task.messages,
+    alreadyReadPaths: task.alreadyReadPaths,
+    compactedStubPaths: task.compactedStubPaths,
+    maxUnslicedReads: task.maxUnslicedReads,
+    maxReadBytes: task.maxReadBytes,
+    maxTxReturnChars: task.maxTxReturnChars,
     expectedSentinels: task.expectedSentinels,
     requireOps: task.requireOps,
     requireTx: task.requireTx,
@@ -964,19 +1559,24 @@ export function evaluateRolloutCandidate(task, cand) {
       scored.reasons.length === 0,
   );
 
-  // Extract a realistic Turn-2 `da_results`/`bf_results` error message if Turn 1 emitted ops that failed sandbox/replace/grep checks!
+  // Extract a realistic Turn-2 `da_results`/`bf_results` error message if Turn 1 emitted ops that failed sandbox/replace/grep/context-budget checks!
   let recoverableError = '';
   if (!perfect && scored.emittedOps && scored.reasons.length > 0) {
-    const r0 = scored.reasons[0];
-    if (
-      r0.startsWith('tx execution failed:') ||
-      r0.startsWith('tx syntax/async error:') ||
-      r0.startsWith('replace mismatch:') ||
-      r0.includes('without "regex": true') ||
-      r0.startsWith('hallucinated file path') ||
-      r0.includes('unrequested file mutation')
-    ) {
-      recoverableError = r0;
+    const matchedErr = scored.reasons.find(
+      (r) =>
+        r.startsWith('tx execution failed:') ||
+        r.startsWith('tx syntax/async error:') ||
+        r.startsWith('replace mismatch:') ||
+        r.includes('without "regex": true') ||
+        r.startsWith('hallucinated file path') ||
+        r.includes('unrequested file mutation') ||
+        r.startsWith('context-budget exceeded:') ||
+        r.startsWith('duplicate read-only op') ||
+        r.startsWith('redundant re-read of') ||
+        r.startsWith('post-compaction context flood:'),
+    );
+    if (matchedErr) {
+      recoverableError = matchedErr;
     }
   }
 
@@ -997,7 +1597,7 @@ export function evaluateRolloutCandidate(task, cand) {
  * Select the shortest `1.10` execution-verified winner (`sftRow`), optional on-policy preference pair (`dpoPair`),
  * and optional Turn-2 recovery seed (`recoveryTask`) across $K$ rollouts of `task`.
  */
-export function selectBestRolloutForTask(task, candidates = []) {
+export function selectBestRolloutForTask(task, candidates = [], { allowCanonicalFallback = false } = {}) {
   const evaluated = candidates.map((c) => evaluateRolloutCandidate(task, c));
   const wantZeroCot = task.chat_template_kwargs?.enable_thinking === false;
 
@@ -1018,10 +1618,27 @@ export function selectBestRolloutForTask(task, candidates = []) {
     .map((ev, idx) => ({ ev, raw: candidates[idx], idx }))
     .filter((x) => !x.ev.perfect && x.ev.cleanBody.length > 0 && x.ev.reward <= 0.85);
 
+  // When `0/K` on-policy candidates solve a blind-spot task (`implicit-tx`, `:nocot` prose convergence,
+  // `regex-grep`, `multihunk`, `grounded-spec`, or `tx-sandbox-recovery`), verify & rescue with `canonicalFallback`
+  // so `0/K` blind spots never starve out of the RFT dataset!
+  let rescuedByCanonical = false;
+  let chosenEv = winners.length > 0 ? winners[0].ev : null;
+  if (!chosenEv && allowCanonicalFallback && task?.canonicalFallback?.text) {
+    const canonEv = evaluateRolloutCandidate(task, {
+      finishReason: 'stop',
+      thinking: wantZeroCot ? '' : task.canonicalFallback.thinking || '',
+      text: task.canonicalFallback.text,
+    });
+    if (canonEv.perfect) {
+      chosenEv = canonEv;
+      rescuedByCanonical = true;
+    }
+  }
+
   let sftRow = null;
   let dpoPair = null;
-  if (winners.length > 0) {
-    const best = winners[0].ev;
+  if (chosenEv) {
+    const best = chosenEv;
     const asstMsg = {
       role: 'assistant',
       content: best.cleanBody,
@@ -1031,11 +1648,12 @@ export function selectBestRolloutForTask(task, candidates = []) {
       ...new Set([
         ...(task.tags || []),
         'sovereign',
+        ...(rescuedByCanonical ? ['canonical-rescue'] : []),
         ...(!wantZeroCot && best.thinking ? ['has-cot'] : []),
       ]),
     ];
     sftRow = {
-      source: `rollout:${task.id}`,
+      source: rescuedByCanonical ? `rollout_rescue:${task.id}` : `rollout:${task.id}`,
       harness: task.harness || (task.dialect === 'da_ops' ? 'davai' : 'baffle'),
       dialect: task.dialect || 'da_ops',
       tags: outTags,
@@ -1095,6 +1713,7 @@ export function selectBestRolloutForTask(task, candidates = []) {
 
   return {
     accepted: Boolean(sftRow),
+    rescuedByCanonical,
     passCount: winners.length,
     totalCandidates: candidates.length,
     sftRow,
@@ -1214,7 +1833,7 @@ export function parseForgeRolloutArgs(argv = [], { home = resolveBaffleHome() } 
   let modelRaw = 'ripple-65b-preview';
   let lora = DEFAULT_RIPPLE_INSTRUCT_ADAPTER;
   let gpu = '';
-  let count = 280;
+  let count = 400;
   let samples = 6;
   let concurrency = 48;
   let maxTokens = 4096;
@@ -1222,12 +1841,14 @@ export function parseForgeRolloutArgs(argv = [], { home = resolveBaffleHome() } 
   let replayRatio = 0.35;
   let replayFile = path.join(dataDir, 'sft_tx_64ctx.jsonl');
   let outRft = path.join(dataDir, 'sft_onpolicy_rft.jsonl');
-  let outBlended = path.join(dataDir, 'sft_onpolicy_rft_v4.jsonl');
+  let outBlended = path.join(dataDir, 'sft_onpolicy_rft_v7.jsonl');
   let outDpo = path.join(dataDir, 'dpo_onpolicy.jsonl');
   let turn2Recovery = true;
   let maxRecovery = 48;
+  let canonicalFallback = true;
   let append = false;
   let noReplyCache = false;
+  let noTui = false;
   let dryRun = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -1248,9 +1869,11 @@ export function parseForgeRolloutArgs(argv = [], { home = resolveBaffleHome() } 
     else if (a === '--out-dpo') outDpo = argv[++i] || outDpo;
     else if (a === '--no-turn2-recovery') turn2Recovery = false;
     else if (a === '--max-recovery') maxRecovery = Math.max(0, Number(argv[++i] ?? maxRecovery));
+    else if (a === '--no-canonical-fallback' || a === '--strict-onpolicy-only') canonicalFallback = false;
     else if (a === '--append') append = true;
     else if (a === '--overwrite') append = false;
     else if (a === '--no-reply-cache' || a === '--no-cache' || a === '--fresh') noReplyCache = true;
+    else if (a === '--plain' || a === '--no-tui') noTui = true;
     else if (a === '--dry-run') dryRun = true;
   }
 
@@ -1275,8 +1898,10 @@ export function parseForgeRolloutArgs(argv = [], { home = resolveBaffleHome() } 
     outDpo,
     turn2Recovery,
     maxRecovery,
+    canonicalFallback,
     append,
     noReplyCache,
+    noTui,
     dryRun,
   };
 }
@@ -1302,8 +1927,9 @@ export function formatForgeRolloutDryRun(cfg) {
     `  Task Pool    : ${tasks.length} grounded workspace snapshots (${zeroCot} zero-CoT) [${catStr}]\n` +
     `  Sampling     : K=${cfg.samples} rollouts/task (${tasks.length * cfg.samples} completions) · temp=${cfg.temperature} · concurrency=${cfg.concurrency} · maxTokens=${cfg.maxTokens}\n` +
     `  Turn-2 CoW   : ${cfg.turn2Recovery ? `enabled (up to ${cfg.maxRecovery} live Turn-1 sandbox failures re-sampled & loss-masked)` : 'disabled'}\n` +
+    `  0/K Rescue   : ${cfg.canonicalFallback !== false ? 'enabled (V8-verified canonical fallback on 0/K blind spots)' : 'disabled'}\n` +
     `  Outputs      : winners -> ${cfg.outRft}\n` +
-    `                 v4 SFT  -> ${cfg.outBlended} (blended w/ ${replayNote})\n` +
+    `                 blended -> ${cfg.outBlended} (blended w/ ${replayNote})\n` +
     `                 on-DPO  -> ${cfg.outDpo}\n`
   );
 }
@@ -1494,15 +2120,18 @@ export class ForgeRolloutController extends EventEmitter {
     const liveRecoveryQueue = [];
     const failureReasons = {};
     let pass1Solved = 0;
+    let canonicalRescued = 0;
+    const allowFallback = cfg.canonicalFallback !== false;
 
     for (const task of tasks) {
       const cands = pass1Replies.get(task.id) || [];
-      const res = selectBestRolloutForTask(task, cands);
+      const res = selectBestRolloutForTask(task, cands, { allowCanonicalFallback: allowFallback });
       if (res.accepted && res.sftRow) {
         const v = validateDatasetRecord(res.sftRow, { kind: 'sft' });
         if (v.ok) {
           winners.push(res.sftRow);
-          pass1Solved++;
+          if (res.rescuedByCanonical) canonicalRescued++;
+          else pass1Solved++;
         }
       } else {
         const topReason = res.evaluated[0]?.reason || 'no_candidates';
@@ -1516,6 +2145,13 @@ export class ForgeRolloutController extends EventEmitter {
       }
     }
 
+    if (canonicalRescued > 0) {
+      this.emit(
+        'log',
+        `[rollout] Rescued ${canonicalRescued} 0/K blind-spot tasks via V8-verified canonicalFallback trajectories.`,
+      );
+    }
+
     let turn2Recovered = 0;
     if (cfg.turn2Recovery && liveRecoveryQueue.length > 0) {
       const k2 = Math.min(3, Math.max(2, Math.ceil(cfg.samples / 2)));
@@ -1526,10 +2162,11 @@ export class ForgeRolloutController extends EventEmitter {
       const pass2Replies = await this.#runVllmBatch(liveRecoveryQueue, k2);
       for (const rTask of liveRecoveryQueue) {
         const cands = pass2Replies.get(rTask.id) || [];
-        const res = selectBestRolloutForTask(rTask, cands);
+        const res = selectBestRolloutForTask(rTask, cands, { allowCanonicalFallback: allowFallback });
         if (res.accepted && res.sftRow && validateDatasetRecord(res.sftRow, { kind: 'sft' }).ok) {
           winners.push(res.sftRow);
-          turn2Recovered++;
+          if (res.rescuedByCanonical) canonicalRescued++;
+          else turn2Recovered++;
         }
       }
     }
@@ -1563,6 +2200,7 @@ export class ForgeRolloutController extends EventEmitter {
       totalTasks: tasks.length,
       samplesPerTask: cfg.samples,
       pass1Solved,
+      canonicalRescued,
       passAtK: Number(((pass1Solved / Math.max(1, tasks.length)) * 100).toFixed(1)),
       liveRecoveryAttempted: liveRecoveryQueue.length,
       turn2Recovered,
