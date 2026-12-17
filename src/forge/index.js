@@ -108,6 +108,7 @@ export {
   summarizeForgeTelemetry,
   makeForgeJobId,
 } from './client.js';
+export { transpileDsmlToBfOps } from '../harness/parser.js';
 export {
   SOVEREIGN_MODEL_PROFILES,
   MODAL_MODEL_ALIASES,

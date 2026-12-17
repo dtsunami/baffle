@@ -668,7 +668,7 @@ describe('4. Davai REPL UX Parity Commands & Modal GPU Snapshot / Sharded-State 
   it('verifies Modal post-restore ephemeral X25519 key minting, sharded_state resolution & GitHub CI matrix', () => {
     const ciYml = fs.readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
     expect(ciYml).toContain('windows-latest');
-    expect(ciYml).toContain('macos-latest');
+    expect(ciYml).toMatch(/-\s+macos-(?:26-intel|15-intel|latest)\b/);
     expect(ciYml).toContain('ubuntu-24.04-arm');
 
     const venvPy =

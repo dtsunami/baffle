@@ -138,4 +138,29 @@ describe('parser: malformed model output', () => {
     expect(res.recovered).toContain('unfenced bf_ops marker');
     expect(res.recovered).toContain('dropped empty unused payload');
   });
+
+  it('recovers XML-wrapped <da_ops>...</da_ops> and <bf_ops>...</bf_ops> blocks without false-matching inline prose', () => {
+    const xmlTurn = [
+      'Checking callers of `<da_ops>` now.',
+      '',
+      '<da_ops>',
+      '{"ops": [',
+      '  {"op": "read", "path": "src/totp.js", "lines": [1, 9]},',
+      '  {"op": "write", "path": "src/note.txt", "text": "@1"}',
+      ']}',
+      '--davai:1--',
+      'line 1',
+      '</da_ops> inside payload stays literal',
+      '--davai:end--',
+      '</da_ops>',
+    ].join('\n');
+
+    const res = extractBfOps(xmlTurn);
+    expect(res.parseError).toBeNull();
+    expect(res.recovered).toContain('xml ops wrapper');
+    expect(res.ops).toEqual([
+      { op: 'read', path: 'src/totp.js', lines: [1, 9] },
+      { op: 'write', path: 'src/note.txt', text: 'line 1\n</da_ops> inside payload stays literal' },
+    ]);
+  });
 });

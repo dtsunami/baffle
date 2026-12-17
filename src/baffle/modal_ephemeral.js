@@ -656,6 +656,10 @@ export class ModalEphemeralManager {
           ? 0
           : Math.max(64, Math.trunc(Number(rawTb) || 0)) || null;
     this.maxTokensOverride = null;
+    this.reasoningEffort = process.env.BAFFLE_REASONING_EFFORT || null;
+    const rawTemp = process.env.BAFFLE_TEMPERATURE;
+    this.temperatureOverride =
+      rawTemp !== undefined && rawTemp !== '' && Number.isFinite(Number(rawTemp)) ? Number(rawTemp) : null;
     this.activeStreamCtrl = null;
     this.proc = null;
     this.workerUrl = null;
@@ -1400,7 +1404,9 @@ export class ModalEphemeralManager {
         const effTemp =
           typeof temperature === 'number' && Number.isFinite(temperature)
             ? temperature
-            : (modelSpec.defaultTemperature ?? 0.2);
+            : typeof self.temperatureOverride === 'number' && Number.isFinite(self.temperatureOverride)
+              ? self.temperatureOverride
+              : (modelSpec.defaultTemperature ?? 0.2);
 
         const abortRemoteStream = (sid) => {
           if (!sid || !self.workerUrl || !self.workerPubKey) return;

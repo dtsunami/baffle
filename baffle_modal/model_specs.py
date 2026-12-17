@@ -475,11 +475,13 @@ FAMILY_SPECS: dict[str, ModelFamilySpec] = {
         supports_reasoning_effort_kwarg=True,
         use_nightly_vllm=False,
         reasoning_parser_candidates=("deepseek_v41", "deepseek_v4", "deepseek_v3", "deepseek_r1"),
-        # DeepSeek-V4.1-Flash-1214 official card & Jinja template (`encoding/encoding.py`):
-        # calibrated for `temperature=1.0`, `top_p=1.0`, and accepts both `enable_thinking: bool`
-        # and `reasoning_effort` (`"none"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"` or int `1..100`).
-        default_temperature=1.0,
-        default_top_p=1.0,
+        # DeepSeek-V4.1-Flash-1214 Jinja template (`encoding/encoding.py`) accepts both
+        # `enable_thinking: bool` and `reasoning_effort` (`"none".."max"` or int `1..100`).
+        # Interactive/eval defaults use `temperature=0.2, top_p=0.95` (96.7% Pass@1 / 1.057 reward
+        # vs 90.0% at untruncated 1.0/1.0 when `<｜DSML｜` is masked); `rollout.js` explicitly
+        # overrides `temp=1.0` for `K > 1` V8-verified RFT harvesting.
+        default_temperature=0.2,
+        default_top_p=0.95,
         supports_enable_thinking_kwarg=True,
         default_max_tokens=32768,
         default_ctx_140g=65536,
@@ -545,6 +547,7 @@ def detect_response_delimiters(rendered_sample: str, spec: ModelFamilySpec) -> t
 
 HARNESS_TEMPLATE_KWARG_KEYS = (
     "enable_thinking",
+    "drop_thinking",
     "prefill_thinking",
     "prefill_assistant",
     "enable_ops",
@@ -573,6 +576,8 @@ def normalize_harness_template_kwargs(raw_kwargs: dict[str, Any] | None = None) 
     out: dict[str, Any] = {}
     if "enable_thinking" in raw_kwargs and raw_kwargs["enable_thinking"] is not None:
         out["enable_thinking"] = bool(raw_kwargs["enable_thinking"])
+    if "drop_thinking" in raw_kwargs and raw_kwargs["drop_thinking"] is not None:
+        out["drop_thinking"] = bool(raw_kwargs["drop_thinking"])
     if isinstance(raw_kwargs.get("prefill_thinking"), str) and raw_kwargs["prefill_thinking"].strip():
         out["prefill_thinking"] = raw_kwargs["prefill_thinking"].strip()[:32768]
     if isinstance(raw_kwargs.get("prefill_assistant"), str) and len(raw_kwargs["prefill_assistant"]) > 0:

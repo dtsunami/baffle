@@ -234,6 +234,24 @@ export function parseBaffleArgs(argv) {
         out.overrides.BAFFLE_THINK_BUDGET = String(rawTb || '');
         break;
       }
+      case '--effort':
+      case '--reasoning-effort': {
+        const rawEff = next();
+        out.reasoningEffort = rawEff;
+        out.overrides.BAFFLE_REASONING_EFFORT = String(rawEff || '');
+        break;
+      }
+      case '--temp':
+      case '--temperature': {
+        const rawTmp = next();
+        out.temperature = Number(rawTmp);
+        out.overrides.BAFFLE_TEMPERATURE = String(rawTmp || '');
+        break;
+      }
+      case '--keep-episode-cot':
+        out.keepEpisodeCot = true;
+        out.overrides.BAFFLE_KEEP_EPISODE_COT = 'true';
+        break;
       case '--ctx':
       case '--max-model-len': {
         const rawCtx = next();
@@ -1814,6 +1832,7 @@ async function main() {
               suite,
               padContext: Boolean(parsedEvalArgs.padContext),
               evalBothCot: Boolean(parsedEvalArgs.evalBothCot),
+              keepEpisodeCot: Boolean(parsedEvalArgs.keepEpisodeCot),
               onProgress: store
                 ? (ev) => {
                     if (ev.type === 'suite-start') {

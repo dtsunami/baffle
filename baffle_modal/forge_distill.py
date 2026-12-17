@@ -495,14 +495,26 @@ def _prompt_cache_key(
     *,
     lora_name: str = "",
     chat_template_kwargs: dict[str, Any] | None = None,
+    reasoning_effort: Any = None,
+    temperature: Any = None,
+    allow_dsml: bool = False,
 ) -> str:
     h = hashlib.sha256()
     kw_tag = json.dumps(chat_template_kwargs or {}, sort_keys=True, separators=(",", ":"))
-    h.update(f"{model_repo}|lora={lora_name}|k={samples_per_teacher}|kw={kw_tag}\0".encode("utf-8"))
+    extra = ""
+    if reasoning_effort not in (None, "", "low"):
+        extra += f"|re={reasoning_effort}"
+    if temperature is not None:
+        extra += f"|temp={temperature}"
+    if allow_dsml:
+        extra += "|dsml=1"
+    h.update(f"{model_repo}|lora={lora_name}|k={samples_per_teacher}|kw={kw_tag}{extra}\0".encode("utf-8"))
     for m in messages or []:
         role = str(m.get("role") or "")
         content = str(m.get("content") or "").strip()
-        h.update(f"{role}:{content}\0".encode("utf-8"))
+        rc = str(m.get("reasoning_content") or "").strip()
+        rc_tag = f"|rc={rc}" if rc else ""
+        h.update(f"{role}:{content}{rc_tag}\0".encode("utf-8"))
     return h.hexdigest()[:24]
 
 
@@ -577,6 +589,9 @@ def try_rehydrate_cached_batch_cpu(
             item.get("messages") or [],
             lora_name=lora_name,
             chat_template_kwargs=item.get("chat_template_kwargs"),
+            reasoning_effort=item.get("reasoning_effort"),
+            temperature=item.get("temperature"),
+            allow_dsml=bool(item.get("allow_dsml")),
         )
         if ph in cached_by_hash:
             out_rows.append({"seedId": item["seedId"], "candidates": cached_by_hash[ph]})
@@ -657,6 +672,9 @@ def _run_batch_vllm_impl(
             p.get("messages") or [],
             lora_name=lora_name,
             chat_template_kwargs=p.get("chat_template_kwargs"),
+            reasoning_effort=p.get("reasoning_effort"),
+            temperature=p.get("temperature"),
+            allow_dsml=bool(p.get("allow_dsml")),
         )
         for p in prompts
     ]
@@ -810,12 +828,20 @@ def _run_batch_vllm_impl(
                             if (s_i == 0 or samples_per_teacher == 1)
                             else min(max(0.85, float(base_temp)), float(base_temp) + 0.15 * s_i)
                         )
+                        item_bad_words = None
+                        if item.get("allow_dsml"):
+                            item_bad_words = [
+                                w
+                                for w in [*DEFAULT_BAD_WORDS, *family_spec.extra_bad_words]
+                                if w != "<｜DSML｜"
+                            ]
                         payload = build_vllm_chat_payload(
                             model=eff_served_model,
                             messages=item["messages"],
                             family_spec=family_spec,
                             max_tokens=max_tokens,
                             temperature=temp,
+                            bad_words=item_bad_words,
                             stop_token_ids=stop_token_ids,
                             reasoning_effort=str(item.get("reasoning_effort") or "low"),
                             chat_template_kwargs=item.get("chat_template_kwargs"),

@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { getModelSpec, resolveHfModelId } from '../src/baffle/model_specs.js';
 import { ModalEphemeralManager } from '../src/baffle/modal_ephemeral.js';
@@ -1181,7 +1181,10 @@ describe('Distill Staged-Seed Passthrough, Stratified Sampling & Rejection Telem
       stripAbortedOpRescueSpans,
     } = await import('../src/baffle/modal_ephemeral.js');
     const { extractBfOps } = await import('../src/harness/parser.js');
-    const { extract: extractDavaiOps } = await import('../../davai/src/agent/parser.js');
+    const davaiParserPath = path.resolve(REPO_ROOT, '..', 'davai', 'src', 'agent', 'parser.js');
+    const extractDavaiOps = fs.existsSync(davaiParserPath)
+      ? (await import(/* @vite-ignore */ pathToFileURL(davaiParserPath).href)).extract
+      : null;
 
     // 1. Env var parsing (`DAVAI_OP_REPEAT_INJECT` / `BAFFLE_OP_REPEAT_INJECT` custom string, on/off, threshold)
     expect(resolveOpRepeatInjectConfig({}).enabled).toBe(true);
@@ -1294,26 +1297,37 @@ describe('Distill Staged-Seed Passthrough, Stratified Sampling & Rejection Telem
         'Wait, I just repeated an op! I need to end properly and restart the da_ops block correctly:',
       );
 
-      // Both davai and baffle parsers ignore the aborted first block and execute the clean restarted batch!
-      const davaiParsed = extractDavaiOps(fullText);
-      expect(davaiParsed.parseError).toBeNull();
-      expect(davaiParsed.ops).toEqual([
+      // Baffle parser (and sibling davai parser when checked out locally) ignores the aborted first block
+      // and executes the clean restarted batch!
+      const expectedOps = [
         { op: 'read', path: 'src/forge/dataset.js' },
         { op: 'read', path: 'src/forge/client.js' },
-      ]);
-      expect(davaiParsed.recovered).toContain('restarted after aborted repeated-op block');
-
+      ];
       const baffleParsed = extractBfOps(fullText);
       expect(baffleParsed.parseError).toBeNull();
-      expect(baffleParsed.ops).toEqual(davaiParsed.ops);
+      expect(baffleParsed.ops).toEqual(expectedOps);
+      expect(baffleParsed.recovered).toContain('restarted after aborted repeated-op block');
 
       // Direct-prose fallback (when model decides no ops are needed after injection) also parses with 0 error!
       const proseOnlyAfterAbort =
         fullText.split('correctly:\n')[0] + 'correctly:\nYes — run a targeted long-context SFT stage.';
-      const proseParsed = extractDavaiOps(proseOnlyAfterAbort);
-      expect(proseParsed.parseError).toBeNull();
-      expect(proseParsed.ops).toBeNull();
-      expect(proseParsed.prose).toContain('Yes — run a targeted long-context SFT stage.');
+      const baffleProseParsed = extractBfOps(proseOnlyAfterAbort);
+      expect(baffleProseParsed.parseError).toBeNull();
+      expect(baffleProseParsed.ops).toBeNull();
+      expect(baffleProseParsed.prose).toContain('Yes — run a targeted long-context SFT stage.');
+      expect(baffleProseParsed.recovered).toBe('aborted repeated-op block');
+
+      if (extractDavaiOps) {
+        const davaiParsed = extractDavaiOps(fullText);
+        expect(davaiParsed.parseError).toBeNull();
+        expect(davaiParsed.ops).toEqual(expectedOps);
+        expect(davaiParsed.recovered).toContain('restarted after aborted repeated-op block');
+
+        const proseParsed = extractDavaiOps(proseOnlyAfterAbort);
+        expect(proseParsed.parseError).toBeNull();
+        expect(proseParsed.ops).toBeNull();
+        expect(proseParsed.prose).toContain('Yes — run a targeted long-context SFT stage.');
+      }
 
       // Multi-turn history scrubber removes the aborted block + injection line cleanly
       const scrubbedHistory = stripAbortedOpRescueSpans(fullText);

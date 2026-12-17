@@ -516,6 +516,15 @@ export class BaffleAgent extends EventEmitter {
     const { signal } = this.controller;
 
     try {
+      // Starting a new human episode: prune any intra-episode `reasoning_content` kept during the
+      // previous episode so completed tasks' CoT never bloats long-horizon context (matching DeepSeek
+      // 1214's `idx < state.last_user` CoT drop while keeping intra-episode CoT alive across `bf_results`!).
+      for (const m of this.messages) {
+        if (m.role === 'assistant' && m.reasoning_content) {
+          delete m.reasoning_content;
+        }
+      }
+
       // 1. Scrub raw user input into `@vault:*` & `@sym:*` sentinels BEFORE logging or sending!
       const safeInput = this.sanitizer.scrub(rawUserInput);
       await this.#persistKeymap();
@@ -592,6 +601,7 @@ export class BaffleAgent extends EventEmitter {
               enable_ops: !forcedSynthesisSent,
               enable_tx: Boolean(this.cfg?.codeMode) && !forcedSynthesisSent,
               enable_engineer: true,
+              ...(this.cfg?.keepEpisodeCot ? { drop_thinking: false } : {}),
               ...(disableThinkingThisTurn ? { enable_thinking: false } : {}),
             },
           })) {
@@ -732,6 +742,7 @@ export class BaffleAgent extends EventEmitter {
         this.messages.push({
           role: 'assistant',
           content: [{ type: 'text', text: safeAssistantText.trim() ? safeAssistantText : '(no output)' }],
+          ...(this.cfg?.keepEpisodeCot && safeThinking ? { reasoning_content: safeThinking } : {}),
         });
         this.logEvent?.('assistant', {
           text: safeAssistantText,

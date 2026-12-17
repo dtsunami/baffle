@@ -388,7 +388,7 @@ setTimeout(() => {}, 5000);
     expect(pyCheck.stdout).toContain('DISABLE_SPEC_PARITY_OK');
   });
 
-  it('wires DeepSeek-V4.1-Flash-1214 across JS/Python aliases, teacher pools, temp=1.0/top_p=1.0 sampling, and Jinja template kwargs', async () => {
+  it('wires DeepSeek-V4.1-Flash-1214 across JS/Python aliases, teacher pools, calibrated temp=0.2/top_p=0.95 defaults, XML bad_words, and Jinja template kwargs', async () => {
     const { resolveHfModelId, getModelSpec } = await import('../src/baffle/model_specs.js');
     const { SOVEREIGN_TEACHER_POOLS } = await import('../src/forge/distill.js');
 
@@ -399,8 +399,8 @@ setTimeout(() => {}, 5000);
     expect(resolveHfModelId('deepseek-v4.1-flash-1017')).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1017');
 
     const dsSpec = getModelSpec('deepseek-v4.1-flash');
-    expect(dsSpec.defaultTemperature).toBe(1.0);
-    expect(dsSpec.defaultTopP).toBe(1.0);
+    expect(dsSpec.defaultTemperature).toBe(0.2);
+    expect(dsSpec.defaultTopP).toBe(0.95);
     expect(dsSpec.supportsEnableThinking).toBe(true);
     expect(dsSpec.supportsReasoningEffort).toBe(true);
     expect(dsSpec.promptPrefillsThink).toBe(true);
@@ -414,13 +414,15 @@ setTimeout(() => {}, 5000);
         '-c',
         [
           'from baffle_modal.model_specs import resolve_model_repo, get_model_family_spec',
-          'from baffle_modal.vllm_runtime import build_vllm_chat_payload',
+          'from baffle_modal.vllm_runtime import build_vllm_chat_payload, build_vllm_serve_cmd',
           'assert resolve_model_repo("deepseek-v4.1-flash") == "deepseek-ai/DeepSeek-V4.1-Flash-1214"',
           'assert resolve_model_repo("deepseek-flash") == "deepseek-ai/DeepSeek-V4.1-Flash-1214"',
           'assert resolve_model_repo("deepseek-v4.1-flash-1017") == "deepseek-ai/DeepSeek-V4.1-Flash-1017"',
           'sp = get_model_family_spec("deepseek-v4.1-flash")',
-          'assert sp.default_temperature == 1.0 and sp.default_top_p == 1.0',
+          'assert sp.default_temperature == 0.2 and sp.default_top_p == 0.95',
           'assert sp.supports_reasoning_effort_kwarg and sp.supports_enable_thinking_kwarg',
+          'ds_cmd = build_vllm_serve_cmd(local_model_dir="/tmp/ds", model_repo="deepseek-ai/DeepSeek-V4.1-Flash-1214", family_spec=sp, tp_size=4, ctx_len=65536, write_template_file=False)',
+          'assert "--generation-config" in ds_cmd and "vllm" in ds_cmd, ds_cmd',
           'p_low = build_vllm_chat_payload(',
           '    model="deepseek-ai/DeepSeek-V4.1-Flash-1214",',
           '    messages=[{"role": "user", "content": "Batch reads"}],',
@@ -428,17 +430,34 @@ setTimeout(() => {}, 5000);
           '    reasoning_effort="low",',
           '    chat_template_kwargs={"enable_ops": True, "enable_tx": True},',
           ')',
-          'assert p_low["temperature"] == 1.0 and p_low["top_p"] == 1.0, p_low',
+          'assert p_low["temperature"] == 0.2 and p_low["top_p"] == 0.95, p_low',
           'assert p_low["chat_template_kwargs"] == {"reasoning_effort": "low"}, p_low',
-          'assert "<｜DSML｜" in p_low["bad_words"]',
+          'for bw in ("<｜DSML｜", "<da_ops>", "</da_ops>", "<bf_ops>", "</bf_ops>"):',
+          '    assert bw in p_low["bad_words"], (bw, p_low["bad_words"])',
           'p_num = build_vllm_chat_payload(',
           '    model="deepseek-ai/DeepSeek-V4.1-Flash-1214",',
           '    messages=[{"role": "user", "content": "Quick check"}],',
           '    family_spec=sp,',
           '    reasoning_effort="35",',
-          '    chat_template_kwargs={"enable_thinking": False},',
+          '    chat_template_kwargs={"enable_thinking": False, "drop_thinking": False},',
           ')',
-          'assert p_num["chat_template_kwargs"] == {"reasoning_effort": 35, "enable_thinking": False}, p_num',
+          'assert p_num["chat_template_kwargs"] == {"reasoning_effort": 35, "enable_thinking": False, "drop_thinking": False}, p_num',
+          '# Asymmetric DeepSeek-V4.1 continuation uses reasoning_content + wo_eos=True (zero duplicate <think>!)',
+          'p_cont = build_vllm_chat_payload(',
+          '    model="deepseek-ai/DeepSeek-V4.1-Flash-1214",',
+          '    messages=[{"role": "user", "content": "Fix parser"}],',
+          '    family_spec=sp,',
+          '    reasoning_effort="25",',
+          '    chat_template_kwargs={"prefill_thinking": "Plan step 1", "prefill_assistant": "```bf_ops\\n"},',
+          ')',
+          'assert p_cont["continue_final_message"] is True and p_cont["add_generation_prompt"] is False',
+          'assert p_cont["messages"][-1] == {"role": "assistant", "reasoning_content": "Plan step 1", "content": "```bf_ops\\n", "wo_eos": True}, p_cont["messages"][-1]',
+          '# Prompt cache key distinguishes reasoning_effort, temperature, allow_dsml, and reasoning_content',
+          'from baffle_modal.forge_distill import _prompt_cache_key',
+          'k_low = _prompt_cache_key("deepseek-ai/DeepSeek-V4.1-Flash-1214", 1, [{"role":"user","content":"hi"}], reasoning_effort="25", temperature=1.0)',
+          'k_high = _prompt_cache_key("deepseek-ai/DeepSeek-V4.1-Flash-1214", 1, [{"role":"user","content":"hi"}], reasoning_effort="75", temperature=1.0)',
+          'k_dsml = _prompt_cache_key("deepseek-ai/DeepSeek-V4.1-Flash-1214", 1, [{"role":"user","content":"hi"}], reasoning_effort="25", temperature=1.0, allow_dsml=True)',
+          'assert len({k_low, k_high, k_dsml}) == 3',
           'print("DEEPSEEK_1214_PARITY_OK")',
         ].join('\n'),
       ],
@@ -446,6 +465,64 @@ setTimeout(() => {}, 5000);
     );
     expect(pyDs.status, pyDs.stderr || pyDs.stdout).toBe(0);
     expect(pyDs.stdout).toContain('DEEPSEEK_1214_PARITY_OK');
+
+    // Verify DSML -> bf_ops/da_ops transpiler + distill/rollout/CLI experiment flags
+    const {
+      transpileDsmlToBfOps,
+      parseForgeDistillArgs,
+      parseForgeRolloutArgs,
+      scoreDistillCandidate,
+    } = await import('../src/forge/index.js');
+    const { extractBfOps } = await import('../src/harness/parser.js');
+
+    const rawDsml = [
+      'Batching read and multi-line tx refactor now.',
+      '<｜DSML｜ calls>',
+      '<｜DSML｜ invoke name="read">',
+      '<｜DSML｜ parameter name="path" string="true">src/a.js</｜DSML｜ parameter>',
+      '<｜DSML｜ parameter name="lines" string="false">[1, 25]</｜DSML｜ parameter>',
+      '</｜DSML｜ invoke>',
+      '<｜DSML｜ invoke name="harness::tx">',
+      '<｜DSML｜ parameter name="description" string="true">rename across src</｜DSML｜ parameter>',
+      '<｜DSML｜ parameter name="code" string="true">const hits = fileset("src/**/*.js").containing("oldFn");\nhits.replaceAll("oldFn", "@sym:URL_01");\nreturn { count: hits.paths().length };</｜DSML｜ parameter>',
+      '</｜DSML｜ invoke>',
+      '</｜DSML｜ calls>',
+    ].join('\n');
+
+    const tr = transpileDsmlToBfOps(rawDsml, { dialect: 'da_ops' });
+    expect(tr.transpiled).toBe(true);
+    expect(tr.opsCount).toBe(2);
+    expect(tr.text).toContain('--davai:1--');
+    const parsedDsmlOps = extractBfOps(tr.text);
+    expect(parsedDsmlOps.parseError).toBeNull();
+    expect(parsedDsmlOps.ops[0]).toEqual({ op: 'read', path: 'src/a.js', lines: [1, 25] });
+    expect(parsedDsmlOps.ops[1].op).toBe('tx');
+    expect(parsedDsmlOps.ops[1].code).toContain('@sym:URL_01');
+
+    const dsmlScored = scoreDistillCandidate(
+      { text: rawDsml, thinking: 'Parallel read + tx in one turn.', finishReason: 'stop' },
+      { mode: 'bf_ops', expectedSentinels: ['@sym:URL_01'], tags: ['code-mode', 'tx', 'dialect:da_ops'] },
+    );
+    expect(dsmlScored.valid).toBe(true);
+    expect(dsmlScored.reason).toBe('ok_transpiled_dsml');
+
+    const cliExp = parseBaffleArgs(['--effort', '25', '--temp', '1.0', '--keep-episode-cot']);
+    expect(cliExp.overrides).toMatchObject({
+      BAFFLE_REASONING_EFFORT: '25',
+      BAFFLE_TEMPERATURE: '1.0',
+      BAFFLE_KEEP_EPISODE_COT: 'true',
+    });
+
+    const distExp = parseForgeDistillArgs(['--teachers', 'deepseek_b200', '--effort', '25', '--temp', '1.0', '--allow-dsml']);
+    expect(distExp).toMatchObject({ reasoningEffort: '25', temperature: 1.0, allowDsml: true });
+
+    const rollExp = parseForgeRolloutArgs(['-m', 'deepseek-v4.1-flash-1214', '--base', '--effort', '25', '--allow-dsml']);
+    expect(rollExp).toMatchObject({
+      model: 'deepseek-ai/DeepSeek-V4.1-Flash-1214',
+      temperature: 1.0,
+      reasoningEffort: '25',
+      allowDsml: true,
+    });
   });
 
   it('recovers seamlessly in-turn when Modal tunnel drops ("terminated") mid-<think> and wires --think-budget + forge_trainer cache marker', async () => {

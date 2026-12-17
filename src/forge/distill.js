@@ -42,7 +42,7 @@ import { fileURLToPath } from 'node:url';
 
 import { buildBaffleSystemPrompt } from '../harness/prompt.js';
 import { stripResidualThinkTags } from '../harness/loop.js';
-import { extractBfOps } from '../harness/parser.js';
+import { extractBfOps, transpileDsmlToBfOps } from '../harness/parser.js';
 import { SentinelSanitizer } from '../baffle/sanitizer.js';
 import { scanForRawSecrets } from '../baffle/leak_guard.js';
 import { resolveModalRunner, resolveHfModelId, discoverLocalHfToken } from '../baffle/modal_ephemeral.js';
@@ -777,6 +777,14 @@ export function scoreDistillCandidate(cand, ctx = { mode: 'chat' }) {
   if (!scanForRawSecrets(cleanBody).clean || (extractedThinking && !scanForRawSecrets(extractedThinking).clean)) {
     return { valid: false, score: -1.0, reason: 'raw_secret_leak', formatted: '', rawClean: cleanBody, thinking: '' };
   }
+  let transpiledFromDsml = false;
+  if (mode === 'bf_ops' && cleanBody.includes('DSML')) {
+    const dsmlRes = transpileDsmlToBfOps(cleanBody, { dialect: targetDialect });
+    if (dsmlRes.transpiled) {
+      cleanBody = dsmlRes.text;
+      transpiledFromDsml = true;
+    }
+  }
   if (VENDOR_TOOL_BLEED_RE.test(cleanBody)) {
     return { valid: false, score: -1.0, reason: 'native-tool-bleed', formatted: cleanBody, rawClean: cleanBody };
   }
@@ -833,12 +841,19 @@ export function scoreDistillCandidate(cand, ctx = { mode: 'chat' }) {
     return {
       valid: missingSentinels.length === 0 && finalScore >= 0.95,
       score: finalScore,
-      reason: missingSentinels.length ? 'missing_sentinel' : liftedFromInline ? 'ok_lifted_payload' : 'ok',
+      reason: missingSentinels.length
+        ? 'missing_sentinel'
+        : transpiledFromDsml
+          ? 'ok_transpiled_dsml'
+          : liftedFromInline
+            ? 'ok_lifted_payload'
+            : 'ok',
       formatted,
       cleanBody,
       thinking: extractedThinking,
       rawClean: String(cand?.text || '').trim(),
       liftedFromInline,
+      transpiledFromDsml,
     };
   }
 
@@ -1056,6 +1071,9 @@ export function parseForgeDistillArgs(argv = [], { home = resolveBaffleHome() } 
   let concurrency = 32;
   let maxTokens = 4096;
   let explicitMaxTokens = false;
+  let temperature = null;
+  let reasoningEffort = 'low';
+  let allowDsml = false;
   let requestTimeoutS = 0; // 0 = auto-scaled inside `forge_distill.py` (>= 1800s, scaled by maxTokens & concurrency)
   let shuffle = null; // null = auto (`true` when reading `--seeds <file>` in teacher mode, `false` otherwise)
   let cotMode = 'strip'; // 'strip' | 'keep' | 'adaptive'
@@ -1088,6 +1106,13 @@ export function parseForgeDistillArgs(argv = [], { home = resolveBaffleHome() } 
     else if (a === '--max-tokens') {
       maxTokens = Math.max(256, Number(argv[++i] || maxTokens));
       explicitMaxTokens = true;
+    } else if (a === '--temp' || a === '--temperature') {
+      const tVal = Number(argv[++i]);
+      if (Number.isFinite(tVal)) temperature = tVal;
+    } else if (a === '--effort' || a === '--reasoning-effort') {
+      reasoningEffort = String(argv[++i] || reasoningEffort).trim();
+    } else if (a === '--allow-dsml') {
+      allowDsml = true;
     } else if (a === '--request-timeout' || a === '--timeout') {
       requestTimeoutS = Math.max(60, Number(argv[++i] || 1800));
     } else if (a === '--shuffle' || a === '--stratify') shuffle = true;
@@ -1184,6 +1209,9 @@ export function parseForgeDistillArgs(argv = [], { home = resolveBaffleHome() } 
     concurrency,
     maxTokens,
     explicitMaxTokens,
+    temperature,
+    reasoningEffort,
+    allowDsml,
     requestTimeoutS,
     shuffle: effectiveShuffle,
     cotMode,
@@ -1243,7 +1271,7 @@ export function formatForgeDistillDryRun(cfg) {
     `Baffle Forge Sovereign Multi-Teacher Distiller [100% Ephemeral Modal — Zero External APIs]\n` +
     `  Target Seeds : ${cfg.count} prompts · Sources: ${srcLines}\n` +
     `  Perturbation : rate=${cfg.perturbRate} · bf_ops=${cfg.bfOpsWrapRate} (tx=${cfg.codeModeWrapRate}) · engineer=${cfg.engineerRate} · CoT=${cfg.cotMode}\n` +
-    `  Teachers (K=${cfg.teachers.length * cfg.samplesPerTeacher}) : ${teacherLines} (concurrency=${cfg.concurrency}, maxTokens=${cfg.maxTokens})\n` +
+    `  Teachers (K=${cfg.teachers.length * cfg.samplesPerTeacher}) : ${teacherLines} (concurrency=${cfg.concurrency}, maxTokens=${cfg.maxTokens}, effort=${cfg.reasoningEffort || 'low'}${cfg.temperature !== null && cfg.temperature !== undefined ? `, temp=${cfg.temperature}` : ''}${cfg.allowDsml ? ', allowDsml=on' : ''})\n` +
     (cfg.stageOnly
       ? `  Mode         : STAGE ONLY — pull + scrub + perturb seeds, zero teacher GPU spend\n` +
         `  Outputs      : ${cfg.outStaged}\n`
@@ -1594,6 +1622,9 @@ export class ForgeDistillController extends EventEmitter {
           JSON.stringify({
             seedId: item.seedId,
             mode: item.mode,
+            ...(cfg.temperature !== null && cfg.temperature !== undefined ? { temperature: cfg.temperature } : {}),
+            ...(cfg.reasoningEffort ? { reasoning_effort: cfg.reasoningEffort } : {}),
+            ...(cfg.allowDsml ? { allow_dsml: true } : {}),
             ...(item.chat_template_kwargs ? { chat_template_kwargs: item.chat_template_kwargs } : {}),
             messages: item.messages,
           }) + '\n',

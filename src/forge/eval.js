@@ -349,6 +349,7 @@ export async function runForgeEval({
   padContext = false,
   evalBothCot = false,
   enableThinking = undefined,
+  keepEpisodeCot = false,
   tasks = undefined,
   onProgress = undefined,
 }) {
@@ -408,15 +409,19 @@ export async function runForgeEval({
       enable_tx: Boolean(task.codeMode),
       enable_engineer: Boolean(task.requireNextSteps) || !task.useDavaiPrompt,
     };
+    const baseWithDrop = keepEpisodeCot ? { ...baseKwargs, drop_thinking: false } : baseKwargs;
     const chatTemplateKwargs =
       typeof task._forceThinking === 'boolean'
-        ? { ...baseKwargs, enable_thinking: task._forceThinking }
-        : baseKwargs;
+        ? { ...baseWithDrop, enable_thinking: task._forceThinking }
+        : baseWithDrop;
 
     const priorMsgs = Array.isArray(task.seedMessages)
       ? task.seedMessages.map((m) => ({
           role: m.role,
           content: Array.isArray(m.content) ? m.content : [{ type: 'text', text: String(m.content || '') }],
+          ...(keepEpisodeCot && m.role === 'assistant' && m.reasoning_content
+            ? { reasoning_content: m.reasoning_content }
+            : {}),
         }))
       : [];
     const reqMessages = [...priorMsgs, { role: 'user', content: [{ type: 'text', text: userText }] }];

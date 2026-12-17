@@ -45,6 +45,10 @@ DEFAULT_BAD_WORDS: tuple[str, ...] = (
     "<tool_code>",
     "<|tool_call_start|>",
     "<|content_invoke_tool_json|>",
+    "<da_ops>",
+    "</da_ops>",
+    "<bf_ops>",
+    "</bf_ops>",
 )
 
 ALWAYS_REASONING_BATCH_MAX_TOKENS_FLOOR = 24576
@@ -1009,9 +1013,13 @@ def build_vllm_serve_cmd(
     if getattr(family_spec, "requires_expert_parallel", False) and tp_size > 1:
         cmd += ["--enable-expert-parallel"]
 
-    # Both Ergo and Ripple/AREX nightly checkpoints ship `generation_config.json` with `temperature: 1.0`,
+    # Ergo, DeepSeek-V4.1, and Ripple/AREX checkpoints ship `generation_config.json` with `temperature: 1.0`,
     # which overrides vLLM defaults unless `--generation-config vllm` is passed.
-    if getattr(family_spec, "use_ergo_image", False) or getattr(family_spec, "use_nightly_vllm", False):
+    if (
+        getattr(family_spec, "use_ergo_image", False)
+        or getattr(family_spec, "use_nightly_vllm", False)
+        or family_spec.family == "deepseek_frontier"
+    ):
         cmd += ["--generation-config", "vllm"]
 
     if family_spec.trust_remote_code:
@@ -1308,11 +1316,27 @@ def build_vllm_chat_payload(
     else:
         if family_spec.supports_enable_thinking_kwarg and "enable_thinking" in norm_harness_kw:
             chat_tpl_kw["enable_thinking"] = norm_harness_kw["enable_thinking"]
+        if family_spec.family == "deepseek_frontier" and "drop_thinking" in norm_harness_kw:
+            chat_tpl_kw["drop_thinking"] = norm_harness_kw["drop_thinking"]
         pf_think = norm_harness_kw.get("prefill_thinking") or ""
         pf_asst = norm_harness_kw.get("prefill_assistant") or ""
         if pf_think or pf_asst:
-            asst_prefix = (f"<think>\n{pf_think}\n</think>\n" if pf_think else "") + pf_asst
-            eff_messages = [*eff_messages, {"role": "assistant", "content": asst_prefix}]
+            if family_spec.family == "deepseek_frontier":
+                # DeepSeek-V4.1 opens `<｜Assistant｜><think>` on the user transition and renders
+                # `(m.reasoning_content or "") ~ "</think>" ~ m.content` inside the assistant block;
+                # `wo_eos=True` omits `<｜end▁of▁sentence｜>` cleanly for KV-cached continuation!
+                eff_messages = [
+                    *eff_messages,
+                    {
+                        "role": "assistant",
+                        "reasoning_content": pf_think,
+                        "content": pf_asst,
+                        "wo_eos": True,
+                    },
+                ]
+            else:
+                asst_prefix = (f"<think>\n{pf_think}\n</think>\n" if pf_think else "") + pf_asst
+                eff_messages = [*eff_messages, {"role": "assistant", "content": asst_prefix}]
             continue_final_msg = True
             chat_tpl_kw.pop("enable_thinking", None)
 

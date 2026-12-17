@@ -116,6 +116,14 @@ export function loadBaffleConfig({ cwd = process.cwd(), overrides = {} } = {}) {
     chaffCount: Number(merged.BAFFLE_CHAFF || 0),
     yolo: /^(1|true|on|yes)$/i.test(merged.BAFFLE_YOLO || ''),
     codeMode: /^(1|true|on|yes)$/i.test(merged.BAFFLE_CODE_MODE || ''),
+    keepEpisodeCot: /^(1|true|on|yes)$/i.test(merged.BAFFLE_KEEP_EPISODE_COT || ''),
+    reasoningEffort: merged.BAFFLE_REASONING_EFFORT ? String(merged.BAFFLE_REASONING_EFFORT).trim() : '',
+    temperature:
+      merged.BAFFLE_TEMPERATURE !== undefined &&
+      merged.BAFFLE_TEMPERATURE !== '' &&
+      Number.isFinite(Number(merged.BAFFLE_TEMPERATURE))
+        ? Number(merged.BAFFLE_TEMPERATURE)
+        : null,
     mandate: { ...DEFAULT_MANDATE },
     shellTimeout: 120_000,
   };
@@ -258,6 +266,12 @@ export async function createBaffleSession(opts = {}) {
   }
   if (/^(1|true|yes)$/i.test(String(opts.overrides?.BAFFLE_MODAL_GPU_SNAPSHOT || process.env.BAFFLE_MODAL_GPU_SNAPSHOT || '').trim())) {
     modalManager.gpuSnapshot = true;
+  }
+  if (cfg.reasoningEffort) {
+    modalManager.reasoningEffort = cfg.reasoningEffort;
+  }
+  if (cfg.temperature !== null) {
+    modalManager.temperatureOverride = cfg.temperature;
   }
   if (opts.overrides?.BAFFLE_THINK_BUDGET !== undefined) {
     const rawTb = String(opts.overrides.BAFFLE_THINK_BUDGET).trim();

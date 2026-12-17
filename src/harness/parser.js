@@ -11,6 +11,7 @@
 
 const FENCE = /^([ \t]*)(`{3,}|~{3,})[ \t]*([^\s`]*)[ \t]*$/;
 const INLINE_BF_OPS_FENCE = /^(.*\S)[ \t]*(`{3,}|~{3,})[ \t]*(bf_ops|da_ops)[ \t]*$/i;
+const XML_OPS_OPEN = /^[ \t]*<(bf_ops|da_ops)>[ \t]*\r?$/i;
 const UNFENCED_BF_OPS_MARKER = /^(.*?)(?:^|(?<=[.!?:;\s]))(bf_ops|da_ops)[ \t]*$/i;
 const PAYLOAD_OPEN = /^[ \t]*--(baffle|davai):([A-Za-z0-9_.-]+)--[ \t]*\r?$/;
 const PAYLOAD_OPEN_RELAXED =
@@ -44,6 +45,41 @@ export function scanBlocks(text) {
         prose.push(inline[1]);
         m = [lines[i], '', inline[2], inline[3]];
         inlineFence = true;
+      } else if (XML_OPS_OPEN.test(lines[i])) {
+        // Recover XML-wrapped `<da_ops>...</da_ops>` / `<bf_ops>...</bf_ops>` emitted when native
+        // XML tool tags are suppressed (e.g. DeepSeek-V4.1 on cloud endpoints without `bad_words`).
+        const xmlTag = lines[i].match(XML_OPS_OPEN)[1].toLowerCase();
+        const xmlClose = new RegExp(`^[ \\t]*<\\/${xmlTag}>[ \\t]*\\r?$`, 'i');
+        const start = i;
+        const body = [];
+        i++;
+        let closed = false;
+        let activePayloadNs = null;
+        while (i < lines.length) {
+          const cur = lines[i];
+          if (!activePayloadNs) {
+            const om = cur.match(PAYLOAD_OPEN) || cur.match(PAYLOAD_OPEN_RELAXED);
+            if (om && om[2].toLowerCase() !== 'end') activePayloadNs = om[1] || 'any';
+          } else if (payloadCloseFor(activePayloadNs === 'any' ? '' : activePayloadNs).test(cur)) {
+            activePayloadNs = null;
+          }
+          if (!activePayloadNs && xmlClose.test(cur)) {
+            closed = true;
+            i++;
+            break;
+          }
+          body.push(cur);
+          i++;
+        }
+        blocks.push({
+          kind: 'bf_ops',
+          lang: xmlTag,
+          body: body.join('\n'),
+          start,
+          unterminated: !closed,
+          xmlFence: true,
+        });
+        continue;
       } else {
         // Recover unfenced small-model emission like `I'll scan the project.bf_ops\n{"ops": [`
         const unfenced = lines[i].match(UNFENCED_BF_OPS_MARKER);
@@ -420,6 +456,7 @@ export function extractBfOps(text) {
   }
 
   if (abortedCount > 0) reasons.push('restarted after aborted repeated-op block');
+  if (opBlocks.some((b) => b.xmlFence)) reasons.push('xml ops wrapper');
   if (opBlocks.some((b) => b.unfenced)) reasons.push('unfenced bf_ops marker');
   if (opBlocks.some((b) => b.inlineFence)) reasons.push('inline opening fence');
   if (opBlocks.some((b) => b.inlineCloseFence)) reasons.push('inline closing fence');
@@ -432,4 +469,108 @@ export function extractBfOps(text) {
     prose,
     recovered: reasons.length ? reasons.join(', ') : null,
   };
+}
+
+const DSML_CALLS_RE = /<[｜|]DSML[｜|]\s*calls>([\s\S]*?)<\/[｜|]DSML[｜|]\s*calls>/g;
+const DSML_INVOKE_RE = /<[｜|]DSML[｜|]\s*invoke\s+name="([^"]+)">([\s\S]*?)<\/[｜|]DSML[｜|]\s*invoke>/g;
+const DSML_PARAM_RE =
+  /<[｜|]DSML[｜|]\s*parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?>([\s\S]*?)<\/[｜|]DSML[｜|]\s*parameter>/g;
+
+/**
+ * Deterministically transpile DeepSeek-V4.1 `<｜DSML｜ calls>` blocks into a canonical
+ * single-fence `bf_ops` / `da_ops` turn, lifting multi-line string arguments (`> 1` line
+ * or `tx.code`) into verbatim `--baffle:N--` / `--davai:N--` payload blocks!
+ *
+ * Useful both as a cloud-endpoint fallback when `bad_words` cannot suppress `<｜DSML｜`
+ * and for native-policy distillation experiments (`--allow-dsml`).
+ *
+ * @param {string} rawText
+ * @param {{ dialect?: 'bf_ops'|'da_ops' }} [opts]
+ * @returns {{ transpiled: boolean, text: string, opsCount: number }}
+ */
+export function transpileDsmlToBfOps(rawText, { dialect = 'bf_ops' } = {}) {
+  const src = String(rawText || '');
+  if (!src.includes('DSML')) return { transpiled: false, text: src, opsCount: 0 };
+
+  const ns = dialect === 'da_ops' ? 'davai' : 'baffle';
+  const ops = [];
+  const payloads = [];
+  let nextPayloadId = 1;
+
+  const liftIfMultiline = (key, val, opName) => {
+    if (typeof val !== 'string') return val;
+    if (val.includes('\n') || (opName === 'tx' && key === 'code')) {
+      const id = String(nextPayloadId++);
+      payloads.push({ id, body: val });
+      return `@${id}`;
+    }
+    return val;
+  };
+
+  let sawCalls = false;
+  const proseWithoutCalls = src.replace(DSML_CALLS_RE, (_, callsBody) => {
+    sawCalls = true;
+    DSML_INVOKE_RE.lastIndex = 0;
+    let im;
+    while ((im = DSML_INVOKE_RE.exec(callsBody)) !== null) {
+      const rawName = im[1].trim();
+      const opName = rawName.includes('::') ? rawName.split('::').pop() : rawName;
+      const invokeBody = im[2];
+      const params = {};
+      DSML_PARAM_RE.lastIndex = 0;
+      let pm;
+      while ((pm = DSML_PARAM_RE.exec(invokeBody)) !== null) {
+        const pName = pm[1].trim();
+        const isStr = pm[2] !== 'false';
+        const rawVal = pm[3];
+        if (isStr) {
+          params[pName] = rawVal;
+        } else {
+          try {
+            params[pName] = JSON.parse(rawVal.trim());
+          } catch {
+            params[pName] = rawVal;
+          }
+        }
+      }
+      // Support either direct op tools (`name="read"`) or meta-envelope tool (`name="bf_ops"` with `ops: [...]`)
+      if ((opName === 'bf_ops' || opName === 'da_ops') && Array.isArray(params.ops)) {
+        for (const subOp of params.ops) {
+          if (subOp && typeof subOp === 'object') ops.push(subOp);
+        }
+      } else {
+        ops.push({ op: opName, ...params });
+      }
+    }
+    return '';
+  });
+
+  if (!sawCalls || ops.length === 0) {
+    return { transpiled: false, text: src, opsCount: 0 };
+  }
+
+  const liftedOps = ops.map((opObj) => {
+    const out = {};
+    for (const [k, v] of Object.entries(opObj)) {
+      if (k === 'edits' && Array.isArray(v)) {
+        out.edits = v.map((h) =>
+          h && typeof h === 'object'
+            ? Object.fromEntries(Object.entries(h).map(([hk, hv]) => [hk, liftIfMultiline(hk, hv, opObj.op)]))
+            : h,
+        );
+      } else {
+        out[k] = liftIfMultiline(k, v, opObj.op);
+      }
+    }
+    return out;
+  });
+
+  const blockLines = [`\`\`\`${dialect}`, JSON.stringify({ ops: liftedOps }, null, 2)];
+  for (const p of payloads) {
+    blockLines.push(`--${ns}:${p.id}--`, p.body.replace(/\r?\n$/, ''), `--${ns}:end--`);
+  }
+  blockLines.push('```');
+  const trimmedProse = proseWithoutCalls.trim();
+  const combined = trimmedProse ? `${trimmedProse}\n\n${blockLines.join('\n')}` : blockLines.join('\n');
+  return { transpiled: true, text: combined, opsCount: liftedOps.length };
 }

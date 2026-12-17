@@ -42,7 +42,7 @@ import {
   untrackModalAppId,
   stopModalAppsSync,
 } from '../baffle/modal_reaper.js';
-import { extractBfOps, scanBlocks } from '../harness/parser.js';
+import { extractBfOps, scanBlocks, transpileDsmlToBfOps } from '../harness/parser.js';
 import { DEFAULT_RIPPLE_INSTRUCT_ADAPTER } from '../baffle/model_specs.js';
 import { scoreCompletion } from './verifier.js';
 import { buildDavaiForgeSystemPrompt } from './flows.js';
@@ -1467,7 +1467,11 @@ export function evaluateRolloutCandidate(task, cand) {
   const rawText = String(cand?.text || '');
   const stripped = stripResidualThinkTags(rawText);
   const thinking = String(cand?.thinking || stripped.extractedThink || '').trim();
-  const cleanBody = stripped.cleanText.trim();
+  let cleanBody = stripped.cleanText.trim();
+  if (cleanBody.includes('DSML')) {
+    const dsmlRes = transpileDsmlToBfOps(cleanBody, { dialect: task.dialect || 'bf_ops' });
+    if (dsmlRes.transpiled) cleanBody = dsmlRes.text;
+  }
   if (!cleanBody) {
     return {
       valid: false,
@@ -1837,7 +1841,9 @@ export function parseForgeRolloutArgs(argv = [], { home = resolveBaffleHome() } 
   let samples = 6;
   let concurrency = 48;
   let maxTokens = 4096;
-  let temperature = 0.6;
+  let temperature = null;
+  let reasoningEffort = 'low';
+  let allowDsml = false;
   let replayRatio = 0.35;
   let replayFile = path.join(dataDir, 'sft_tx_64ctx.jsonl');
   let outRft = path.join(dataDir, 'sft_onpolicy_rft.jsonl');
@@ -1861,7 +1867,9 @@ export function parseForgeRolloutArgs(argv = [], { home = resolveBaffleHome() } 
     else if (a === '-k' || a === '--samples' || a === '--k') samples = Math.max(1, Number(argv[++i] || samples));
     else if (a === '--concurrency') concurrency = Math.max(1, Number(argv[++i] || concurrency));
     else if (a === '--max-tokens') maxTokens = Math.max(512, Number(argv[++i] || maxTokens));
-    else if (a === '--temp' || a === '--temperature') temperature = Number(argv[++i] ?? temperature);
+    else if (a === '--temp' || a === '--temperature') temperature = Number(argv[++i]);
+    else if (a === '--effort' || a === '--reasoning-effort') reasoningEffort = String(argv[++i] || reasoningEffort).trim();
+    else if (a === '--allow-dsml') allowDsml = true;
     else if (a === '--replay-ratio') replayRatio = Math.min(0.8, Math.max(0, Number(argv[++i] ?? replayRatio)));
     else if (a === '--replay-file') replayFile = argv[++i] || replayFile;
     else if (a === '--out') outRft = argv[++i] || outRft;
@@ -1879,6 +1887,12 @@ export function parseForgeRolloutArgs(argv = [], { home = resolveBaffleHome() } 
 
   const model = resolveHfModelId(modelRaw);
   const resolvedGpu = gpu || (model.toLowerCase().includes('ripple-65b') ? '1xb300' : defaultGpuForModel(model));
+  const resolvedTemp =
+    typeof temperature === 'number' && Number.isFinite(temperature)
+      ? temperature
+      : model.toLowerCase().includes('deepseek-v4')
+        ? 1.0
+        : 0.6;
 
   return {
     home,
@@ -1890,7 +1904,9 @@ export function parseForgeRolloutArgs(argv = [], { home = resolveBaffleHome() } 
     samples,
     concurrency,
     maxTokens,
-    temperature,
+    temperature: resolvedTemp,
+    reasoningEffort,
+    allowDsml,
     replayRatio,
     replayFile,
     outRft,
@@ -1925,7 +1941,7 @@ export function formatForgeRolloutDryRun(cfg) {
     `Baffle Forge On-Policy Execution-Verified Rollout Generator (Phase 3 RFT)\n` +
     `  Policy Model : ${cfg.model}${cfg.lora ? ` (checkpoint=${cfg.lora})` : ' (base)'} @ Modal ${cfg.gpu.toUpperCase()}\n` +
     `  Task Pool    : ${tasks.length} grounded workspace snapshots (${zeroCot} zero-CoT) [${catStr}]\n` +
-    `  Sampling     : K=${cfg.samples} rollouts/task (${tasks.length * cfg.samples} completions) · temp=${cfg.temperature} · concurrency=${cfg.concurrency} · maxTokens=${cfg.maxTokens}\n` +
+    `  Sampling     : K=${cfg.samples} rollouts/task (${tasks.length * cfg.samples} completions) · temp=${cfg.temperature} · effort=${cfg.reasoningEffort || 'low'}${cfg.allowDsml ? ' · allowDsml=on' : ''} · concurrency=${cfg.concurrency} · maxTokens=${cfg.maxTokens}\n` +
     `  Turn-2 CoW   : ${cfg.turn2Recovery ? `enabled (up to ${cfg.maxRecovery} live Turn-1 sandbox failures re-sampled & loss-masked)` : 'disabled'}\n` +
     `  0/K Rescue   : ${cfg.canonicalFallback !== false ? 'enabled (V8-verified canonical fallback on 0/K blind spots)' : 'disabled'}\n` +
     `  Outputs      : winners -> ${cfg.outRft}\n` +
@@ -1958,6 +1974,8 @@ export class ForgeRolloutController extends EventEmitter {
           JSON.stringify({
             seedId: t.id,
             temperature: cfg.temperature,
+            ...(cfg.reasoningEffort ? { reasoning_effort: cfg.reasoningEffort } : {}),
+            ...(cfg.allowDsml ? { allow_dsml: true } : {}),
             chat_template_kwargs: t.chat_template_kwargs,
             messages: t.messages,
           }),
