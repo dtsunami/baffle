@@ -43,6 +43,7 @@ Note: \`@vault:<slug>\` and \`@sym:<ID>\` are live security sentinels, NOT paylo
 | \`replace\` | \`path\`, \`old\`/\`new\` or \`edits\`, \`all\`?, \`regex\`? | atomic journaled |
 | \`delete\` | \`path\`, \`recursive\`? | atomic journaled |
 | \`move\` | \`from\`, \`to\`, \`overwrite\`? | atomic journaled |
+| \`shard\` | \`goal\`, \`shards\` (\`[{id, scope, query}]\`), \`think\`? | read-only parallel KV-shared Map-Reduce |
 | \`shell\` | \`cmd\`, \`cwd\`? | irreversible (requires human approval) |
 | \`voice.status\` | — | read-only |
 | \`voice.call\` | \`to\`, \`intent\`?, \`skipDisclosure\`? | irreversible (NANP toll-fraud gated) |
@@ -144,8 +145,33 @@ export function buildSwaSyntaxAnchor({ codeMode = false, dialect = 'bf_ops' } = 
   return dialect === 'da_ops' ? base.replace(/bf_ops/g, 'da_ops') : base;
 }
 
-export function buildBaffleSystemPrompt({ grounding = '', codeMode = false } = {}) {
-  return [BAFFLE_PREAMBLE, BAFFLE_PROTOCOL, codeMode ? BAFFLE_CODE_MODE_PROTOCOL : '', grounding]
+export const BAFFLE_SHARD_MODE_PROTOCOL = [
+  '## Sharded Map-Reduce Mode (`shard` op — enabled)',
+  '',
+  'For repo-wide audits, cross-module architecture scans, or >20-file migrations, partition',
+  'read-only exploration across 2–16 disjoint directory scopes in ONE parallel KV-shared wave:',
+  '',
+  '```bf_ops',
+  '{"ops": [',
+  '  {"op": "shard", "goal": "audit sentinel & auth boundaries across monorepo", "shards": [',
+  '    {"id": "harness", "scope": "src/harness/**", "query": "list sentinel hydration & policy gates"},',
+  '    {"id": "modal", "scope": "baffle_modal/**", "query": "list E2EE endpoints & vLLM flags"}',
+  '  ]}',
+  ']}',
+  '```',
+  '',
+  'Each shard runs a scope-jailed read-only `tx` worker concurrently on the shared KV trunk and returns',
+  'a compact JSON digest (<2 KB/shard) in `bf_results` so you can apply the exact atomic edit on Turn 2.',
+].join('\n');
+
+export function buildBaffleSystemPrompt({ grounding = '', codeMode = false, agenticMode = 'solo' } = {}) {
+  return [
+    BAFFLE_PREAMBLE,
+    BAFFLE_PROTOCOL,
+    codeMode ? BAFFLE_CODE_MODE_PROTOCOL : '',
+    agenticMode === 'shard' ? BAFFLE_SHARD_MODE_PROTOCOL : '',
+    grounding,
+  ]
     .filter(Boolean)
     .join('\n\n');
 }

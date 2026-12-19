@@ -116,6 +116,15 @@ export function loadBaffleConfig({ cwd = process.cwd(), overrides = {} } = {}) {
     chaffCount: Number(merged.BAFFLE_CHAFF || 0),
     yolo: /^(1|true|on|yes)$/i.test(merged.BAFFLE_YOLO || ''),
     codeMode: /^(1|true|on|yes)$/i.test(merged.BAFFLE_CODE_MODE || ''),
+    agenticMode: ['solo', 'boost', 'shard'].includes(String(merged.BAFFLE_AGENTIC_MODE || '').trim().toLowerCase())
+      ? String(merged.BAFFLE_AGENTIC_MODE).trim().toLowerCase()
+      : 'solo',
+    boostTrunks: Math.max(1, Math.min(8, Math.trunc(Number(merged.BAFFLE_BOOST_TRUNKS) || 4))),
+    boostLeaves: Math.max(1, Math.min(32, Math.trunc(Number(merged.BAFFLE_BOOST_LEAVES) || 4))),
+    boostSynth: /^(1|true|on|yes)$/i.test(merged.BAFFLE_BOOST_SYNTH || ''),
+    boostSelect: String(merged.BAFFLE_BOOST_SELECT || '').trim().toLowerCase() === 'tui' ? 'tui' : 'auto',
+    boostTiles: !/^(0|false|off|no)$/i.test(merged.BAFFLE_BOOST_TILES || ''),
+    boostEarlyCancel: /^(1|true|on|yes)$/i.test(merged.BAFFLE_BOOST_EARLY_CANCEL || ''),
     keepEpisodeCot: /^(1|true|on|yes)$/i.test(merged.BAFFLE_KEEP_EPISODE_COT || ''),
     reasoningEffort: merged.BAFFLE_REASONING_EFFORT ? String(merged.BAFFLE_REASONING_EFFORT).trim() : '',
     temperature:
@@ -352,6 +361,7 @@ export async function createBaffleSession(opts = {}) {
   const systemPrompt = buildBaffleSystemPrompt({
     grounding: buildWorkspaceGrounding(sandbox),
     codeMode: Boolean(cfg.codeMode),
+    agenticMode: cfg.agenticMode || 'solo',
   });
 
   const agent = new BaffleAgent({
@@ -534,4 +544,20 @@ export function setBaffleCodeMode(session, enabled) {
     return session.agent.setCodeMode(next);
   }
   return { codeMode: next, staged: false, applied: false };
+}
+
+export function setBaffleAgenticMode(session, mode, opts = {}) {
+  const norm = ['solo', 'boost', 'shard'].includes(String(mode || '').toLowerCase())
+    ? String(mode).toLowerCase()
+    : 'solo';
+  if (session?.cfg) {
+    session.cfg.agenticMode = norm;
+    if (opts.boostTrunks) session.cfg.boostTrunks = opts.boostTrunks;
+    if (opts.boostLeaves) session.cfg.boostLeaves = opts.boostLeaves;
+    if (opts.boostSynth !== undefined) session.cfg.boostSynth = Boolean(opts.boostSynth);
+  }
+  if (session?.agent?.setAgenticMode) {
+    return session.agent.setAgenticMode(norm, opts);
+  }
+  return { agenticMode: norm, staged: false, applied: false };
 }

@@ -60,13 +60,16 @@ describe('monitor_server & CLI --port / --host flags', () => {
         session: sess,
       });
 
-      // 1. Static HTML pages + Ripple-65B & Ergo presets wired in Serve & Forge GUIs
-      for (const route of ['/', '/serve.html', '/lab.html', '/forge.html', '/inference.html']) {
+      // 1. Static HTML pages + Ripple-65B, Ergo & Chat Template Studio wired across GUIs
+      for (const route of ['/', '/serve.html', '/lab.html', '/forge.html', '/template.html', '/inference.html']) {
         const r = await fetch(`${mon.url}${route}`);
         expect(r.status).toBe(200);
         const html = await r.text();
         expect(html).toContain('<!DOCTYPE html>');
       }
+      const tplApi = await (await fetch(`${mon.url}/api/forge/templates`)).json();
+      expect(tplApi.ok).toBe(true);
+      expect(tplApi.templates['baffle-deepseek-v41'].source).toContain('<｜latest_reminder｜>');
       const serveHtml = await (await fetch(`${mon.url}/serve.html`)).text();
       expect(serveHtml).toContain('ripple-65b');
       expect(serveHtml).toContain('ergo-4xb200');

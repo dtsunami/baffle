@@ -163,7 +163,14 @@ export async function startOpenAiBridge({
   port = 8090,
   apiKey = undefined,
   modelAlias = null,
+  agenticMode = 'solo',
+  boostTrunks = 4,
+  boostLeaves = 4,
+  boostSynth = false,
+  workspaceCwd = null,
+  onBoostProgress = null,
 }) {
+  let bridgeCowBeams = [];
   if (!isLoopbackHost(host) && (!apiKey || !String(apiKey).trim())) {
     throw new Error(
       `Refusing to bind OpenAI bridge on non-loopback host "${host}" without an explicit --api-key.`,
@@ -213,6 +220,7 @@ export async function startOpenAiBridge({
         lora: st.lora,
         gpu: st.gpu,
         maxModelLen: st.maxModelLen,
+        agenticMode,
       });
     }
 
@@ -286,9 +294,15 @@ export async function startOpenAiBridge({
       };
       for (const k of [
         'enable_thinking',
+        'drop_thinking',
         'enable_ops',
         'enable_tx',
         'enable_engineer',
+        'agentic_mode',
+        'tail_turn_mode',
+        'turn_role',
+        'turn_lens',
+        'allow_dsml',
         'enable_da_ops',
         'enable_bf_ops',
         'ops_mode',
@@ -297,6 +311,15 @@ export async function startOpenAiBridge({
         'enable_next_steps',
       ]) {
         if (body[k] !== undefined && rawTplKw[k] === undefined) rawTplKw[k] = body[k];
+      }
+      const reqAgentic = String(
+        body.agentic_mode || rawTplKw.agentic_mode || agenticMode || 'solo',
+      )
+        .trim()
+        .toLowerCase();
+      const effBridgeAgentic = ['solo', 'boost', 'shard'].includes(reqAgentic) ? reqAgentic : 'solo';
+      if (effBridgeAgentic !== 'solo' && rawTplKw.agentic_mode === undefined) {
+        rawTplKw.agentic_mode = effBridgeAgentic;
       }
       const lastUserMsg = split.messages[split.messages.length - 1];
       const lastUserText =
@@ -357,6 +380,125 @@ export async function startOpenAiBridge({
       });
 
       const adapter = modalManager.asProviderAdapter();
+      const useBridgeBoost =
+        effBridgeAgentic === 'boost' &&
+        !forceDisableOpsOnConvergence &&
+        !isEmptyThinkingRecovery(split.messages);
+
+      if (useBridgeBoost) {
+        try {
+          const { runBoostedTurn } = await import('../harness/boost.js');
+          const { Sandbox } = await import('../harness/sandbox.js');
+          const verifySandbox =
+            workspaceCwd && fs.existsSync(workspaceCwd) ? new Sandbox({ cwd: workspaceCwd }) : null;
+          const boostOut = await runBoostedTurn({
+            adapter,
+            system: split.system,
+            messages: split.messages,
+            cowBeams: bridgeCowBeams,
+            verifyCtx: {
+              ...(verifySandbox ? { sandbox: verifySandbox } : {}),
+              codeMode: Boolean(rawTplKw.enable_tx ?? true),
+              priorMessages: split.messages,
+              platform: process.platform,
+              strictPayloads: true,
+            },
+            maxTrunks: Number(body.boost_trunks) || boostTrunks || 4,
+            leavesPerTrunk: Number(body.boost_leaves) || boostLeaves || 4,
+            baseChatTemplateKwargs: chatTemplateKwargs || {},
+            enableSynthArbiter: Boolean(body.boost_synth ?? boostSynth),
+            hwTelemetry: modalManager.lastHw || null,
+            signal: ac.signal,
+            onProgress: typeof onBoostProgress === 'function' ? onBoostProgress : undefined,
+          });
+          bridgeCowBeams = boostOut.clusterReport?.cowBeams || [];
+          const usage = {
+            prompt_tokens: 0,
+            completion_tokens: boostOut.totalOutTokens || 0,
+            total_tokens: boostOut.totalOutTokens || 0,
+          };
+          if (!wantStream) {
+            return sendJson(res, 200, {
+              id: completionId,
+              object: 'chat.completion',
+              created,
+              model: servedModel,
+              choices: [
+                {
+                  index: 0,
+                  message: {
+                    role: 'assistant',
+                    content: boostOut.text,
+                    ...(boostOut.thinking ? { reasoning_content: boostOut.thinking } : {}),
+                  },
+                  finish_reason: 'stop',
+                },
+              ],
+              usage,
+            });
+          }
+          res.writeHead(200, {
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-cache, no-transform',
+            connection: 'keep-alive',
+            'x-accel-buffering': 'no',
+          });
+          const writeBoostChunk = (payload) => {
+            if (!res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`);
+          };
+          writeBoostChunk({
+            id: completionId,
+            object: 'chat.completion.chunk',
+            created,
+            model: servedModel,
+            choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }],
+          });
+          if (boostOut.thinking) {
+            writeBoostChunk({
+              id: completionId,
+              object: 'chat.completion.chunk',
+              created,
+              model: servedModel,
+              choices: [{ index: 0, delta: { reasoning_content: boostOut.thinking }, finish_reason: null }],
+            });
+          }
+          if (boostOut.text) {
+            writeBoostChunk({
+              id: completionId,
+              object: 'chat.completion.chunk',
+              created,
+              model: servedModel,
+              choices: [{ index: 0, delta: { content: boostOut.text }, finish_reason: null }],
+            });
+          }
+          writeBoostChunk({
+            id: completionId,
+            object: 'chat.completion.chunk',
+            created,
+            model: servedModel,
+            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          });
+          if (includeUsage) {
+            writeBoostChunk({
+              id: completionId,
+              object: 'chat.completion.chunk',
+              created,
+              model: servedModel,
+              choices: [],
+              usage,
+            });
+          }
+          if (!res.writableEnded) {
+            res.write('data: [DONE]\n\n');
+            res.end();
+          }
+          return;
+        } catch (err) {
+          return sendJson(res, 502, {
+            error: { message: err?.message || String(err), type: 'upstream_error' },
+          });
+        }
+      }
 
       if (!wantStream) {
         try {

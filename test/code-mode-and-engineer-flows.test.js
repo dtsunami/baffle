@@ -901,6 +901,94 @@ describe('3. Post-Training SFT & Contrastive cDPO Flows (Engineer Next-Steps + C
     expect(scrubbedTurn).toContain('"regex": true');
     expect(scrubbedTurn).toContain('--baffle:p1--');
 
+    // `sanitizeReasoningContent` trims double-closed `</think>` + aborted `<da_ops` drafts while preserving quoted `` `<think>` ``
+    const { sanitizeReasoningContent } = await import('../src/forge/index.js');
+    const doubleClosedRc =
+      'Let me explore the directory structure first.</think>\n\n<da_ops\n{"ops":[{"op":"tx","code":"@1"}]}\n--davai:1--\nreturn 1;\n--davai:end--';
+    expect(sanitizeReasoningContent(doubleClosedRc)).toBe('Let me explore the directory structure first.');
+    const quotedTagRc = 'Ensure `<think>` and `</think>` prefix tokens stay masked to `-100`.';
+    expect(sanitizeReasoningContent(quotedTagRc)).toBe(quotedTagRc);
+    expect(
+      validateDatasetRecord({
+        messages: [
+          { role: 'user', content: 'Audit repo' },
+          { role: 'assistant', content: 'Done.', reasoning_content: doubleClosedRc },
+        ],
+      }).ok,
+    ).toBe(false);
+    expect(
+      validateDatasetRecord({
+        messages: [
+          { role: 'user', content: 'Audit repo' },
+          { role: 'assistant', content: 'Done.', reasoning_content: quotedTagRc },
+        ],
+      }).ok,
+    ).toBe(true);
+    expect(
+      validateDatasetRecord({
+        messages: [
+          { role: 'user', content: 'Audit repo' },
+          { role: 'assistant', content: 'Thinking Process:\n\n1. Check files.\n\nDone.' },
+        ],
+      }).ok,
+    ).toBe(false);
+
+    // `blendOnPolicyWithReplay` skips `"Thinking Process:"` leaked-CoT rows and prefers distinct session `source`s
+    const tmpDirtyReplay = path.join(os.tmpdir(), `bf-dirty-replay-${process.pid}.jsonl`);
+    try {
+      fs.writeFileSync(
+        tmpDirtyReplay,
+        [
+          JSON.stringify({
+            source: 'davai:dirty_tp',
+            harness: 'davai',
+            dialect: 'da_ops',
+            tags: ['long-ctx'],
+            messages: [
+              { role: 'user', content: 'Check status' },
+              { role: 'assistant', content: 'Thinking Process:\n\nLet us check.\n\nAll green.' },
+            ],
+          }),
+          JSON.stringify({
+            source: 'davai:clean_a',
+            harness: 'davai',
+            dialect: 'da_ops',
+            tags: ['long-ctx'],
+            messages: [
+              { role: 'user', content: 'Prompt A1' },
+              { role: 'assistant', content: 'Answer A1' },
+            ],
+          }),
+          JSON.stringify({
+            source: 'davai:clean_a',
+            harness: 'davai',
+            dialect: 'da_ops',
+            tags: ['long-ctx'],
+            messages: [
+              { role: 'user', content: 'Prompt A2' },
+              { role: 'assistant', content: 'Answer A2' },
+            ],
+          }),
+          JSON.stringify({
+            source: 'davai:clean_b',
+            harness: 'davai',
+            dialect: 'da_ops',
+            tags: ['long-ctx'],
+            messages: [
+              { role: 'user', content: 'Prompt B1' },
+              { role: 'assistant', content: 'Answer B1' },
+            ],
+          }),
+        ].join('\n') + '\n',
+      );
+      const cleanBlend = blendOnPolicyWithReplay([sel.sftRow, roSel.sftRow], tmpDirtyReplay, 0.5);
+      expect(cleanBlend.replayAdded).toBe(2);
+      const replayPicked = cleanBlend.rows.filter((r) => !String(r.source).startsWith('rollout:'));
+      expect(replayPicked.map((r) => r.source).sort()).toEqual(['davai:clean_a', 'davai:clean_b']);
+    } finally {
+      fs.rmSync(tmpDirtyReplay, { force: true });
+    }
+
     // `baffle forge push` parses `--push-only`, `--lora-only`, and `--push-to-hub` cleanly without requiring local SFT data
     const pushCfg = parseForgeTrainArgs(
       ['-m', 'ripple-65b-preview', '--adapter', 'ripple65b_instruct_tx_64k_v3', '--push-to-hub', 'lostboy/Ripple-65B-Baffle-v3', '--lora-only'],

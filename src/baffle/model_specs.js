@@ -252,7 +252,7 @@ export const SOVEREIGN_MODEL_PROFILES = {
     activeParams: '~37B per token',
     diskFootprint: '~510 GB (FP8 + FP4 experts, identical deepseek_v41 config to 1017)',
     recommendedGpu: '4xb200 (native HBM3e) or 4xh100 (non-MoE UVA offload)',
-    defaultTrainGpu: 'B200',
+    defaultTrainGpu: '4xb200',
     defaultServeGpu: '4xh100',
     defaultTemperature: 0.2,
     defaultTopP: 0.95,
@@ -317,6 +317,8 @@ export function defaultForgeAdapterName(modelId) {
   }
   if (resolved.includes('arex-2') || resolved.includes('arex2')) return 'arex2_27b_bf_ops_v1';
   if (resolved.includes('qwen3.8-27b')) return 'qwen38_27b_bf_ops_v1';
+  if (resolved.includes('deepseek-v4.1-flash-1214')) return 'ds1214_agent_sft_v1';
+  if (resolved.includes('deepseek-v4')) return 'deepseek_v41_bf_ops_v1';
   const slug = resolved
     .split('/')
     .pop()

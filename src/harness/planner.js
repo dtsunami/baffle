@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import { classifyOp, validateDialDestination } from './policy.js';
 import { scanForRawSecrets } from '../baffle/leak_guard.js';
 import { evaluateBfTx, TOMBSTONE } from './tx.js';
+import { validateShardOpSchema } from './shard.js';
 
 function scanWriteForExposedCredentials(text) {
   const res = scanForRawSecrets(text);
@@ -35,6 +36,7 @@ export const BF_OPS_SPEC = {
   delete: { required: ['path'], optional: ['recursive'] },
   move: { required: ['from', 'to'], optional: ['overwrite'] },
   tx: { required: ['code'], optional: ['description'], codeModeOnly: true },
+  shard: { required: ['goal', 'shards'], optional: ['think'] },
   shell: { required: ['cmd'], optional: ['cwd'] },
 
   // Voice switchboard ops
@@ -133,6 +135,14 @@ export function normalizeBfBatch(rawOps) {
     for (const req of spec.required) {
       if (norm[req] === undefined || norm[req] === null || norm[req] === '') {
         errors.push({ index: i, op: opName, message: `op "${opName}" requires "${req}"` });
+        return;
+      }
+    }
+
+    if (opName === 'shard') {
+      const shardErr = validateShardOpSchema(norm);
+      if (shardErr) {
+        errors.push({ index: i, op: 'shard', message: shardErr });
         return;
       }
     }
@@ -410,6 +420,12 @@ export function planBfBatch(ops, ctx) {
               overlay.set(abs, typeof v === 'string' && v !== TOMBSTONE ? hydrateForPlan(v) : '');
             }
           }
+          return;
+        }
+
+        case 'shard': {
+          const shardErr = validateShardOpSchema(op);
+          if (shardErr) return fail(i, op, shardErr);
           return;
         }
 

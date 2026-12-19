@@ -33,15 +33,18 @@ import modal
 
 from baffle_modal.forge_probe import run_probe, score_protocol_structural
 from baffle_modal.model_specs import (
+    BAFFLE_DEEPSEEK_V41_TEMPLATE,
     SOVEREIGN_CHATML_TEMPLATE,
     apply_harness_mode_to_messages,
     detect_response_delimiters,
     get_model_family_spec,
     normalize_harness_template_kwargs,
+    resolve_baffle_chat_template_for_family,
     resolve_model_repo,
 )
 from baffle_modal.vllm_runtime import (
     compute_host_memory_mib,
+    measure_directory_bytes,
     stage_dir_to_nvme_parallel,
 )
 
@@ -169,6 +172,64 @@ QWEN_LORA_TARGETS = [
     "up_proj",
     "down_proj",
 ]
+
+# Regex-scoped Rank-32 LoRA target pattern for 763B `DeepSeek-V4.1-Flash-1214` (`ds1214_agent.md` §6.2):
+# Matches 100% of active-every-token dense pathways — MLA projections (`q_a_proj`, `q_b_proj`, `q_proj`,
+# `kv_a_proj_with_mqa`, `kv_b_proj`, `o_proj`), early dense layer MLPs (`mlp.{gate,up,down}_proj`), and
+# MoE `shared_experts` (`mlp.shared_experts.{gate,up,down}_proj`) — while strictly EXCLUDING all 384
+# routed MXFP4 experts (`mlp.experts.<idx>.*`, 46,080 quantized tensors) and `189 GiB` `Engram` tables!
+DEEPSEEK_V41_LORA_TARGET_REGEX = (
+    r"^(?!.*\.engram\.).*\.(?:"
+    r"self_attn\.(?:q_proj|q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj|o_proj)"
+    r"|mlp\.(?:gate_proj|up_proj|down_proj)"
+    r"|mlp\.shared_experts?\.(?:gate_proj|up_proj|down_proj)"
+    r")$"
+)
+
+
+def resolve_deepseek_v41_lora_targets(model: Any) -> str | list[str]:
+    """Resolve PEFT `LoraConfig.target_modules` for `deepseek_frontier` (`DeepSeek-V4.1`).
+
+    Uses `DEEPSEEK_V41_LORA_TARGET_REGEX` directly when every regex-matched module is a PEFT-compatible
+    linear (`nn.Linear` / `Linear4bit` / `Linear8bitLt`), or narrows to the exact list of compatible
+    module names if any custom quantized wrapper is encountered — guaranteeing zero routed MXFP4 expert
+    or `Engram` collisions on 763B checkpoints.
+    """
+    import torch
+
+    regex_hits: list[str] = []
+    linear_hits: list[str] = []
+    for name, mod in model.named_modules():
+        if not name or not re.fullmatch(DEEPSEEK_V41_LORA_TARGET_REGEX, name):
+            continue
+        regex_hits.append(name)
+        if isinstance(mod, torch.nn.Linear) or mod.__class__.__name__ in ("Linear4bit", "Linear8bitLt"):
+            linear_hits.append(name)
+    if not regex_hits:
+        return DEEPSEEK_V41_LORA_TARGET_REGEX
+    # Return concrete `list[str]` module paths whenever matched on a live model so `adapter_config.json`
+    # writes `"target_modules": [...]` (required by vLLM's Pydantic `PEFTHelper` for `--enable-lora` hot-loading!).
+    if linear_hits:
+        return sorted(linear_hits)
+    return regex_hits or DEEPSEEK_V41_LORA_TARGET_REGEX
+
+
+def _pin_hf_device_map_for_trainer(model: Any, base_model_obj: Any = None) -> None:
+    """Propagate multi-GPU `hf_device_map` onto PEFT-wrapped models so HuggingFace `SFTTrainer` /
+    `DPOTrainer` sets `is_model_parallel=True` and NEVER wraps a sharded `4xB200` model in `DataParallel`!
+    """
+    dev_map = getattr(model, "hf_device_map", None) or (
+        getattr(base_model_obj, "hf_device_map", None) if base_model_obj is not None else None
+    )
+    if isinstance(dev_map, dict) and dev_map:
+        for owner in (model, base_model_obj):
+            if owner is not None:
+                try:
+                    owner.hf_device_map = dev_map
+                    owner.is_parallelizable = True
+                    owner.model_parallel = True
+                except Exception:
+                    pass
 
 
 def _emit_ev(payload: dict[str, Any]) -> None:
@@ -375,22 +436,25 @@ def _build_clean_hf_model_card(
         "  - davai\n"
         "  - code-mode\n"
         f"{extra_tag}"
-        "  - sovereign-chatml\n"
-        "---\n\n"
+        + ("  - deepseek-v41-agentic\n" if get_model_family_spec(resolved_base).family == "deepseek_frontier" else "  - sovereign-chatml\n")
+        + "---\n\n"
         f"# {repo_label} (`{slug}` — {chosen_kind})\n\n"
         f"Post-trained from `{resolved_base}` with **Baffle Forge** (`da_ops` / `bf_ops`, `@NAME` payloads, "
-        "transactional JS Code Mode `tx`, `@sym:*` / `@vault:*` sentinel preservation, and 4-way "
-        "`SOVEREIGN_CHATML_TEMPLATE` switches).\n\n"
+        "transactional JS Code Mode `tx`, `@sym:*` / `@vault:*` sentinel preservation, and Baffle "
+        "`chat_template.jinja` switches).\n\n"
         "This repository ships both **`chat_template.jinja`** and **`tokenizer_config.json`** (with `chat_template` "
-        "embedded directly inside `tokenizer_config.json` so Hugging Face Hub UI, `AutoTokenizer.from_pretrained(...)`, "
-        "and `vllm serve` pick it up out of the box).\n\n"
+        "embedded directly inside `tokenizer_config.json` so Hugging Face Hub UI's **Chat Template** viewer, "
+        "`AutoTokenizer.from_pretrained(...)`, and `vllm serve` pick it up out of the box).\n\n"
         "## Chat Template Switches (`chat_template_kwargs`)\n\n"
         "| Switch | Type | Description |\n"
         "|---|---|---|\n"
         "| `enable_ops` | `bool` | Enables fenced `da_ops` / `bf_ops` JSON envelopes + `--davai:NAME--` / `--baffle:NAME--` payloads (auto-enabled if system prompt documents the protocol; `false` for pure Q&A/prose). |\n"
         "| `enable_tx` | `bool` | Enables synchronous Copy-on-Write JavaScript Code Mode (`tx` op). |\n"
         "| `enable_engineer` | `bool` | Appends concise copy-pasteable `Next Steps` CLI runargs when concluding engineering workflows. |\n"
-        "| `enable_thinking` | `bool` | `true` prefills `<think>\\n` reasoning; `false` prefills empty `<think>\\n\\n</think>\\n` for zero-CoT low-latency turns. |\n\n"
+        "| `enable_thinking` | `bool` | `true` opens `<think>` reasoning; `false` skips CoT (`</think>`) for low-latency `:nocot` scout turns. |\n"
+        "| `reasoning_effort` | `int` (`0..100`) / `str` | Continuous reasoning budget (`0`, `15`, `25`, `50`, `75`, `100` or `none`/`minimal`/`low`/`medium`/`high`/`max`). |\n"
+        "| `tail_turn_mode` | `bool` | Moves effort/role/lens out of `<｜System｜>` into trailing `<｜latest_reminder｜><turn_mode ... />` so 16-128 parallel boost streams share 99.9% of KV cache blocks. |\n"
+        "| `agentic_mode` | `\"solo\"\\|\"boost\"\\|\"shard\"` | Sets `<harness_mode ... agentic=\"...\" />` and activates tail `<turn_mode>` framing for `boost`/`shard` waves. |\n\n"
         "## Serving with vLLM\n\n"
         "```bash\n"
         f"{serve_snippet}\n"
@@ -488,9 +552,7 @@ def _sanitize_checkpoint_hub_metadata(
     #   2. ALSO embed `"chat_template"` inline inside `tokenizer_config.json` so Hugging Face's Hub UI inspector
     #      and older `transformers` / `vllm` / `llama.cpp` loaders immediately recognize and display the chat template!
     f_spec = get_model_family_spec(resolved_base)
-    use_sovereign_tpl = bool(
-        f_spec.inject_sovereign_chatml or getattr(f_spec, "use_sovereign_template_on_lora", False)
-    )
+    family_canonical_tpl = resolve_baffle_chat_template_for_family(f_spec)
     jinja_p = src_dir / "chat_template.jinja"
     tcfg_p = src_dir / "tokenizer_config.json"
 
@@ -521,8 +583,8 @@ def _sanitize_checkpoint_hub_metadata(
                     break
 
     desired_tpl = ""
-    if use_sovereign_tpl:
-        desired_tpl = SOVEREIGN_CHATML_TEMPLATE
+    if family_canonical_tpl:
+        desired_tpl = family_canonical_tpl
     elif jinja_p.is_file():
         try:
             desired_tpl = jinja_p.read_text(encoding="utf-8")
@@ -824,6 +886,53 @@ def _filter_rows_by_tags(rows: list[dict[str, Any]], include_csv: str, exclude_c
 
 
 _INLINE_COT_SPAN_RE = re.compile(r"(?:<think>([\s\S]*?)</think>|<ctrl1>([\s\S]*?)<ctrl2>)\s*", re.IGNORECASE)
+_COT_CODE_SPAN_MASK_RE = re.compile(r"`{3,}[\s\S]*?`{3,}|`[^`\n]+`")
+_ABORTED_DRAFT_IN_COT_RE = re.compile(
+    r"<(?:da_ops|bf_ops|dr_ops|bl_ops|tool_call|function_calls)\b|<｜DSML｜|```(?:da_ops|bf_ops|dr_ops|bl_ops)\b|--(?:davai|baffle|davag|blenderbot):|\"ops\"\s*:\s*\[",
+    re.IGNORECASE,
+)
+_UNQUOTED_COT_CLOSE_RE = re.compile(r"</think>|<ctrl2>", re.IGNORECASE)
+_UNQUOTED_COT_ANY_TAG_RE = re.compile(r"</?think>|<ctrl[12]>", re.IGNORECASE)
+_UNQUOTED_COT_BLEED_RE = re.compile(
+    r"<(?:da_ops|bf_ops|dr_ops|bl_ops|tool_call|function_calls)\b|<｜DSML｜",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_cot_text(raw_cot: str) -> str:
+    """Scrub unquoted nested `</think>` + aborted `<da_ops`/`<bf_ops` drafts inside `reasoning_content`."""
+    s = str(raw_cot or "").strip()
+    if not s:
+        return ""
+    spans: list[str] = []
+
+    def _mask(m: re.Match[str]) -> str:
+        tok = f"\x00CSPAN_{len(spans)}\x00"
+        spans.append(m.group(0))
+        return tok
+
+    def _unmask(val: str) -> str:
+        cur = val
+        while "\x00CSPAN_" in cur:
+            cur = re.sub(r"\x00CSPAN_(\d+)\x00", lambda mm: spans[int(mm.group(1))], cur)
+        return cur
+
+    masked = _COT_CODE_SPAN_MASK_RE.sub(_mask, s)
+    masked = re.sub(r"^(?:<think>|<ctrl1>)\s*", "", masked, flags=re.IGNORECASE)
+    m_close = _UNQUOTED_COT_CLOSE_RE.search(masked)
+    if m_close:
+        pre = masked[: m_close.start()].strip()
+        post = masked[m_close.end() :].strip()
+        if _ABORTED_DRAFT_IN_COT_RE.search(_unmask(post)):
+            masked = pre
+        else:
+            clean_post = _UNQUOTED_COT_ANY_TAG_RE.sub("", post).strip()
+            masked = f"{pre}\n{clean_post}".strip() if (pre and clean_post) else (pre or clean_post)
+    masked = _UNQUOTED_COT_ANY_TAG_RE.sub("", masked)
+    m_bleed = _UNQUOTED_COT_BLEED_RE.search(masked)
+    if m_bleed:
+        masked = masked[: m_bleed.start()].strip()
+    return _unmask(masked).strip()
 
 
 def _split_inline_cot(text: str) -> tuple[str, str]:
@@ -839,12 +948,26 @@ def _split_inline_cot(text: str) -> tuple[str, str]:
     return cleaned, "\n".join(extracted).strip()
 
 
+def _is_tool_observation_user_turn(content: str) -> bool:
+    """Return True when a `role == 'user'` turn is a harness `bf_results` / `da_results` observation
+    rather than a new human prompt (so intra-episode `reasoning_content` is retained across tool steps!).
+    """
+    s = str(content or "").lstrip()
+    return (
+        ("```bf_results" in s)
+        or ("```da_results" in s)
+        or s.startswith("Results of your da_ops batch")
+        or s.startswith("Results of your bf_ops batch")
+    )
+
+
 def _apply_cot_mode_to_messages(
     messages: list[dict[str, Any]],
     cot_mode: str = "strip",
     *,
     pad_missing_cot: bool = False,
     force_empty_think: bool = False,
+    native_reasoning_field: bool = False,
 ) -> list[dict[str, str]]:
     """Project stored `reasoning_content` / inline `<think>` according to train-time `cot_mode` (`strip` | `keep`).
 
@@ -857,12 +980,24 @@ def _apply_cot_mode_to_messages(
       zero-CoT conditioning rows, matching runtime `add_generation_prompt` `<think>\\n\\n</think>\\n` prefill),
       wraps the final turn with `<think>\\n\\n</think>\\n` so the trainer masks those prefix tokens (`-100`)
       and supervises ONLY the post-`</think>` body!
+    - `native_reasoning_field=True` (`deepseek_frontier` / `DeepSeek-V4.1-Flash-1214`, `ds1214_agent.md` §4.2):
+      `1214`'s Jinja template natively wraps `m.reasoning_content` in `<think>...</think>` before emitting
+      `m.content`. Stuffing `<think>...</think>` into `content` would render `<｜Assistant｜><think></think><think>...`!
+      Instead, keeps `content = clean_body` and populates `reasoning_content` on active-episode turns
+      (`i > last_human_user_idx`, ignoring `bf_results` / `da_results` tool observations) while pruning prior
+      human episodes automatically!
     """
     mode = str(cot_mode or "strip").strip().lower()
     last_asst_idx = -1
+    last_human_user_idx = -1
     for i, m in enumerate(messages or []):
-        if isinstance(m, dict) and m.get("role") == "assistant":
+        if not isinstance(m, dict):
+            continue
+        r_i = m.get("role")
+        if r_i == "assistant":
             last_asst_idx = i
+        elif r_i == "user" and not _is_tool_observation_user_turn(str(m.get("content") or "")):
+            last_human_user_idx = i
 
     out: list[dict[str, str]] = []
     for i, m in enumerate(messages or []):
@@ -876,21 +1011,58 @@ def _apply_cot_mode_to_messages(
 
         clean_body, inline_cot = _split_inline_cot(raw_content)
         stored_cot = str(m.get("reasoning_content") or m.get("reasoning") or "").strip()
-        cot_text = stored_cot or inline_cot
+        cot_text = _sanitize_cot_text(stored_cot or inline_cot)
+        body_out = clean_body or raw_content.strip()
 
-        if i == last_asst_idx and force_empty_think and (clean_body or raw_content.strip()):
-            final_content = f"<think>\n\n</think>\n{clean_body or raw_content.strip()}"
+        if native_reasoning_field:
+            msg_out: dict[str, str] = {"role": "assistant", "content": body_out}
+            if i == last_asst_idx and force_empty_think:
+                msg_out["reasoning_content"] = ""
+            elif mode == "keep" and i > last_human_user_idx:
+                if cot_text:
+                    msg_out["reasoning_content"] = cot_text
+                elif i == last_asst_idx and pad_missing_cot:
+                    msg_out["reasoning_content"] = ""
+            out.append(msg_out)
+            continue
+
+        if i == last_asst_idx and force_empty_think and body_out:
+            final_content = f"<think>\n\n</think>\n{body_out}"
         elif mode == "keep" and i == last_asst_idx:
             if cot_text:
                 final_content = f"<think>\n{cot_text}\n</think>\n{clean_body}" if clean_body else f"<think>\n{cot_text}\n</think>"
-            elif pad_missing_cot and (clean_body or raw_content.strip()):
-                final_content = f"<think>\n\n</think>\n{clean_body or raw_content.strip()}"
+            elif pad_missing_cot and body_out:
+                final_content = f"<think>\n\n</think>\n{body_out}"
             else:
-                final_content = clean_body or raw_content.strip()
+                final_content = body_out
         else:
-            final_content = clean_body or raw_content.strip()
+            final_content = body_out
         out.append({"role": "assistant", "content": final_content})
     return out
+
+
+def _row_requires_final_turn_only_loss_mask(row: dict[str, Any], cot_mode: str = "strip") -> tuple[bool, int]:
+    """Return `(needs_final_only, num_assistant_turns)` for SFT response-only masking.
+
+    Masks historical assistant turns (`0 .. k-1`) to `-100` whenever:
+      1. `cot_mode == "keep"` on a multi-turn trajectory (historical turns had `<think>` stripped for KV hygiene),
+      2. any historical turn contains an `[…omitted for context…]` compaction stub, OR
+      3. the row is a Turn-2 CoW sandbox recovery trajectory (`tx-sandbox-recovery` tag or `:live_turn2` source),
+         whose Turn-1 assistant message is an intentionally broken sandbox error even under `cot_mode == "strip"`!
+    """
+    asst_msgs = [m for m in (row.get("messages") or []) if isinstance(m, dict) and m.get("role") == "assistant"]
+    if len(asst_msgs) <= 1:
+        return False, len(asst_msgs)
+    has_stub = any("omitted for context" in str(m.get("content") or "") for m in asst_msgs[:-1])
+    tags = row.get("tags") or []
+    src = str(row.get("source") or "")
+    is_sandbox_recovery = (
+        (isinstance(tags, list) and "tx-sandbox-recovery" in tags)
+        or src.endswith(":live_turn2")
+        or "ro-turn2-recovery-" in src
+    )
+    needs_final_only = str(cot_mode or "strip").lower() == "keep" or has_stub or is_sandbox_recovery
+    return needs_final_only, len(asst_msgs)
 
 
 def _apply_cot_mode_to_dpo_row(row: dict[str, Any], cot_mode: str = "strip") -> tuple[list[dict[str, str]], str, str]:
@@ -900,7 +1072,7 @@ def _apply_cot_mode_to_dpo_row(row: dict[str, Any], cot_mode: str = "strip") -> 
     raw_rejected = str(row.get("rejected") or "")
     failure_mode = str(row.get("failureMode") or "")
     clean_chosen, inline_cot = _split_inline_cot(raw_chosen)
-    chosen_cot = str(row.get("chosenReasoning") or "").strip() or inline_cot
+    chosen_cot = _sanitize_cot_text(str(row.get("chosenReasoning") or "").strip() or inline_cot)
     if mode == "keep" and chosen_cot:
         cot_prefix = f"<think>\n{chosen_cot}\n</think>\n"
         chosen_out = f"{cot_prefix}{clean_chosen}" if clean_chosen else f"<think>\n{chosen_cot}\n</think>"
@@ -976,6 +1148,29 @@ def _compute_dpo_pair_weight(row: dict[str, Any], family_spec: Any = None) -> fl
         return round(min(2.0, max(0.05, float(explicit_w))), 4)
 
     w = DPO_FAILURE_MODE_WEIGHTS.get(mode)
+    if w is None and mode.startswith("onpolicy:"):
+        reason_tail = mode[len("onpolicy:") :].lower()
+        if any(
+            k in reason_tail
+            for k in (
+                "tx execution failed",
+                "tx syntax/async error",
+                "tx references unavailable",
+                "used inline escaped",
+                "unterminated",
+                "emitted 2 ",
+                "needed parser recovery",
+            )
+        ):
+            w = 0.95
+        elif "missed code mode opportunity" in reason_tail or "emitted forbidden op" in reason_tail:
+            w = 0.85
+        elif "hallucinated/forbidden token" in reason_tail:
+            w = 0.75
+        elif "hesitated / emitted prose only" in reason_tail:
+            w = 0.25
+        elif "missing required grounded token" in reason_tail:
+            w = 0.20
     if w is None:
         w = 0.75 if mode.startswith("distill-") else 0.65
     if mode == "distill-ok":
@@ -1273,23 +1468,26 @@ def _enable_activation_checkpointing_any_arch(
             if in_emb is not None:
                 in_emb.register_forward_hook(lambda _m, _i, out: out.requires_grad_(True))
 
-    # 3. Try native HF `gradient_checkpointing_enable` first, preserving `use_reentrant=False` if downstream
+    # 3. Try native HF `gradient_checkpointing_enable` first, preserving `use_reentrant` if downstream
     #    `SFTTrainer` / `DPOTrainer` later re-invokes `model.gradient_checkpointing_enable()` with `None` kwargs!
     try:
+        for owner in (model, getattr(model, "base_model", None), getattr(getattr(model, "base_model", None), "model", None)):
+            if owner is not None:
+                owner._baffle_gc_reentrant = bool(use_reentrant)
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": use_reentrant})
         for owner in (model, getattr(model, "base_model", None), getattr(getattr(model, "base_model", None), "model", None)):
             if owner is not None and hasattr(owner, "gradient_checkpointing_enable") and not getattr(owner, "_baffle_gc_pinned", False):
                 _orig_gce = owner.gradient_checkpointing_enable
 
-                def _make_pinned_gce(_fn):
+                def _make_pinned_gce(_fn, _holder):
                     def _pinned_gce(gradient_checkpointing_kwargs=None, **kw):
                         eff_kw = dict(gradient_checkpointing_kwargs or {})
-                        eff_kw.setdefault("use_reentrant", use_reentrant)
+                        eff_kw["use_reentrant"] = bool(getattr(_holder, "_baffle_gc_reentrant", use_reentrant))
                         return _fn(gradient_checkpointing_kwargs=eff_kw, **kw)
 
                     return _pinned_gce
 
-                owner.gradient_checkpointing_enable = _make_pinned_gce(_orig_gce)
+                owner.gradient_checkpointing_enable = _make_pinned_gce(_orig_gce, owner)
                 owner._baffle_gc_pinned = True
         return report
     except ValueError:
@@ -1362,6 +1560,73 @@ def _enable_activation_checkpointing_any_arch(
     report["mode"] = "layer_checkpoint_wrapper"
     report["wrappedLayers"] = wrapped
     return report
+
+
+def _compute_response_only_labels(
+    input_ids: list[int],
+    inst_ids: list[int],
+    resp_ids: list[int],
+) -> list[int]:
+    """Pure-Python response-only label builder (`-100` on system/user prompts and role delimiters,
+    `input_ids[i]` on assistant turn completions). Used on `deepseek_frontier` where importing `unsloth`
+    is intentionally skipped so `unsloth_zoo` never monkey-patches multi-GPU FP8/MXFP4 MoE blocks.
+    """
+    n = len(input_ids)
+    r_len = len(resp_ids)
+    u_len = len(inst_ids)
+    if n == 0 or r_len == 0 or u_len == 0:
+        return list(input_ids)
+    labels = [-100] * n
+    supervising = False
+    supervised_count = 0
+    i = 0
+    while i < n:
+        if i + r_len <= n and input_ids[i : i + r_len] == resp_ids:
+            supervising = True
+            i += r_len
+            continue
+        if i + u_len <= n and input_ids[i : i + u_len] == inst_ids:
+            supervising = False
+            i += u_len
+            continue
+        if supervising:
+            labels[i] = input_ids[i]
+            supervised_count += 1
+        i += 1
+    if supervised_count == 0 and n > 0:
+        labels[-1] = input_ids[-1]
+    return labels
+
+
+def _apply_native_response_only_loss_mask(
+    tr: Any,
+    tokenizer: Any,
+    instruction_part: str,
+    response_part: str,
+) -> Any:
+    """Attach response-only `labels` + `DataCollatorForSeq2Seq(label_pad_token_id=-100)` to `SFTTrainer`
+    without importing `unsloth`.
+    """
+    from transformers import DataCollatorForSeq2Seq
+
+    inst_ids = tokenizer.encode(instruction_part, add_special_tokens=False)
+    resp_ids = tokenizer.encode(response_part, add_special_tokens=False)
+
+    def _map_labels(example: dict[str, Any]) -> dict[str, Any]:
+        ids = list(example["input_ids"])
+        example["labels"] = _compute_response_only_labels(ids, inst_ids, resp_ids)
+        return example
+
+    if getattr(tokenizer, "pad_token", None) is None and getattr(tokenizer, "eos_token", None) is not None:
+        tokenizer.pad_token = tokenizer.eos_token
+    drop_cols = [c for c in tr.train_dataset.column_names if c not in ("input_ids", "attention_mask", "labels")]
+    tr.train_dataset = tr.train_dataset.map(_map_labels, remove_columns=drop_cols)
+    tr.data_collator = DataCollatorForSeq2Seq(
+        tokenizer=tokenizer,
+        padding=True,
+        label_pad_token_id=-100,
+    )
+    return tr
 
 
 def _patch_ricursive_for_fast_training(
@@ -2295,8 +2560,18 @@ def run_lora_training(
     os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     os.environ.setdefault("UNSLOTH_GC_KEEP_LAYERS", "0")
     os.environ.setdefault("UNSLOTH_DEQUANT_CACHE_MB", "4096")
+    # CRITICAL (`PC-5` live findings on `4xB200` `DeepSeek-V4.1-Flash-1214`):
+    #   1. `import unsloth` MUST run so `unsloth_zoo` registers `CONFIG_MAPPING["deepseek_v41"]`
+    #      (`DeepseekV41ForCausalLM` + `DeepseekV41Compressor`) and multi-GPU FP8/MXFP4 Triton `grouped_mm` kernels!
+    #   2. Unsloth's lazy `UNSLOTH_MOE_GROUPED_MM_PROBE` MUST be disabled (`=0`, locking `UNSLOTH_MOE_BACKEND=grouped_mm`)
+    #      BEFORE `import unsloth`! Otherwise on Step 1's checkpointed forward, the probe runs an inner `.backward()`
+    #      inside `torch.utils.checkpoint`, catches `_StopRecomputationError`, saves 3 extra probe tensors (`286` vs `283`),
+    #      and crashes micro-step 0 backward with `torch.utils.checkpoint.CheckpointError`!
+    os.environ.setdefault("UNSLOTH_MOE_GROUPED_MM_PROBE", "0")
+    os.environ.setdefault("UNSLOTH_MOE_BACKEND", "grouped_mm")
+    skip_unsloth = False
 
-    import unsloth  # noqa: F401 — MUST be imported before transformers/trl/peft for Unsloth kernels!
+    import unsloth  # noqa: F401 — MUST be imported before transformers/trl/peft for Unsloth kernels & deepseek_v41 registration!
     from unsloth import FastModel
     from unsloth.chat_templates import train_on_responses_only
     import torch
@@ -2318,9 +2593,14 @@ def run_lora_training(
     if train_jit_tar.is_file():
         subprocess.run(["tar", "-xf", str(train_jit_tar), "-C", "/"], stderr=subprocess.DEVNULL, check=False)
 
+    num_cuda_devices = max(1, torch.cuda.device_count())
     gpu_props = torch.cuda.get_device_properties(0)
-    gpu_name = gpu_props.name
+    gpu_name = gpu_props.name if num_cuda_devices == 1 else f"{num_cuda_devices}x {gpu_props.name}"
     gpu_total_gib = round(gpu_props.total_memory / (1024**3), 2)
+    cluster_vram_gib = round(
+        sum(torch.cuda.get_device_properties(i).total_memory for i in range(num_cuda_devices)) / (1024**3),
+        2,
+    )
     hourly_usd = GPU_HOURLY_USD.get(gpu_spec.upper(), 3.39)
 
     _emit_ev(
@@ -2482,12 +2762,16 @@ def run_lora_training(
     #     direct `--enable-lora` / 16-bit merge, while auto-falling back to 4-bit QLoRA on <= 80 GiB GPUs!
     mode_clean = str(load_in_4bit_mode or "auto").strip().lower()
     if mode_clean in ("true", "1", "4bit", "qlora", "yes"):
-        use_4bit = True
+        use_4bit = False if family_spec.family == "deepseek_frontier" else True
     elif mode_clean in ("false", "0", "16bit", "bf16", "no"):
+        use_4bit = False
+    elif family_spec.family == "deepseek_frontier":
+        # `DeepSeek-V4.1` checkpoints already ship native quantized MXFP4 routed experts + FP8/BF16 dense layers;
+        # passing `BitsAndBytesConfig(load_in_4bit=True)` on top raises `ValueError: model is already quantized`!
         use_4bit = False
     else:
         use_4bit = bool(
-            family_spec.default_load_in_4bit or (gpu_total_gib < family_spec.min_vram_gib_for_16bit_lora)
+            family_spec.default_load_in_4bit or (cluster_vram_gib < family_spec.min_vram_gib_for_16bit_lora)
         )
 
     needs_merged_export = bool(merge_16bit or export_gguf)
@@ -2504,24 +2788,43 @@ def run_lora_training(
         # CRITICAL: Unsloth's `save_pretrained_merged` / `save_pretrained_gguf` rejects anonymous local
         # paths (`/tmp/local_model_nvme`) when merging a pre-quantized 4-bit checkpoint because it needs
         # the canonical Hub repo ID to locate the cached 16-bit base safetensors in `/cache/hf/hub`!
-        # Also skip the 450s 130 GB FUSE->NVMe copy on 0-step `inspect_only` preflights — reading directly
-        # from `local_snapshot` loads in ~25s instead of burning 7.5 minutes of GPU wall-clock!
+        # Also skip NVMe copy on `inspect_only` / `merge_only` OR when a 510 GB frontier MoE checkpoint
+        # (`DeepSeek-V4.1`) exceeds container-local 512 GiB `/tmp` disk with a 48 GiB safety reserve!
         if needs_merged_export and use_4bit:
             load_repo = target_repo
         elif inspect_only or merge_only:
             load_repo = local_snapshot
         else:
-            nvme_copy = Path("/tmp/local_model_nvme")
-            t_cp0 = time.monotonic()
-            stage_dir_to_nvme_parallel(
-                Path(local_snapshot),
-                nvme_copy,
-                workers=8,
-                log_prefix="[baffle-forge]",
-            )
-            nvme_s = round(time.monotonic() - t_cp0, 2)
-            _record_ev({"event": "stage", "stage": "nvme_staged", "job_id": job_id, "nvme_sec": nvme_s})
-            load_repo = str(nvme_copy)
+            import shutil as _sh_disk
+
+            snap_bytes = measure_directory_bytes(Path(local_snapshot))
+            try:
+                free_tmp_bytes = _sh_disk.disk_usage("/tmp").free
+            except OSError:
+                free_tmp_bytes = 0
+            if 0 < snap_bytes <= (free_tmp_bytes - 48 * (1024**3)):
+                nvme_copy = Path("/tmp/local_model_nvme")
+                t_cp0 = time.monotonic()
+                stage_dir_to_nvme_parallel(
+                    Path(local_snapshot),
+                    nvme_copy,
+                    workers=8,
+                    log_prefix="[baffle-forge]",
+                )
+                nvme_s = round(time.monotonic() - t_cp0, 2)
+                _record_ev({"event": "stage", "stage": "nvme_staged", "job_id": job_id, "nvme_sec": nvme_s})
+                load_repo = str(nvme_copy)
+            else:
+                _record_ev(
+                    {
+                        "event": "stage",
+                        "stage": "streaming_from_volume",
+                        "job_id": job_id,
+                        "ckpt_gib": round(snap_bytes / (1024**3), 1),
+                        "free_nvme_gib": round(free_tmp_bytes / (1024**3), 1),
+                    }
+                )
+                load_repo = local_snapshot
 
     # Discover latest HF Trainer checkpoint (`checkpoint-<N>` with full AdamW 8-bit states + RNG + step!)
     # AND/OR saved LoRA adapter weights on `baffle-hf-cache` (`--resume` / `--add-steps N`)!
@@ -2634,9 +2937,14 @@ def run_lora_training(
         )
         used_hf_peft_fallback = False
         gc_report: dict[str, Any] = {}
+        requires_sharded_hf_peft = (
+            family_spec.family in ("ripple_dense", "ripple_instruct", "deepseek_frontier") or num_cuda_devices > 1
+        )
         try:
-            if family_spec.family in ("ripple_dense", "ripple_instruct"):
-                raise RuntimeError("RicursiveForCausalLM uses custom remote modeling; routing directly to HF+PEFT loader")
+            if requires_sharded_hf_peft:
+                raise RuntimeError(
+                    f"{family_spec.family} ({num_cuda_devices} GPU) routes directly to multi-GPU device_map='auto' HF+PEFT loader"
+                )
             model, tokenizer = FastModel.from_pretrained(
                 model_name=str(peft_source_dir),
                 max_seq_length=max_seq_length,
@@ -2647,7 +2955,7 @@ def run_lora_training(
             if not merge_only:
                 FastModel.for_training(model)
         except Exception as fast_peft_err:
-            if not family_spec.trust_remote_code:
+            if not (family_spec.trust_remote_code or requires_sharded_hf_peft):
                 raise
             import gc
             from peft import PeftModel
@@ -2661,11 +2969,15 @@ def run_lora_training(
                     "event": "stage",
                     "stage": "hf_peft_fallback_load",
                     "job_id": job_id,
+                    "num_gpus": num_cuda_devices,
                     "reason": str(fast_peft_err)[:180],
                 }
             )
             tok_src = str(peft_source_dir) if (peft_source_dir / "tokenizer_config.json").is_file() else load_repo
-            tokenizer = AutoTokenizer.from_pretrained(tok_src, trust_remote_code=True)
+            tokenizer = AutoTokenizer.from_pretrained(
+                tok_src,
+                trust_remote_code=bool(family_spec.trust_remote_code or family_spec.family == "deepseek_frontier"),
+            )
             bnb_cfg = (
                 BitsAndBytesConfig(
                     load_in_4bit=True,
@@ -2676,27 +2988,61 @@ def run_lora_training(
                 if use_4bit
                 else None
             )
-            base_m = AutoModelForCausalLM.from_pretrained(
-                load_repo,
-                dtype=torch.bfloat16,
-                quantization_config=bnb_cfg,
-                device_map="auto",
-                trust_remote_code=True,
-            )
+            load_kw: dict[str, Any] = {
+                "dtype": torch.bfloat16,
+                "device_map": "auto",
+                "low_cpu_mem_usage": True,
+                "trust_remote_code": bool(family_spec.trust_remote_code or family_spec.family == "deepseek_frontier"),
+            }
+            if bnb_cfg is not None:
+                load_kw["quantization_config"] = bnb_cfg
+            base_m = AutoModelForCausalLM.from_pretrained(load_repo, **load_kw)
             if hasattr(base_m, "config"):
                 base_m.config._name_or_path = target_repo
             # NEVER shrink padded pretrained vocab tables (e.g. `Ripple-65B-Preview` has `len(tokenizer)=100278`
             # but `vocab_size=100352`, where slot `100278` holds `DFlash2`'s trained `mask_token_id` embedding!).
             if len(tokenizer) > base_m.get_input_embeddings().weight.shape[0]:
                 base_m.resize_token_embeddings(len(tokenizer))
-            if not merge_only:
+            if not merge_only and family_spec.family != "deepseek_frontier":
                 gc_report = _enable_activation_checkpointing_any_arch(base_m, use_reentrant=False)
             model = PeftModel.from_pretrained(base_m, str(peft_source_dir), is_trainable=not merge_only)
+            _pin_hf_device_map_for_trainer(model, base_m)
             if not merge_only:
-                _enable_activation_checkpointing_any_arch(model, use_reentrant=False)
+                if family_spec.family == "deepseek_frontier" and not inspect_only:
+                    try:
+                        _rw_dev = next(p.device for p in model.parameters() if p.device.type == "cuda")
+                        _rw_ids = torch.ones((1, 8), dtype=torch.long, device=_rw_dev)
+                        model.train()
+                        with torch.enable_grad():
+                            _rw_out = model(input_ids=_rw_ids, labels=_rw_ids, use_cache=False)
+                            _rw_out.loss.backward()
+                        model.zero_grad(set_to_none=True)
+                        del _rw_out, _rw_ids
+                        torch.cuda.empty_cache()
+                    except Exception:
+                        model.zero_grad(set_to_none=True)
+                gc_report = _enable_activation_checkpointing_any_arch(model, use_reentrant=False)
+                if family_spec.family == "deepseek_frontier" and not inspect_only:
+                    try:
+                        _rw_dev2 = next(p.device for p in model.parameters() if p.device.type == "cuda")
+                        _rw_ids2 = torch.ones((1, 8), dtype=torch.long, device=_rw_dev2)
+                        with torch.enable_grad():
+                            _rw_out2 = model(input_ids=_rw_ids2, labels=_rw_ids2, use_cache=False)
+                            _rw_out2.loss.backward()
+                        model.zero_grad(set_to_none=True)
+                        del _rw_out2, _rw_ids2
+                        torch.cuda.empty_cache()
+                    except torch.utils.checkpoint.CheckpointError:
+                        model.zero_grad(set_to_none=True)
+                        os.environ["UNSLOTH_ENABLE_SMART_GC"] = "0"
+                        gc_report = _enable_activation_checkpointing_any_arch(model, use_reentrant=True)
+                    except Exception:
+                        model.zero_grad(set_to_none=True)
 
         if getattr(family_spec, "use_sovereign_template_on_lora", False):
             tokenizer.chat_template = SOVEREIGN_CHATML_TEMPLATE
+        elif family_spec.family == "deepseek_frontier":
+            tokenizer.chat_template = BAFFLE_DEEPSEEK_V41_TEMPLATE
         # Ensure resumed / `--dpo-only` / `--from-adapter` / `merge_only` runs on base checkpoints (e.g. Ripple-65B)
         # preserve `SOVEREIGN_CHATML_TEMPLATE` and bind `<|im_end|>` onto `model.generation_config.eos_token_id`!
         if family_spec.inject_sovereign_chatml:
@@ -2723,9 +3069,15 @@ def run_lora_training(
     else:
         used_hf_peft_fallback = False
         gc_report = {}
+        requires_sharded_hf_peft = (
+            family_spec.family in ("ripple_dense", "ripple_instruct", "deepseek_frontier") or num_cuda_devices > 1
+        )
+        base_m_ref = None
         try:
-            if family_spec.family in ("ripple_dense", "ripple_instruct"):
-                raise RuntimeError("RicursiveForCausalLM uses custom remote modeling; routing directly to HF+PEFT loader")
+            if requires_sharded_hf_peft:
+                raise RuntimeError(
+                    f"{family_spec.family} ({num_cuda_devices} GPU) routes directly to multi-GPU device_map='auto' HF+PEFT loader"
+                )
             model, tokenizer = FastModel.from_pretrained(
                 model_name=load_repo,
                 max_seq_length=max_seq_length,
@@ -2734,7 +3086,7 @@ def run_lora_training(
                 trust_remote_code=family_spec.trust_remote_code,
             )
         except Exception as fast_load_err:
-            if not family_spec.trust_remote_code:
+            if not (family_spec.trust_remote_code or requires_sharded_hf_peft):
                 raise
             import gc
             from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
@@ -2747,10 +3099,14 @@ def run_lora_training(
                     "event": "stage",
                     "stage": "hf_peft_fallback_load",
                     "job_id": job_id,
+                    "num_gpus": num_cuda_devices,
                     "reason": str(fast_load_err)[:180],
                 }
             )
-            tokenizer = AutoTokenizer.from_pretrained(load_repo, trust_remote_code=True)
+            tokenizer = AutoTokenizer.from_pretrained(
+                load_repo,
+                trust_remote_code=bool(family_spec.trust_remote_code or family_spec.family == "deepseek_frontier"),
+            )
             bnb_cfg = (
                 BitsAndBytesConfig(
                     load_in_4bit=True,
@@ -2761,13 +3117,16 @@ def run_lora_training(
                 if use_4bit
                 else None
             )
-            model = AutoModelForCausalLM.from_pretrained(
-                load_repo,
-                dtype=torch.bfloat16,
-                quantization_config=bnb_cfg,
-                device_map="auto",
-                trust_remote_code=True,
-            )
+            load_kw = {
+                "dtype": torch.bfloat16,
+                "device_map": "auto",
+                "low_cpu_mem_usage": True,
+                "trust_remote_code": bool(family_spec.trust_remote_code or family_spec.family == "deepseek_frontier"),
+            }
+            if bnb_cfg is not None:
+                load_kw["quantization_config"] = bnb_cfg
+            model = AutoModelForCausalLM.from_pretrained(load_repo, **load_kw)
+            base_m_ref = model
             if hasattr(model, "config"):
                 model.config._name_or_path = target_repo
             if use_4bit:
@@ -2777,7 +3136,8 @@ def run_lora_training(
                     model,
                     use_gradient_checkpointing=False,
                 )
-            gc_report = _enable_activation_checkpointing_any_arch(model, use_reentrant=False)
+            if family_spec.family != "deepseek_frontier":
+                gc_report = _enable_activation_checkpointing_any_arch(model, use_reentrant=False)
 
         # Base-checkpoint Sovereign ChatML & atomic special-token preparation (`Ripple-65B-Base-Preview`!):
         #   1. Injects `SOVEREIGN_CHATML_TEMPLATE` (zero `<tool_call>` JSON-escaping attractor + `enable_thinking` toggle).
@@ -2787,6 +3147,10 @@ def run_lora_training(
         special_token_report: dict[str, Any] = {}
         if getattr(family_spec, "use_sovereign_template_on_lora", False):
             tokenizer.chat_template = SOVEREIGN_CHATML_TEMPLATE
+        elif family_spec.family == "deepseek_frontier":
+            tokenizer.chat_template = BAFFLE_DEEPSEEK_V41_TEMPLATE
+            if getattr(tokenizer, "pad_token", None) is None and getattr(tokenizer, "eos_token", None) is not None:
+                tokenizer.pad_token = tokenizer.eos_token
         if family_spec.inject_sovereign_chatml:
             if not getattr(tokenizer, "chat_template", None):
                 tokenizer.chat_template = SOVEREIGN_CHATML_TEMPLATE
@@ -2925,16 +3289,70 @@ def run_lora_training(
         else:
             from peft import LoraConfig, get_peft_model
 
+            peft_targets: str | list[str] = (
+                resolve_deepseek_v41_lora_targets(model)
+                if family_spec.family == "deepseek_frontier"
+                else (matched_targets or QWEN_LORA_TARGETS)
+            )
+            # Use 1.0x `lora_alpha / r` scaling on RL-aligned `deepseek_frontier` (`DeepSeek-V4.1-Flash-1214`)
+            # so dense MLA + `shared_experts` updates nudge tool/template formatting without overpowering
+            # the base checkpoint's deliberative `<think>` stopping circuit (`sft_v1` post-mortem!).
+            eff_lora_alpha = lora_rank if family_spec.family == "deepseek_frontier" else (lora_rank * 2)
             peft_cfg = LoraConfig(
                 r=lora_rank,
-                lora_alpha=lora_rank * 2,
+                lora_alpha=eff_lora_alpha,
                 lora_dropout=0.0,
                 bias="none",
                 task_type="CAUSAL_LM",
-                target_modules=matched_targets or QWEN_LORA_TARGETS,
+                target_modules=peft_targets,
                 modules_to_save=extra_save_mods or None,
             )
             model = get_peft_model(model, peft_cfg)
+            _pin_hf_device_map_for_trainer(model, base_m_ref)
+            if family_spec.family == "deepseek_frontier" and not merge_only:
+                if not inspect_only:
+                    # 1. Warm up ALL lazy multi-GPU FP8/MXFP4 Triton `grouped_mm`, `DeepseekV41Compressor`, RoPE,
+                    #    and host-pinned `Engram` autograd buffers with 1 tiny UN-CHECKPOINTED forward+backward pass
+                    #    BEFORE enabling `torch.utils.checkpoint`, so forward #1 vs recomputation tensor counts match 100%!
+                    try:
+                        _w_dev = next(p.device for p in model.parameters() if p.device.type == "cuda")
+                        _w_ids = torch.ones((1, 8), dtype=torch.long, device=_w_dev)
+                        model.train()
+                        with torch.enable_grad():
+                            _w_out = model(input_ids=_w_ids, labels=_w_ids, use_cache=False)
+                            _w_out.loss.backward()
+                        model.zero_grad(set_to_none=True)
+                        del _w_out, _w_ids
+                        torch.cuda.empty_cache()
+                    except Exception as _warm_err:
+                        model.zero_grad(set_to_none=True)
+                        _record_ev(
+                            {
+                                "event": "stage",
+                                "stage": "deepseek_pre_gc_warmup_note",
+                                "job_id": job_id,
+                                "note": str(_warm_err)[:180],
+                            }
+                        )
+                gc_report = _enable_activation_checkpointing_any_arch(model, use_reentrant=False)
+                if not inspect_only:
+                    # 2. Verify checkpointed backward in <0.5s before tokenizing dataset; if any custom layer still
+                    #    trips non-reentrant `CheckpointError`, immediately switch to `use_reentrant=True`!
+                    try:
+                        _w_dev2 = next(p.device for p in model.parameters() if p.device.type == "cuda")
+                        _w_ids2 = torch.ones((1, 8), dtype=torch.long, device=_w_dev2)
+                        with torch.enable_grad():
+                            _w_out2 = model(input_ids=_w_ids2, labels=_w_ids2, use_cache=False)
+                            _w_out2.loss.backward()
+                        model.zero_grad(set_to_none=True)
+                        del _w_out2, _w_ids2
+                        torch.cuda.empty_cache()
+                    except torch.utils.checkpoint.CheckpointError:
+                        model.zero_grad(set_to_none=True)
+                        os.environ["UNSLOTH_ENABLE_SMART_GC"] = "0"
+                        gc_report = _enable_activation_checkpointing_any_arch(model, use_reentrant=True)
+                    except Exception:
+                        model.zero_grad(set_to_none=True)
 
     ricursive_fast_report: dict[str, Any] = {}
     if family_spec.family in ("ripple_dense", "ripple_instruct") and not merge_only:
@@ -3047,10 +3465,8 @@ def run_lora_training(
     auto_save_every = 50
 
     def _persist_chat_template_jinja(dest_dir: Path) -> None:
-        use_sovereign_tpl = bool(
-            family_spec.inject_sovereign_chatml or getattr(family_spec, "use_sovereign_template_on_lora", False)
-        )
-        tpl_str = SOVEREIGN_CHATML_TEMPLATE if use_sovereign_tpl else getattr(tokenizer, "chat_template", None)
+        canonical_tpl = resolve_baffle_chat_template_for_family(family_spec)
+        tpl_str = canonical_tpl if canonical_tpl else getattr(tokenizer, "chat_template", None)
         if tpl_str and isinstance(tpl_str, str):
             (dest_dir / "chat_template.jinja").write_text(tpl_str, encoding="utf-8")
             # `transformers >= 4.46` strips `"chat_template"` out of `tokenizer_config.json` into `chat_template.jinja`
@@ -3347,20 +3763,32 @@ def run_lora_training(
         family_spec.inject_sovereign_chatml or getattr(family_spec, "use_sovereign_template_on_lora", False)
     )
 
+    use_native_reasoning_field = family_spec.family == "deepseek_frontier" and not uses_sovereign_jinja
+
     def _render_chat(
         messages: list[dict],
         add_gen: bool = False,
         extra_tpl_kwargs: dict[str, Any] | None = None,
     ) -> str:
         norm_extra = normalize_harness_template_kwargs(extra_tpl_kwargs)
-        eff_msgs = messages if uses_sovereign_jinja else apply_harness_mode_to_messages(messages, norm_extra)
+        uses_baffle_native_jinja = uses_sovereign_jinja or use_native_reasoning_field
+        eff_msgs = messages if uses_baffle_native_jinja else apply_harness_mode_to_messages(messages, norm_extra)
         tpl_kwargs: dict[str, Any] = {"tokenize": False, "add_generation_prompt": add_gen}
         if family_spec.supports_reasoning_effort_kwarg:
-            tpl_kwargs["reasoning_effort"] = reasoning_effort
+            row_re = (
+                extra_tpl_kwargs.get("reasoning_effort")
+                if isinstance(extra_tpl_kwargs, dict) and extra_tpl_kwargs.get("reasoning_effort") is not None
+                else reasoning_effort
+            )
+            tpl_kwargs["reasoning_effort"] = row_re
         if uses_sovereign_jinja and norm_extra:
             tpl_kwargs.update(norm_extra)
-        elif family_spec.supports_enable_thinking_kwarg and "enable_thinking" in norm_extra:
-            tpl_kwargs["enable_thinking"] = norm_extra["enable_thinking"]
+        elif use_native_reasoning_field:
+            if norm_extra:
+                tpl_kwargs.update(norm_extra)
+        else:
+            if family_spec.supports_enable_thinking_kwarg and "enable_thinking" in norm_extra:
+                tpl_kwargs["enable_thinking"] = norm_extra["enable_thinking"]
         return tokenizer.apply_chat_template(eff_msgs, **tpl_kwargs)
 
     supports_think_kw = bool(
@@ -3369,6 +3797,19 @@ def run_lora_training(
         or getattr(family_spec, "use_sovereign_template_on_lora", False)
     )
     pad_cotless_sft = bool(str(cot_mode or "strip").lower() == "keep" and supports_think_kw)
+    # Detect if `tokenizer(text, add_special_tokens=True)` prepends a duplicate BOS onto template-rendered strings
+    # that already start with `tokenizer.bos_token` (which Unsloth normally strips; handle natively when `skip_unsloth=True`!).
+    _strip_leading_bos = ""
+    if skip_unsloth:
+        _cand_bos = getattr(tokenizer, "bos_token", None)
+        if isinstance(_cand_bos, str) and _cand_bos:
+            try:
+                _probe_ids = tokenizer.encode(_cand_bos + "x", add_special_tokens=True)
+                if len(_probe_ids) >= 2 and _probe_ids[0] == _probe_ids[1]:
+                    _strip_leading_bos = _cand_bos
+            except Exception:
+                _strip_leading_bos = ""
+
     formatted_texts: list[dict[str, str]] = []
     padded_empty_think_flags: list[bool] = []
     if sft_rows:
@@ -3381,6 +3822,7 @@ def run_lora_training(
                 cot_mode,
                 pad_missing_cot=row_allow_pad,
                 force_empty_think=force_zero_cot_prefill,
+                native_reasoning_field=use_native_reasoning_field,
             )
             last_proj_asst = next((m for m in reversed(proj_msgs) if m.get("role") == "assistant"), None)
             did_pad_empty_think = bool(
@@ -3389,15 +3831,14 @@ def run_lora_training(
                 and str(last_proj_asst.get("content") or "").startswith("<think>\n\n</think>\n")
             )
             padded_empty_think_flags.append(did_pad_empty_think)
-            formatted_texts.append(
-                {
-                    "text": _render_chat(
-                        proj_msgs,
-                        add_gen=False,
-                        extra_tpl_kwargs=r.get("chat_template_kwargs"),
-                    )
-                }
+            rendered_row_txt = _render_chat(
+                proj_msgs,
+                add_gen=False,
+                extra_tpl_kwargs=r.get("chat_template_kwargs"),
             )
+            if _strip_leading_bos and rendered_row_txt.startswith(_strip_leading_bos):
+                rendered_row_txt = rendered_row_txt[len(_strip_leading_bos) :]
+            formatted_texts.append({"text": rendered_row_txt})
     sft_ds = Dataset.from_list(formatted_texts) if formatted_texts else None
 
     # Compute target `max_steps` cleanly for `--add-steps N` bursts (`blenderbot` 3DGS burst style!):
@@ -3456,8 +3897,9 @@ def run_lora_training(
             sft_batch_size = 2
         else:
             sft_batch_size = 1
-        eff_target_batch = (int(grad_accum) * sft_batch_size) if int(grad_accum or 0) >= 1 else 4
-        sft_grad_accum = int(grad_accum) if int(grad_accum or 0) >= 1 else max(1, 4 // sft_batch_size)
+        default_eff_batch = 16 if family_spec.family == "deepseek_frontier" else 4
+        eff_target_batch = (int(grad_accum) * sft_batch_size) if int(grad_accum or 0) >= 1 else default_eff_batch
+        sft_grad_accum = int(grad_accum) if int(grad_accum or 0) >= 1 else max(1, default_eff_batch // sft_batch_size)
         # Only apply 0.5x safety decay on accidental un-checkpointed in-place `--resume`; never silently halve
         # an explicit `--from-adapter` branch LR!
         eff_sft_lr = learning_rate * (
@@ -3490,6 +3932,12 @@ def run_lora_training(
                 seed=3407,
                 report_to="none",
             )
+            if skip_unsloth and "gradient_checkpointing" in _sft_cfg_params:
+                sft_cfg_kwargs["gradient_checkpointing"] = True
+                if "gradient_checkpointing_kwargs" in _sft_cfg_params:
+                    sft_cfg_kwargs["gradient_checkpointing_kwargs"] = {
+                        "use_reentrant": bool(getattr(model, "_baffle_gc_reentrant", False))
+                    }
             if mb_size > 1:
                 if "train_sampling_strategy" in _sft_cfg_params:
                     sft_cfg_kwargs["train_sampling_strategy"] = "group_by_length"
@@ -3512,39 +3960,62 @@ def run_lora_training(
             resp_delims = detect_response_delimiters(sample_rendered, family_spec) if sample_rendered else None
             if resp_delims:
                 try:
-                    tr = train_on_responses_only(
-                        tr,
-                        instruction_part=resp_delims[0],
-                        response_part=resp_delims[1],
-                    )
-                    # Guard multi-turn `--cot keep` & truncated historical stub turns:
+                    if skip_unsloth or train_on_responses_only is None:
+                        tr = _apply_native_response_only_loss_mask(
+                            tr,
+                            tokenizer,
+                            instruction_part=resp_delims[0],
+                            response_part=resp_delims[1],
+                        )
+                    else:
+                        tr = train_on_responses_only(
+                            tr,
+                            instruction_part=resp_delims[0],
+                            response_part=resp_delims[1],
+                        )
+                    # Guard multi-turn `--cot keep`, Turn-2 CoW sandbox recovery turns, & truncated historical stubs:
                     #   1. Under `cot_mode == "keep"`, `_apply_cot_mode_to_messages` strips `<think>` from historical
                     #      assistant turns (`0 .. k-1`) to match `BaffleAgent` runtime `clear_thinking=True` KV history,
                     #      keeping `<think>...</think>` ONLY on the final assistant turn (`k`). Leaving earlier stripped
                     #      turns unmasked trains `P(<think>) -> 0` on 80%+ of multi-turn tokens!
-                    #   2. In ALL modes, never supervise historical `[…large ops payload omitted...]` stub turns.
-                    row_mask_meta = []
-                    for r in sft_rows:
-                        asst_msgs = [m for m in (r.get("messages") or []) if isinstance(m, dict) and m.get("role") == "assistant"]
-                        has_stub = any(
-                            "omitted for context" in str(m.get("content") or "")
-                            for m in asst_msgs[:-1]
-                        )
-                        needs_final_only = (str(cot_mode or "strip").lower() == "keep" and len(asst_msgs) > 1) or has_stub
-                        row_mask_meta.append((needs_final_only, len(asst_msgs)))
+                    #   2. In ALL modes (`strip` & `keep`), mask Turn-1 broken sandbox errors (`tx-sandbox-recovery` /
+                    #      `:live_turn2`) and historical `[…large ops payload omitted...]` stubs to `-100`.
+                    row_mask_meta = [_row_requires_final_turn_only_loss_mask(r, cot_mode) for r in sft_rows]
 
                     # Collect atomic ChatML boundary token IDs (`<|im_end|>`, `<|im_start|>`, `<|endoftext|>`) so
                     # accidental `AddedToken` collisions inside prose/code (e.g. ``--stop "<|im_end|>"``) are masked
                     # (`labels = -100`) everywhere EXCEPT the genuine turn-closing boundary at the end of a span!
                     _unk_tid = getattr(tokenizer, "unk_token_id", None)
                     _boundary_tids: set[int] = set()
-                    for _btok in ("<|im_end|>", "<|im_start|>", "<|endoftext|>"):
+                    for _btok in (
+                        "<|im_end|>",
+                        "<|im_start|>",
+                        "<|endoftext|>",
+                        "<｜end▁of▁sentence｜>",
+                        "<｜User｜>",
+                        "<｜Assistant｜>",
+                        "<｜System｜>",
+                    ):
                         try:
                             _bid = tokenizer.convert_tokens_to_ids(_btok)
                             if isinstance(_bid, int) and _bid >= 0 and _bid != _unk_tid:
                                 _boundary_tids.add(_bid)
                         except Exception:
                             pass
+
+                    # On `deepseek_frontier` (`baffle_deepseek_v41.jinja`), `add_generation_prompt=True` already
+                    # prefills `<｜Assistant｜><think>` (`:think`) or `<｜Assistant｜></think>` (`:nocot`), whereas
+                    # `train_on_responses_only(..., response_part="<｜Assistant｜>")` starts supervising at `<think>` / `</think>`.
+                    # Masking that single prompt-prefilled tag token aligns Token 0 of SFT gradient with Token 0 of vLLM decode!
+                    _prefilled_think_tag_tids: set[int] = set()
+                    if use_native_reasoning_field:
+                        for _ttok in ("<think>", "</think>"):
+                            try:
+                                _tid = tokenizer.convert_tokens_to_ids(_ttok)
+                                if isinstance(_tid, int) and _tid >= 0 and _tid != _unk_tid:
+                                    _prefilled_think_tag_tids.add(_tid)
+                            except Exception:
+                                pass
 
                     _empty_think_prefix_len = 0
                     if any(padded_empty_think_flags):
@@ -3556,7 +4027,10 @@ def run_lora_training(
                             _empty_think_prefix_len = 0
 
                     if hasattr(tr, "train_dataset") and "labels" in tr.train_dataset.column_names and (
-                        any(flag for flag, _ in row_mask_meta) or _boundary_tids or _empty_think_prefix_len > 0
+                        any(flag for flag, _ in row_mask_meta)
+                        or _boundary_tids
+                        or _empty_think_prefix_len > 0
+                        or _prefilled_think_tag_tids
                     ):
                         def _mask_prior_and_interior_eos(example: dict[str, Any], idx: int) -> dict[str, Any]:
                             lbls = list(example["labels"])
@@ -3572,6 +4046,11 @@ def run_lora_training(
                                     spans.append((s0, pos))
                             if in_span:
                                 spans.append((s0, len(lbls)))
+                            # 0. Mask template-prefilled `<think>` / `</think>` at `sp_start` on `deepseek_frontier`
+                            if _prefilled_think_tag_tids:
+                                for sp_start, sp_end in spans:
+                                    if (sp_end - sp_start) >= 2 and lbls[sp_start] in _prefilled_think_tag_tids:
+                                        lbls[sp_start] = -100
                             # 1. Mask accidental interior `<|im_end|>` / `<|im_start|>` tokens strictly inside a span
                             #    (keep the final 2 tokens of each span untouched so real turn-ending `<|im_end|>\n` stays supervised!)
                             if _boundary_tids:
@@ -3679,11 +4158,36 @@ def run_lora_training(
             }
         )
         t_sft0 = time.monotonic()
+        _retried_reentrant_gc = False
         try:
             while True:
                 try:
                     sft_res = trainer.train(resume_from_checkpoint=str(latest_sft_ckpt) if latest_sft_ckpt else None)
                     break
+                except torch.utils.checkpoint.CheckpointError as ckpt_exc:
+                    import gc
+
+                    ckpt_msg = str(ckpt_exc)
+                    del trainer
+                    model.zero_grad(set_to_none=True)
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    if _retried_reentrant_gc:
+                        raise RuntimeError(f"Activation CheckpointError persisted after reentrant fallback: {ckpt_msg}") from None
+                    _retried_reentrant_gc = True
+                    os.environ["UNSLOTH_ENABLE_SMART_GC"] = "0"
+                    _enable_activation_checkpointing_any_arch(model, use_reentrant=True)
+                    _record_ev(
+                        {
+                            "event": "stage",
+                            "stage": "sft_reentrant_gc_fallback",
+                            "job_id": job_id,
+                            "reason": ckpt_msg[:220],
+                        }
+                    )
+                    trainer = _build_sft_trainer(sft_batch_size, sft_grad_accum)
+                    if _bind_safe_compute_loss is not None:
+                        _bind_safe_compute_loss(trainer)
                 except torch.cuda.OutOfMemoryError as oom_exc:
                     import gc
 
@@ -3921,12 +4425,13 @@ def run_lora_training(
         else:
             dpo_cfg_kwargs["num_train_epochs"] = 1
 
-        try:
-            from unsloth import PatchDPOTrainer
+        if not skip_unsloth:
+            try:
+                from unsloth import PatchDPOTrainer
 
-            PatchDPOTrainer()
-        except Exception:
-            pass
+                PatchDPOTrainer()
+            except Exception:
+                pass
 
         t_dpo0 = time.monotonic()
         dpo_trainer = DPOTrainer(
@@ -4799,9 +5304,15 @@ def main(
     is_continuing_same_ckpt = bool((resume_adapter or (add_steps > 0)) and not from_adapter)
     eff_host_accum = int(grad_accum) if int(grad_accum or 0) >= 1 else 4
     raw_slice_n = (smoke_steps * max(6, eff_host_accum + 2)) if (0 < smoke_steps <= 400 and not is_continuing_same_ckpt) else 0
-    # Never stride-truncate curated 64k / on-policy RFT SFT files (`sft_tx_64ctx*.jsonl`, `sft_onpolicy_rft*.jsonl`)!
+    # Never stride-truncate curated 64k / on-policy RFT / Stage-1 Agentic SFT files
+    # (`sft_tx_64ctx*.jsonl`, `sft_onpolicy_rft*.jsonl`, `ds1214_agent_sft*.jsonl`)!
     sft_base_name = Path(sft_file).name if sft_file else ""
-    is_curated_tx_sft = ("tx_64ctx" in sft_base_name) or ("onpolicy_rft" in sft_base_name)
+    is_curated_tx_sft = (
+        ("tx_64ctx" in sft_base_name)
+        or ("onpolicy_rft" in sft_base_name)
+        or ("ds1214_agent" in sft_base_name)
+        or ("agent_sft" in sft_base_name)
+    )
     slice_n = 0 if (smoke_steps >= 60 and is_curated_tx_sft) else raw_slice_n
     dpo_slice_n = ((dpo_steps * 8) if (0 < dpo_steps <= 150) else raw_slice_n)
     sft_arg: str | bytes = b""
@@ -4857,7 +5368,7 @@ def main(
     )
 
     tp_est = int(modal_gpu.split(":", 1)[1]) if ":" in modal_gpu and modal_gpu.split(":", 1)[1].isdigit() else 1
-    host_mem_mib = compute_host_memory_mib(base_model, tp_est)
+    host_mem_mib = compute_host_memory_mib(base_model, tp_est, for_training=True)
     fn = run_lora_training.with_options(gpu=modal_gpu, memory=host_mem_mib)
     res = fn.remote(
         job_id=eff_job_id,

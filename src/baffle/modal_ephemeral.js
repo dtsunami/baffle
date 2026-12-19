@@ -1333,9 +1333,177 @@ export class ModalEphemeralManager {
    */
   asProviderAdapter() {
     const self = this;
+    const abortRemoteStreamById = (sid) => {
+      if (!sid || !self.workerUrl || !self.workerPubKey) return;
+      sealToPublicKey(
+        JSON.stringify({ op: 'abort', streamId: sid, ts: Date.now() }),
+        self.workerPubKey,
+      )
+        .then((sealedAbort) =>
+          fetch(`${self.workerUrl}/e2ee/abort`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(sealedAbort),
+            signal: AbortSignal.timeout(2000),
+          }),
+        )
+        .catch(() => {});
+    };
+
     return {
       name: `modal-e2ee(${self.gpuConfig.gpu})`,
       model: self.model,
+      async *boost({ trunks = [], leaves = [], maxTokens, cancelPrior = false, signal } = {}) {
+        if (!self.isReady()) {
+          throw new Error('Modal E2EE worker is not running — spawn Modal cluster first');
+        }
+        const replyKey = crypto.randomBytes(32);
+        const boostId = `bst-${crypto.randomBytes(8).toString('hex')}`;
+        const boostAc = new AbortController();
+        const onOuterAbort = () => {
+          boostAc.abort();
+          abortRemoteStreamById(boostId);
+        };
+        signal?.addEventListener('abort', onOuterAbort, { once: true });
+
+        const maxTrunkChars = trunks.reduce(
+          (mx, tr) =>
+            Math.max(
+              mx,
+              (tr.messages || []).reduce((acc, m) => acc + (m.content?.length || 0) + 16, 0),
+            ),
+          0,
+        );
+        const estPromptToks = Math.ceil(maxTrunkChars / 3.2);
+        const ctxCeiling = self.maxModelLen || 65536;
+        const safeMax = Math.max(256, Math.min(Number(maxTokens || 16384), ctxCeiling - estPromptToks - 512));
+
+        const modelSpec = getModelSpec(self.model);
+        const preparedLeaves = leaves.map((lf, idx) => ({
+          ...lf,
+          cid: lf.cid || `c${idx}`,
+          streamId: lf.streamId || `${boostId}-${idx}`,
+          max_tokens: lf.max_tokens || safeMax,
+        }));
+
+        // Per-leaf `<think>...</think>` stream splitters!
+        // When `baffle_deepseek_v41.jinja` (or Sovereign ChatML) prefills `<｜Assistant｜><think>` on `:think`
+        // leaves without vLLM `--reasoning-parser` (avoided because `deepseek_r1` misroutes `:nocot` leaves!),
+        // vLLM streams `<reasoning>...</think>\n```bf_ops...` inside `leaf_text`. Splitting per leaf here:
+        //   1. Emits live `leaf_thinking` deltas so `+48`-token `[plan: ...]` pruning fires mid-thought.
+        //   2. Strips the closing `</think>` cleanly so `:think` leaves never trip `cotLeak` in the CoW sieve!
+        const leafSplitters = new Map(
+          preparedLeaves.map((lf) => {
+            const kw = lf.chat_template_kwargs || {};
+            const effReLow = String(lf.reasoning_effort ?? 'low').trim().toLowerCase();
+            const explicitThink = typeof kw.enable_thinking === 'boolean' ? kw.enable_thinking : undefined;
+            const disablesViaEffort =
+              effReLow === 'none' || effReLow === '0' || (!modelSpec.supportsReasoningEffort && effReLow === 'minimal');
+            const startsInThink =
+              explicitThink === false
+                ? false
+                : Boolean(
+                    (modelSpec.promptPrefillsThink && !(modelSpec.supportsEnableThinking && disablesViaEffort)) ||
+                      (modelSpec.supportsEnableThinking && explicitThink === true),
+                  );
+            return [lf.cid, new ThinkTagStreamSplitter({ startsInThink })];
+          }),
+        );
+        const abortFn = (sid) => abortRemoteStreamById(sid);
+
+        try {
+          const inner = {
+            boostId,
+            cancelPrior: Boolean(cancelPrior),
+            model: self.model,
+            ...(self.activeLora ? { lora: self.activeLora } : {}),
+            max_tokens: safeMax,
+            replyKey: replyKey.toString('base64'),
+            trunks: trunks.map((tr) => ({ trunkId: tr.trunkId, messages: tr.messages })),
+            leaves: preparedLeaves,
+          };
+          const sealed = await sealToPublicKey(JSON.stringify(inner), self.workerPubKey);
+          const res = await fetch(`${self.workerUrl}/e2ee/chat/boost`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(sealed),
+            signal: boostAc.signal,
+          });
+          if (!res.ok || !res.body) {
+            throw new Error(`Modal E2EE boost HTTP ${res.status}`);
+          }
+
+          const decoder = new TextDecoder();
+          let lineBuf = '';
+          let expectedSeq = 0;
+
+          for await (const chunkBytes of res.body) {
+            lineBuf += decoder.decode(chunkBytes, { stream: true });
+            let nl;
+            while ((nl = lineBuf.indexOf('\n')) !== -1) {
+              const line = lineBuf.slice(0, nl).trim();
+              lineBuf = lineBuf.slice(nl + 1);
+              if (!line) continue;
+
+              const env = JSON.parse(line);
+              if (env.seq !== expectedSeq) {
+                throw new Error(`Modal E2EE boost sequence mismatch (expected ${expectedSeq}, got ${env.seq})`);
+              }
+              expectedSeq++;
+
+              const aad = `baffle-stream-seq:${env.seq}`;
+              const ptBuf = await aeadDecrypt(env, replyKey, aad);
+              const ev = JSON.parse(ptBuf.toString('utf8'));
+              ptBuf.fill(0);
+
+              if (ev.t === 'telem') {
+                self.lastHw = ev;
+                self.#emitTelemetry({ event: 'turn_complete', hw: ev });
+              }
+
+              const sp = ev.cid ? leafSplitters.get(ev.cid) : null;
+              if (ev.t === 'leaf_thinking' && ev.delta) {
+                sp?.noteNativeReasoning();
+                self.#emitTelemetry({ event: 'token_tick', kind: 'thinking', itlMs: ev.itlMs || 0 });
+                yield { ...ev, abortLeaf: (sid) => abortFn(sid || ev.streamId) };
+              } else if (ev.t === 'leaf_text' && ev.delta && sp) {
+                self.#emitTelemetry({ event: 'token_tick', kind: 'text', itlMs: ev.itlMs || 0 });
+                for (const part of sp.push(ev.delta)) {
+                  if (!part.delta) continue;
+                  yield {
+                    ...ev,
+                    t: part.t === 'thinking' ? 'leaf_thinking' : 'leaf_text',
+                    delta: part.delta,
+                    abortLeaf: (sid) => abortFn(sid || ev.streamId),
+                  };
+                }
+              } else if (ev.t === 'leaf_done' && sp) {
+                for (const tail of sp.flush()) {
+                  if (!tail.delta) continue;
+                  yield {
+                    cid: ev.cid,
+                    trunkId: ev.trunkId,
+                    streamId: ev.streamId,
+                    t: tail.t === 'thinking' ? 'leaf_thinking' : 'leaf_text',
+                    delta: tail.delta,
+                    itlMs: 0,
+                    abortLeaf: (sid) => abortFn(sid || ev.streamId),
+                  };
+                }
+                yield { ...ev, abortLeaf: (sid) => abortFn(sid || ev.streamId) };
+              } else {
+                yield {
+                  ...ev,
+                  abortLeaf: (sid) => abortFn(sid || ev.streamId),
+                };
+              }
+            }
+          }
+        } finally {
+          signal?.removeEventListener('abort', onOuterAbort);
+          replyKey.fill(0);
+        }
+      },
       async *send({ system, messages, signal, maxTokens, temperature, reasoningEffort, chatTemplateKwargs }) {
         if (!self.isReady()) {
           throw new Error('Modal E2EE worker is not running — run `/modal spawn 4xh100` or `/modal spawn 4xb200` first');
@@ -1345,9 +1513,20 @@ export class ModalEphemeralManager {
           reasoningEffort || self.reasoningEffort || process.env.BAFFLE_REASONING_EFFORT || 'low';
         const effReLow = String(effReasoning || '').trim().toLowerCase();
         const forceSkipThinking = self.thinkBudgetTokens === 0;
+        const rawCallerKwargs =
+          chatTemplateKwargs && typeof chatTemplateKwargs === 'object' ? chatTemplateKwargs : undefined;
+        // Ensure `deepseek_frontier` LoRAs trained with `<｜latest_reminder｜><turn_mode ... />`
+        // (`tail_turn_mode: true`) receive matching tail formatting in Solo (`B=1`) mode too!
+        const needsLoraTailTurnMode =
+          Boolean(self.activeLora) &&
+          modelSpec.family === 'deepseek_frontier' &&
+          rawCallerKwargs?.tail_turn_mode === undefined;
+        const baseEffKwargs = needsLoraTailTurnMode
+          ? { ...(rawCallerKwargs || {}), tail_turn_mode: true }
+          : rawCallerKwargs;
         const effChatTplKwargs = forceSkipThinking
-          ? { ...(chatTemplateKwargs && typeof chatTemplateKwargs === 'object' ? chatTemplateKwargs : {}), enable_thinking: false }
-          : chatTemplateKwargs;
+          ? { ...(baseEffKwargs || {}), enable_thinking: false }
+          : baseEffKwargs;
         const explicitEnableThinking =
           effChatTplKwargs && typeof effChatTplKwargs.enable_thinking === 'boolean'
             ? effChatTplKwargs.enable_thinking
@@ -1493,9 +1672,15 @@ export class ModalEphemeralManager {
             if (passThinkBuf.length < 24576) {
               passThinkBuf = (passThinkBuf + d).slice(0, 24576);
             }
-            const tb = self.thinkBudgetTokens;
+            // Cap runaway `<think>` traces before they exhaust `safeMaxTokens` and leave 0 tokens for `bf_ops`!
+            // Explicit `self.thinkBudgetTokens` takes precedence; otherwise reserve >= 25% (at least 2,048 tokens
+            // when `safeMaxTokens >= 6,144`) for the post-`</think>` ops/reply pass via KV-cached `prefill_thinking`.
+            const autoThinkCap =
+              safeMaxTokens >= 6144 ? Math.max(2048, safeMaxTokens - Math.max(2048, Math.floor(safeMaxTokens * 0.25))) : null;
+            const tb = self.thinkBudgetTokens !== null ? self.thinkBudgetTokens : autoThinkCap;
             if (tb !== null && tb >= 0 && Math.ceil(passThinkChars / 3.8) >= Math.max(1, tb)) {
               forcedActNow = { steerNote: '', reason: 'think_budget_cap' };
+              abortRemoteStream(streamId);
               passAc.abort();
               return true;
             }
@@ -1756,7 +1941,8 @@ export class ModalEphemeralManager {
           (Boolean(curRes.forcedActNow) ||
             (Boolean(modelSpec.supportsEnableThinking) &&
               curRes.thinkChars > 0 &&
-              (curRes.cycledThink || (curRes.stopReason === 'end_turn' && !curRes.closedThink))));
+              (curRes.cycledThink ||
+                ((curRes.stopReason === 'end_turn' || curRes.stopReason === 'max_tokens') && !curRes.closedThink))));
 
         if (shouldAutoContinueAfterThink) {
           const wasCycled = curRes.cycledThink;

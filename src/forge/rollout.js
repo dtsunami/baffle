@@ -26,7 +26,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { buildBaffleSystemPrompt } from '../harness/prompt.js';
-import { stripResidualThinkTags } from '../harness/loop.js';
+import { stripResidualThinkTags, sanitizeReasoningContent, LEAKED_PLAINTEXT_COT_RE } from '../harness/loop.js';
+export { sanitizeReasoningContent };
 import { resolveBaffleHome } from '../session/bootstrap.js';
 import {
   resolveModalRunner,
@@ -1466,7 +1467,7 @@ export function evaluateRolloutCandidate(task, cand) {
 
   const rawText = String(cand?.text || '');
   const stripped = stripResidualThinkTags(rawText);
-  const thinking = String(cand?.thinking || stripped.extractedThink || '').trim();
+  const thinking = sanitizeReasoningContent(String(cand?.thinking || stripped.extractedThink || '').trim());
   let cleanBody = stripped.cleanText.trim();
   if (cleanBody.includes('DSML')) {
     const dsmlRes = transpileDsmlToBfOps(cleanBody, { dialect: task.dialect || 'bf_ops' });
@@ -1758,16 +1759,36 @@ export function sanitizeReplayAssistantTurn(assistantText, fallbackDialect = 'da
   return cur;
 }
 
+function isCleanReplayCandidate(row) {
+  if (!row || !Array.isArray(row.messages) || row.messages.length === 0) return false;
+  for (const m of row.messages) {
+    if (!m || m.role !== 'assistant') continue;
+    const c = String(m.content || '');
+    if (LEAKED_PLAINTEXT_COT_RE.test(c)) return false;
+    const stripped = stripResidualThinkTags(c);
+    if (!stripped.cleanText.trim()) return false;
+  }
+  return true;
+}
+
 function sanitizeReplayRow(row) {
   if (!row || !Array.isArray(row.messages)) return row;
   const dialect = row.dialect === 'bf_ops' ? 'bf_ops' : 'da_ops';
   return {
     ...row,
-    messages: row.messages.map((m) =>
-      m?.role === 'assistant' && typeof m.content === 'string'
-        ? { ...m, content: sanitizeReplayAssistantTurn(m.content, dialect) }
-        : m,
-    ),
+    messages: row.messages.map((m) => {
+      if (!m || m.role !== 'assistant' || typeof m.content !== 'string') return m;
+      const stripped = stripResidualThinkTags(m.content);
+      const cleanContent = sanitizeReplayAssistantTurn(stripped.cleanText, dialect);
+      if (typeof m.reasoning_content === 'string') {
+        const cleanRc = sanitizeReasoningContent(m.reasoning_content);
+        if (cleanRc) return { ...m, content: cleanContent, reasoning_content: cleanRc };
+        const rest = { ...m, content: cleanContent };
+        delete rest.reasoning_content;
+        return rest;
+      }
+      return { ...m, content: cleanContent };
+    }),
   };
 }
 
@@ -1788,9 +1809,10 @@ export function blendOnPolicyWithReplay(onPolicyRows = [], replayFile = '', repl
     if (!ln.trim()) continue;
     try {
       const row = JSON.parse(ln);
-      if (!Array.isArray(row?.messages)) continue;
+      if (!isCleanReplayCandidate(row)) continue;
       const h = hashConversationMessages(row.messages);
       if (seenHashes.has(h)) continue;
+      seenHashes.add(h);
       if ((row.tags || []).includes('long-ctx')) longPool.push(row);
       else otherPool.push(row);
     } catch {
@@ -1798,24 +1820,52 @@ export function blendOnPolicyWithReplay(onPolicyRows = [], replayFile = '', repl
     }
   }
 
-  // Prioritize 65% `long-ctx` (`16k-64k`) + 35% grounded prose/ops replay
-  const orderedPool = [];
-  const maxLen = Math.max(longPool.length, otherPool.length);
-  for (let i = 0; i < maxLen; i++) {
-    if (i < longPool.length) orderedPool.push(longPool[i]);
-    if (i % 2 === 0 && i / 2 < otherPool.length) orderedPool.push(otherPool[i / 2]);
-  }
-  if (!orderedPool.length) return { rows: [...onPolicyRows], replayAdded: 0 };
+  // Prioritize 65% `long-ctx` (`16k-64k`) + 35% grounded prose/ops replay, preferring distinct session
+  // `source`s first so overlapping prefixes of the same 200k-char transcript aren't sampled twice.
+  const interleavePools = (lp, op) => {
+    const out = [];
+    const maxLen = Math.max(lp.length, op.length);
+    for (let i = 0; i < maxLen; i++) {
+      if (i < lp.length) out.push(lp[i]);
+      if (i % 2 === 0 && i / 2 < op.length) out.push(op[i / 2]);
+    }
+    return out;
+  };
+  const rawInterleaved = interleavePools(longPool, otherPool);
+  if (!rawInterleaved.length) return { rows: [...onPolicyRows], replayAdded: 0 };
 
-  const wantReplay = Math.min(
-    orderedPool.length,
+  const uniqueSourcePool = [];
+  const overflowSourcePool = [];
+  const seenSources = new Set();
+  for (const r of rawInterleaved) {
+    const srcKey = r.source ? String(r.source) : '';
+    if (srcKey && seenSources.has(srcKey)) {
+      overflowSourcePool.push(r);
+    } else {
+      if (srcKey) seenSources.add(srcKey);
+      uniqueSourcePool.push(r);
+    }
+  }
+
+  const targetCount = Math.min(
+    rawInterleaved.length,
     Math.max(1, Math.round((onPolicyRows.length * effRatio) / Math.max(0.05, 1 - effRatio))),
   );
+  const orderedPool =
+    uniqueSourcePool.length >= targetCount
+      ? uniqueSourcePool
+      : [...uniqueSourcePool, ...overflowSourcePool];
+
+  const wantReplay = Math.min(orderedPool.length, targetCount);
   const stride = orderedPool.length / wantReplay;
   const chosenReplay = [];
+  const pickedIndices = new Set();
   for (let i = 0; i < wantReplay; i++) {
-    // Lazily sanitize ONLY the ~100 selected replay rows (rather than all 1,652 rows / 14,520 ops turns)!
-    chosenReplay.push(sanitizeReplayRow(orderedPool[Math.min(orderedPool.length - 1, Math.floor(i * stride))]));
+    let pickIdx = Math.min(orderedPool.length - 1, Math.floor(i * stride));
+    while (pickedIndices.has(pickIdx) && pickIdx + 1 < orderedPool.length) pickIdx++;
+    pickedIndices.add(pickIdx);
+    // Lazily sanitize ONLY the selected replay rows (rather than all 1,663 rows / 14,520 ops turns)!
+    chosenReplay.push(sanitizeReplayRow(orderedPool[pickIdx]));
   }
 
   const blended = [];

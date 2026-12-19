@@ -18,7 +18,8 @@
     "serve.html",
     "sip.html",
     "lab.html",
-    "forge.html"
+    "forge.html",
+    "template.html"
   ],
   "engines": {
     "node": ">=22"

@@ -22,6 +22,7 @@ import {
 } from './ModalFlowPane.js';
 import { TxPane, formatPreviewBlock, truncateInline } from './TxPane.js';
 import { SipSwitchboardPane } from './SipSwitchboardPane.js';
+import { BoostTilesPane, BoostClusterChoiceGate, reduceBoostGridState } from './BoostTilesPane.js';
 
 const h = React.createElement;
 const COMPOSER_RESERVED_CTRL = new Set(['x']);
@@ -57,6 +58,7 @@ const SLASH_COMMANDS = [
   { cmd: '/obfuscate', desc: 'sentinel redaction level', subs: ['off', 'pii', 'full-ast', 'term'] },
   { cmd: '/tx', desc: 'Code Mode JS REPL & toggle', subs: ['on', 'off', 'status', 'state', '--state', '--clear-state', '--prompt'] },
   { cmd: '/repl', desc: 'open Code Mode tx REPL pane', subs: ['on', 'off', 'state', '--clear-state'] },
+  { cmd: '/agentic', desc: 'solo (B=1), Multi-Trunk KV-Forest boost (16..128), or shard Map-Reduce', subs: ['solo', 'boost', 'shard', 'tiles', 'status'] },
   { cmd: '/shard', desc: 'ZDR multi-provider turn rotation', subs: ['on', 'off'] },
   { cmd: '/sovereign', desc: 'hard-block 3rd-party clouds', subs: ['on', 'off'] },
   { cmd: '/chaff', desc: 'synthetic decoy queries per turn', subs: ['0', '1', '2', '3', '4'] },
@@ -174,6 +176,9 @@ export function App({ session, initialInput, modalAutoSpawn }) {
   const [liveText, setLiveText] = useState('');
   const [busy, setBusy] = useState(false);
   const [approval, setApproval] = useState(null);
+  const [boostGrid, setBoostGrid] = useState(null);
+  const [boostTilePage, setBoostTilePage] = useState(0);
+  const [boostChoiceReq, setBoostChoiceReq] = useState(null);
   const [specPaneOpen, setSpecPaneOpen] = useState(false);
   const [fountainState, setFountainState] = useState(null);
   const [forgeController, setForgeController] = useState(null);
@@ -379,6 +384,27 @@ export function App({ session, initialInput, modalAutoSpawn }) {
       forceTick((t) => t + 1);
     };
     const onApproval = (req) => setApproval(req);
+    const onBoostProgress = (bev) => {
+      if (bev?.type === 'boost-wave-start') setBoostTilePage(0);
+      if (bev?.ttftMs != null || bev?.tokPerSec) {
+        setPerfSnap((prev) => ({
+          ttftMs: bev.ttftMs ?? prev.ttftMs,
+          tps: bev.tokPerSec || prev.tps,
+        }));
+      }
+      setBoostGrid((prev) => reduceBoostGridState(prev, bev));
+    };
+    const onBoostComplete = (info) => {
+      setBoostGrid((prev) => (prev ? { ...prev, active: false } : null));
+      push({
+        role: 'dim',
+        text:
+          `  🌲 [boost: ${info.validCount}/${info.leaves} verified across ${info.trunks} trunk(s) -> ` +
+          `${info.clusters} diff cluster(s), consensus=${(Number(info.consensusRatio || 0) * 100).toFixed(0)}%` +
+          `${info.ranSynthArbiter ? ', synth-arbiter=yes' : ''} · ${info.aggregateTokPerSec} tok/s]`,
+      });
+    };
+    const onBoostSelectReq = (req) => setBoostChoiceReq(req);
     const onCompact = ({ evictedCount, freedChars }) =>
       push({
         role: 'dim',
@@ -394,6 +420,8 @@ export function App({ session, initialInput, modalAutoSpawn }) {
       thinkRef.current = '';
       setLiveThinking('');
       setLiveText('');
+      setBoostGrid(null);
+      setBoostChoiceReq(null);
       push({ role: 'dim', text: '  [cancelled]' });
     };
 
@@ -408,6 +436,9 @@ export function App({ session, initialInput, modalAutoSpawn }) {
     agent.on('tx-applied', onTxApplied);
     agent.on('prompts-applied', onPromptsApplied);
     agent.on('approval-request', onApproval);
+    agent.on('boost-progress', onBoostProgress);
+    agent.on('boost-complete', onBoostComplete);
+    agent.on('boost-select-request', onBoostSelectReq);
     agent.on('compact', onCompact);
     agent.on('nudge', onNudge);
     agent.on('repair', onRepair);
@@ -426,6 +457,9 @@ export function App({ session, initialInput, modalAutoSpawn }) {
       agent.off('tx-applied', onTxApplied);
       agent.off('prompts-applied', onPromptsApplied);
       agent.off('approval-request', onApproval);
+      agent.off('boost-progress', onBoostProgress);
+      agent.off('boost-complete', onBoostComplete);
+      agent.off('boost-select-request', onBoostSelectReq);
       agent.off('compact', onCompact);
       agent.off('nudge', onNudge);
       agent.off('repair', onRepair);
@@ -463,6 +497,12 @@ export function App({ session, initialInput, modalAutoSpawn }) {
       !sipPaneOpen
     ) {
       setShowModalLogs((v) => !v);
+    }
+    if (boostGrid && busy && !composerHasTextRef.current && (ch === '[' || key.pageUp)) {
+      setBoostTilePage((p) => p - 1);
+    }
+    if (boostGrid && busy && !composerHasTextRef.current && (ch === ']' || key.pageDown)) {
+      setBoostTilePage((p) => p + 1);
     }
     if (key.ctrl && ch === 'c' && !forgeController && !modalFlowStore && !txPaneOpen && !sipPaneOpen) {
       if (busy) {
@@ -555,7 +595,14 @@ export function App({ session, initialInput, modalAutoSpawn }) {
 
   const editor = useLineEditor({
     initialHistory: session.history?.all() ?? [],
-    isActive: !approval && !fountainState && !forgeController && !modalFlowStore && !txPaneOpen && !sipPaneOpen,
+    isActive:
+      !approval &&
+      !boostChoiceReq &&
+      !fountainState &&
+      !forgeController &&
+      !modalFlowStore &&
+      !txPaneOpen &&
+      !sipPaneOpen,
     multiline: true,
     enableHistory: true,
     enableSearch: true,
@@ -663,20 +710,28 @@ export function App({ session, initialInput, modalAutoSpawn }) {
         ),
       ),
     ),
-    thinkingTail
-      ? h(
-          Box,
-          {
-            flexDirection: 'column',
-            borderStyle: 'single',
-            borderColor: 'gray',
-            paddingX: 1,
-            marginTop: 1,
-          },
-          h(Text, { color: 'magenta' }, `💭 thinking (${liveThinking.length} chars)…`),
-          h(Text, { color: 'gray' }, thinkingTail),
-        )
-      : null,
+    boostGrid && (boostGrid.active || boostChoiceReq) && session.cfg?.boostTiles !== false
+      ? h(BoostTilesPane, {
+          grid: boostGrid,
+          columns: stdout?.columns || 120,
+          page: boostTilePage,
+          maxTilesPerPage: 8,
+          hydrateFn: (s) => sanitizer.hydrate(s, { includeVault: false }),
+        })
+      : thinkingTail
+        ? h(
+            Box,
+            {
+              flexDirection: 'column',
+              borderStyle: 'single',
+              borderColor: 'gray',
+              paddingX: 1,
+              marginTop: 1,
+            },
+            h(Text, { color: 'magenta' }, `💭 thinking (${liveThinking.length} chars)…`),
+            h(Text, { color: 'gray' }, thinkingTail),
+          )
+        : null,
     liveText
       ? h(
           Box,
@@ -684,7 +739,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           h(Text, { color: 'white' }, sanitizer.hydrate(liveText, { includeVault: false })),
         )
       : null,
-    busy && !approval
+    busy && !approval && !boostChoiceReq
       ? h(
           Box,
           { paddingX: 1, marginTop: 1 },
@@ -699,6 +754,16 @@ export function App({ session, initialInput, modalAutoSpawn }) {
             ' (Esc to cancel)…',
           ),
         )
+      : null,
+    boostChoiceReq
+      ? h(BoostClusterChoiceGate, {
+          request: boostChoiceReq,
+          onSelect: (decision) => {
+            const cb = boostChoiceReq.respond;
+            setBoostChoiceReq(null);
+            cb(decision);
+          },
+        })
       : null,
     approval
       ? h(ApprovalGate, {
@@ -826,7 +891,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           h(Text, { color: 'gray' }, '  (press Esc or run another turn to dismiss)'),
         )
       : null,
-    !approval && !fountainState && !forgeController && !modalFlowStore && !txPaneOpen && !sipPaneOpen
+    !approval && !boostChoiceReq && !fountainState && !forgeController && !modalFlowStore && !txPaneOpen && !sipPaneOpen
       ? h(
           Box,
           { flexDirection: 'column', paddingX: 1, marginTop: 1 },
@@ -884,6 +949,15 @@ export function App({ session, initialInput, modalAutoSpawn }) {
         h(Text, { color: 'gray' }, ' · '),
         h(Text, { color: 'cyan' }, `obf:${sanitizer.level}(${sanitizer.symbolCount} @sym)`),
         session.cfg?.codeMode ? h(Text, { color: 'magenta' }, ' · tx') : null,
+        session.cfg?.agenticMode === 'boost'
+          ? h(
+              Text,
+              { color: 'cyan' },
+              ` · 🌲boost(${session.cfg.boostTrunks || 4}x${session.cfg.boostLeaves || 4}=${(session.cfg.boostTrunks || 4) * (session.cfg.boostLeaves || 4)})`,
+            )
+          : session.cfg?.agenticMode === 'shard'
+            ? h(Text, { color: 'cyan' }, ' · 🗺shard')
+            : null,
         h(Text, { color: 'gray' }, ' · '),
         mStatus.state === 'spawning'
           ? h(

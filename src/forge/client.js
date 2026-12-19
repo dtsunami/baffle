@@ -397,6 +397,22 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
         sftFile = instructCandidate;
       }
     }
+  } else if (spec.family === 'deepseek_frontier') {
+    // 763B `DeepSeek-V4.1-Flash-1214` Stage-1 Agentic SFT defaults (`ds1214_agent.md` §6.1–6.2):
+    // Rank-32 BF16 LoRA on MLA + dense/shared-expert linears across `4xB200`, `--cot keep`, `lr=1.5e-5`, `32k` ctx.
+    if (!cotExplicit) cotMode = 'keep';
+    if (!lrExplicit) learningRate = 1.5e-5;
+    if (!rankExplicit) loraRank = 32;
+    if (!ctxExplicit) maxSeqLength = 32768;
+    if (loadIn4bitMode === 'auto') loadIn4bitMode = 'false';
+    if (!sftFileExplicit) {
+      const dsCandidates = [
+        path.join(process.cwd(), 'eval_sweep', 'ds1214_agent_sft_v1.jsonl'),
+        path.join(dataDir, 'ds1214_agent_sft_v1.jsonl'),
+      ];
+      const foundDs = dsCandidates.find((p) => fs.existsSync(p));
+      if (foundDs) sftFile = foundDs;
+    }
   }
 
   if (resumeAdapter && !fromAdapter && smokeSteps > 0 && addSteps === 0) {

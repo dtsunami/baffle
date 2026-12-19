@@ -180,6 +180,22 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
         summarizeForgeTelemetry,
         pushForgeControl,
       } = await import('../../forge/index.js');
+      if (sub === 'template' || sub === 'templates' || sub === 'chat-template') {
+        const { getTemplateEntry, formatChatTemplateTerminalGuide } = await import('../../forge/template_renderer.js');
+        const showRaw = rest.includes('--raw') || rest.includes('--jinja');
+        const targetModel =
+          rest.slice(1).find((x) => !x.startsWith('-')) || session.router?.model || 'deepseek-v4.1-flash-1214';
+        if (showRaw) {
+          const entry = getTemplateEntry(targetModel);
+          push({ role: 'system', text: `# ${entry.fileName} (${entry.defaultModel})\n${entry.source}` });
+          return true;
+        }
+        push({
+          role: 'system',
+          text: formatChatTemplateTerminalGuide({ modelOrTemplate: targetModel, color: false }).trimEnd(),
+        });
+        return true;
+      }
       if (sub === 'profiles') {
         const lines = Object.entries(SOVEREIGN_MODEL_PROFILES).map(
           ([k, p]) =>
@@ -191,14 +207,20 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
         return true;
       }
       if (sub === 'dataset') {
+        const { archiveLocalSiblingSessionsToBaffle } = await import('../../forge/multi_harvest.js');
         const outDir = rest[1] && !rest[1].startsWith('--') ? rest[1] : path.join(session.cfg.home, 'forge_data');
         const sessionsDir = path.join(session.cfg.home, 'sessions');
         const importedRootDir = path.join(session.cfg.home, 'imported_sessions');
         const baffleOnly = rest.includes('--baffle-only');
+        const keepDavaiDialect = rest.includes('--keep-davai-dialect');
+        if (rest.includes('--archive-davai') || rest.includes('--archive-siblings')) {
+          archiveLocalSiblingSessionsToBaffle({ destRootDir: importedRootDir });
+        }
         const ds = buildForgeDataset({
           sessionsDir,
           importedRootDir,
           includeSiblingHarnesses: !baffleOnly,
+          unifyDavaiTxToBaffle: !keepDavaiDialect,
           outDir,
           returnRows: false,
         });
@@ -239,13 +261,21 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
       }
       if (sub === 'eval') {
         const arm = (rest[1] || 'A1').toUpperCase() === 'A0' ? 'A0' : 'A1';
-        const suite = rest.includes('--extended') || rest.includes('--all')
-          ? 'extended'
-          : rest.includes('--code-mode')
-            ? 'code-mode'
-            : rest.includes('--core')
-              ? 'core'
-              : 'full';
+        const hasFrontier = rest.includes('--frontier');
+        const hasExtended = rest.includes('--extended') || rest.includes('--all');
+        const suite =
+          hasFrontier && hasExtended
+            ? 'mega'
+            : hasFrontier
+              ? 'frontier'
+              : hasExtended
+                ? 'extended'
+                : rest.includes('--code-mode')
+                  ? 'code-mode'
+                  : rest.includes('--core')
+                    ? 'core'
+                    : 'full';
+        const { reduceBoostGridState } = await import('../BoostTilesPane.js');
         let flowStore = null;
         if (deps.openModalFlowPane) {
           const { createModalFlowStore } = await import('../ModalFlowPane.js');
@@ -301,10 +331,15 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
                           }
                         : null,
                     }));
+                  } else if (ev.type === 'task-boost-grid') {
+                    flowStore.patch((prev) => ({
+                      boostGrid: reduceBoostGridState(prev.boostGrid, ev.boostEvent),
+                    }));
                   } else if (ev.type === 'task-done') {
                     flowStore.patch((prev) => ({
                       taskDone: ev.index,
                       activeTask: null,
+                      boostGrid: null,
                       taskRows: [...prev.taskRows, ev.row],
                     }));
                   }

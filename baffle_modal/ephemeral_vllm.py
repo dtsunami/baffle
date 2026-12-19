@@ -49,6 +49,7 @@ from baffle_modal.vllm_runtime import (
     is_inkling_repo,
     prepare_vllm_env,
     probe_gpu_cluster,
+    probe_vllm_protocol_logits_support,
     resolve_cached_draft_model_dir,
     resolve_cached_model_dir,
     resolve_chatml_stop_token_ids,
@@ -380,11 +381,14 @@ def _run_ephemeral_worker_impl(
                 )
                 effective_max_len = d_max_pos
 
+    use_protocol_logits = bool(variant != "ergo" and probe_vllm_protocol_logits_support())
+
     def _build_vllm_cmd(
         ctx_len: int,
         enable_dspark: bool,
         fp8_kv: bool = False,
         draft_dir: str | None = local_draft_dir,
+        protocol_logits: bool = use_protocol_logits,
     ) -> list[str]:
         cmd = build_vllm_serve_cmd(
             local_model_dir=local_model_dir,
@@ -401,6 +405,8 @@ def _run_ephemeral_worker_impl(
             draft_model_dir=draft_dir,
             loop_passes=loop_passes,
             fp8_kv=fp8_kv,
+            total_cluster_vram_gib=total_cluster_vram_gib,
+            enable_protocol_logits=protocol_logits,
         )
         if load_format == "sharded_state" and "--load-format" not in cmd:
             # Remove prefetch flags incompatible with pre-sliced sharded_state loader
@@ -454,12 +460,24 @@ def _run_ephemeral_worker_impl(
     print(
         f"[baffle-modal] Launching vLLM (variant={variant}, TP={tp_size}, sm={sm_tag}, cluster_vram={total_cluster_vram_gib}GiB, "
         f"ctx={effective_max_len}, spec={spec_label}, lora={lora_name or 'none'}, loops={loop_passes or 'default'}, "
-        f"reasoning={chosen_reasoning_parser or 'think-tag-stream'})...",
+        f"protocol_fsm={'on' if use_protocol_logits else 'off'}, reasoning={chosen_reasoning_parser or 'think-tag-stream'})...",
         flush=True,
     )
     vllm_proc, err_tail = _boot_vllm_and_wait(
         _build_vllm_cmd(effective_max_len, use_dspark, fp8_kv=False, draft_dir=local_draft_dir)
     )
+
+    # Self-healing custom LogitsProcessor fallback if an image's vLLM V1 ABI rejects `--logits-processors`
+    if vllm_proc is None and use_protocol_logits:
+        print(
+            f"[baffle-modal] ! Note: vLLM exited with --logits-processors enabled "
+            f"({summarize_vllm_fatal_tail(err_tail)[:200]}); retrying cleanly without custom logits processor...",
+            flush=True,
+        )
+        use_protocol_logits = False
+        vllm_proc, err_tail = _boot_vllm_and_wait(
+            _build_vllm_cmd(effective_max_len, use_dspark, fp8_kv=False, draft_dir=local_draft_dir, protocol_logits=False)
+        )
 
     # Self-healing DFlash2 fallback: if speculative draft boot hits any edge-case incompatibility, retry cleanly
     # in-container without speculation so the operator's session NEVER fails to launch!
@@ -471,7 +489,7 @@ def _run_ephemeral_worker_impl(
         )
         local_draft_dir = None
         vllm_proc, err_tail = _boot_vllm_and_wait(
-            _build_vllm_cmd(effective_max_len, use_dspark, fp8_kv=False, draft_dir=None)
+            _build_vllm_cmd(effective_max_len, use_dspark, fp8_kv=False, draft_dir=None, protocol_logits=use_protocol_logits)
         )
 
     # Automatic self-healing KV ceiling fallback!
@@ -1373,6 +1391,298 @@ def create_e2ee_fastapi_app(
                     await asyncio.gather(pump_task, return_exceptions=True)
 
         return StreamingResponse(event_generator(), media_type="application/x-ndjson")
+
+    @api.post("/e2ee/chat/boost", response_model=None)
+    async def chat_boost(body: dict):
+        """Multiplexed Multi-Trunk KV-Forest Boost endpoint (`ds1214_agent.md` §3.1).
+
+        Fans out `K` cached message trunks x `M` diversified leaf streams (`B <= 128`) concurrently
+        against local `vllm serve` over a single sealed XChaCha20-Poly1305 NDJSON response stream,
+        while registering each leaf's `streamId` in `active_stream_tasks` so `/e2ee/abort` can
+        dynamically prune individual leaves mid-thought and free compute slots immediately!
+        """
+        activity[0] = time.monotonic()
+        inner = unseal_json(body)
+        reply_key = base64.b64decode(inner["replyKey"])
+        boost_id = str(inner.get("boostId") or f"bst-{time.monotonic_ns()}")
+        if inner.get("cancelPrior", False):
+            await _cancel_vllm_streams(exclude_id=boost_id)
+
+        trunks_raw = inner.get("trunks") or []
+        trunks_by_id: dict[str, list[dict]] = {}
+        for idx_t, tr in enumerate(trunks_raw):
+            if isinstance(tr, dict) and isinstance(tr.get("messages"), list):
+                tid = str(tr.get("trunkId") or f"t{idx_t}")
+                trunks_by_id[tid] = tr["messages"]
+        default_msgs = inner.get("messages") if isinstance(inner.get("messages"), list) else []
+        if not trunks_by_id and default_msgs:
+            trunks_by_id["t0"] = default_msgs
+
+        raw_leaves = inner.get("leaves") or []
+        if not raw_leaves and trunks_by_id:
+            first_tid = next(iter(trunks_by_id.keys()))
+            raw_leaves = [{"cid": "c0", "trunkId": first_tid}]
+
+        q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=2048)
+        emit_lock = asyncio.Lock()
+        seq_box = [0]
+
+        async def _emit(ev_obj: dict) -> None:
+            async with emit_lock:
+                cur_seq = seq_box[0]
+                seq_box[0] = cur_seq + 1
+                await q.put(seal_stream_event(ev_obj, reply_key, cur_seq))
+
+        eff_model_name = model_repo if serving_merged else (inner.get("lora") or model_repo)
+
+        # Two-stage per-trunk KV warm-start barrier (`ds1214_agent.md` §2.2 & §3.1):
+        # On multi-leaf waves (`>= 8` leaves), Leaf 0 of each trunk starts first and signals
+        # `trunk_warm_events[trunk_id]` on its first generated token (meaning vLLM committed 100%
+        # of Trunk k's prompt KV blocks into PagedAttention cache), avoiding 128-way cold prefill stampedes!
+        warm_prefix_first = bool(inner.get("warmPrefixFirst", len(raw_leaves) >= 8))
+        trunk_warm_events: dict[str, asyncio.Event] = {}
+        trunk_leader_idx: dict[str, int] = {}
+        if warm_prefix_first:
+            for idx_scan, lf_scan in enumerate(raw_leaves):
+                tid_scan = str(lf_scan.get("trunkId") or next(iter(trunks_by_id.keys()), "t0"))
+                if tid_scan not in trunk_leader_idx:
+                    trunk_leader_idx[tid_scan] = idx_scan
+                    trunk_warm_events[tid_scan] = asyncio.Event()
+
+        async def _run_leaf(client: Any, idx_l: int, leaf: dict) -> None:
+            cid = str(leaf.get("cid") or f"c{idx_l}")
+            trunk_id = str(leaf.get("trunkId") or next(iter(trunks_by_id.keys()), "t0"))
+            leaf_sid = str(leaf.get("streamId") or f"{boost_id}-{cid}")
+            is_trunk_leader = trunk_leader_idx.get(trunk_id) == idx_l
+            warm_ev = trunk_warm_events.get(trunk_id)
+
+            if warm_ev is not None and not is_trunk_leader:
+                try:
+                    await asyncio.wait_for(warm_ev.wait(), timeout=2.5)
+                except asyncio.TimeoutError:
+                    pass
+
+            leaf_msgs = leaf.get("messages") if isinstance(leaf.get("messages"), list) else trunks_by_id.get(trunk_id, default_msgs)
+            leaf_model = model_repo if serving_merged else (leaf.get("lora") or eff_model_name)
+
+            await _emit(
+                {
+                    "t": "leaf_start",
+                    "cid": cid,
+                    "trunkId": trunk_id,
+                    "streamId": leaf_sid,
+                }
+            )
+
+            leaf_payload = build_vllm_chat_payload(
+                model=leaf_model,
+                messages=leaf_msgs,
+                family_spec=family_spec,
+                max_tokens=leaf.get("max_tokens", inner.get("max_tokens")),
+                temperature=leaf.get("temperature", inner.get("temperature")),
+                top_p=leaf.get("top_p", inner.get("top_p")),
+                top_k=leaf.get("top_k", inner.get("top_k")),
+                presence_penalty=leaf.get("presence_penalty", inner.get("presence_penalty")),
+                seed=leaf.get("seed", inner.get("seed")),
+                bad_words=leaf.get("bad_words", inner.get("bad_words")),
+                stop_token_ids=stop_token_ids,
+                reasoning_effort=leaf.get("reasoning_effort", inner.get("reasoning_effort", "low")),
+                chat_template_kwargs=leaf.get("chat_template_kwargs", inner.get("chat_template_kwargs")),
+                stream=True,
+                guided_protocol=bool(leaf.get("guidedProtocol", inner.get("guidedProtocol"))),
+                mode="interactive",
+                ctx_len=effective_max_len,
+            )
+
+            leaf_t0 = time.monotonic()
+            prev_tok_t = leaf_t0
+            first_tok = False
+            in_toks = 0
+            out_toks = 0
+            finish_reason: str | None = None
+            try:
+                active_pl = dict(leaf_payload)
+                for _att in range(2):
+                    async with client.stream(
+                        "POST",
+                        f"http://127.0.0.1:{vllm_port}/v1/chat/completions",
+                        json=active_pl,
+                    ) as resp:
+                        if resp.status_code >= 400:
+                            err_body = (await resp.aread()).decode("utf-8", errors="replace")
+                            clamped = (
+                                clamp_max_tokens_from_400(err_body)
+                                if (_att == 0 and resp.status_code == 400)
+                                else None
+                            )
+                            if clamped is not None and clamped < int(active_pl.get("max_tokens", 8192)):
+                                active_pl["max_tokens"] = clamped
+                                continue
+                            await _emit(
+                                {
+                                    "t": "leaf_error",
+                                    "cid": cid,
+                                    "trunkId": trunk_id,
+                                    "streamId": leaf_sid,
+                                    "status": resp.status_code,
+                                    "message": f"vLLM HTTP {resp.status_code}: {err_body[:400]}",
+                                }
+                            )
+                            return
+                        async for raw_line in resp.aiter_lines():
+                            now_t = time.monotonic()
+                            activity[0] = now_t
+                            if not raw_line.startswith("data: "):
+                                continue
+                            data_str = raw_line[6:].strip()
+                            if data_str == "[DONE]":
+                                stop_r = "max_tokens" if finish_reason == "length" else "end_turn"
+                                await _emit(
+                                    {
+                                        "t": "leaf_done",
+                                        "cid": cid,
+                                        "trunkId": trunk_id,
+                                        "streamId": leaf_sid,
+                                        "reason": stop_r,
+                                        "in": in_toks,
+                                        "out": out_toks,
+                                        "elapsedMs": round((now_t - leaf_t0) * 1000, 2),
+                                    }
+                                )
+                                break
+                            chunk = json.loads(data_str)
+                            if chunk.get("usage"):
+                                u = chunk["usage"]
+                                in_toks = int(u.get("prompt_tokens", 0) or 0)
+                                out_toks = int(u.get("completion_tokens", 0) or 0)
+                            choices = chunk.get("choices") or []
+                            if not choices:
+                                continue
+                            if choices[0].get("finish_reason"):
+                                finish_reason = choices[0]["finish_reason"]
+                            delta = choices[0].get("delta") or {}
+                            reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                            content = delta.get("content")
+                            if reasoning or content:
+                                if not first_tok and is_trunk_leader and warm_ev is not None:
+                                    warm_ev.set()
+                                itl_ms = round((now_t - (leaf_t0 if not first_tok else prev_tok_t)) * 1000, 3)
+                                first_tok = True
+                                prev_tok_t = now_t
+                            else:
+                                itl_ms = 0.0
+                            if reasoning:
+                                await _emit(
+                                    {
+                                        "t": "leaf_thinking",
+                                        "cid": cid,
+                                        "trunkId": trunk_id,
+                                        "streamId": leaf_sid,
+                                        "delta": reasoning,
+                                        "itlMs": itl_ms,
+                                    }
+                                )
+                            if content:
+                                await _emit(
+                                    {
+                                        "t": "leaf_text",
+                                        "cid": cid,
+                                        "trunkId": trunk_id,
+                                        "streamId": leaf_sid,
+                                        "delta": content,
+                                        "itlMs": itl_ms,
+                                    }
+                                )
+                        break
+            except asyncio.CancelledError:
+                try:
+                    await _emit(
+                        {
+                            "t": "leaf_done",
+                            "cid": cid,
+                            "trunkId": trunk_id,
+                            "streamId": leaf_sid,
+                            "reason": "aborted",
+                            "in": in_toks,
+                            "out": out_toks,
+                            "elapsedMs": round((time.monotonic() - leaf_t0) * 1000, 2),
+                        }
+                    )
+                except Exception:
+                    pass
+                raise
+            except Exception as exc:
+                try:
+                    await _emit(
+                        {
+                            "t": "leaf_error",
+                            "cid": cid,
+                            "trunkId": trunk_id,
+                            "streamId": leaf_sid,
+                            "status": 502,
+                            "message": f"vLLM leaf error: {exc}",
+                        }
+                    )
+                except Exception:
+                    pass
+            finally:
+                active_stream_tasks.pop(leaf_sid, None)
+
+        async def _drive_boost_wave() -> None:
+            wave_t0 = time.monotonic()
+            leaf_tasks: list[asyncio.Task] = []
+            try:
+                limits = httpx.Limits(max_connections=256, max_keepalive_connections=128)
+                async with httpx.AsyncClient(limits=limits, timeout=None) as client:
+                    for idx_l, lf in enumerate(raw_leaves):
+                        cid = str(lf.get("cid") or f"c{idx_l}")
+                        leaf_sid = str(lf.get("streamId") or f"{boost_id}-{cid}")
+                        t = asyncio.create_task(_run_leaf(client, idx_l, lf))
+                        active_stream_tasks[leaf_sid] = t
+                        leaf_tasks.append(t)
+                    if leaf_tasks:
+                        await asyncio.gather(*leaf_tasks, return_exceptions=True)
+                if callable(on_first_turn_done):
+                    on_first_turn_done()
+                hw_end = await asyncio.to_thread(_sample_vllm_and_gpu_metrics)
+                await _emit(
+                    {
+                        "t": "telem",
+                        "elapsedMs": round((time.monotonic() - wave_t0) * 1000, 2),
+                        "leafCount": len(raw_leaves),
+                        "trunkCount": len(trunks_by_id),
+                        **hw_end,
+                    }
+                )
+                await _emit({"t": "stop", "reason": "end_turn"})
+            except asyncio.CancelledError:
+                for lt in leaf_tasks:
+                    if not lt.done():
+                        lt.cancel()
+                if leaf_tasks:
+                    await asyncio.gather(*leaf_tasks, return_exceptions=True)
+                raise
+            finally:
+                active_stream_tasks.pop(boost_id, None)
+                await q.put(None)
+
+        master_task = asyncio.create_task(_drive_boost_wave())
+        active_stream_tasks[boost_id] = master_task
+
+        async def boost_event_generator():
+            try:
+                while True:
+                    item = await q.get()
+                    if item is None:
+                        break
+                    yield item
+            finally:
+                active_stream_tasks.pop(boost_id, None)
+                if not master_task.done():
+                    master_task.cancel()
+                    await asyncio.gather(master_task, return_exceptions=True)
+
+        return StreamingResponse(boost_event_generator(), media_type="application/x-ndjson")
 
     return api
 

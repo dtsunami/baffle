@@ -47,11 +47,13 @@ export {
 export {
   HARNESS_SPECS,
   discoverHarnessSessionRoots,
+  splitLeakedGeminiThought,
   parseAnyHarnessTranscript,
   inspectMultiHarnessTurn,
   translateOpsFenceDialect,
   packMultiHarnessSyncArchive,
   unpackMultiHarnessSyncArchive,
+  archiveLocalSiblingSessionsToBaffle,
 } from './multi_harvest.js';
 export {
   runForgeEval,
@@ -64,7 +66,15 @@ export {
   CODE_MODE_BENCHMARK_TASKS,
   CONTEXT_DISCIPLINE_BENCHMARK_TASKS,
   EXTENDED_BENCHMARK_TASKS,
+  FRONTIER_BENCHMARK_TASKS,
+  ALL_BENCHMARK_TASKS,
 } from './eval.js';
+export {
+  buildCalibratedPlanReasoning,
+  compressStaticTrajectoryToTx,
+  buildDs1214Stage1SftCorpus,
+  auditDs1214SftCorpusPc3,
+} from './agentic_synth_data.js';
 export {
   BENCH_PROMPTS,
   measureDecode,
@@ -93,6 +103,7 @@ export {
   buildRolloutTasks,
   evaluateRolloutCandidate,
   selectBestRolloutForTask,
+  sanitizeReasoningContent,
   sanitizeReplayAssistantTurn,
   blendOnPolicyWithReplay,
   parseForgeRolloutArgs,
@@ -109,6 +120,27 @@ export {
   makeForgeJobId,
 } from './client.js';
 export { transpileDsmlToBfOps } from '../harness/parser.js';
+export {
+  CHAT_TEMPLATE_CATALOG,
+  GUIDED_TEMPLATE_SCENARIOS,
+  loadBaffleDeepseekV41Jinja,
+  resolveTemplateIdForModel,
+  getTemplateEntry,
+  renderChatTemplatePreview,
+  formatChatTemplateTerminalGuide,
+  exportHuggingFaceTemplateBundle,
+} from './template_renderer.js';
+export {
+  computeForestBudgetFromTelemetry,
+  buildKvForestTrunks,
+  buildLeafDiversificationSchedule,
+  parseStructuredPlanHeader,
+  shouldPruneLeafAtPlanCheckpoint,
+  verifyAndClusterBoostCandidates,
+  formatBoostOptionsCard,
+  buildBoostSynthArbiterPrompt,
+  runBoostedTurn,
+} from '../harness/boost.js';
 export {
   SOVEREIGN_MODEL_PROFILES,
   MODAL_MODEL_ALIASES,

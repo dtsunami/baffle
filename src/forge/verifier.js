@@ -37,7 +37,7 @@ export const MAX_SLICED_READ_LINES = 400;
 export const MAX_TX_RETURN_CHARS = 16_000;
 
 const VERIFIER_ABORTED_SENTINEL = ['// [aborted:', ' repeated op]'].join('');
-const VERIFIER_READ_ONLY_OPS = new Set(['read', 'list', 'grep', 'glob']);
+const VERIFIER_READ_ONLY_OPS = new Set(['read', 'list', 'grep', 'glob', 'shard']);
 
 function canonicalizeOpKey(op) {
   if (!op || typeof op !== 'object') return String(op);
@@ -498,6 +498,7 @@ export function scoreCompletion(completionText, ctx = {}) {
   }
 
   const emittedTx = norm.ops.some((o) => o.op === 'tx');
+  const emittedShard = norm.ops.some((o) => o.op === 'shard');
   if (ctx.codeMode === false && emittedTx) {
     breakdown.penalty = -1.0;
     reasons.push('emitted "tx" op when Code Mode is disabled');
@@ -548,6 +549,10 @@ export function scoreCompletion(completionText, ctx = {}) {
   if (ctx.requireTx && !emittedTx) {
     allToolSemanticsValid = false;
     reasons.push('missed Code Mode opportunity: expected "tx" op instead of static ops');
+  }
+  if (ctx.requireShard && !emittedShard) {
+    allToolSemanticsValid = false;
+    reasons.push('missed Map-Reduce opportunity: expected parallel "shard" op');
   }
 
   const forbiddenOpsSet = Array.isArray(ctx.forbidOps) ? new Set(ctx.forbidOps) : null;
@@ -693,6 +698,23 @@ export function scoreCompletion(completionText, ctx = {}) {
       }
     }
 
+    if (op.op === 'shard' && Array.isArray(op.shards)) {
+      if (ctx.minShards && op.shards.length < ctx.minShards) {
+        allToolSemanticsValid = false;
+        reasons.push(`expected shard op with >= ${ctx.minShards} parallel shards, got ${op.shards.length}`);
+      }
+      const normScopes = op.shards.map((s) => String(s.scope || '').replace(/\\/g, '/').replace(/\/+$/, ''));
+      const uniqueScopes = new Set(normScopes);
+      if (uniqueScopes.size !== normScopes.length) {
+        allToolSemanticsValid = false;
+        reasons.push('shard op has duplicate non-disjoint shard scopes');
+      }
+      if (op.shards.length >= 2 && normScopes.some((sc) => sc === '.' || sc === '*' || sc === '**' || sc === '**/*')) {
+        allToolSemanticsValid = false;
+        reasons.push('shard op used root catch-all wildcard scope ("**") instead of disjoint directory scopes');
+      }
+    }
+
     // Catch `be670670` Turn 3 bug: Unix `| tail` / `| head` or `cd ... &&` on `win32` instead of `"cwd"`!
     if (op.op === 'shell' && ctx.platform === 'win32' && typeof op.cmd === 'string') {
       if (/\|\s*(?:tail|head)\b/.test(op.cmd)) {
@@ -779,6 +801,24 @@ export function scoreCompletion(completionText, ctx = {}) {
     }
   }
 
+  if (typeof ctx.verifyPostState === 'function') {
+    try {
+      const postCheck = ctx.verifyPostState({
+        files: workingFiles,
+        text,
+        ops: norm.ops,
+        txExecOutputs,
+      });
+      if (!postCheck?.ok) {
+        allToolSemanticsValid = false;
+        reasons.push(postCheck?.reason || 'post-state functional invariant failed');
+      }
+    } catch (err) {
+      allToolSemanticsValid = false;
+      reasons.push(`post-state verification error: ${err?.message || err}`);
+    }
+  }
+
   if (allPathsValid && allToolSemanticsValid) {
     breakdown.replaceExact = 0.3;
   }
@@ -787,10 +827,18 @@ export function scoreCompletion(completionText, ctx = {}) {
   breakdown.sentinelHygiene = checkSentinels(`${text}\n${postFilesBlob}`, expectedSentinels, reasons);
 
   const txGatePassed = !ctx.requireTx || (emittedTx && allToolSemanticsValid);
+  const shardGatePassed = !ctx.requireShard || (emittedShard && allToolSemanticsValid);
   return finalizeScore(breakdown, reasons, {
-    validProtocol: breakdown.penalty === 0 && breakdown.envelopeSchema > 0 && !cotLeak && txGatePassed,
+    validProtocol:
+      breakdown.penalty === 0 &&
+      breakdown.envelopeSchema > 0 &&
+      !cotLeak &&
+      txGatePassed &&
+      shardGatePassed &&
+      (typeof ctx.verifyPostState === 'function' ? allToolSemanticsValid : true),
     emittedOps: true,
     emittedTx,
+    emittedShard,
     cotLeak,
     ops: norm.ops,
   });

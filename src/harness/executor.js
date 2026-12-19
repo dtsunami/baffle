@@ -16,6 +16,7 @@ import picomatch from 'picomatch';
 import { Journal, renameOver } from './journal.js';
 import { planBfBatch, simulateReplaceContent } from './planner.js';
 import { opBfTx, verifyWrittenBuffer } from './tx.js';
+import { runShardMapReduceOp } from './shard.js';
 import { classifyOp, validateDialDestination } from './policy.js';
 import { screenUntrustedInput } from '../baffle/injection_guard.js';
 import { isRepoPublishCommand, scanForRawSecrets } from '../baffle/leak_guard.js';
@@ -236,6 +237,11 @@ async function applySingleOp(op, ctx) {
       };
       walk(abs);
       return { result: { pattern: op.pattern, files } };
+    }
+
+    case 'shard': {
+      const shardDigest = await runShardMapReduceOp(op, ctx);
+      return { result: shardDigest };
     }
 
     case 'write': {
@@ -612,6 +618,19 @@ export function formatBfResults(outcome) {
       if (r.result?.logs?.length) txLines.push(`logs:\n${r.result.logs.join('\n')}`);
       if (r.result?.output !== undefined) txLines.push(`return:\n${r.result.output}`);
       lines.push(txLines.join('\n'));
+    } else if (r.op === 'shard') {
+      const sh = r.result || {};
+      const shLines = [
+        `[${r.index}] shard: ${sh.okCount ?? 0}/${sh.shardCount ?? 0} shards complete (${sh.elapsedMs ?? 0}ms) — goal: ${sh.goal || ''}`,
+      ];
+      for (const [sid, entry] of Object.entries(sh.shards || {})) {
+        if (entry.ok) {
+          shLines.push(`  [${sid}] (${entry.scope}, ${entry.opsCount} fs ops): ${entry.digest}`);
+        } else {
+          shLines.push(`  [${sid}] (${entry.scope}) FAILED: ${entry.error}`);
+        }
+      }
+      lines.push(shLines.join('\n'));
     } else {
       lines.push(`[${r.index}] ${r.op}: ${JSON.stringify(r.result)}`);
     }

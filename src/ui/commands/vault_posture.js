@@ -32,7 +32,61 @@ export async function handleVaultAndPostureCommand(cmdLower, rest, argStr, deps)
 
     case '/clear': {
       session.agent.messages = [];
+      session.agent.cowBeams = [];
       push({ role: 'system', text: 'Cleared in-memory conversation context.' });
+      return true;
+    }
+
+    case '/agentic': {
+      const sub = (rest[0] || '').toLowerCase();
+      if (!sub || sub === 'status') {
+        const cur = session.cfg.agenticMode || 'solo';
+        const k = session.cfg.boostTrunks || 4;
+        const m = session.cfg.boostLeaves || 4;
+        push({
+          role: 'info',
+          text:
+            `Agentic Mode: ${cur.toUpperCase()}` +
+            (cur === 'boost'
+              ? ` (${k} trunks × ${m} leaves = ${k * m} streams · synth=${session.cfg.boostSynth ? 'on' : 'off'} · active CoW beams=${session.agent?.cowBeams?.length || 0})`
+              : cur === 'shard'
+                ? ' (parallel KV-shared Map-Reduce `shard` op enabled in system prompt)'
+                : ' (single-stream B=1)') +
+            '\nUsage: /agentic <solo | boost [totalStreams] | shard>',
+        });
+        return true;
+      }
+      if (sub === 'tiles') {
+        const arg = (rest[1] || '').toLowerCase();
+        const nextTiles = arg === 'off' ? false : arg === 'on' ? true : session.cfg.boostTiles === false;
+        session.cfg.boostTiles = nextTiles;
+        push({
+          role: 'system',
+          text: `✓ Live KV-Forest CoT Tiles -> ${nextTiles ? 'ON ([ / ] pages across all 128 threads)' : 'OFF'}`,
+        });
+        return true;
+      }
+      if (!['solo', 'boost', 'shard'].includes(sub)) {
+        push({ role: 'error', text: `Invalid /agentic mode "${sub}" — expected solo | boost | shard | tiles.` });
+        return true;
+      }
+      const totalN = rest[1] && /^\d+$/.test(rest[1]) ? Math.max(2, Math.min(128, Number(rest[1]))) : null;
+      const autoTrunks = totalN ? (totalN > 96 ? 8 : totalN > 64 ? 6 : Math.min(4, totalN)) : null;
+      const trunks = autoTrunks || session.cfg.boostTrunks || 4;
+      const leaves = totalN ? Math.max(1, Math.ceil(totalN / trunks)) : session.cfg.boostLeaves || 4;
+      if (rest.includes('--select')) session.cfg.boostSelect = 'tui';
+      const { setBaffleAgenticMode } = await import('../../session/bootstrap.js');
+      const r = setBaffleAgenticMode(session, sub, {
+        ...(totalN ? { boostTrunks: trunks, boostLeaves: leaves } : {}),
+        ...(rest.includes('--synth') ? { boostSynth: true } : {}),
+      });
+      push({
+        role: 'system',
+        text:
+          `✓ Agentic Mode -> ${sub.toUpperCase()}` +
+          (sub === 'boost' ? ` (${trunks} trunks × ${leaves} leaves = ${trunks * leaves} KV-shared streams)` : '') +
+          (r.staged ? ' [staged for next turn boundary]' : ''),
+      });
       return true;
     }
 

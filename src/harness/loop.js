@@ -12,6 +12,7 @@ import { extractBfOps } from './parser.js';
 import { normalizeBfBatch } from './planner.js';
 import { executeBfBatch, formatBfResults } from './executor.js';
 import { opBfTx, saveBaffleTxState } from './tx.js';
+import { runBoostedTurn } from './boost.js';
 import { buildBaffleSystemPrompt, buildSwaSyntaxAnchor } from './prompt.js';
 
 const MAX_STEPS = 48;
@@ -30,6 +31,7 @@ const READ_ONLY_OPS = new Set([
   'list',
   'grep',
   'glob',
+  'shard',
   'voice.status',
   'modem.devices',
   'browse.snapshot',
@@ -187,6 +189,80 @@ export function stripResidualThinkTags(rawText) {
   };
 }
 
+export const LEAKED_PLAINTEXT_COT_RE = /^\s*(?:Thinking Process|Thought Process|Internal Reasoning)\s*:/i;
+
+const ABORTED_DRAFT_IN_COT_RE =
+  /<(?:da_ops|bf_ops|dr_ops|bl_ops|tool_call|function_calls)\b|<｜DSML｜|```(?:da_ops|bf_ops|dr_ops|bl_ops)\b|--(?:davai|baffle|davag|blenderbot):|"ops"\s*:\s*\[/i;
+const UNQUOTED_BLEED_IN_COT_RE = /<(?:da_ops|bf_ops|dr_ops|bl_ops|tool_call|function_calls)\b|<｜DSML｜/i;
+
+/**
+ * Scrub banked `reasoning_content` / `thinking` traces when a reasoning parser splits on the *last*
+ * `</think>` of a double-closed thought (e.g. `Let me check.</think>\n\n<da_ops...`), while keeping
+ * legitimate backtick-quoted mentions like `` `<think>` `` intact.
+ *
+ * @param {string} rawThinking
+ * @returns {string}
+ */
+export function sanitizeReasoningContent(rawThinking) {
+  const raw = String(rawThinking || '').trim();
+  if (!raw) return '';
+
+  const spans = [];
+  const maskCode = (str) =>
+    str
+      .replace(/`{3,}[\s\S]*?`{3,}/g, (m) => {
+        const tok = `\x00CSPAN_${spans.length}\x00`;
+        spans.push(m);
+        return tok;
+      })
+      .replace(/`[^`\n]+`/g, (m) => {
+        const tok = `\x00CSPAN_${spans.length}\x00`;
+        spans.push(m);
+        return tok;
+      });
+  const unmaskCode = (str) => {
+    let cur = str;
+    while (/\x00CSPAN_\d+\x00/.test(cur)) {
+      cur = cur.replace(/\x00CSPAN_(\d+)\x00/g, (_, idx) => spans[Number(idx)] ?? '');
+    }
+    return cur;
+  };
+
+  let s = maskCode(raw).replace(/^(?:<think>|<ctrl1>)\s*/i, '');
+  const closeMatch = /<\/think>|<ctrl2>/i.exec(s);
+  if (closeMatch) {
+    const pre = s.slice(0, closeMatch.index).trim();
+    const post = s.slice(closeMatch.index + closeMatch[0].length).trim();
+    if (ABORTED_DRAFT_IN_COT_RE.test(unmaskCode(post))) {
+      s = pre;
+    } else {
+      const cleanPost = post.replace(/<\/?think>|<ctrl[12]>/gi, '').trim();
+      s = pre && cleanPost ? `${pre}\n${cleanPost}` : pre || cleanPost;
+    }
+  }
+  s = s.replace(/<\/?think>|<ctrl[12]>/gi, '');
+  const bleedMatch = UNQUOTED_BLEED_IN_COT_RE.exec(s);
+  if (bleedMatch) {
+    s = s.slice(0, bleedMatch.index).trim();
+  }
+  return unmaskCode(s).trim();
+}
+
+/**
+ * Return true if `rawThinking` contains an unquoted `<think>`/`</think>`/`<ctrl1>`/`<ctrl2>`
+ * or aborted ops/tool tag outside backtick code spans.
+ */
+export function hasUnquotedTagInReasoning(rawThinking) {
+  const raw = String(rawThinking || '').trim();
+  if (!raw) return false;
+  const unquoted = raw
+    .replace(/`{3,}[\s\S]*?`{3,}/g, '')
+    .replace(/`[^`\n]+`/g, '');
+  return /<\/?think>|<ctrl[12]>|<(?:da_ops|bf_ops|dr_ops|bl_ops|tool_call|function_calls)\b|<｜DSML｜/i.test(
+    unquoted,
+  );
+}
+
 const REPEAT_WINDOW = 2048;
 const REPEAT_PROBE = 64;
 const REPEAT_MAX_PERIOD = 512;
@@ -271,6 +347,8 @@ export class BaffleAgent extends EventEmitter {
     this.stats = { turns: 0, ops: 0, inTokens: 0, outTokens: 0, cost: 0 };
     /** Per-turn TTFT & throughput telemetry for `/tps`. */
     this.perfTurns = [];
+    /** Persistent Copy-on-Write runner-up beams across Multi-Trunk KV-Forest boost steps. */
+    this.cowBeams = [];
   }
 
   steer(text) {
@@ -288,13 +366,21 @@ export class BaffleAgent extends EventEmitter {
    * when idle, or stages the rebuild for the next turn boundary when `this.busy` is true so
    * an in-flight turn's cached prefix is never mutated mid-stream.
    */
-  setCodeMode(enabled) {
-    const next = Boolean(enabled);
-    if (this.cfg) this.cfg.codeMode = next;
+  #rebuildSystemPrompt() {
     const basePrompt = this.pendingSystemPrompt ?? this.systemPrompt ?? '';
     const groundIdx = basePrompt.indexOf('# Project Grounding');
     const grounding = groundIdx >= 0 ? basePrompt.slice(groundIdx) : '';
-    const rebuilt = buildBaffleSystemPrompt({ grounding, codeMode: next });
+    return buildBaffleSystemPrompt({
+      grounding,
+      codeMode: Boolean(this.cfg?.codeMode),
+      agenticMode: this.cfg?.agenticMode || 'solo',
+    });
+  }
+
+  setCodeMode(enabled) {
+    const next = Boolean(enabled);
+    if (this.cfg) this.cfg.codeMode = next;
+    const rebuilt = this.#rebuildSystemPrompt();
     if (this.busy) {
       this.pendingSystemPrompt = rebuilt;
       return { codeMode: next, staged: true, applied: false };
@@ -302,6 +388,27 @@ export class BaffleAgent extends EventEmitter {
     this.pendingSystemPrompt = null;
     this.systemPrompt = rebuilt;
     return { codeMode: next, staged: false, applied: true, chars: rebuilt.length };
+  }
+
+  setAgenticMode(mode, opts = {}) {
+    const norm = ['solo', 'boost', 'shard'].includes(String(mode || '').toLowerCase())
+      ? String(mode).toLowerCase()
+      : 'solo';
+    if (this.cfg) {
+      this.cfg.agenticMode = norm;
+      if (opts.boostTrunks) this.cfg.boostTrunks = Math.max(1, Math.min(8, Math.trunc(Number(opts.boostTrunks))));
+      if (opts.boostLeaves) this.cfg.boostLeaves = Math.max(1, Math.min(32, Math.trunc(Number(opts.boostLeaves))));
+      if (opts.boostSynth !== undefined) this.cfg.boostSynth = Boolean(opts.boostSynth);
+    }
+    if (norm !== 'boost') this.cowBeams = [];
+    const rebuilt = this.#rebuildSystemPrompt();
+    if (this.busy) {
+      this.pendingSystemPrompt = rebuilt;
+      return { agenticMode: norm, staged: true, applied: false };
+    }
+    this.pendingSystemPrompt = null;
+    this.systemPrompt = rebuilt;
+    return { agenticMode: norm, staged: false, applied: true, chars: rebuilt.length };
   }
 
   /**
@@ -591,54 +698,121 @@ export class BaffleAgent extends EventEmitter {
         const disableThinkingThisTurn = forceDisableThinkingNext;
         forceDisableThinkingNext = false;
 
+        const effAgentic = String(this.cfg?.agenticMode || 'solo').toLowerCase();
+        const baseTurnTplKw = {
+          enable_ops: !forcedSynthesisSent,
+          enable_tx: Boolean(this.cfg?.codeMode) && !forcedSynthesisSent,
+          enable_engineer: true,
+          ...(effAgentic !== 'solo' ? { agentic_mode: effAgentic } : {}),
+          ...(this.cfg?.keepEpisodeCot ? { drop_thinking: false } : {}),
+          ...(disableThinkingThisTurn ? { enable_thinking: false } : {}),
+        };
+
         try {
-          for await (const ev of this.router.send({
-            system: this.systemPrompt,
-            messages: this.messages,
-            signal: turnAbort.signal,
-            isFollowUpStep: step > 0,
-            chatTemplateKwargs: {
-              enable_ops: !forcedSynthesisSent,
-              enable_tx: Boolean(this.cfg?.codeMode) && !forcedSynthesisSent,
-              enable_engineer: true,
-              ...(this.cfg?.keepEpisodeCot ? { drop_thinking: false } : {}),
-              ...(disableThinkingThisTurn ? { enable_thinking: false } : {}),
-            },
-          })) {
-            if (ev.t === 'thinking') {
-              if (!turnFirstByteAt) turnFirstByteAt = performance.now();
-              fullThinking += ev.delta;
-              this.emit('thinking', ev.delta);
-              if (!degenerateHit && fullThinking.length - checkedThinkLen >= REPEAT_CHECK_EVERY) {
-                checkedThinkLen = fullThinking.length;
-                const rep = detectStreamRepetition(fullThinking);
-                if (rep) {
-                  degenerateHit = { channel: 'thinking', ...rep };
-                  turnAbort.abort();
-                  break;
+          if (effAgentic === 'boost' && !disableThinkingThisTurn && !forcedSynthesisSent) {
+            const activeAdapter = this.router.pickAdapter({ isFollowUpStep: step > 0 });
+            const boostRes = await runBoostedTurn({
+              adapter: activeAdapter,
+              system: this.systemPrompt,
+              messages: this.messages,
+              cowBeams: this.cowBeams,
+              verifyCtx: {
+                sandbox: this.sandbox,
+                sanitizer: this.sanitizer,
+                vault: this.vault,
+                cfg: this.cfg,
+                txState: this.txState,
+                codeMode: Boolean(this.cfg?.codeMode),
+                priorMessages: this.messages,
+                platform: process.platform,
+                strictPayloads: true,
+              },
+              maxTrunks: this.cfg?.boostTrunks || 4,
+              leavesPerTrunk: this.cfg?.boostLeaves || 4,
+              baseChatTemplateKwargs: baseTurnTplKw,
+              enableSynthArbiter: Boolean(this.cfg?.boostSynth),
+              earlyConsensusCancel: Boolean(this.cfg?.boostEarlyCancel),
+              selectCluster:
+                this.cfg?.boostSelect === 'tui' && this.listenerCount('boost-select-request') > 0
+                  ? (req) =>
+                      new Promise((resolve) => {
+                        this.emit('boost-select-request', { ...req, respond: resolve });
+                      })
+                  : null,
+              hwTelemetry: this.router?.modalManager?.lastHw || null,
+              signal: turnAbort.signal,
+              onProgress: (bev) => this.emit('boost-progress', bev),
+            });
+            turnFirstByteAt = turnT0 + (boostRes.ttftMs || 1);
+            this.cowBeams = boostRes.clusterReport?.cowBeams || [];
+            if (boostRes.thinking) {
+              fullThinking = boostRes.thinking;
+              this.emit('thinking', boostRes.thinking);
+            }
+            if (boostRes.text) {
+              fullText = boostRes.text;
+              this.emit('text', boostRes.text);
+            }
+            turnUsage = {
+              t: 'usage',
+              in: 0,
+              out: boostRes.totalOutTokens || 0,
+              contextIn: 0,
+            };
+            this.stats.outTokens += boostRes.totalOutTokens || 0;
+            this.emit('usage', turnUsage);
+            this.emit('boost-complete', {
+              trunks: boostRes.trunkCount,
+              leaves: boostRes.leafCount,
+              validCount: boostRes.clusterReport?.validCount || 0,
+              clusters: boostRes.clusterReport?.clusters?.length || 0,
+              consensusRatio: boostRes.clusterReport?.consensusRatio || 0,
+              ranSynthArbiter: boostRes.ranSynthArbiter,
+              aggregateTokPerSec: boostRes.aggregateTokPerSec,
+            });
+          } else {
+            for await (const ev of this.router.send({
+              system: this.systemPrompt,
+              messages: this.messages,
+              signal: turnAbort.signal,
+              isFollowUpStep: step > 0,
+              chatTemplateKwargs: baseTurnTplKw,
+            })) {
+              if (ev.t === 'thinking') {
+                if (!turnFirstByteAt) turnFirstByteAt = performance.now();
+                fullThinking += ev.delta;
+                this.emit('thinking', ev.delta);
+                if (!degenerateHit && fullThinking.length - checkedThinkLen >= REPEAT_CHECK_EVERY) {
+                  checkedThinkLen = fullThinking.length;
+                  const rep = detectStreamRepetition(fullThinking);
+                  if (rep) {
+                    degenerateHit = { channel: 'thinking', ...rep };
+                    turnAbort.abort();
+                    break;
+                  }
                 }
-              }
-            } else if (ev.t === 'text') {
-              if (!turnFirstByteAt) turnFirstByteAt = performance.now();
-              fullText += ev.delta;
-              // Hydrate `@sym:*` (never `@vault:*`!) for live operator TUI display if desired
-              this.emit('text', ev.delta);
-              if (!degenerateHit && fullText.length - checkedTextLen >= REPEAT_CHECK_EVERY) {
-                checkedTextLen = fullText.length;
-                const rep = detectStreamRepetition(fullText);
-                if (rep) {
-                  degenerateHit = { channel: 'text', ...rep };
-                  turnAbort.abort();
-                  break;
+              } else if (ev.t === 'text') {
+                if (!turnFirstByteAt) turnFirstByteAt = performance.now();
+                fullText += ev.delta;
+                // Hydrate `@sym:*` (never `@vault:*`!) for live operator TUI display if desired
+                this.emit('text', ev.delta);
+                if (!degenerateHit && fullText.length - checkedTextLen >= REPEAT_CHECK_EVERY) {
+                  checkedTextLen = fullText.length;
+                  const rep = detectStreamRepetition(fullText);
+                  if (rep) {
+                    degenerateHit = { channel: 'text', ...rep };
+                    turnAbort.abort();
+                    break;
+                  }
                 }
+              } else if (ev.t === 'usage') {
+                turnUsage = ev;
+                this.stats.inTokens += ev.contextIn || ev.in || 0;
+                this.stats.outTokens += ev.out || 0;
+                this.emit('usage', ev);
+              } else if (ev.t === 'stop' && ev.reason) {
+                turnStopReason = ev.reason;
               }
-            } else if (ev.t === 'usage') {
-              turnUsage = ev;
-              this.stats.inTokens += ev.contextIn || ev.in || 0;
-              this.stats.outTokens += ev.out || 0;
-              this.emit('usage', ev);
-            } else if (ev.t === 'stop' && ev.reason) {
-              turnStopReason = ev.reason;
             }
           }
         } catch (err) {
@@ -894,6 +1068,8 @@ export class BaffleAgent extends EventEmitter {
         const outcome = await executeBfBatch(norm.ops, {
           sandbox: this.sandbox,
           journal: this.journal,
+          router: this.router,
+          systemPrompt: this.systemPrompt,
           sanitizer: this.sanitizer,
           vault: this.vault,
           audit: this.audit,

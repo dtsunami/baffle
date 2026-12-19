@@ -648,6 +648,9 @@ export async function startMonitorServer({
     ['/forge.html', path.join(REPO_ROOT, 'forge.html')],
     ['/sip', path.join(REPO_ROOT, 'sip.html')],
     ['/sip.html', path.join(REPO_ROOT, 'sip.html')],
+    ['/template', path.join(REPO_ROOT, 'template.html')],
+    ['/template.html', path.join(REPO_ROOT, 'template.html')],
+    ['/templates', path.join(REPO_ROOT, 'template.html')],
   ]);
 
   const server = http.createServer(async (req, res) => {
@@ -1036,6 +1039,35 @@ export async function startMonitorServer({
         }
         res.writeHead(200, { 'content-type': MIME['.json'] });
         res.end(JSON.stringify({ ok: true, run }));
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/forge/templates') {
+        const {
+          CHAT_TEMPLATE_CATALOG,
+          GUIDED_TEMPLATE_SCENARIOS,
+          getTemplateEntry,
+        } = await import('../forge/template_renderer.js');
+        const templates = Object.fromEntries(
+          Object.keys(CHAT_TEMPLATE_CATALOG).map((k) => [k, getTemplateEntry(k)]),
+        );
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, templates, scenarios: GUIDED_TEMPLATE_SCENARIOS }));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/forge/templates/render') {
+        const { renderChatTemplatePreview } = await import('../forge/template_renderer.js');
+        const body = await readJsonBody(req);
+        const preview = renderChatTemplatePreview({
+          templateId: body.templateId || body.model || 'baffle-deepseek-v41',
+          messages: Array.isArray(body.messages) ? body.messages : [],
+          kwargs: body.kwargs && typeof body.kwargs === 'object' ? body.kwargs : {},
+          addGenerationPrompt: body.addGenerationPrompt !== false,
+          stock1214Comparison: Boolean(body.stock1214Comparison),
+        });
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, preview }));
         return;
       }
 
@@ -1610,6 +1642,7 @@ export async function startMonitorServer({
     labUrl: `${url}/lab.html`,
     forgeUrl: `${url}/forge.html`,
     sipUrl: `${url}/sip.html`,
+    templateUrl: `${url}/template.html`,
     applianceAuth,
     approvalQueue,
     ddnsUpdater,

@@ -26,7 +26,7 @@ USAGE
   baffle doctor [--json]           check environment, keys, vault, sandbox, audit chain & audio (also /doctor)
       --fix [-y]                   print a fix command for each failing check and run it only on explicit "y"
   baffle model teardown [--all|--dry-run|--json|<ap-...>]  destroy active Modal app instances (also baffle modal ...)
-  baffle forge <profiles|pathclear|dflash|dataset|validate|distill|rollout|cache|inspect|train|resume|merge|quantize|eval|jobs|diag>  Sovereign LoRA SFT/RFT/cDPO CLI
+  baffle forge <profiles|template|pathclear|dflash|dataset|validate|distill|rollout|cache|inspect|train|resume|merge|quantize|eval|jobs|diag>  Sovereign LoRA SFT/RFT/cDPO CLI
 
 OPTIONS
   -p, --print              headless stdout mode (no TUI)
@@ -161,6 +161,9 @@ export function parseBaffleArgs(argv) {
       case '--all':
         out.extended = true;
         break;
+      case '--frontier':
+        out.frontier = true;
+        break;
       case '--eval-both-cot':
         out.evalBothCot = true;
         break;
@@ -181,7 +184,8 @@ export function parseBaffleArgs(argv) {
       case '--provider':
         out.overrides.BAFFLE_PROVIDER = next();
         break;
-      case '--modal': {
+      case '--modal':
+      case '--gpu': {
         const explicitGpu = argv[i + 1] && !argv[i + 1].startsWith('-') ? next() : null;
         out.modalGpu = explicitGpu || 'auto';
         if (explicitGpu) out.overrides.BAFFLE_MODAL_GPU = explicitGpu;
@@ -251,6 +255,52 @@ export function parseBaffleArgs(argv) {
       case '--keep-episode-cot':
         out.keepEpisodeCot = true;
         out.overrides.BAFFLE_KEEP_EPISODE_COT = 'true';
+        break;
+      case '--agentic': {
+        const rawAg = String(next() || 'boost').trim().toLowerCase();
+        if (!['solo', 'boost', 'shard'].includes(rawAg)) {
+          throw new UsageError(`Invalid --agentic mode: ${rawAg} (expected solo | boost | shard)`);
+        }
+        out.agentic = rawAg;
+        out.overrides.BAFFLE_AGENTIC_MODE = rawAg;
+        break;
+      }
+      case '--boost-n': {
+        const rawBn = Math.max(2, Math.min(128, Math.trunc(Number(next()) || 16)));
+        out.agentic = out.agentic || 'boost';
+        const autoTrunks = rawBn > 96 ? 8 : rawBn > 64 ? 6 : Math.min(4, rawBn);
+        out.boostTrunks = out.boostTrunks || autoTrunks;
+        out.boostLeaves = Math.max(1, Math.ceil(rawBn / out.boostTrunks));
+        out.overrides.BAFFLE_AGENTIC_MODE = out.agentic;
+        out.overrides.BAFFLE_BOOST_TRUNKS = String(out.boostTrunks);
+        out.overrides.BAFFLE_BOOST_LEAVES = String(out.boostLeaves);
+        break;
+      }
+      case '--boost-select':
+        out.agentic = out.agentic || 'boost';
+        out.boostSelect = 'tui';
+        out.overrides.BAFFLE_AGENTIC_MODE = out.agentic;
+        out.overrides.BAFFLE_BOOST_SELECT = 'tui';
+        break;
+      case '--boost-trunks': {
+        out.agentic = out.agentic || 'boost';
+        out.boostTrunks = Math.max(1, Math.min(8, Math.trunc(Number(next()) || 4)));
+        out.overrides.BAFFLE_AGENTIC_MODE = out.agentic;
+        out.overrides.BAFFLE_BOOST_TRUNKS = String(out.boostTrunks);
+        break;
+      }
+      case '--boost-leaves': {
+        out.agentic = out.agentic || 'boost';
+        out.boostLeaves = Math.max(1, Math.min(32, Math.trunc(Number(next()) || 4)));
+        out.overrides.BAFFLE_AGENTIC_MODE = out.agentic;
+        out.overrides.BAFFLE_BOOST_LEAVES = String(out.boostLeaves);
+        break;
+      }
+      case '--boost-synth':
+        out.agentic = out.agentic || 'boost';
+        out.boostSynth = true;
+        out.overrides.BAFFLE_AGENTIC_MODE = out.agentic;
+        out.overrides.BAFFLE_BOOST_SYNTH = 'true';
         break;
       case '--ctx':
       case '--max-model-len': {
@@ -481,6 +531,10 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
   let noTui = false;
   let resume = undefined;
   let davaiCwd = process.cwd();
+  let agenticMode = 'solo';
+  let boostTrunks = 4;
+  let boostLeaves = 4;
+  let boostSynth = false;
   const promptWords = [];
 
   for (let i = 0; i < argv.length; i++) {
@@ -506,6 +560,11 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
           `      --headless         bridge-only server mode (do not mount Ink davai TUI; alias --no-davai / --bridge-only)\n` +
           `      --code-mode        enable davai transactional JS \`tx\` mode (default: on)\n` +
           `      --no-code-mode     disable davai \`tx\` mode\n` +
+          `      --agentic <mode>   agentic execution mode: solo | boost | shard (default: solo)\n` +
+          `      --boost-n <2..128> total Multi-Trunk KV-Forest streams when --agentic boost is active\n` +
+          `      --boost-trunks <k> persistent KV trunks (default: 4)\n` +
+          `      --boost-leaves <m> diversified leaves per trunk (default: 4)\n` +
+          `      --boost-synth      run role="synth" arbiter on multi-modal CoW cluster splits\n` +
           `      --yolo             auto-approve shell commands in linked davai session\n` +
           `      --resume [id]      resume a prior davai session in the combined TUI\n` +
           `  -C, --cwd <dir>        working directory for the linked davai session (default: cwd)\n`,
@@ -559,6 +618,26 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
       process.env.BAFFLE_OP_REPEAT_INJECT = next() || '1';
     } else if (a === '--no-op-repeat-inject') {
       process.env.BAFFLE_OP_REPEAT_INJECT = '0';
+    } else if (a === '--agentic') {
+      const m = String(next() || 'boost').trim().toLowerCase();
+      if (!['solo', 'boost', 'shard'].includes(m)) {
+        throw new UsageError(`Invalid --agentic mode: ${m} (expected solo | boost | shard)`);
+      }
+      agenticMode = m;
+    } else if (a === '--boost-n') {
+      const rawBn = Math.max(2, Math.min(128, Math.trunc(Number(next()) || 16)));
+      if (agenticMode === 'solo') agenticMode = 'boost';
+      boostTrunks = rawBn > 96 ? 8 : rawBn > 64 ? 6 : Math.min(4, rawBn);
+      boostLeaves = Math.max(1, Math.ceil(rawBn / boostTrunks));
+    } else if (a === '--boost-trunks') {
+      if (agenticMode === 'solo') agenticMode = 'boost';
+      boostTrunks = Math.max(1, Math.min(8, Math.trunc(Number(next()) || 4)));
+    } else if (a === '--boost-leaves') {
+      if (agenticMode === 'solo') agenticMode = 'boost';
+      boostLeaves = Math.max(1, Math.min(32, Math.trunc(Number(next()) || 4)));
+    } else if (a === '--boost-synth') {
+      if (agenticMode === 'solo') agenticMode = 'boost';
+      boostSynth = true;
     } else if (a === '--yolo') {
       yolo = true;
     } else if (a === '--resume') {
@@ -686,12 +765,23 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
             },
           });
 
+          const { reduceBoostGridState } = await import('../src/ui/BoostTilesPane.js');
           bridge = await startOpenAiBridge({
             modalManager: manager,
             host,
             port,
             apiKey,
             modelAlias: model,
+            agenticMode,
+            boostTrunks,
+            boostLeaves,
+            boostSynth,
+            workspaceCwd: davaiCwd,
+            onBoostProgress: (bev) => {
+              store.patch((prev) => ({
+                boostGrid: reduceBoostGridState(prev.boostGrid, bev),
+              }));
+            },
           });
           bridgeLink.baseURL = bridge.baseURL;
 
@@ -819,6 +909,11 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
       port,
       apiKey,
       modelAlias: model,
+      agenticMode,
+      boostTrunks,
+      boostLeaves,
+      boostSynth,
+      workspaceCwd: davaiCwd,
     });
     bridgeLink.baseURL = bridge.baseURL;
 
@@ -1106,19 +1201,111 @@ async function main() {
         process.off('SIGTERM', benchSig);
       }
     }
+    if (sub === 'template' || sub === 'templates' || sub === 'chat-template') {
+      const {
+        getTemplateEntry,
+        GUIDED_TEMPLATE_SCENARIOS,
+        renderChatTemplatePreview,
+        formatChatTemplateTerminalGuide,
+        exportHuggingFaceTemplateBundle,
+      } = await import('../src/forge/index.js');
+      const tail = rawArgv.slice(2);
+      let modelOrTpl = 'deepseek-v4.1-flash-1214';
+      let scenarioArg = '';
+      let exportDir = '';
+      const rawOnly = tail.includes('--raw') || tail.includes('--jinja');
+      const showSource = tail.includes('--source');
+      const asJson = tail.includes('--json');
+      for (let ti = 0; ti < tail.length; ti++) {
+        const a = tail[ti];
+        if ((a === '-m' || a === '--model' || a === '--template') && tail[ti + 1]) {
+          modelOrTpl = tail[++ti];
+        } else if ((a === '--scenario' || a === '-s') && tail[ti + 1]) {
+          scenarioArg = tail[++ti];
+        } else if ((a === '--export' || a === '--out-dir') && tail[ti + 1]) {
+          exportDir = path.resolve(tail[++ti]);
+        } else if (!a.startsWith('-') && modelOrTpl === 'deepseek-v4.1-flash-1214') {
+          modelOrTpl = a;
+        }
+      }
+      if (exportDir) {
+        const exp = exportHuggingFaceTemplateBundle(exportDir, modelOrTpl);
+        if (asJson) process.stdout.write(JSON.stringify(exp, null, 2) + '\n');
+        else {
+          process.stdout.write(
+            `✓ Exported Hugging Face chat template bundle (${exp.templateId}, ${exp.bytes} B):\n` +
+              `  ├─ ${exp.jinjaPath}\n` +
+              `  └─ ${exp.tokenizerConfigPath}\n`,
+          );
+        }
+        return 0;
+      }
+      const entry = getTemplateEntry(modelOrTpl);
+      if (rawOnly) {
+        process.stdout.write(entry.source.endsWith('\n') ? entry.source : `${entry.source}\n`);
+        return 0;
+      }
+      let scen = GUIDED_TEMPLATE_SCENARIOS.find((s) => s.templateId === entry.id) || GUIDED_TEMPLATE_SCENARIOS[0];
+      if (scenarioArg) {
+        const idxNum = /^\d+$/.test(scenarioArg) ? Number(scenarioArg) - 1 : -1;
+        scen =
+          (idxNum >= 0 && GUIDED_TEMPLATE_SCENARIOS[idxNum]) ||
+          GUIDED_TEMPLATE_SCENARIOS.find((s) => s.id.toLowerCase().includes(scenarioArg.toLowerCase())) ||
+          scen;
+      }
+      if (asJson) {
+        const preview = renderChatTemplatePreview({
+          templateId: entry.id,
+          messages: scen.messages,
+          kwargs: scen.kwargs,
+          addGenerationPrompt: scen.addGenerationPrompt,
+        });
+        process.stdout.write(JSON.stringify({ template: entry, scenario: scen, preview }, null, 2) + '\n');
+        return 0;
+      }
+      process.stdout.write(
+        formatChatTemplateTerminalGuide({
+          modelOrTemplate: entry.id,
+          scenarioId: scen.id,
+          showSource,
+          color: Boolean(process.stdout.isTTY && !tail.includes('--plain')),
+        }),
+      );
+      return 0;
+    }
     if (sub === 'pathclear' || sub === 'path-clear') {
       const { forgePathclearCli } = await import('../src/forge/index.js');
       return await forgePathclearCli(rawArgv.slice(2), { home: resolveBaffleHome() });
     }
     if (sub === 'dataset') {
+      const { archiveLocalSiblingSessionsToBaffle } = await import('../src/forge/index.js');
       const home = resolveBaffleHome();
-      const positional = rawArgv.slice(2).filter((a) => !a.startsWith('-'));
+      const tail = rawArgv.slice(2);
+      const positional = tail.filter((a) => !a.startsWith('-'));
       const outDir = positional[0] || path.join(home, 'forge_data');
-      const baffleOnly = rawArgv.includes('--baffle-only');
+      const baffleOnly = tail.includes('--baffle-only');
+      const keepDavaiDialect = tail.includes('--keep-davai-dialect');
+      const shouldArchiveSiblings =
+        tail.includes('--archive-davai') || tail.includes('--archive-siblings') || tail.includes('--import-davai');
+
+      if (shouldArchiveSiblings) {
+        const arch = archiveLocalSiblingSessionsToBaffle({
+          destRootDir: path.join(home, 'imported_sessions'),
+        });
+        const archBreak = Object.entries(arch.archivedByHarness)
+          .map(([h, n]) => `${h}=${n}`)
+          .join(', ');
+        process.stdout.write(
+          `✓ Archived sentinel-scrubbed sibling sessions -> ${arch.destRootDir} ` +
+            `(${arch.archivedCount} newly archived [${archBreak || '0 new'}], ${arch.skippedExisting} already archived)\n`,
+        );
+      }
+
       const ds = buildForgeDataset({
         sessionsDir: path.join(home, 'sessions'),
         importedRootDir: path.join(home, 'imported_sessions'),
         includeSiblingHarnesses: !baffleOnly,
+        unifyDavaiTxToBaffle: !keepDavaiDialect,
         outDir,
         returnRows: false,
       });
@@ -1142,6 +1329,61 @@ async function main() {
           `  Contrastive DPO  : ${ds.dpoCount} (${mbDpo} MB) -> dpo_pairs.jsonl\n`,
       );
       return 0;
+    }
+    if (sub === 'ds1214-sft' || sub === 'agentic-sft') {
+      const { buildDs1214Stage1SftCorpus, auditDs1214SftCorpusPc3 } = await import('../src/forge/index.js');
+      const tail = rawArgv.slice(2);
+      let count = 4000;
+      let outPath = path.resolve(process.cwd(), 'eval_sweep', 'ds1214_agent_sft_v1.jsonl');
+      let auditOnlyFile = '';
+      const asJson = tail.includes('--json');
+      for (let ti = 0; ti < tail.length; ti++) {
+        const a = tail[ti];
+        if ((a === '--count' || a === '-n') && tail[ti + 1]) count = Number(tail[++ti]) || 4000;
+        else if ((a === '--out' || a === '-o') && tail[ti + 1]) outPath = path.resolve(tail[++ti]);
+        else if (a === '--audit-only' && tail[ti + 1]) auditOnlyFile = path.resolve(tail[++ti]);
+      }
+      if (auditOnlyFile) {
+        const rep = auditDs1214SftCorpusPc3(auditOnlyFile);
+        if (asJson) process.stdout.write(JSON.stringify(rep, null, 2) + '\n');
+        else {
+          process.stdout.write(
+            `${rep.ok ? '✓' : '✗'} PC-3 SFT Corpus Audit (${auditOnlyFile}): ${rep.totalRows} rows · ` +
+              `doubleThink=${rep.doubleThinkCount} · emptyLabels=${rep.emptySupervisedCount} · secrets=${rep.secretLeakCount} · ` +
+              `recoveryRows=${rep.recoveryRows} · nocotRows=${rep.nocotRows} · effortR²=${rep.effortCalibrationR2}\n`,
+          );
+          for (const iss of rep.issues) process.stdout.write(`  ! ${iss}\n`);
+        }
+        return rep.ok ? 0 : 1;
+      }
+
+      const defaultHarvest = [
+        path.resolve(process.cwd(), 'eval_sweep', 'rft_1214_direct.jsonl'),
+        path.resolve(process.cwd(), 'eval_sweep', 'rft_1214_dsml.jsonl'),
+        path.resolve(process.cwd(), 'eval_sweep', 'rft_1214_direct_blend.jsonl'),
+      ].filter((p) => fs.existsSync(p));
+
+      const built = buildDs1214Stage1SftCorpus({
+        totalRows: count,
+        harvestFiles: defaultHarvest,
+        outFile: outPath,
+      });
+      const pc3 = auditDs1214SftCorpusPc3(built.rows);
+      if (asJson) {
+        process.stdout.write(JSON.stringify({ built: { ...built, rows: undefined }, pc3 }, null, 2) + '\n');
+      } else {
+        process.stdout.write(
+          `✓ Synthesized Stage-1 DeepSeek-1214 Agentic SFT Corpus -> ${built.outFile}\n` +
+            `  Total Verified Rows : ${built.totalRows} (0 DPO — SFT 1st!)\n` +
+            `  Slice 1 (35% tx/ops): ${built.slices.slice1_tx_and_harvest} (${built.slices.harvested_real_1214} harvested + compressed real 1214 trajectories)\n` +
+            `  Slice 2 (25% synth) : ${built.slices.slice2_plan_synth_shard} ([plan: ...] + role="synth" + op="shard")\n` +
+            `  Slice 3 (20% CoW)   : ${built.slices.slice3_episode_and_recovery} (episode CoT + Turn-2 -100 sandbox recovery)\n` +
+            `  Slice 4 (20% twins) : ${built.slices.slice4_matched_twins_effort} (tx/engineer twins + effort 0..75 calibration)\n` +
+            `  PC-3 Audit Gate     : ${pc3.ok ? '✓ PASS' : '✗ FAIL'} (doubleThink=${pc3.doubleThinkCount}, secrets=${pc3.secretLeakCount}, effortR²=${pc3.effortCalibrationR2})\n`,
+        );
+        for (const iss of pc3.issues) process.stdout.write(`  ! ${iss}\n`);
+      }
+      return pc3.ok ? 0 : 1;
     }
     if (sub === 'validate') {
       const { validateForgeJsonlFile } = await import('../src/forge/index.js');
@@ -1703,19 +1945,27 @@ async function main() {
         resolveEvalSweepTargets,
       } = await import('../src/forge/index.js');
       const { shouldUseModalTui, withModalFlowTui } = await import('../src/ui/ModalFlowPane.js');
+      const { reduceBoostGridState } = await import('../src/ui/BoostTilesPane.js');
       const { reapAllTrackedModalResourcesSync } = await import('../src/baffle/modal_reaper.js');
 
       const hasArmWord = rawArgv[2] && !rawArgv[2].startsWith('-');
       const arm = hasArmWord && rawArgv[2].toUpperCase() === 'A0' ? 'A0' : 'A1';
       const rawTail = rawArgv.slice(hasArmWord ? 3 : 2);
       const parsedEvalArgs = parseBaffleArgs(rawTail);
-      const suite = rawTail.includes('--extended') || rawTail.includes('--all')
-        ? 'extended'
-        : rawTail.includes('--code-mode')
-          ? 'code-mode'
-          : rawTail.includes('--core')
-            ? 'core'
-            : 'full';
+      const hasFrontier = rawTail.includes('--frontier');
+      const hasExtended = rawTail.includes('--extended') || rawTail.includes('--all');
+      const suite =
+        hasFrontier && hasExtended
+          ? 'mega'
+          : hasFrontier
+            ? 'frontier'
+            : hasExtended
+              ? 'extended'
+              : rawTail.includes('--code-mode')
+                ? 'code-mode'
+                : rawTail.includes('--core')
+                  ? 'core'
+                  : 'full';
       const baseModelArg = parsedEvalArgs.overrides.BAFFLE_MODEL || 'ripple-65b-preview';
       const targets = resolveEvalSweepTargets({
         model: baseModelArg,
@@ -1780,7 +2030,7 @@ async function main() {
           store?.patch({
             targetIndex: ti + 1,
             model: target.model,
-            lora: target.lora || s.modalManager?.activeLora || 'default',
+            lora: target.lora || s.modalManager?.activeLora || '',
             gpu: effEvalGpu,
             ctxLen: parsedEvalArgs.maxModelLen || s.modalManager?.maxModelLen || null,
             specLabel: parsedEvalArgs.noSpec ? 'off' : '',
@@ -1833,6 +2083,10 @@ async function main() {
               padContext: Boolean(parsedEvalArgs.padContext),
               evalBothCot: Boolean(parsedEvalArgs.evalBothCot),
               keepEpisodeCot: Boolean(parsedEvalArgs.keepEpisodeCot),
+              agentic: parsedEvalArgs.agentic || 'solo',
+              boostTrunks: parsedEvalArgs.boostTrunks || 4,
+              boostLeaves: parsedEvalArgs.boostLeaves || 4,
+              boostSynth: Boolean(parsedEvalArgs.boostSynth),
               onProgress: store
                 ? (ev) => {
                     if (ev.type === 'suite-start') {
@@ -1865,10 +2119,15 @@ async function main() {
                             }
                           : null,
                       }));
+                    } else if (ev.type === 'task-boost-grid') {
+                      store.patch((prev) => ({
+                        boostGrid: reduceBoostGridState(prev.boostGrid, ev.boostEvent),
+                      }));
                     } else if (ev.type === 'task-done') {
                       store.patch((prev) => ({
                         taskDone: ev.index,
                         activeTask: null,
+                        boostGrid: null,
                         taskRows: [...prev.taskRows, ev.row],
                       }));
                     }
@@ -2161,7 +2420,7 @@ async function main() {
       }
     }
     process.stderr.write(
-      'Usage: baffle forge <profiles | pathclear | dflash | bench | dataset [outDir] | validate [files...] | distill | rollout | cache | inspect | train | resume | merge | push | quantize | eval [A0|A1] | jobs | diag>\n',
+      'Usage: baffle forge <profiles | template | pathclear | dflash | bench | dataset [outDir] | ds1214-sft | validate [files...] | distill | rollout | cache | inspect | train | resume | merge | push | quantize | eval [A0|A1] | jobs | diag>\n',
     );
     return 2;
   }

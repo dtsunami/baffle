@@ -9,6 +9,9 @@ a single declarative spec entry with zero base-layer image thrash.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
+
+from baffle_modal.deepseek_v41_template import BAFFLE_DEEPSEEK_V41_TEMPLATE
 
 
 SOVEREIGN_CHATML_TEMPLATE = """{%- set has_sys = (messages | length > 0) and (messages[0]['role'] == 'system') -%}
@@ -467,9 +470,19 @@ FAMILY_SPECS: dict[str, ModelFamilySpec] = {
     ),
     "deepseek_frontier": ModelFamilySpec(
         family="deepseek_frontier",
-        default_load_in_4bit=True,
+        default_load_in_4bit=False,
         min_vram_gib_for_16bit_lora=600.0,
-        use_unsloth_auto_lora_modules=True,
+        use_unsloth_auto_lora_modules=False,
+        lora_target_modules=(
+            "q_a_proj",
+            "q_b_proj",
+            "kv_a_proj_with_mqa",
+            "kv_b_proj",
+            "o_proj",
+            "gate_proj",
+            "up_proj",
+            "down_proj",
+        ),
         instruction_part="<｜User｜>",
         response_part="<｜Assistant｜>",
         supports_reasoning_effort_kwarg=True,
@@ -553,6 +566,11 @@ HARNESS_TEMPLATE_KWARG_KEYS = (
     "enable_ops",
     "enable_tx",
     "enable_engineer",
+    "agentic_mode",
+    "tail_turn_mode",
+    "turn_role",
+    "turn_lens",
+    "allow_dsml",
     # Compatibility aliases normalized below:
     "enable_da_ops",
     "enable_bf_ops",
@@ -560,16 +578,25 @@ HARNESS_TEMPLATE_KWARG_KEYS = (
     "code_mode",
     "engineer_mode",
     "enable_next_steps",
+    "agentic",
 )
 
 
-def normalize_harness_template_kwargs(raw_kwargs: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Canonicalize template-level boolean switches (`enable_thinking`, `enable_ops`, `enable_tx`, `enable_engineer`)
-    plus autoregressive stream continuation prefills (`prefill_thinking`, `prefill_assistant`).
+def resolve_baffle_chat_template_for_family(family_spec: ModelFamilySpec) -> str | None:
+    """Return the canonical Baffle Jinja2 chat template string for `family_spec` (or `None` when
+    the checkpoint's upstream `tokenizer_config.json` template should remain untouched, e.g. `Ergo`).
+    """
+    if family_spec.inject_sovereign_chatml or getattr(family_spec, "use_sovereign_template_on_lora", False):
+        return SOVEREIGN_CHATML_TEMPLATE
+    if family_spec.family == "deepseek_frontier":
+        return BAFFLE_DEEPSEEK_V41_TEMPLATE
+    return None
 
-    `da_ops` and `bf_ops` are symmetric aliases in both `davai` and `baffle`, so `enable_da_ops`,
-    `enable_bf_ops`, and `ops_mode` collapse cleanly into `enable_ops: bool`, `code_mode` into
-    `enable_tx: bool`, and `engineer_mode` / `enable_next_steps` into `enable_engineer: bool`.
+
+def normalize_harness_template_kwargs(raw_kwargs: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Canonicalize template-level boolean switches (`enable_thinking`, `enable_ops`, `enable_tx`, `enable_engineer`),
+    agentic KV-forest controls (`agentic_mode`, `tail_turn_mode`, `turn_role`, `turn_lens`),
+    and autoregressive stream continuation prefills (`prefill_thinking`, `prefill_assistant`).
     """
     if not isinstance(raw_kwargs, dict) or not raw_kwargs:
         return {}
@@ -578,6 +605,18 @@ def normalize_harness_template_kwargs(raw_kwargs: dict[str, Any] | None = None) 
         out["enable_thinking"] = bool(raw_kwargs["enable_thinking"])
     if "drop_thinking" in raw_kwargs and raw_kwargs["drop_thinking"] is not None:
         out["drop_thinking"] = bool(raw_kwargs["drop_thinking"])
+    if "tail_turn_mode" in raw_kwargs and raw_kwargs["tail_turn_mode"] is not None:
+        out["tail_turn_mode"] = bool(raw_kwargs["tail_turn_mode"])
+    if "allow_dsml" in raw_kwargs and raw_kwargs["allow_dsml"] is not None:
+        out["allow_dsml"] = bool(raw_kwargs["allow_dsml"])
+    if isinstance(raw_kwargs.get("turn_role"), str) and raw_kwargs["turn_role"].strip():
+        out["turn_role"] = raw_kwargs["turn_role"].strip()[:32]
+    if isinstance(raw_kwargs.get("turn_lens"), str) and raw_kwargs["turn_lens"].strip():
+        out["turn_lens"] = raw_kwargs["turn_lens"].strip()[:48]
+    raw_ag = raw_kwargs.get("agentic_mode") if raw_kwargs.get("agentic_mode") is not None else raw_kwargs.get("agentic")
+    if isinstance(raw_ag, str) and raw_ag.strip().lower() in ("solo", "boost", "shard"):
+        out["agentic_mode"] = raw_ag.strip().lower()
+
     if isinstance(raw_kwargs.get("prefill_thinking"), str) and raw_kwargs["prefill_thinking"].strip():
         out["prefill_thinking"] = raw_kwargs["prefill_thinking"].strip()[:32768]
     if isinstance(raw_kwargs.get("prefill_assistant"), str) and len(raw_kwargs["prefill_assistant"]) > 0:
@@ -643,12 +682,14 @@ def apply_harness_mode_to_messages(
     else:
         eff_eng = ("Engineer mode:" in raw_sys) or ("Next Steps" in raw_sys)
 
-    any_kwarg = any(k in kw for k in ("enable_ops", "enable_tx", "enable_engineer"))
+    eff_agentic = str(kw.get("agentic_mode") or "").strip()
+    any_kwarg = any(k in kw for k in ("enable_ops", "enable_tx", "enable_engineer", "agentic_mode"))
     if not (any_kwarg or eff_ops or eff_tx or eff_eng):
         return messages
 
+    ag_attr = f' agentic="{eff_agentic}"' if eff_agentic else ""
     parts = [
-        f'<harness_mode ops="{"enabled" if eff_ops else "disabled"}" tx="{"enabled" if eff_tx else "disabled"}" engineer="{"enabled" if eff_eng else "disabled"}" />'
+        f'<harness_mode ops="{"enabled" if eff_ops else "disabled"}" tx="{"enabled" if eff_tx else "disabled"}" engineer="{"enabled" if eff_eng else "disabled"}"{ag_attr} />'
     ]
     if eff_ops and not any(t in raw_sys for t in ("# The da_ops protocol", "# The bf_ops protocol", "```da_ops", "```bf_ops")):
         parts.append(

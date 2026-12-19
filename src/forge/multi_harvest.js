@@ -172,7 +172,232 @@ function hasPeriodicHarvestCycle(text) {
   return tail.slice(period) === tail.slice(0, -period);
 }
 
-export function parseAnyHarnessTranscript(rawJsonl) {
+const LEAKED_GEMINI_THOUGHT_HEADER_RE =
+  /^[ \t]*(?:<ctrl94>|düşünceler|sthought|생각하는 과정(?:\.{3}|:)?|思考过程[:：]?)[ \t]*\r?\n/;
+
+const GEMINI_CODE_RECEIVERS = new Set([
+  'self', 'this', 'cls', 'super', 'ctx', 'cfg', 'req', 'res', 'err', 'op', 'ops',
+  'el', 'ev', 'fn', 'db', 'fs', 'os', 'io', 'np', 'pd', 'nn', 'tf', 'pkg', 'mod',
+  'std', 'sys', 'win', 'doc', 'app', 'ui', 'bus', 'log', 'tx', 're', 'ast', 'url',
+  'uri', 'path', 'http', 'https', 'zlib', 'util', 'crypto', 'stream', 'events',
+  'process', 'console', 'window', 'document', 'global', 'Math', 'JSON', 'Object',
+  'Array', 'String', 'Number', 'Boolean', 'Promise', 'Error', 'Buffer', 'Symbol',
+  'Reflect', 'Proxy', 'Intl', 'React', 'Modal', 'modal', 'torch', 'Journal',
+  'Sandbox', 'Ledger',
+]);
+
+function hasUnclosedInlineBackticks(linePrefix) {
+  let inSpan = 0;
+  for (let i = 0; i < linePrefix.length; i++) {
+    if (linePrefix[i] !== '`') continue;
+    let k = 1;
+    while (i + k < linePrefix.length && linePrefix[i + k] === '`') k++;
+    if (inSpan === 0) inSpan = k;
+    else if (inSpan === k) inSpan = 0;
+    i += k - 1;
+  }
+  return inSpan !== 0;
+}
+
+function stripGeminiEndrawTail(text) {
+  if (!text || !text.includes('endraw')) return text;
+  const lines = String(text).split('\n');
+  const out = [];
+  let inOps = false;
+  let inPayload = false;
+  let skippingEndraw = false;
+
+  for (const line of lines) {
+    if (skippingEndraw) {
+      if (/^[ \t]*`{3,}[ \t]*(?:da_ops|bf_ops|dr_ops|bl_ops)[ \t]*$/i.test(line)) {
+        skippingEndraw = false;
+        inOps = true;
+        out.push(line);
+      }
+      continue;
+    }
+    if (!inOps) {
+      if (/(?:^|\S)[ \t]*`{3,}[ \t]*(?:da_ops|bf_ops|dr_ops|bl_ops)[ \t]*$/i.test(line) && !line.includes('````')) {
+        inOps = true;
+        out.push(line);
+        continue;
+      }
+      if (/^[ \t]*\{%[ \t]*endraw[ \t]*%\}[ \t]*\r?$/.test(line)) {
+        skippingEndraw = true;
+        continue;
+      }
+      if (/^[ \t]*\[superseded (?:da_ops|bf_ops) (?:payload|batch) omitted — .*\][ \t]*\r?$/.test(line)) {
+        continue;
+      }
+      out.push(line);
+      continue;
+    }
+    if (!inPayload && /^--(?:davai|baffle|davag|blenderbot):[A-Za-z0-9_-]+--[ \t]*\r?$/.test(line)) {
+      inPayload = true;
+      out.push(line);
+      continue;
+    }
+    if (inPayload && /^--(?:davai|baffle|davag|blenderbot):end--[ \t]*\r?$/.test(line)) {
+      inPayload = false;
+      out.push(line);
+      continue;
+    }
+    if (!inPayload) {
+      const closeEndraw = line.match(/^([ \t]*`{3,})[ \t]*\{%[ \t]*endraw[ \t]*%\}[ \t]*\r?$/);
+      if (closeEndraw) {
+        out.push(closeEndraw[1]);
+        inOps = false;
+        skippingEndraw = true;
+        continue;
+      }
+      if (/^[ \t]*`{3,}[ \t]*\r?$/.test(line)) {
+        inOps = false;
+        out.push(line);
+        continue;
+      }
+    }
+    out.push(line);
+  }
+  return out.join('\n');
+}
+
+function findOpsFenceSeamInLeakedThought(s) {
+  const re = /(?:^|\n)([^\n]*?)([ \t]*`{3,}[ \t]*(?:da_ops|bf_ops|dr_ops|bl_ops)[ \t]*)(?=\r?\n|$)/gi;
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    if (hasUnclosedInlineBackticks(m[1])) continue;
+    const lineStart = m.index + (s[m.index] === '\n' ? 1 : 0);
+    const fenceStart = lineStart + m[1].length;
+    return {
+      thought: s.slice(0, fenceStart).trim(),
+      text: s.slice(fenceStart).replace(/^[ \t]+/, ''),
+    };
+  }
+  return null;
+}
+
+function findGeminiProseGlueSeam(s) {
+  let fenceLen = 0;
+  let inlineTickLen = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (inlineTickLen === 0 && (i === 0 || s[i - 1] === '\n')) {
+      let ws = i;
+      while (ws < s.length && (s[ws] === ' ' || s[ws] === '\t')) ws++;
+      if (s.startsWith('```', ws)) {
+        let k = 3;
+        while (ws + k < s.length && s[ws + k] === '`') k++;
+        if (fenceLen === 0) fenceLen = k;
+        else if (k >= fenceLen) fenceLen = 0;
+        i = ws + k - 1;
+        continue;
+      }
+    }
+    if (fenceLen > 0) continue;
+    if (s[i] === '\n' && s[i + 1] === '\n') {
+      inlineTickLen = 0;
+      continue;
+    }
+    if (s[i] === '`') {
+      let k = 1;
+      while (i + k < s.length && s[i + k] === '`') k++;
+      if (inlineTickLen === 0) inlineTickLen = k;
+      else if (k === inlineTickLen) inlineTickLen = 0;
+      i += k - 1;
+      continue;
+    }
+    if (inlineTickLen > 0) continue;
+
+    const ch = s[i];
+    if (ch === '.' || ch === '!' || ch === '?') {
+      if (s[i + 1] === '.' || s[i - 1] === '.') continue;
+      const prev = s[i - 1] || '';
+      if (!/[a-zA-Z)`*"]/.test(prev)) continue;
+      if (ch === '.' && /[A-Z]/.test(prev) && !/[a-z)`*"]/.test(prev)) continue;
+
+      const rest = s.slice(i + 1, i + 20);
+      if (
+        !/^(?:[A-Z][a-z —–-]|I |\*\*[A-Z0-9`]|#{1,6} [A-Z0-9`*"]|[1-9]\. (?:\*\*|[A-Z`])|- (?:\*\*|[A-Z][a-z]))/.test(
+          rest,
+        )
+      ) {
+        continue;
+      }
+      if (ch === '.' && /^[A-Z][a-z]/.test(rest)) {
+        const afterWord = s.slice(i + 1, i + 40).match(/^[A-Za-z0-9_]+/)?.[0] || '';
+        const nextCh = s[i + 1 + afterWord.length] || '';
+        if (/[a-z0-9][A-Z]|[0-9_]/.test(afterWord) || /[([./\\]/.test(nextCh)) continue;
+        const beforeToken = s.slice(Math.max(0, i - 40), i).match(/[A-Za-z0-9_.$]+$/)?.[0] || '';
+        if (/[_.$0-9]|[a-z][A-Z]/.test(beforeToken) || GEMINI_CODE_RECEIVERS.has(beforeToken)) continue;
+      }
+      return i + 1;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Clean historical `davai` Gemini 4 turns where `<ctrl94>...<ctrl95>` or localized thought headers
+ * (`sthought\n`, `düşünceler\n`, `생각하는 과정:\n`, `思考过程：\n`) or `{% endraw %}` tails leaked into `ev.text`.
+ */
+export function splitLeakedGeminiThought(raw) {
+  if (!raw) return { leaked: false, unsplitLeak: false, thinking: '', text: '' };
+  let cleaned = stripGeminiEndrawTail(String(raw)).replace(/^[ \t]*\{%[ \t]*endraw[ \t]*%\}[ \t]*\r?\n?/gm, '');
+
+  // Explicit `<ctrl94>...<ctrl95>` control-token wrapper outside code blocks
+  if (/^[ \t]*<ctrl94>/i.test(cleaned) && cleaned.includes('<ctrl95>')) {
+    const openEnd = cleaned.indexOf('<ctrl94>') + 8;
+    const closeIdx = cleaned.indexOf('<ctrl95>', openEnd);
+    if (closeIdx !== -1) {
+      return {
+        leaked: true,
+        unsplitLeak: false,
+        thinking: cleaned.slice(openEnd, closeIdx).trim(),
+        text: cleaned.slice(closeIdx + 8).replace(/^\r?\n/, ''),
+      };
+    }
+  }
+
+  const m = LEAKED_GEMINI_THOUGHT_HEADER_RE.exec(cleaned);
+  if (!m) return { leaked: cleaned !== raw, unsplitLeak: false, thinking: '', text: cleaned };
+
+  let body = cleaned.slice(m[0].length);
+  if (body.includes('<ctrl95>')) {
+    const c95 = body.indexOf('<ctrl95>');
+    return {
+      leaked: true,
+      unsplitLeak: false,
+      thinking: body.slice(0, c95).trim(),
+      text: body.slice(c95 + 8).replace(/^\r?\n/, ''),
+    };
+  }
+
+  const trimmed = body.replace(/^[ \t\r\n]+/, '');
+  if (/^`{3,}[ \t]*(?:da_ops|bf_ops|dr_ops|bl_ops)\b/i.test(trimmed)) {
+    return { leaked: true, unsplitLeak: false, thinking: '', text: trimmed };
+  }
+
+  const fenceSeam = findOpsFenceSeamInLeakedThought(body);
+  if (fenceSeam) {
+    return { leaked: true, unsplitLeak: false, thinking: fenceSeam.thought, text: fenceSeam.text };
+  }
+
+  const pg = findGeminiProseGlueSeam(body);
+  if (pg > 0) {
+    return {
+      leaked: true,
+      unsplitLeak: false,
+      thinking: body.slice(0, pg).trim(),
+      text: body.slice(pg),
+    };
+  }
+
+  return { leaked: true, unsplitLeak: true, thinking: '', text: body };
+}
+
+export function parseAnyHarnessTranscript(rawJsonl, opts = {}) {
+  const resolveResumeTranscript =
+    typeof opts.resolveResumeTranscript === 'function' ? opts.resolveResumeTranscript : null;
+  const visitedResumeIds = opts._visitedResumeIds || new Set();
   const turns = [];
   const lines = String(rawJsonl || '').split(/\r?\n/);
   const isResultType = (t) =>
@@ -198,6 +423,74 @@ export function parseAnyHarnessTranscript(rawJsonl) {
 
     const type = String(ev.type || '').toLowerCase();
     const payload = ev.data && typeof ev.data === 'object' ? ev.data : ev;
+
+    if (type === 'resume' && resolveResumeTranscript) {
+      const parentId = String(payload.id || ev.id || '').trim();
+      if (parentId && !visitedResumeIds.has(parentId) && visitedResumeIds.size < 16) {
+        visitedResumeIds.add(parentId);
+        const parentRaw = resolveResumeTranscript(parentId);
+        if (parentRaw) {
+          const parentTurns = parseAnyHarnessTranscript(parentRaw, {
+            ...opts,
+            _visitedResumeIds: visitedResumeIds,
+          });
+          turns.push(...parentTurns);
+        }
+      }
+      continue;
+    }
+
+    if (type === 'context-clear') {
+      turns.length = 0;
+      continue;
+    }
+
+    if (type === 'native-calls') {
+      const blk = typeof payload.block === 'string' ? payload.block : typeof ev.block === 'string' ? ev.block : '';
+      if (blk.trim()) {
+        const last = turns[turns.length - 1];
+        if (last && last.role === 'assistant') {
+          last.content = `${last.content}\n\n${blk}`;
+        } else {
+          turns.push({ role: 'assistant', content: blk, isOpResult: false });
+        }
+      }
+      continue;
+    }
+
+    if (type === 'ops-rejected') {
+      const errs = Array.isArray(payload.errors) ? payload.errors : [];
+      const summary = errs.map((e) => `${e?.op || 'op'}: ${e?.message || e?.error || 'rejected'}`).join('; ') || 'validation failed';
+      turns.push({
+        role: 'user',
+        content: `Batch not applied (${summary}). Disk was unchanged.`,
+        isOpResult: true,
+      });
+      continue;
+    }
+
+    if (type === 'parse-error') {
+      const errMsg = String(payload.error || ev.error || 'parse error').split(/\r?\n/)[0];
+      turns.push({
+        role: 'user',
+        content: `Malformed ops block (${errMsg}). Nothing was executed.`,
+        isOpResult: true,
+      });
+      continue;
+    }
+
+    if (type === 'operator-shell') {
+      const cmd = String(payload.cmd || ev.cmd || '').trim();
+      if (cmd) {
+        const notRun = payload.notRun || ev.notRun;
+        const shTxt = notRun
+          ? `The operator tried to run a shell command, but it was not run:\n$ ${cmd}\n${notRun}`
+          : `The operator ran a shell command:\n$ ${cmd}\nexit ${payload.exitCode ?? ev.exitCode ?? 0}`;
+        turns.push({ role: 'user', content: shTxt, isOpResult: true });
+      }
+      continue;
+    }
+
     let text =
       typeof payload.text === 'string'
         ? payload.text
@@ -213,15 +506,17 @@ export function parseAnyHarnessTranscript(rawJsonl) {
 
     if (!text || !text.trim()) continue;
 
-    if (type === 'user' || type === 'steer') {
+    if (type === 'paste') {
+      turns.push({ role: 'user', content: text, isOpResult: false, isPaste: true });
+    } else if (type === 'user' || type === 'steer' || type === 'steered') {
       const prev = turns[turns.length - 1];
-      if (prev && prev.role === 'user' && !prev.isOpResult && text.startsWith(prev.content)) {
+      if (prev && prev.role === 'user' && !prev.isOpResult && !prev.isPaste && text.startsWith(prev.content)) {
         prev.content = text;
       } else {
         turns.push({ role: 'user', content: text, isOpResult: false });
       }
     } else if (type === 'assistant') {
-      const rawThinking =
+      let rawThinking =
         typeof payload.thinking === 'string'
           ? payload.thinking
           : typeof payload.reasoning_content === 'string'
@@ -229,6 +524,17 @@ export function parseAnyHarnessTranscript(rawJsonl) {
             : typeof ev.thinking === 'string'
               ? ev.thinking
               : '';
+      let cleanText = text;
+      let unsplitThoughtLeak = false;
+      if (!rawThinking || cleanText.includes('endraw') || LEAKED_GEMINI_THOUGHT_HEADER_RE.test(cleanText)) {
+        const gemSplit = splitLeakedGeminiThought(cleanText);
+        if (gemSplit.leaked) {
+          cleanText = gemSplit.text;
+          unsplitThoughtLeak = Boolean(gemSplit.unsplitLeak);
+          if (!rawThinking && gemSplit.thinking) rawThinking = gemSplit.thinking;
+        }
+      }
+      if (!cleanText || !cleanText.trim()) continue;
       const stopReason = payload.stop || ev.stop || null;
       const trimmedThinking = rawThinking.trim();
       const keepThinking =
@@ -238,8 +544,9 @@ export function parseAnyHarnessTranscript(rawJsonl) {
         !hasPeriodicHarvestCycle(trimmedThinking);
       turns.push({
         role: 'assistant',
-        content: text,
+        content: cleanText,
         isOpResult: false,
+        ...(unsplitThoughtLeak ? { unsplitThoughtLeak: true } : {}),
         ...(keepThinking ? { thinking: trimmedThinking } : {}),
       });
     } else if (isResultType(type)) {
@@ -439,8 +746,8 @@ export function packMultiHarnessSyncArchive(opts) {
     (r) => !allowedHarnesses || allowedHarnesses.has(r.harness),
   );
 
-  const maxPerHarness = opts.maxSessionsPerHarness ?? 100;
-  const maxBytesPerSession = opts.maxBytesPerSession ?? 2_500_000;
+  const maxPerHarness = opts.maxSessionsPerHarness ?? 250;
+  const maxBytesPerSession = opts.maxBytesPerSession ?? 8_000_000;
   const sanitizer = opts.scrub !== false ? new SentinelSanitizer({ level: 'pii', vault: opts.vault || null }) : null;
 
   const sessions = [];
@@ -609,5 +916,118 @@ export function unpackMultiHarnessSyncArchive(encryptedBytes, opts) {
     skippedExisting,
     writtenByHarness,
     importedSymbols: Object.keys(archive.keymap || {}).length,
+  };
+}
+
+/**
+ * Permanently archive local sibling harness transcripts (`~/.davai/sessions`, `~/.davag/sessions`,
+ * `~/.blenderbot/sessions`) into `<baffleHome>/imported_sessions/<harness>/<dirName>/` with full
+ * `SentinelSanitizer` PII/secret scrubbing!
+ *
+ * Why this matters when transitioning from `davai` to `baffle` as daily driver:
+ *   `davai` runs `pruneSessions(home, { days: 30, keep: 100 })` on startup, evicting sessions older
+ *   than 30 days or beyond 100 directories. Archiving them into `~/.baffle/imported_sessions/davai/`
+ *   preserves every historical engineering trajectory permanently (with zero pruning and automatic
+ *   `dedupeKey` deduplication against live `~/.davai/sessions/` inside `buildForgeDataset`).
+ *
+ * @param {{
+ *   homeRoot?: string,
+ *   destRootDir: string,
+ *   harnesses?: Array<'davai'|'davag'|'blenderbot'>,
+ *   maxBytesPerSession?: number,
+ *   scrub?: boolean,
+ *   vault?: import('../vault/secretbox.js').Vault|null,
+ * }} opts
+ */
+export function archiveLocalSiblingSessionsToBaffle(opts) {
+  if (!opts?.destRootDir) {
+    throw new Error('archiveLocalSiblingSessionsToBaffle requires destRootDir');
+  }
+  const targetHarnesses = new Set(opts.harnesses || ['davai', 'davag', 'blenderbot']);
+  const roots = discoverHarnessSessionRoots({ homeRoot: opts.homeRoot }).filter((r) =>
+    targetHarnesses.has(r.harness),
+  );
+  const maxBytes = opts.maxBytesPerSession ?? 12_000_000;
+  const sanitizer =
+    opts.scrub !== false ? new SentinelSanitizer({ level: 'pii', vault: opts.vault || null }) : null;
+
+  let archivedCount = 0;
+  let skippedExisting = 0;
+  let skippedRawSecrets = 0;
+  const archivedByHarness = {};
+
+  for (const { harness, sessionsDir } of roots) {
+    if (!fs.existsSync(sessionsDir)) continue;
+    const entries = fs
+      .readdirSync(sessionsDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => d.name)
+      .sort();
+
+    for (const dirName of entries) {
+      const srcDir = path.join(sessionsDir, dirName);
+      const tf = path.join(srcDir, 'transcript.jsonl');
+      if (!fs.existsSync(tf)) continue;
+
+      const dstDir = path.join(opts.destRootDir, harness, dirName);
+      if (fs.existsSync(path.join(dstDir, 'transcript.jsonl'))) {
+        skippedExisting++;
+        continue;
+      }
+
+      let stat;
+      try {
+        stat = fs.statSync(tf);
+      } catch {
+        continue;
+      }
+      if (stat.size === 0 || (maxBytes > 0 && stat.size > maxBytes)) continue;
+
+      const rawTranscript = fs.readFileSync(tf, 'utf8');
+      if (!rawTranscript.trim()) continue;
+      const safeTranscript = sanitizer ? sanitizer.scrub(rawTranscript) : rawTranscript;
+      if (sanitizer && !scanForRawSecrets(safeTranscript).clean) {
+        skippedRawSecrets++;
+        continue;
+      }
+
+      let meta = { id: dirName.split('-').pop() || dirName };
+      const mf = path.join(srcDir, 'meta.json');
+      if (fs.existsSync(mf)) {
+        try {
+          meta = JSON.parse(fs.readFileSync(mf, 'utf8'));
+        } catch {
+          /* keep fallback meta */
+        }
+      }
+      const safeMeta = sanitizer ? sanitizer.scrubValue(meta) : meta;
+
+      fs.mkdirSync(dstDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(dstDir, 'meta.json'),
+        JSON.stringify(
+          {
+            ...safeMeta,
+            archivedFromLocal: true,
+            sourceHost: os.hostname(),
+            harness,
+          },
+          null,
+          2,
+        ) + '\n',
+      );
+      fs.writeFileSync(path.join(dstDir, 'transcript.jsonl'), safeTranscript);
+      archivedCount++;
+      archivedByHarness[harness] = (archivedByHarness[harness] || 0) + 1;
+    }
+  }
+
+  return {
+    destRootDir: path.resolve(opts.destRootDir),
+    archivedCount,
+    skippedExisting,
+    skippedRawSecrets,
+    archivedByHarness,
+    scrubbedSymbols: sanitizer ? sanitizer.symbolCount : 0,
   };
 }

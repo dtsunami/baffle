@@ -16,7 +16,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { buildBaffleSystemPrompt } from '../harness/prompt.js';
-import { stripResidualThinkTags } from '../harness/loop.js';
+import { stripResidualThinkTags, sanitizeReasoningContent, LEAKED_PLAINTEXT_COT_RE } from '../harness/loop.js';
 import { extractBfOps } from '../harness/parser.js';
 import { SentinelSanitizer } from '../baffle/sanitizer.js';
 import { scanForRawSecrets } from '../baffle/leak_guard.js';
@@ -251,6 +251,30 @@ export function computeDpoPairWeight(pair) {
   }
   const mode = String(pair?.failureMode || '').trim();
   let w = DPO_FAILURE_MODE_WEIGHTS[mode];
+  if (w === undefined && mode.startsWith('onpolicy:')) {
+    const tail = mode.slice('onpolicy:'.length).toLowerCase();
+    if (
+      [
+        'tx execution failed',
+        'tx syntax/async error',
+        'tx references unavailable',
+        'used inline escaped',
+        'unterminated',
+        'emitted 2 ',
+        'needed parser recovery',
+      ].some((k) => tail.includes(k))
+    ) {
+      w = 0.95;
+    } else if (tail.includes('missed code mode opportunity') || tail.includes('emitted forbidden op')) {
+      w = 0.85;
+    } else if (tail.includes('hallucinated/forbidden token')) {
+      w = 0.75;
+    } else if (tail.includes('hesitated / emitted prose only')) {
+      w = 0.25;
+    } else if (tail.includes('missing required grounded token')) {
+      w = 0.2;
+    }
+  }
   if (w === undefined) {
     w = mode.startsWith('distill-') ? 0.75 : 0.65;
   }
@@ -566,6 +590,7 @@ export function buildForgeDataset({
   extraRoots = [],
   distilledFiles = [],
   unifyCoreOpsToBaffle = true,
+  unifyDavaiTxToBaffle = true,
   dedupePrefixes = true,
   dedupeContent = true,
   outDir = null,
@@ -796,8 +821,49 @@ export function buildForgeDataset({
     const baffleSys = buildBaffleSystemPrompt();
     const seenSessionIds = new Set();
 
+    // Index `<shortId> -> transcript.jsonl` across all scanned session roots per harness so
+    // `--resume` continuation sessions (`{"type":"resume","id":"..."}` followed by `"continue"`)
+    // automatically stitch their parent session history before SFT/DPO harvesting!
+    const transcriptIndexByHarness = new Map();
     for (const { harness, sessionsDir: rootDir } of rootsToScan) {
       if (!fs.existsSync(rootDir)) continue;
+      let idxMap = transcriptIndexByHarness.get(harness);
+      if (!idxMap) {
+        idxMap = new Map();
+        transcriptIndexByHarness.set(harness, idxMap);
+      }
+      for (const dirName of fs.readdirSync(rootDir)) {
+        const tf = path.join(rootDir, dirName, 'transcript.jsonl');
+        if (!fs.existsSync(tf)) continue;
+        const shortId = dirName.split('-').pop();
+        if (shortId && !idxMap.has(shortId)) idxMap.set(shortId, tf);
+        idxMap.set(dirName, tf);
+      }
+    }
+
+    for (const { harness, sessionsDir: rootDir } of rootsToScan) {
+      if (!fs.existsSync(rootDir)) continue;
+      const harnessIdxMap = transcriptIndexByHarness.get(harness);
+      const resolveResumeTranscript = (resumeId) => {
+        if (!harnessIdxMap || !resumeId) return null;
+        let targetTf = harnessIdxMap.get(resumeId);
+        if (!targetTf) {
+          for (const [k, v] of harnessIdxMap.entries()) {
+            if (k.startsWith(resumeId) || k.endsWith(`-${resumeId}`)) {
+              targetTf = v;
+              break;
+            }
+          }
+        }
+        if (!targetTf || !fs.existsSync(targetTf)) return null;
+        try {
+          const st = fs.statSync(targetTf);
+          if (st.size === 0 || (maxSessionBytes > 0 && st.size > maxSessionBytes)) return null;
+          return fs.readFileSync(targetTf, 'utf8');
+        } catch {
+          return null;
+        }
+      };
       for (const dirName of fs.readdirSync(rootDir)) {
         // Deduplicate if the same session exists in both `~/.davai/sessions/<dir>` and `~/.baffle/imported_sessions/davai/<dir>`!
         const dedupeKey = `${harness}:${dirName}`;
@@ -844,7 +910,7 @@ export function buildForgeDataset({
 
         // Scrub non-baffle raw transcripts into `@sym:*` sentinels automatically!
         const sanitizer = new SentinelSanitizer({ level: 'pii' });
-        const turns = parseAnyHarnessTranscript(rawText);
+        const turns = parseAnyHarnessTranscript(rawText, { resolveResumeTranscript });
         // Pre-detect if ANY assistant turn in this session invoked `op: "tx"` so the entire
         // session keeps a consistent Code-Mode system prompt & `enable_tx: true` template switch!
         const sessionUsesTx = turns.some(
@@ -965,6 +1031,7 @@ export function buildForgeDataset({
             }
           }
           if (
+            turn.unsplitThoughtLeak ||
             !multiCheck.valid ||
             hasPathologicalReadFlood ||
             history.length < 1 ||
@@ -979,15 +1046,24 @@ export function buildForgeDataset({
             continue;
           }
 
+          if (
+            LEAKED_PLAINTEXT_COT_RE.test(cleanAssistant) ||
+            history.some((m) => m.role === 'assistant' && LEAKED_PLAINTEXT_COT_RE.test(m.content || ''))
+          ) {
+            pushHistory('assistant', cleanAssistant);
+            continue;
+          }
+
           let scrubbedReasoning = '';
-          if (turn.thinking) {
-            const candThink = sanitizer.scrub(turn.thinking).trim();
+          const effRawThink = turn.thinking || thinkCleaned.extractedThink || '';
+          if (effRawThink) {
+            const candThink = sanitizeReasoningContent(sanitizer.scrub(effRawThink).trim());
             if (candThink && scanForRawSecrets(candThink).clean) {
               scrubbedReasoning = candThink;
             }
           }
 
-          const preserveDavaiCodeMode = sessionUsesTx && harness === 'davai';
+          const preserveDavaiCodeMode = !unifyDavaiTxToBaffle && sessionUsesTx && harness === 'davai';
           const convertToBfOps =
             !preserveDavaiCodeMode &&
             unifyCoreOpsToBaffle &&

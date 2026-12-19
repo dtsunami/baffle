@@ -102,6 +102,7 @@ export function classifyOp(op) {
     case 'list':
     case 'grep':
     case 'glob':
+    case 'shard':
     case 'modem.devices':
     case 'voice.status':
     case 'browse.snapshot':

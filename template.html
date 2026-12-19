@@ -1,0 +1,920 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23070b14'/%3E%3Crect x='1.5' y='1.5' width='61' height='61' rx='12.5' fill='none' stroke='%23203052' stroke-width='1.5'/%3E%3Ctext x='13' y='41' fill='%2338bdf8' font-family='monospace' font-weight='bold' font-size='24'%3E%7B%25%3C/text%3E%3Ccircle cx='49' cy='22' r='5' fill='%2322c55e'/%3E%3C/svg%3E" />
+<title>Baffle Chat Template Studio — Hugging Face Jinja2 Viewer &amp; Guided KV-Block Inspector</title>
+<style>
+  :root {
+    --bg: #070b14;
+    --panel: #0e1526;
+    --panel-2: #131d33;
+    --panel-3: #1a2744;
+    --border: #203052;
+    --text: #e6eefc;
+    --muted: #8ea3c8;
+    --cyan: #38bdf8;
+    --teal: #2dd4bf;
+    --purple: #a855f7;
+    --amber: #f59e0b;
+    --green: #22c55e;
+    --red: #ef4444;
+    --mono: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
+    --sans: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: radial-gradient(circle at 15% 0%, #101c38 0%, var(--bg) 55%);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.5;
+    padding-bottom: 56px;
+  }
+  header {
+    border-bottom: 1px solid var(--border);
+    background: rgba(10, 16, 30, 0.92);
+    backdrop-filter: blur(12px);
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    padding: 13px 24px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .brand { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+  h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -0.01em; }
+  .badge {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid rgba(56, 189, 248, 0.4);
+    background: rgba(56, 189, 248, 0.12);
+    color: var(--cyan);
+  }
+  .badge.hf { border-color: rgba(245, 158, 11, 0.5); background: rgba(245, 158, 11, 0.13); color: #fcd34d; }
+  .badge.live { border-color: rgba(34, 197, 94, 0.5); background: rgba(34, 197, 94, 0.14); color: #86efac; }
+  nav { display: flex; flex-wrap: wrap; gap: 8px; }
+  nav a {
+    color: var(--muted);
+    text-decoration: none;
+    font-size: 12.5px;
+    padding: 6px 12px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    transition: 0.15s;
+  }
+  nav a:hover { color: var(--text); border-color: var(--cyan); }
+  nav a.current { border-color: var(--cyan); color: var(--cyan); background: rgba(56, 189, 248, 0.12); font-weight: 600; }
+
+  main {
+    max-width: 1560px;
+    margin: 0 auto;
+    padding: 20px 22px 0;
+    display: grid;
+    grid-template-columns: 440px 1fr;
+    gap: 20px;
+    align-items: start;
+  }
+  @media (max-width: 1160px) { main { grid-template-columns: 1fr; } }
+
+  .card {
+    background: linear-gradient(180deg, rgba(19, 29, 51, 0.88), rgba(13, 20, 36, 0.97));
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 17px 19px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.32);
+    margin-bottom: 16px;
+  }
+  .card h2 { margin: 0 0 4px; font-size: 16px; }
+  .sub { color: var(--muted); font-size: 12.3px; margin: 0 0 13px; }
+
+  .scenario-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
+  .scen-btn {
+    text-align: left;
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 9px 12px;
+    cursor: pointer;
+    transition: 0.15s;
+  }
+  .scen-btn:hover { border-color: var(--cyan); background: #172442; }
+  .scen-btn.active {
+    border-color: var(--cyan);
+    background: rgba(56, 189, 248, 0.13);
+    box-shadow: inset 3px 0 0 var(--cyan);
+  }
+  .scen-btn .t { font-size: 12.5px; font-weight: 600; color: var(--text); display: block; }
+  .scen-btn .d { font-size: 11.3px; color: var(--muted); margin-top: 2px; display: block; }
+
+  .knob-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px; margin-bottom: 12px; }
+  .ctrl label {
+    font-size: 11.5px;
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+    margin-bottom: 4px;
+  }
+  .ctrl label b { color: var(--cyan); font-family: var(--mono); }
+  select, input[type="text"], textarea, button {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 6px 10px;
+    font-family: var(--sans);
+    font-size: 12.3px;
+  }
+  select, input[type="text"] { width: 100%; }
+  input[type="range"] { width: 100%; accent-color: var(--cyan); cursor: pointer; }
+  textarea {
+    width: 100%;
+    min-height: 170px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    line-height: 1.45;
+    resize: vertical;
+  }
+  button { cursor: pointer; transition: 0.14s; }
+  button:hover { border-color: var(--cyan); background: #182644; }
+  button.primary { background: rgba(56, 189, 248, 0.18); border-color: var(--cyan); color: var(--cyan); font-weight: 600; }
+
+  .switch-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 9px;
+    background: rgba(7, 11, 20, 0.55);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-size: 12px;
+  }
+  .switch-row code { color: #bae6fd; font-family: var(--mono); font-size: 11.5px; }
+  .switch-row input[type="checkbox"] { accent-color: var(--cyan); width: 15px; height: 15px; cursor: pointer; }
+
+  .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 13px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
+  .tab-btn { padding: 7px 13px; font-size: 12.5px; border-radius: 8px; }
+  .tab-btn.active { background: rgba(56, 189, 248, 0.18); border-color: var(--cyan); color: var(--cyan); font-weight: 600; }
+
+  .kpi-strip {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 10px;
+    margin-bottom: 13px;
+  }
+  @media (max-width: 780px) { .kpi-strip { grid-template-columns: 1fr 1fr; } }
+  .kpi {
+    background: rgba(7, 11, 20, 0.72);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 9px 12px;
+  }
+  .kpi .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .kpi .v { font-size: 17px; font-weight: 700; font-family: var(--mono); color: var(--cyan); margin-top: 2px; }
+  .kpi .s { font-size: 11px; color: var(--muted); }
+
+  .kv-bar-wrap {
+    background: #050811;
+    border: 1px solid #1c2c4c;
+    border-radius: 10px;
+    padding: 10px 13px;
+    margin-bottom: 13px;
+  }
+  .kv-blocks { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 7px; }
+  .kv-blk {
+    height: 15px;
+    min-width: 14px;
+    padding: 0 3px;
+    border-radius: 3px;
+    font-family: var(--mono);
+    font-size: 9.5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .kv-blk.shared { background: rgba(34, 197, 94, 0.22); border: 1px solid rgba(34, 197, 94, 0.55); color: #86efac; }
+  .kv-blk.fork { background: rgba(245, 158, 11, 0.26); border: 1px solid rgba(245, 158, 11, 0.75); color: #fde68a; }
+  .kv-blk.busted { background: rgba(239, 68, 68, 0.22); border: 1px solid rgba(239, 68, 68, 0.6); color: #fca5a5; }
+
+  .token-stream {
+    background: #050811;
+    border: 1px solid #1c2c4c;
+    border-radius: 10px;
+    padding: 14px;
+    font-family: var(--mono);
+    font-size: 12.2px;
+    line-height: 1.72;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 620px;
+    overflow-y: auto;
+  }
+  .seg-special {
+    background: rgba(168, 85, 247, 0.22);
+    border: 1px solid rgba(168, 85, 247, 0.55);
+    color: #e9d5ff;
+    padding: 1px 5px;
+    border-radius: 5px;
+    font-weight: 600;
+  }
+  .seg-system { color: #94a3b8; }
+  .seg-effort-sys {
+    background: rgba(239, 68, 68, 0.18);
+    border-bottom: 1px dashed #ef4444;
+    color: #fecaca;
+  }
+  .seg-user { color: #e2e8f0; }
+  .seg-observation {
+    background: rgba(45, 212, 191, 0.1);
+    border-left: 2px solid var(--teal);
+    color: #99f6e4;
+    padding-left: 4px;
+  }
+  .seg-cot {
+    background: rgba(56, 189, 248, 0.13);
+    color: #bae6fd;
+    border-radius: 3px;
+  }
+  .seg-tail-mode {
+    background: rgba(245, 158, 11, 0.22);
+    border: 1px solid rgba(245, 158, 11, 0.65);
+    color: #fde68a;
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+  .seg-train {
+    background: rgba(34, 197, 94, 0.15);
+    border-bottom: 1px solid rgba(34, 197, 94, 0.6);
+    color: #bbf7d0;
+  }
+
+  .legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11.3px; color: var(--muted); margin-bottom: 10px; }
+  .jinja-viewer {
+    background: #050811;
+    border: 1px solid #1c2c4c;
+    border-radius: 10px;
+    padding: 12px 0;
+    font-family: var(--mono);
+    font-size: 11.8px;
+    line-height: 1.6;
+    max-height: 650px;
+    overflow: auto;
+  }
+  .j-line { display: flex; padding: 0 14px; }
+  .j-line:hover { background: rgba(56, 189, 248, 0.07); }
+  .j-ln { width: 42px; flex-shrink: 0; color: #475569; user-select: none; text-align: right; padding-right: 12px; }
+  .j-code { white-space: pre; color: #cbd5e1; }
+  .j-cmt { color: #64748b; font-style: italic; }
+  .j-tag { color: #c084fc; }
+  .j-tok { color: #38bdf8; font-weight: 600; }
+  .j-str { color: #86efac; }
+
+  .guide-callout {
+    background: rgba(56, 189, 248, 0.08);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    border-radius: 10px;
+    padding: 10px 13px;
+    font-size: 12.2px;
+    margin-bottom: 13px;
+  }
+  .guide-callout.warn {
+    background: rgba(239, 68, 68, 0.1);
+    border-color: rgba(239, 68, 68, 0.45);
+    color: #fecaca;
+  }
+  .cmd-box {
+    background: #050811;
+    border: 1px solid #1c2c4c;
+    border-radius: 10px;
+    padding: 12px 14px;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: #bae6fd;
+    white-space: pre-wrap;
+    margin-bottom: 12px;
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <h1>🧬 Baffle Chat Template Studio</h1>
+    <span class="badge hf">Hugging Face `chat_template.jinja` + `tokenizer_config.json`</span>
+    <span class="badge live" id="srv-badge">Interactive Guided Renderer</span>
+  </div>
+  <nav>
+    <a href="app.html">🏠 Home App</a>
+    <a href="serve.html">① Serve Configurator</a>
+    <a href="lab.html">② Theory &amp; Replay Lab</a>
+    <a href="forge.html">③ Forge LoRA Workbench</a>
+    <a href="sip.html">④ SIP Shield</a>
+    <a href="template.html" class="current">⑤ Chat Templates</a>
+  </nav>
+</header>
+
+<main>
+  <!-- LEFT PANE: GUIDED SCENARIOS & TEMPLATE SWITCHES -->
+  <div>
+    <div class="card">
+      <h2>1. Select Template &amp; Guided Scenario</h2>
+      <p class="sub">Click a Baffle guided workflow to see exact special tokens, KV-block sharing, and intra-episode CoT retention.</p>
+
+      <div class="ctrl" style="margin-bottom:12px;">
+        <label>Chat Template Family <b id="lbl-tpl-file">baffle_deepseek_v41.jinja</b></label>
+        <select id="sel-template">
+          <option value="baffle-deepseek-v41">DeepSeek-V4.1-Flash-1214 Agentic (`baffle_deepseek_v41.jinja`)</option>
+          <option value="sovereign-chatml">Sovereign ChatML 4-Switch (`sovereign_chatml.jinja` — Ripple/AREX)</option>
+        </select>
+      </div>
+
+      <div class="scenario-list" id="scenario-list"></div>
+
+      <h2>2. Live `chat_template_kwargs` Switchboard</h2>
+      <p class="sub">Every toggle updates the rendered token stream, PagedAttention block map, and HF Python snippet in real time.</p>
+
+      <div class="knob-grid">
+        <label class="switch-row"><span><code>enable_ops</code></span><input type="checkbox" id="kw-ops" checked /></label>
+        <label class="switch-row"><span><code>enable_tx</code></span><input type="checkbox" id="kw-tx" checked /></label>
+        <label class="switch-row"><span><code>enable_engineer</code></span><input type="checkbox" id="kw-eng" /></label>
+        <label class="switch-row"><span><code>enable_thinking</code></span><input type="checkbox" id="kw-think" checked /></label>
+        <label class="switch-row"><span><code>tail_turn_mode</code></span><input type="checkbox" id="kw-tail" checked /></label>
+        <label class="switch-row"><span><code>drop_thinking</code></span><input type="checkbox" id="kw-drop" checked /></label>
+      </div>
+
+      <div class="knob-grid">
+        <div class="ctrl">
+          <label><code>reasoning_effort</code> <b id="lbl-effort">25</b></label>
+          <input type="range" id="kw-effort" min="0" max="100" step="5" value="25" />
+        </div>
+        <div class="ctrl">
+          <label><code>agentic_mode</code></label>
+          <select id="kw-agentic">
+            <option value="boost" selected>boost (KV-Forest)</option>
+            <option value="shard">shard (Map-Reduce)</option>
+            <option value="solo">solo (B=1)</option>
+            <option value="">(omitted)</option>
+          </select>
+        </div>
+        <div class="ctrl">
+          <label><code>turn_role</code></label>
+          <select id="kw-role">
+            <option value="candidate" selected>candidate</option>
+            <option value="synth">synth (Arbiter)</option>
+            <option value="shard_plan">shard_plan</option>
+            <option value="shard_worker">shard_worker</option>
+          </select>
+        </div>
+        <div class="ctrl">
+          <label><code>turn_lens</code></label>
+          <select id="kw-lens">
+            <option value="tx-minimal" selected>tx-minimal</option>
+            <option value="direct-fast">direct-fast (:nocot)</option>
+            <option value="exact-replace">exact-replace</option>
+            <option value="sentinel-strict">sentinel-strict</option>
+            <option value="edge-critic">edge-critic</option>
+            <option value="">(none)</option>
+          </select>
+        </div>
+      </div>
+
+      <label class="switch-row" style="margin-bottom:12px;border-color:rgba(245,158,11,0.45);">
+        <span>⚠️ <b>Compare Stock `1214` `encoding.py`</b> (shows block-0 bust &amp; CoT drop!)</span>
+        <input type="checkbox" id="kw-stock-cmp" />
+      </label>
+
+      <div class="ctrl">
+        <label>Conversation `messages` JSON <b id="msg-err" style="color:var(--green)">valid JSON</b></label>
+        <textarea id="inp-messages" spellcheck="false"></textarea>
+      </div>
+    </div>
+  </div>
+
+  <!-- RIGHT PANE: HUGGING FACE VIEWER + LIVE RENDERED STREAM + KV MAP -->
+  <div>
+    <div class="card">
+      <div class="tabs">
+        <button type="button" class="tab-btn active" data-tab="rendered">① Rendered Token Stream &amp; KV Blocks</button>
+        <button type="button" class="tab-btn" data-tab="jinja">② Hugging Face `chat_template.jinja` Source</button>
+        <button type="button" class="tab-btn" data-tab="usage">③ HF `AutoTokenizer` &amp; `vllm serve` Guide</button>
+      </div>
+
+      <div id="callout-box" class="guide-callout"></div>
+
+      <div class="kpi-strip">
+        <div class="kpi">
+          <div class="k">Est. Prompt Tokens</div>
+          <div class="v" id="st-toks">—</div>
+          <div class="s" id="st-chars">— chars</div>
+        </div>
+        <div class="kpi">
+          <div class="k">16-Tok KV Blocks</div>
+          <div class="v" id="st-blocks">—</div>
+          <div class="s" id="st-shared-blks">— shared</div>
+        </div>
+        <div class="kpi">
+          <div class="k">Boost KV Prefix Hit</div>
+          <div class="v" id="st-hit">—</div>
+          <div class="s">across 16–128 leaves</div>
+        </div>
+        <div class="kpi">
+          <div class="k">Episode CoT Scope</div>
+          <div class="v" id="st-ep">—</div>
+          <div class="s" id="st-ep-sub">last_human_user</div>
+        </div>
+      </div>
+
+      <!-- TAB 1: RENDERED STREAM -->
+      <div id="pane-rendered">
+        <div class="kv-bar-wrap">
+          <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.8px;">
+            <span><b>PagedAttention 16-Token Block Hash Map</b> (across multi-effort boost leaves)</span>
+            <span style="color:var(--muted);font-family:var(--mono)" id="kv-map-label">—</span>
+          </div>
+          <div class="kv-blocks" id="kv-blocks"></div>
+        </div>
+
+        <div class="legend">
+          <span><span class="seg-special">&lt;｜Special｜&gt;</span> Atomic Special Token</span>
+          <span><span class="seg-cot" style="padding:1px 5px">reasoning_content</span> Retained Episode CoT</span>
+          <span><span class="seg-observation" style="padding:1px 5px">bf_results</span> Tool Observation (no CoT reset)</span>
+          <span><span class="seg-tail-mode">&lt;turn_mode /&gt;</span> Tail-Only KV Fork</span>
+          <span><span class="seg-train" style="padding:1px 5px">supervised</span> SFT Target (`labels != -100`)</span>
+        </div>
+
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <span style="font-size:12px;color:var(--muted)">Exact string fed to vLLM / `AutoTokenizer.apply_chat_template(..., tokenize=False)`:</span>
+          <button type="button" id="btn-copy-rendered">Copy Rendered Prompt</button>
+        </div>
+        <div class="token-stream" id="token-stream"></div>
+      </div>
+
+      <!-- TAB 2: JINJA SOURCE (HF VIEWER) -->
+      <div id="pane-jinja" style="display:none;">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button type="button" data-jump="Resolve Thinking Mode">A. Effort &amp; Thinking</button>
+            <button type="button" data-jump="Resolve Baffle">B. `&lt;harness_mode&gt;`</button>
+            <button type="button" data-jump="prefill_thinking">C. Tail `&lt;turn_mode&gt;` &amp; Splice</button>
+            <button type="button" data-jump="Observation-Aware">D. `last_human_user` CoT Fix</button>
+            <button type="button" data-jump="Render Full Token">E. Token Stream</button>
+          </div>
+          <button type="button" class="primary" id="btn-copy-jinja">Copy `chat_template.jinja`</button>
+        </div>
+        <div class="jinja-viewer" id="jinja-viewer"></div>
+      </div>
+
+      <!-- TAB 3: HF & VLLM USAGE -->
+      <div id="pane-usage" style="display:none;">
+        <h3 style="margin:4px 0 6px;font-size:14px;color:var(--cyan)">1. Baffle CLI &amp; Interactive REPL Inspection</h3>
+        <div class="cmd-box" id="cmd-cli"></div>
+
+        <h3 style="margin:12px 0 6px;font-size:14px;color:var(--cyan)">2. Hugging Face `transformers` (`AutoTokenizer.apply_chat_template`)</h3>
+        <div class="cmd-box" id="cmd-hf-py"></div>
+
+        <h3 style="margin:12px 0 6px;font-size:14px;color:var(--cyan)">3. Container `vllm serve` (`4×B200` `B=128` Multi-Trunk KV-Forest)</h3>
+        <div class="cmd-box" id="cmd-vllm"></div>
+      </div>
+    </div>
+  </div>
+</main>
+
+<script>
+const SCENARIOS = [
+  {
+    id: 'boost-leaf-Episode-cot',
+    templateId: 'baffle-deepseek-v41',
+    title: '① KV-Forest Boost Leaf (Episode CoT + Tail <turn_mode>)',
+    desc: 'bf_results keeps Turn-1 <think> intact while <｜latest_reminder｜> forks ONLY the final KV block!',
+    kwargs: { enable_ops: true, enable_tx: true, enable_engineer: false, enable_thinking: true, reasoning_effort: 25, tail_turn_mode: true, agentic_mode: 'boost', turn_role: 'candidate', turn_lens: 'tx-minimal', drop_thinking: true },
+    messages: [
+      { role: 'system', content: 'You are baffle, an ephemeral sentinel-safe engineering harness.\n# The bf_ops protocol\n## Code Mode (`tx` op — enabled)' },
+      { role: 'user', content: 'Previous task: what port does the local bridge use?' },
+      { role: 'assistant', reasoning_content: 'Old Episode-1 reasoning that SHOULD be pruned once Episode 2 starts.', content: 'Default loopback port is `8090`.' },
+      { role: 'user', content: 'Across `src/**/*.ts`, rename `legacyEndpoint` to `primaryEndpoint` and replace `https://old.internal` with `@sym:URL_01` keeping `${env}` intact.' },
+      { role: 'assistant', reasoning_content: '[plan: tx-mutate | scope: src/**/*.ts | sentinels: @sym:URL_01] Inspecting matching .ts files via read-only fileset.', content: '```bf_ops\n{"ops": [{"op": "tx", "description": "list matching ts files", "code": "@1"}]}\n--baffle:1--\nreturn fileset("src/**/*.ts").containing("legacyEndpoint").paths();\n--baffle:end--\n```' },
+      { role: 'user', content: 'Results of your bf_ops batch — the authoritative record of what happened on disk, not what you expected to happen.\n\n```bf_results\n[0] tx: 0 file(s) changed (3 fs ops)\nreturn:\n["src/a.ts", "src/b.ts", "src/c.ts"]\n```' }
+    ]
+  },
+  {
+    id: 'nocot-fast-scout',
+    templateId: 'baffle-deepseek-v41',
+    title: '② :nocot Fast Scout Leaf (220 ms Zero-CoT Direct bf_ops)',
+    desc: 'enable_thinking=false pre-closes <｜Assistant｜></think> so 1214 emits bf_ops on Token #1.',
+    kwargs: { enable_ops: true, enable_tx: true, enable_engineer: false, enable_thinking: false, reasoning_effort: 0, tail_turn_mode: true, agentic_mode: 'boost', turn_role: 'candidate', turn_lens: 'direct-fast', drop_thinking: true },
+    messages: [
+      { role: 'system', content: 'You are baffle.\n# The bf_ops protocol\n## Code Mode (`tx` op — enabled)' },
+      { role: 'user', content: 'Update `src/client.js` so `endpoint` is `"@sym:URL_01"` and `apiKey` is `"@vault:aws/prod_key"`.' }
+    ]
+  },
+  {
+    id: 'synth-cross-trunk-arbiter',
+    templateId: 'baffle-deepseek-v41',
+    title: '③ Cross-Trunk role="synth" Arbiter',
+    desc: 'Synthesizes the single best patch when full-episode & clean-slate trunks produce 2 valid CoW diffs.',
+    kwargs: { enable_ops: true, enable_tx: true, enable_engineer: false, enable_thinking: true, reasoning_effort: 25, tail_turn_mode: true, agentic_mode: 'boost', turn_role: 'synth', turn_lens: '', drop_thinking: true },
+    messages: [
+      { role: 'system', content: 'You are baffle.\n# The bf_ops protocol\n## Code Mode (`tx` op — enabled)' },
+      { role: 'user', content: 'Multiple verified Copy-on-Write candidates passed sandbox validation:\n--- Option 1 (11/16 votes across [full-episode, clean-slate], score=13.70) ---\nfileset("src/**/*.ts").replaceAll(...)\n--- Option 2 (5/16 votes across [cow-beam-1], score=4.95) ---\n2-file static replace' }
+    ]
+  },
+  {
+    id: 'sovereign-chatml-4switch',
+    templateId: 'sovereign-chatml',
+    title: '④ Sovereign ChatML 4-Switch (Ripple-65B / AREX-2)',
+    desc: '4-way <harness_mode> header + <think> prefill without <tool_call> JSON-escaping bleed.',
+    kwargs: { enable_ops: true, enable_tx: true, enable_engineer: true, enable_thinking: true, reasoning_effort: 50, tail_turn_mode: false, agentic_mode: '', turn_role: 'candidate', turn_lens: '', drop_thinking: true },
+    messages: [
+      { role: 'system', content: 'You are davai, a command-line engineering assistant.' },
+      { role: 'user', content: 'Audit `src/harness/` and provide Next Steps CLI runargs.' }
+    ]
+  }
+];
+
+let serverTemplates = {};
+const FALLBACK_DEEPSEEK_JINJA = `{#- Baffle Agentic DeepSeek-V4.1-Flash-1214 Chat Template (baffle_deepseek_v41.jinja) -#}
+{#- Run \`baffle --port 45960\` or \`baffle forge template --raw\` to load full 400-line file live -#}
+{%- set IMG = "<｜deepseek_image｜>" -%}
+{%- set use_tail_turn_mode = (tail_turn_mode is defined and tail_turn_mode) or (agentic_mode in ["boost", "shard"]) -%}
+{{- "<｜begin▁of▁sentence｜>" -}}
+{#- 1. Static KV-cached <harness_mode ops="..." tx="..." engineer="..." agentic="..." /> in <｜System｜> -#}
+{#- 2. Observation-aware is_baffle_obs_text(b.text) keeps intra-episode reasoning_content across bf_results! -#}
+{#- 3. Trailing <｜latest_reminder｜><turn_mode effort="..." role="..." lens="..." /><｜Assistant｜><think> -#}`;
+
+const FALLBACK_CHATML_JINJA = `{%- if has_sys or emit_mode_tag -%}
+{{- '<|im_start|>system\\n<harness_mode ops="..." tx="..." engineer="..." />\\n' + raw_sys + '<|im_end|>\\n' -}}
+{%- endif -%}
+{%- for message in messages -%}
+{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n<think>\\n' -}}{%- endif -%}`;
+
+function isObs(txt) {
+  const s = String(txt || '').trim();
+  return s.includes('```bf_results') || s.includes('```da_results') || s.startsWith('Results of your da_ops batch') || s.startsWith('Results of your bf_ops batch');
+}
+
+function renderLocalPreview(tplId, messages, kw, stockCmp) {
+  if (tplId === 'sovereign-chatml') {
+    const segs = [];
+    const push = (t, k, tr = false) => { if (t) segs.push({ text: t, kind: k, train: tr }); };
+    const rawSys = messages[0]?.role === 'system' ? messages[0].content : '';
+    const tag = `<harness_mode ops="${kw.enable_ops ? 'enabled' : 'disabled'}" tx="${kw.enable_tx ? 'enabled' : 'disabled'}" engineer="${kw.enable_engineer ? 'enabled' : 'disabled'}" />`;
+    push('<|im_start|>system\n', 'special');
+    push(rawSys.includes('<harness_mode ') ? rawSys : `${tag}\n\n${rawSys}`, 'system');
+    push('<|im_end|>\n', 'special');
+    messages.forEach((m, i) => {
+      if (i === 0 && m.role === 'system') return;
+      const isA = m.role === 'assistant';
+      push(`<|im_start|>${m.role}\n`, 'special');
+      push(String(m.content || ''), isA ? 'assistant' : isObs(m.content) ? 'observation' : 'user', isA);
+      push('<|im_end|>\n', 'special', isA);
+    });
+    push('<|im_start|>assistant\n', 'special');
+    push(kw.enable_thinking ? '<think>\n' : '<think>\n\n</think>\n', 'special');
+    const rendered = segs.map(s => s.text).join('');
+    const estTokens = Math.max(1, Math.ceil(rendered.length / 3.6));
+    const blks = Math.max(1, Math.ceil(estTokens / 16));
+    return { rendered, segments: segs, stats: { chars: rendered.length, estTokens, pagedBlocks16: blks, sharedPrefixBlocks: Math.max(1, blks - 1), sharedPrefixPct: 99.0, lastHumanUserIdx: messages.length - 1, tailTurnModeActive: false } };
+  }
+
+  const budget = stockCmp ? Math.max(1, Number(kw.reasoning_effort) || 50) : Number(kw.reasoning_effort ?? 25);
+  const isThinking = kw.enable_thinking !== false && (stockCmp || budget > 0 || kw.enable_thinking === true);
+  const useTail = !stockCmp && (kw.tail_turn_mode || ['boost', 'shard'].includes(kw.agentic_mode));
+  const norm = [];
+  for (const m of messages) {
+    const c = String(m.content || '');
+    const prev = norm[norm.length - 1];
+    if (m.role === 'user' && prev && prev.role === 'user') { prev.blocks.push(c); prev.content = prev.blocks.join('\n\n'); }
+    else if (m.role === 'user') norm.push({ ...m, blocks: [c], content: c });
+    else norm.push({ ...m, content: c });
+  }
+  if (useTail) {
+    const lAttr = kw.turn_lens ? ` lens="${kw.turn_lens}"` : '';
+    norm.push({ role: 'latest_reminder', content: `<turn_mode effort="${budget}" role="${kw.turn_role || 'candidate'}"${lAttr} />` });
+  }
+  let lastUser = -1;
+  norm.forEach((m, i) => {
+    if (m.role === 'user') {
+      const human = stockCmp ? true : m.blocks.some(b => !isObs(b));
+      if (human) lastUser = i;
+    }
+  });
+
+  const segs = [];
+  const push = (t, k, tr = false) => { if (t) segs.push({ text: t, kind: k, train: tr }); };
+  push('<｜begin▁of▁sentence｜>', 'special');
+  norm.forEach((m, idx) => {
+    const isLast = idx === norm.length - 1;
+    const nextRole = !isLast ? norm[idx + 1].role : null;
+    if (idx === 0) {
+      if ((isThinking && !useTail) || m.role === 'system') push('<｜System｜>', 'special');
+      if (isThinking && !useTail) push(`Reasoning Effort: ${Math.max(1, budget)} (range 1-100, the higher the value, the more thorough the reasoning)\n\n`, 'effort-sys');
+    }
+    if (m.role === 'system') {
+      if (idx > 0) push('<｜System｜>', 'special');
+      if (idx === 0 && !stockCmp && !m.content.includes('<harness_mode ')) {
+        const ag = kw.agentic_mode ? ` agentic="${kw.agentic_mode}"` : '';
+        const htag = `<harness_mode ops="${kw.enable_ops ? 'enabled' : 'disabled'}" tx="${kw.enable_tx ? 'enabled' : 'disabled'}" engineer="${kw.enable_engineer ? 'enabled' : 'disabled'}"${ag} />`;
+        push(m.content ? `${htag}\n\n${m.content}` : htag, 'system');
+      } else {
+        push(m.content, 'system');
+      }
+    } else if (m.role === 'user') {
+      const obs = !stockCmp && m.blocks.every(b => isObs(b));
+      push('<｜User｜>', 'special');
+      push(m.content, obs ? 'observation' : 'user');
+    } else if (m.role === 'latest_reminder') {
+      push('<｜latest_reminder｜>', 'special');
+      push(m.content, 'tail-mode');
+    } else if (m.role === 'assistant') {
+      const histT = useTail ? true : isThinking;
+      const keep = histT && (!kw.drop_thinking || idx > lastUser);
+      if (keep) {
+        if (m.reasoning_content) push(m.reasoning_content, 'cot', true);
+        push('</think>', 'special', true);
+      }
+      if (m.content) push(m.content, 'assistant', true);
+      push('<｜end▁of▁sentence｜>', 'special', true);
+    }
+    if (isLast || nextRole === 'assistant' || nextRole === 'latest_reminder') {
+      const nextRem = !isLast && nextRole === 'latest_reminder';
+      if (!nextRem && (m.role === 'user' || m.role === 'latest_reminder')) {
+        const transT = isLast ? isThinking : (useTail ? true : isThinking);
+        const openT = transT && (!kw.drop_thinking || idx >= lastUser);
+        push('<｜Assistant｜>', 'special');
+        push(openT ? '<think>' : '</think>', 'special');
+      }
+    }
+  });
+
+  const rendered = segs.map(s => s.text).join('');
+  const estTokens = Math.max(1, Math.ceil(rendered.length / 3.6));
+  const blks = Math.max(1, Math.ceil(estTokens / 16));
+  const tailAt = rendered.lastIndexOf('<｜latest_reminder｜>');
+  const ratio = stockCmp ? 0 : (tailAt > 0 ? tailAt / rendered.length : 0.96);
+  const shared = stockCmp ? 0 : Math.max(1, Math.floor(blks * ratio));
+  return {
+    rendered,
+    segments: segs,
+    stats: {
+      chars: rendered.length,
+      estTokens,
+      pagedBlocks16: blks,
+      sharedPrefixBlocks: shared,
+      sharedPrefixPct: Number((ratio * 100).toFixed(1)),
+      lastHumanUserIdx: lastUser,
+      tailTurnModeActive: useTail,
+    }
+  };
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function renderJinjaSource(src) {
+  const lines = String(src || '').split('\n');
+  return lines.map((ln, idx) => {
+    let h = escapeHtml(ln);
+    if (/^\s*\{#-/.test(ln) || /^\s*#-/.test(ln) || /-#\}\s*$/.test(ln)) {
+      h = `<span class="j-cmt">${h}</span>`;
+    } else {
+      h = h
+        .replace(/(&lt;｜[^&]+?｜&gt;|&lt;\|im_(?:start|end)\|&gt;|&lt;\/?think&gt;|&lt;\/?harness_mode[^&]*&gt;|&lt;\/?turn_mode[^&]*&gt;)/g, '<span class="j-tok">$1</span>')
+        .replace(/(\{%-?|-?%\}|\{\{-?|-?\}\})/g, '<span class="j-tag">$1</span>');
+    }
+    return `<div class="j-line" data-line="${idx + 1}"><span class="j-ln">${idx + 1}</span><span class="j-code">${h}</span></div>`;
+  }).join('');
+}
+
+let activeScenarioId = SCENARIOS[0].id;
+
+function readCurrentKwargs() {
+  return {
+    enable_ops: document.getElementById('kw-ops').checked,
+    enable_tx: document.getElementById('kw-tx').checked,
+    enable_engineer: document.getElementById('kw-eng').checked,
+    enable_thinking: document.getElementById('kw-think').checked,
+    tail_turn_mode: document.getElementById('kw-tail').checked,
+    drop_thinking: document.getElementById('kw-drop').checked,
+    reasoning_effort: Number(document.getElementById('kw-effort').value),
+    agentic_mode: document.getElementById('kw-agentic').value,
+    turn_role: document.getElementById('kw-role').value,
+    turn_lens: document.getElementById('kw-lens').value,
+  };
+}
+
+function refreshView() {
+  const tplId = document.getElementById('sel-template').value;
+  const stockCmp = document.getElementById('kw-stock-cmp').checked;
+  const kw = readCurrentKwargs();
+  document.getElementById('lbl-effort').textContent = String(kw.reasoning_effort);
+  document.getElementById('lbl-tpl-file').textContent =
+    tplId === 'baffle-deepseek-v41' ? 'baffle_deepseek_v41.jinja' : 'sovereign_chatml.jinja';
+
+  let msgs = [];
+  const msgErr = document.getElementById('msg-err');
+  try {
+    msgs = JSON.parse(document.getElementById('inp-messages').value);
+    msgErr.textContent = `valid (${msgs.length} msgs)`;
+    msgErr.style.color = 'var(--green)';
+  } catch (e) {
+    msgErr.textContent = 'invalid JSON';
+    msgErr.style.color = 'var(--red)';
+    return;
+  }
+
+  const rep = renderLocalPreview(tplId, msgs, kw, stockCmp);
+  document.getElementById('st-toks').textContent = `~${rep.stats.estTokens}`;
+  document.getElementById('st-chars').textContent = `${rep.stats.chars.toLocaleString()} chars`;
+  document.getElementById('st-blocks').textContent = String(rep.stats.pagedBlocks16);
+  document.getElementById('st-shared-blks').textContent = `${rep.stats.sharedPrefixBlocks}/${rep.stats.pagedBlocks16} shared`;
+  document.getElementById('st-hit').textContent = `${rep.stats.sharedPrefixPct}%`;
+  document.getElementById('st-hit').style.color = stockCmp ? 'var(--red)' : 'var(--green)';
+  document.getElementById('st-ep').textContent = `msg[${rep.stats.lastHumanUserIdx}]`;
+  document.getElementById('st-ep-sub').textContent = stockCmp ? 'WIPED by bf_results!' : 'bf_results CoT preserved';
+
+  const callout = document.getElementById('callout-box');
+  if (stockCmp) {
+    callout.className = 'guide-callout warn';
+    callout.innerHTML =
+      '<b>Stock DeepSeek-1214 `encoding.py` Mode (2 Bugs Exposed):</b> ① <code>Reasoning Effort: ' +
+      Math.max(1, kw.reasoning_effort) +
+      '</code> is injected at Token 0 of <code>&lt;｜System｜&gt;</code>, busting PagedAttention block-0 hashes across multi-effort streams (<b>0% cross-effort KV sharing</b>). ② <code>bf_results</code> advances <code>state.last_user</code>, <b>wiping Turn-1 <code>reasoning_content</code></b> mid-task!';
+  } else {
+    callout.className = 'guide-callout';
+    callout.innerHTML =
+      '<b>Baffle Guided Template Active:</b> Static <code>&lt;harness_mode&gt;</code> locks in shared system KV blocks; <code>bf_results</code> / <code>da_results</code> observations keep intra-episode <code>reasoning_content</code> alive while completed Episode-1 CoT is pruned; and trailing <code>&lt;｜latest_reminder｜&gt;&lt;turn_mode .../&gt;</code> forks <b>only the final KV block</b> across 16–128 parallel leaves.';
+  }
+
+  // Render KV block strip
+  const totalVis = Math.min(48, rep.stats.pagedBlocks16);
+  const sharedVis = stockCmp ? 0 : Math.max(0, Math.round((rep.stats.sharedPrefixBlocks / rep.stats.pagedBlocks16) * totalVis));
+  const blkHtml = [];
+  for (let i = 0; i < totalVis; i++) {
+    const cls = stockCmp ? 'busted' : (i < sharedVis ? 'shared' : 'fork');
+    blkHtml.push(`<span class="kv-blk ${cls}" title="KV Block ${i} (${cls})">${i}</span>`);
+  }
+  document.getElementById('kv-blocks').innerHTML = blkHtml.join('');
+  document.getElementById('kv-map-label').textContent = stockCmp
+    ? '0% shared across effort tiers (Block 0 hash collision)'
+    : `${rep.stats.sharedPrefixBlocks} shared CoW blocks · ${Math.max(1, rep.stats.pagedBlocks16 - rep.stats.sharedPrefixBlocks)} tail-fork block(s)`;
+
+  // Render colored token stream
+  document.getElementById('token-stream').innerHTML = rep.segments.map(seg => {
+    const esc = escapeHtml(seg.text);
+    const classes = [];
+    if (seg.kind === 'special') classes.push('seg-special');
+    else if (seg.kind === 'system') classes.push('seg-system');
+    else if (seg.kind === 'effort-sys') classes.push('seg-effort-sys');
+    else if (seg.kind === 'observation') classes.push('seg-observation');
+    else if (seg.kind === 'cot') classes.push('seg-cot');
+    else if (seg.kind === 'tail-mode') classes.push('seg-tail-mode');
+    else classes.push('seg-user');
+    if (seg.train) classes.push('seg-train');
+    return `<span class="${classes.join(' ')}">${esc}</span>`;
+  }).join('');
+  window.__lastRenderedPrompt = rep.rendered;
+
+  // Update Jinja viewer
+  const src = serverTemplates[tplId] || (tplId === 'baffle-deepseek-v41' ? FALLBACK_DEEPSEEK_JINJA : FALLBACK_CHATML_JINJA);
+  window.__lastJinjaSource = src;
+  document.getElementById('jinja-viewer').innerHTML = renderJinjaSource(src);
+
+  // Update usage snippets
+  const modelFlag = tplId === 'baffle-deepseek-v41' ? 'deepseek-v4.1-flash-1214' : 'ripple-65b-preview';
+  document.getElementById('cmd-cli').textContent =
+    `# View guided template card + rendered token stream in terminal:\n` +
+    `baffle forge template -m ${modelFlag}\n\n` +
+    `# Print raw Hugging Face Jinja2 source or export chat_template.jinja + tokenizer_config.json:\n` +
+    `baffle forge template -m ${modelFlag} --raw\n` +
+    `baffle forge template -m ${modelFlag} --export ./hf_template_bundle`;
+
+  document.getElementById('cmd-hf-py').textContent =
+    `from transformers import AutoTokenizer\n\n` +
+    `tok = AutoTokenizer.from_pretrained("./hf_template_bundle", trust_remote_code=True)\n` +
+    `prompt = tok.apply_chat_template(\n` +
+    `    messages,\n` +
+    `    tokenize=False,\n` +
+    `    add_generation_prompt=True,\n` +
+    `    enable_ops=${kw.enable_ops ? 'True' : 'False'},\n` +
+    `    enable_tx=${kw.enable_tx ? 'True' : 'False'},\n` +
+    `    enable_engineer=${kw.enable_engineer ? 'True' : 'False'},\n` +
+    `    enable_thinking=${kw.enable_thinking ? 'True' : 'False'},\n` +
+    `    reasoning_effort=${kw.reasoning_effort},\n` +
+    `    tail_turn_mode=${kw.tail_turn_mode ? 'True' : 'False'},\n` +
+    `    agentic_mode="${kw.agentic_mode}",\n` +
+    `)`;
+
+  document.getElementById('cmd-vllm').textContent =
+    `vllm serve deepseek-ai/DeepSeek-V4.1-Flash-1214 \\\n` +
+    `  --tensor-parallel-size 4 \\\n` +
+    `  --max-model-len 131072 \\\n` +
+    `  --max-num-seqs 128 \\\n` +
+    `  --enable-prefix-caching \\\n` +
+    `  --generation-config vllm \\\n` +
+    `  --chat-template baffle_modal/templates/baffle_deepseek_v41.jinja`;
+}
+
+function loadScenario(scen) {
+  activeScenarioId = scen.id;
+  document.getElementById('sel-template').value = scen.templateId;
+  document.getElementById('kw-ops').checked = Boolean(scen.kwargs.enable_ops);
+  document.getElementById('kw-tx').checked = Boolean(scen.kwargs.enable_tx);
+  document.getElementById('kw-eng').checked = Boolean(scen.kwargs.enable_engineer);
+  document.getElementById('kw-think').checked = scen.kwargs.enable_thinking !== false;
+  document.getElementById('kw-tail').checked = Boolean(scen.kwargs.tail_turn_mode);
+  document.getElementById('kw-drop').checked = scen.kwargs.drop_thinking !== false;
+  document.getElementById('kw-effort').value = String(scen.kwargs.reasoning_effort ?? 25);
+  document.getElementById('kw-agentic').value = scen.kwargs.agentic_mode ?? '';
+  document.getElementById('kw-role').value = scen.kwargs.turn_role || 'candidate';
+  document.getElementById('kw-lens').value = scen.kwargs.turn_lens ?? '';
+  document.getElementById('kw-stock-cmp').checked = false;
+  document.getElementById('inp-messages').value = JSON.stringify(scen.messages, null, 2);
+
+  document.querySelectorAll('.scen-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.id === scen.id);
+  });
+  refreshView();
+}
+
+// Populate scenarios
+const sList = document.getElementById('scenario-list');
+SCENARIOS.forEach(s => {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'scen-btn';
+  btn.dataset.id = s.id;
+  btn.innerHTML = `<span class="t">${escapeHtml(s.title)}</span><span class="d">${escapeHtml(s.desc)}</span>`;
+  btn.addEventListener('click', () => loadScenario(s));
+  sList.appendChild(btn);
+});
+
+// Wire controls
+['sel-template', 'kw-ops', 'kw-tx', 'kw-eng', 'kw-think', 'kw-tail', 'kw-drop', 'kw-effort', 'kw-agentic', 'kw-role', 'kw-lens', 'kw-stock-cmp', 'inp-messages'].forEach(id => {
+  document.getElementById(id).addEventListener('input', refreshView);
+  document.getElementById(id).addEventListener('change', refreshView);
+});
+
+// Wire tabs
+document.querySelectorAll('.tab-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    const tab = btn.dataset.tab;
+    document.getElementById('pane-rendered').style.display = tab === 'rendered' ? '' : 'none';
+    document.getElementById('pane-jinja').style.display = tab === 'jinja' ? '' : 'none';
+    document.getElementById('pane-usage').style.display = tab === 'usage' ? '' : 'none';
+  });
+});
+
+// Wire section jumps in Jinja viewer
+document.querySelectorAll('[data-jump]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const needle = btn.dataset.jump;
+    const lines = document.querySelectorAll('#jinja-viewer .j-line');
+    for (const ln of lines) {
+      if (ln.textContent.includes(needle)) {
+        ln.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        ln.style.background = 'rgba(56, 189, 248, 0.22)';
+        setTimeout(() => { ln.style.background = ''; }, 1400);
+        break;
+      }
+    }
+  });
+});
+
+document.getElementById('btn-copy-rendered').addEventListener('click', () => {
+  navigator.clipboard?.writeText(window.__lastRenderedPrompt || '');
+});
+document.getElementById('btn-copy-jinja').addEventListener('click', () => {
+  navigator.clipboard?.writeText(window.__lastJinjaSource || '');
+});
+
+// Fetch authoritative full Jinja files when served by `baffle --port`
+fetch('/api/forge/templates')
+  .then(r => r.ok ? r.json() : null)
+  .then(data => {
+    if (data && data.ok && data.templates) {
+      for (const [k, v] of Object.entries(data.templates)) {
+        if (v && v.source) serverTemplates[k] = v.source;
+      }
+      document.getElementById('srv-badge').textContent = 'Live Baffle Studio Connected';
+      refreshView();
+    }
+  })
+  .catch(() => {});
+
+loadScenario(SCENARIOS[0]);
+</script>
+</body>
+</html>

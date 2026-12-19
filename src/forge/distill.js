@@ -41,7 +41,12 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import { buildBaffleSystemPrompt } from '../harness/prompt.js';
-import { stripResidualThinkTags } from '../harness/loop.js';
+import {
+  stripResidualThinkTags,
+  sanitizeReasoningContent,
+  hasUnquotedTagInReasoning,
+  LEAKED_PLAINTEXT_COT_RE,
+} from '../harness/loop.js';
 import { extractBfOps, transpileDsmlToBfOps } from '../harness/parser.js';
 import { SentinelSanitizer } from '../baffle/sanitizer.js';
 import { scanForRawSecrets } from '../baffle/leak_guard.js';
@@ -762,7 +767,9 @@ export function scoreDistillCandidate(cand, ctx = { mode: 'chat' }) {
 
   const rawCombined = String(cand?.text || '');
   const stripped = stripResidualThinkTags(rawCombined);
-  const extractedThinking = String(cand?.thinking || stripped.extractedThink || stripped.extractedThinking || '').trim();
+  const extractedThinking = sanitizeReasoningContent(
+    String(cand?.thinking || stripped.extractedThink || stripped.extractedThinking || '').trim(),
+  );
   let cleanBody = stripped.cleanText.trim();
 
   // Check `finishReason === 'length'` BEFORE `empty_or_truncated`! Always-reasoning models (e.g. Ergo)
@@ -1985,6 +1992,21 @@ export function validateDatasetRecord(row, { kind = 'auto', index = 0 } = {}) {
     .join('\n');
   if (FOREIGN_HARNESS_TAG_RE.test(unquotedCheckBlob) || VENDOR_TOOL_BLEED_RE.test(unquotedCheckBlob)) {
     issues.push(`row[${index}]: foreign tool/RL harness tag bleed (<tool_call>/<search>/<answer>/<tools>)`);
+  }
+
+  // 2b. Guard against plain-text CoT preambles ("Thinking Process:") in visible assistant turns
+  //     and unquoted `</think>` / `<da_ops` leaks inside banked `reasoning_content` / `chosenReasoning`.
+  if (effKind === 'sft' || effKind === 'dpo') {
+    const asstContents =
+      effKind === 'dpo'
+        ? [...nonSys.filter((m) => m.role === 'assistant').map((m) => m.content), String(row.chosen || '')]
+        : nonSys.filter((m) => m.role === 'assistant').map((m) => m.content);
+    if (asstContents.some((c) => LEAKED_PLAINTEXT_COT_RE.test(c))) {
+      issues.push(`row[${index}]: leaked plain-text CoT preamble ("Thinking Process:") in assistant content`);
+    }
+    if (reasoningParts.some((rc) => hasUnquotedTagInReasoning(rc))) {
+      issues.push(`row[${index}]: unquoted <think>/</think> or ops tag bleed inside reasoning_content`);
+    }
   }
 
   // 3. Expected sentinel token integrity (`@sym:EMAIL_01.` trailing punctuation bug!)

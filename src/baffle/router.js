@@ -124,7 +124,27 @@ export class BaffleRouter {
     return this.poolFactory(target);
   }
 
-  async *send({ system, messages, signal, isFollowUpStep = false, chatTemplateKwargs = undefined }) {
+  async *boost(boostOpts = {}) {
+    if (this.modalManager?.state === 'spawning' && this.modalManager.activeSpawnPromise) {
+      await this.modalManager.activeSpawnPromise;
+    }
+    const adapter = this.pickAdapter({ isFollowUpStep: Boolean(boostOpts.isFollowUpStep) });
+    if (typeof adapter.boost !== 'function') {
+      throw new Error(`Active provider "${adapter.name}" does not expose native /e2ee/chat/boost multiplexing`);
+    }
+    yield* adapter.boost(boostOpts);
+  }
+
+  async *send({
+    system,
+    messages,
+    signal,
+    maxTokens = undefined,
+    temperature = undefined,
+    reasoningEffort = undefined,
+    isFollowUpStep = false,
+    chatTemplateKwargs = undefined,
+  }) {
     // If an E2EE Modal cluster is actively mid-spawn, await its readiness instead of silently
     // leaking the operator's first prompt to the fallback cloud provider!
     if (this.modalManager?.state === 'spawning' && this.modalManager.activeSpawnPromise) {
@@ -178,6 +198,9 @@ export class BaffleRouter {
       system,
       messages,
       signal,
+      ...(maxTokens !== undefined ? { maxTokens } : {}),
+      ...(temperature !== undefined ? { temperature } : {}),
+      ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
       ...(chatTemplateKwargs ? { chatTemplateKwargs } : {}),
     });
   }

@@ -16,6 +16,7 @@ import { Box, Text, useInput } from 'ink';
 import Spinner from 'ink-spinner';
 import { renderSparkline } from './ForgeTrainPane.js';
 import { sanitizeTerminalLine, truncateInline } from './TxPane.js';
+import { BoostTilesPane, reduceBoostGridState } from './BoostTilesPane.js';
 
 const h = React.createElement;
 
@@ -143,6 +144,7 @@ export function createModalFlowStore(initial = {}) {
     taskDone: 0,
     taskTotal: 0,
     activeTask: null, // { id, index, total, bucketTokens, thinkingChars, textChars, preview, ttftMs, tokPerSec, startedAt }
+    boostGrid: null,
     taskRows: [],
     // `bench` mode fields
     benchIndex: 0,
@@ -269,8 +271,16 @@ function EvalBody({ snap, verbose, cols }) {
             active.tokPerSec > 0 ? ` · ${active.tokPerSec.toFixed(1)} tok/s` : '',
             ` · 💭 ${active.thinkingChars || 0}ch · out ${active.textChars || 0}ch`,
           ),
-          active.preview
+          active.preview && !snap.boostGrid
             ? h(Text, { color: 'gray', wrap: 'truncate-end' }, `  ${truncateInline(active.preview, Math.max(40, cols - 10))}`)
+            : null,
+          snap.boostGrid
+            ? h(BoostTilesPane, {
+                grid: snap.boostGrid,
+                columns: Math.max(72, cols - 6),
+                compact: true,
+                maxTilesPerPage: 4,
+              })
             : null,
         )
       : null,
@@ -438,7 +448,7 @@ function DflashBody({ snap }) {
   );
 }
 
-function JobBody({ snap }) {
+function JobBody({ snap, cols = 120 }) {
   const hw = snap.hw;
   return h(
     Box,
@@ -468,6 +478,13 @@ function JobBody({ snap }) {
               )
             : null,
         )
+      : null,
+    snap.boostGrid
+      ? h(BoostTilesPane, {
+          grid: snap.boostGrid,
+          columns: Math.max(72, cols - 4),
+          maxTilesPerPage: 8,
+        })
       : null,
     Array.isArray(snap.metrics) && snap.metrics.length > 0
       ? h(
@@ -604,7 +621,7 @@ export function ModalFlowPane({ store, onAbort }) {
         ? h(BenchBody, { snap })
         : snap.mode === 'dflash'
           ? h(DflashBody, { snap })
-          : h(JobBody, { snap }),
+          : h(JobBody, { snap, cols }),
     // Segregated Collapsible Modal Container Log Viewport
     showLogs && snap.logs.length > 0
       ? h(

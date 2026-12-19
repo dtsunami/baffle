@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -26,10 +27,12 @@ from pathlib import Path
 from typing import Any, Callable, Literal
 
 from baffle_modal.model_specs import (
+    BAFFLE_DEEPSEEK_V41_TEMPLATE,
     SOVEREIGN_CHATML_TEMPLATE,
     ModelFamilySpec,
     apply_harness_mode_to_messages,
     normalize_harness_template_kwargs,
+    resolve_baffle_chat_template_for_family,
 )
 
 WorkerVariant = Literal["ergo", "nightly", "stable"]
@@ -68,14 +71,18 @@ def is_inkling_repo(model_repo: str) -> bool:
     return "inkling" in low or "varloop" in low
 
 
-def compute_host_memory_mib(model_repo: str, tp_size: int) -> int:
-    """Size Modal container cgroup RAM so multi-GPU / 65B+ checkpoints never trigger cgroup page-cache reclaim thrash.
+def compute_host_memory_mib(model_repo: str, tp_size: int, *, for_training: bool = False) -> int:
+    """Size Modal container cgroup RAM so multi-GPU / 65B+ / 763B checkpoints never trigger cgroup page-cache reclaim thrash.
 
     vLLM's `weight_utils.py` reads physical host `/proc/meminfo` (~1015 GiB) and assumes the checkpoint fits
     in page cache; if the container's cgroup limit is 96 GiB (`98304` MiB) on a 120.7 GiB model (`Ripple-65B`),
     prefetching into page cache thrashes cgroup reclaim against the 9P Volume mount.
+    For sharded 763B `DeepSeek-V4.1` LoRA training (`for_training=True`), allocate `512 GiB` (`524288` MiB) so
+    frozen `189 GiB` `Engram` tables + 8-bit AdamW states + HF shard staging coexist comfortably in host DDR5.
     """
     low = model_repo.lower()
+    if for_training and (tp_size >= 4 or any(k in low for k in ("deepseek-v4", "ergo", "kimi-k3"))):
+        return 524288  # 512 GiB
     if tp_size >= 4 or any(k in low for k in ("deepseek-v4", "ergo", "kimi-k3")):
         return 393216  # 384 GiB
     if tp_size >= 2 or any(k in low for k in ("ripple", "ricursive", "65b", "70b")):
@@ -925,6 +932,185 @@ def compute_effective_ctx_and_offload(
     return effective_max_len, cpu_offload_gb
 
 
+_DSV41_HF_TO_CKPT_SUBSTR: tuple[tuple[str, str], ...] = (
+    (".self_attn.q_a_proj.", ".attn.wq_a."),
+    (".self_attn.q_b_proj.", ".attn.wq_b."),
+    (".self_attn.kv_a_proj_with_mqa.", ".attn.wkv."),
+    (".self_attn.o_a_proj.", ".attn.wo_a."),
+    (".self_attn.o_proj.", ".attn.wo_b."),
+    (".mlp.shared_experts.gate_proj.", ".ffn.shared_experts.w1."),
+    (".mlp.shared_experts.up_proj.", ".ffn.shared_experts.w3."),
+    (".mlp.shared_experts.down_proj.", ".ffn.shared_experts.w2."),
+    (".mlp.shared_expert.gate_proj.", ".ffn.shared_experts.w1."),
+    (".mlp.shared_expert.up_proj.", ".ffn.shared_experts.w3."),
+    (".mlp.shared_expert.down_proj.", ".ffn.shared_experts.w2."),
+    (".mlp.gate_proj.", ".ffn.w1."),
+    (".mlp.up_proj.", ".ffn.w3."),
+    (".mlp.down_proj.", ".ffn.down_proj."),
+)
+
+
+def remap_deepseek_v41_lora_tensor_key(key: str) -> str:
+    """Translate an Unsloth/HF PEFT `DeepseekV41ForCausalLM` tensor key into the native
+    `DeepSeek-V4.1` checkpoint namespace expected by vLLM's `DeepseekV41ForCausalLM`
+    (`vllm/models/deepseek_v41/nvidia/vl_model.py` -> `hf_to_vllm_mapper`).
+
+    Why this is required (`CP-4` live `4xB200` finding):
+      - HF/Unsloth wraps `DeepseekV41` using Llama/V3-style module paths:
+        `base_model.model.model.layers.{i}.self_attn.{q_a_proj,q_b_proj}` and
+        `base_model.model.model.layers.{i}.mlp.shared_experts.{gate_proj,up_proj,down_proj}`.
+      - vLLM's native `DeepseekV41ForCausalLM` builds `language_model.model.layers.{i}.attn.{fused_wqa_wkv,wq_b}`
+        and `ffn.shared_experts.{gate_up_proj,down_proj}`, and its `hf_to_vllm_mapper` maps from
+        DeepSeek-V4.1's raw checkpoint namespace (`layers.{i}.attn.{wq_a,wkv,wq_b}`,
+        `layers.{i}.ffn.shared_experts.{w1,w2,w3}` -> `down_proj`).
+    """
+    out = key
+    if out.startswith("base_model.model.model.layers."):
+        out = "base_model.model.layers." + out[len("base_model.model.model.layers.") :]
+    elif out.startswith("model.model.layers."):
+        out = "model.layers." + out[len("model.model.layers.") :]
+    for old_sub, new_sub in _DSV41_HF_TO_CKPT_SUBSTR:
+        if old_sub in out:
+            out = out.replace(old_sub, new_sub)
+            break
+    return out
+
+
+def _is_deepseek_v41_native_vllm_arch(local_model_dir: str | Path, model_repo: str, family_spec: ModelFamilySpec) -> bool:
+    if family_spec.family != "deepseek_frontier":
+        return False
+    cfg_p = Path(local_model_dir) / "config.json"
+    if cfg_p.is_file():
+        try:
+            cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+            mtype = str(cfg.get("model_type") or "").lower()
+            archs = [str(a) for a in (cfg.get("architectures") or [])]
+            return mtype in ("deepseek_v4", "deepseek_v4_text", "deepseek_v41", "deepseek_v41_text") or any(
+                "DeepseekV4" in a for a in archs
+            )
+        except (OSError, ValueError):
+            pass
+    low_repo = model_repo.lower()
+    return "deepseek-v4" in low_repo
+
+
+def stage_vllm_compatible_lora_dir(
+    *,
+    lora_dir: Path,
+    lora_name: str,
+    local_model_dir: str | Path,
+    model_repo: str,
+    family_spec: ModelFamilySpec,
+    staging_root: Path = Path("/tmp/baffle_vllm_loras"),
+    log_prefix: str = "[baffle-modal]",
+) -> Path:
+    """Zero-copy-payload NVMe LoRA adapter normalizer for vLLM `--enable-lora`.
+
+    For `DeepseekV41ForCausalLM` (`deepseek_v41`), rewrites ONLY the JSON header of
+    `adapter_model.safetensors` (8-byte aligned, preserving raw BF16/FP32 tensor buffers
+    and `data_offsets` byte-for-byte in <0.15s) + `adapter_config.json["target_modules"]`
+    into `/tmp/baffle_vllm_loras/<lora_name>`, leaving `/cache/loras/<lora_name>` intact
+    for HF/PEFT `--resume` and `--opd-self` training!
+    """
+    if not _is_deepseek_v41_native_vllm_arch(local_model_dir, model_repo, family_spec):
+        return lora_dir
+
+    sf_src = lora_dir / "adapter_model.safetensors"
+    acfg_src = lora_dir / "adapter_config.json"
+    if not sf_src.is_file() or not acfg_src.is_file():
+        return lora_dir
+
+    try:
+        with open(sf_src, "rb") as fh:
+            len_bytes = fh.read(8)
+            if len(len_bytes) < 8:
+                return lora_dir
+            old_hlen = struct.unpack("<Q", len_bytes)[0]
+            old_hdr = json.loads(fh.read(old_hlen).decode("utf-8"))
+    except (OSError, ValueError, struct.error):
+        return lora_dir
+
+    tensor_keys = [k for k in old_hdr.keys() if k != "__metadata__"]
+    remapped_map = {k: remap_deepseek_v41_lora_tensor_key(k) for k in tensor_keys}
+    needs_tensor_remap = any(new_k != old_k for old_k, new_k in remapped_map.items())
+
+    try:
+        acfg = json.loads(acfg_src.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return lora_dir
+
+    # Compute exact vLLM post-mapper leaf `target_modules` present in the adapter tensors
+    # (`wq_a`, `wq_b`, `wkv`, `wo_b`, `w1`, `w3`, `down_proj`).
+    vllm_leaf_targets: set[str] = set()
+    for new_k in remapped_map.values():
+        parts = new_k.split(".")
+        if len(parts) >= 3 and parts[-2] in ("lora_A", "lora_B"):
+            leaf = parts[-3]
+            if leaf == "w2" and ".shared_experts.w2." in new_k:
+                vllm_leaf_targets.add("down_proj")
+            else:
+                vllm_leaf_targets.add(leaf)
+
+    cur_targets = acfg.get("target_modules")
+    sorted_vllm_targets = sorted(vllm_leaf_targets)
+    base_path_str = str(acfg.get("base_model_name_or_path") or "")
+    needs_cfg_remap = (
+        needs_tensor_remap
+        or (sorted_vllm_targets and cur_targets != sorted_vllm_targets)
+        or base_path_str.startswith(("/__modal/", "/tmp/"))
+    )
+    if not needs_cfg_remap:
+        return lora_dir
+
+    dst_dir = staging_root / lora_name
+    dst_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Rewrite 8-byte-aligned `adapter_model.safetensors` header while streaming raw tensor bytes untouched
+    new_hdr: dict[str, Any] = {}
+    if "__metadata__" in old_hdr:
+        new_hdr["__metadata__"] = old_hdr["__metadata__"]
+    for old_k, meta_val in old_hdr.items():
+        if old_k == "__metadata__":
+            continue
+        new_hdr[remapped_map[old_k]] = meta_val
+
+    raw_hdr_bytes = json.dumps(new_hdr, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    pad_len = (8 - (len(raw_hdr_bytes) % 8)) % 8
+    padded_hdr_bytes = raw_hdr_bytes + (b" " * pad_len)
+
+    sf_dst = dst_dir / "adapter_model.safetensors"
+    with open(sf_src, "rb") as src_f, open(sf_dst, "wb") as dst_f:
+        src_f.seek(8 + old_hlen)
+        dst_f.write(struct.pack("<Q", len(padded_hdr_bytes)))
+        dst_f.write(padded_hdr_bytes)
+        shutil.copyfileobj(src_f, dst_f, length=16 * 1024 * 1024)
+
+    # 2. Write normalized `adapter_config.json` and copy companion tokenizer / template files
+    new_acfg = dict(acfg)
+    if sorted_vllm_targets:
+        new_acfg["target_modules"] = sorted_vllm_targets
+    if base_path_str.startswith(("/__modal/", "/tmp/")):
+        new_acfg["base_model_name_or_path"] = model_repo
+    (dst_dir / "adapter_config.json").write_text(json.dumps(new_acfg, indent=2) + "\n", encoding="utf-8")
+
+    for extra_fn in (
+        "chat_template.jinja",
+        "tokenizer_config.json",
+        "tokenizer.json",
+        "special_tokens_map.json",
+    ):
+        src_extra = lora_dir / extra_fn
+        if src_extra.is_file():
+            shutil.copy2(src_extra, dst_dir / extra_fn)
+
+    print(
+        f"{log_prefix} Staged vLLM DeepSeek-V4.1 LoRA '{lora_name}' -> {dst_dir} "
+        f"({len(tensor_keys)} tensors, target_modules={sorted_vllm_targets})",
+        flush=True,
+    )
+    return dst_dir
+
+
 def build_vllm_serve_cmd(
     *,
     local_model_dir: str,
@@ -943,6 +1129,9 @@ def build_vllm_serve_cmd(
     loop_passes: int = 0,
     fp8_kv: bool = False,
     concurrency: int = 32,
+    total_cluster_vram_gib: int = 0,
+    max_num_seqs_override: int = 0,
+    enable_protocol_logits: bool = False,
     chatml_template_path: Path = Path("/tmp/sovereign_chatml.jinja"),
     write_template_file: bool = True,
 ) -> list[str]:
@@ -954,7 +1143,16 @@ def build_vllm_serve_cmd(
         eff_max_seqs = str(min(max(8, concurrency), 16 if is_inkling else 128))
     else:
         eff_gpu_util = "0.96" if ctx_len >= 524288 else "0.92"
-        eff_max_seqs = "8" if ctx_len >= 524288 else ("8" if (is_inkling or ctx_len >= 262144) else "16")
+        if max_num_seqs_override > 0:
+            eff_max_seqs = str(int(max_num_seqs_override))
+        elif ctx_len >= 524288 or is_inkling or ctx_len >= 262144:
+            eff_max_seqs = "8"
+        elif total_cluster_vram_gib >= 400 and cpu_offload_gb == 0:
+            # `4xB200` (712 GiB HBM3e, 5.78M KV slots on DeepSeek-V4.1 MLA) & `4xB300` (1,070 GiB):
+            # unlock `B=128` concurrent sequences for Multi-Trunk KV-Forest boosting (`ds1214_agent.md` §3.1)!
+            eff_max_seqs = "128"
+        else:
+            eff_max_seqs = "16"
 
     cmd: list[str] = [
         "vllm",
@@ -1038,7 +1236,18 @@ def build_vllm_serve_cmd(
                     lora_rank = max(16, int(json.loads(acfg_p.read_text(encoding="utf-8")).get("r") or 16))
                 except (OSError, ValueError, TypeError):
                     lora_rank = 64
-            cmd += ["--enable-lora", "--max-lora-rank", str(lora_rank), "--lora-modules", f"{lora_name}={lora_dir}"]
+            eff_lora_dir = (
+                stage_vllm_compatible_lora_dir(
+                    lora_dir=lora_dir,
+                    lora_name=lora_name,
+                    local_model_dir=local_model_dir,
+                    model_repo=model_repo,
+                    family_spec=family_spec,
+                )
+                if write_template_file
+                else lora_dir
+            )
+            cmd += ["--enable-lora", "--max-lora-rank", str(lora_rank), "--lora-modules", f"{lora_name}={eff_lora_dir}"]
             if (lora_dir / "chat_template.jinja").is_file():
                 lora_tpl_p = lora_dir / "chat_template.jinja"
                 use_upgraded_sovereign = False
@@ -1058,28 +1267,35 @@ def build_vllm_serve_cmd(
     uses_sovereign_tpl = bool(
         family_spec.inject_sovereign_chatml or getattr(family_spec, "use_sovereign_template_on_lora", False)
     )
+    uses_deepseek_v41_tpl = family_spec.family == "deepseek_frontier"
+    desired_serve_tpl = resolve_baffle_chat_template_for_family(family_spec)
+    eff_tpl_path = (
+        Path("/tmp/baffle_deepseek_v41.jinja")
+        if (uses_deepseek_v41_tpl and chatml_template_path == Path("/tmp/sovereign_chatml.jinja"))
+        else chatml_template_path
+    )
     if serving_merged and (Path(local_model_dir) / "chat_template.jinja").is_file():
         merged_tpl_p = Path(local_model_dir) / "chat_template.jinja"
-        # Refresh NVMe-staged Sovereign ChatML templates (`<harness_mode `) with latest `SOVEREIGN_CHATML_TEMPLATE`
-        # so already-merged Volume checkpoints immediately gain `prefill_thinking` Pass-2 continuation!
-        if write_template_file and uses_sovereign_tpl and str(local_model_dir).startswith("/tmp/"):
+        # Refresh NVMe-staged Baffle templates (`<harness_mode `) with latest `desired_serve_tpl`
+        # so already-merged Volume checkpoints immediately gain `prefill_thinking` & `last_human_user` upgrades!
+        if write_template_file and desired_serve_tpl and str(local_model_dir).startswith("/tmp/"):
             try:
                 cur_tpl = merged_tpl_p.read_text(encoding="utf-8")
-                if "<harness_mode " in cur_tpl and cur_tpl != SOVEREIGN_CHATML_TEMPLATE:
-                    merged_tpl_p.write_text(SOVEREIGN_CHATML_TEMPLATE, encoding="utf-8")
+                if (uses_deepseek_v41_tpl or "<harness_mode " in cur_tpl) and cur_tpl != desired_serve_tpl:
+                    merged_tpl_p.write_text(desired_serve_tpl, encoding="utf-8")
             except OSError:
                 pass
         lora_supplied_template = True
         cmd += ["--chat-template", str(merged_tpl_p)]
 
-    if not lora_supplied_template and uses_sovereign_tpl:
+    if not lora_supplied_template and desired_serve_tpl:
         if write_template_file:
             try:
-                chatml_template_path.parent.mkdir(parents=True, exist_ok=True)
-                chatml_template_path.write_text(SOVEREIGN_CHATML_TEMPLATE, encoding="utf-8")
+                eff_tpl_path.parent.mkdir(parents=True, exist_ok=True)
+                eff_tpl_path.write_text(desired_serve_tpl, encoding="utf-8")
             except OSError:
                 pass
-        cmd += ["--chat-template", str(chatml_template_path)]
+        cmd += ["--chat-template", str(eff_tpl_path)]
 
     if family_spec.disable_multimodal_images and not is_inkling:
         cmd += ["--limit-mm-per-prompt", '{"image":0,"video":0}']
@@ -1145,7 +1361,22 @@ def build_vllm_serve_cmd(
     if getattr(family_spec, "unified_tool_call_parser", None):
         cmd += ["--enable-auto-tool-choice", "--tool-call-parser", str(family_spec.unified_tool_call_parser)]
 
+    if enable_protocol_logits:
+        cmd += ["--logits-processors", "baffle_modal.protocol_logits:BaffleVllmLogitsProcessor"]
+
     return cmd
+
+
+def probe_vllm_protocol_logits_support() -> bool:
+    """Return True when the active container's `vllm serve` CLI supports V1 `--logits-processors`."""
+    if os.environ.get("BAFFLE_DISABLE_PROTOCOL_LOGITS", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    try:
+        import vllm.v1.sample.logits_processor as _lp_mod
+
+        return hasattr(_lp_mod, "LogitsProcessor")
+    except Exception:
+        return False
 
 
 def summarize_vllm_fatal_tail(err_tail: str) -> str:
@@ -1267,6 +1498,7 @@ def build_vllm_chat_payload(
     top_p: float | None = None,
     top_k: int | None = None,
     presence_penalty: float | None = None,
+    seed: int | None = None,
     bad_words: list[str] | None = None,
     stop_token_ids: list[int] | tuple[int, ...] | None = None,
     reasoning_effort: str = "low",
@@ -1298,9 +1530,9 @@ def build_vllm_chat_payload(
     )
     eff_re = str(raw_re if raw_re is not None else "").strip().lower()
     if family_spec.supports_reasoning_effort_kwarg:
-        if isinstance(raw_re, int) and not isinstance(raw_re, bool) and 1 <= raw_re <= 100:
+        if isinstance(raw_re, int) and not isinstance(raw_re, bool) and 0 <= raw_re <= 100:
             chat_tpl_kw["reasoning_effort"] = raw_re
-        elif eff_re.isdigit() and 1 <= int(eff_re) <= 100:
+        elif eff_re.isdigit() and 0 <= int(eff_re) <= 100:
             chat_tpl_kw["reasoning_effort"] = int(eff_re)
         else:
             chat_tpl_kw["reasoning_effort"] = eff_re or "low"
@@ -1316,8 +1548,10 @@ def build_vllm_chat_payload(
     else:
         if family_spec.supports_enable_thinking_kwarg and "enable_thinking" in norm_harness_kw:
             chat_tpl_kw["enable_thinking"] = norm_harness_kw["enable_thinking"]
-        if family_spec.family == "deepseek_frontier" and "drop_thinking" in norm_harness_kw:
-            chat_tpl_kw["drop_thinking"] = norm_harness_kw["drop_thinking"]
+        if family_spec.family == "deepseek_frontier":
+            for _ds_k in ("drop_thinking", "tail_turn_mode", "turn_role", "turn_lens", "agentic_mode", "allow_dsml"):
+                if _ds_k in norm_harness_kw:
+                    chat_tpl_kw[_ds_k] = norm_harness_kw[_ds_k]
         pf_think = norm_harness_kw.get("prefill_thinking") or ""
         pf_asst = norm_harness_kw.get("prefill_assistant") or ""
         if pf_think or pf_asst:
@@ -1377,6 +1611,8 @@ def build_vllm_chat_payload(
         payload["top_k"] = eff_top_k
     if eff_pp is not None:
         payload["presence_penalty"] = eff_pp
+    if seed is not None:
+        payload["seed"] = int(seed)
     if continue_final_msg:
         payload["continue_final_message"] = True
         payload["add_generation_prompt"] = False
