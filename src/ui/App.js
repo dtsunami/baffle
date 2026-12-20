@@ -1,12 +1,26 @@
 /**
- * `baffle` Interactive Ink REPL App (`src/ui/App.js`).
+ * `baffle` Interactive Ink TUI App (`src/ui/App.js`).
  *
- * OpenRouter-equivalent live streaming UX across ALL providers AND `modal-e2ee(4xh100|4xb200)`:
- *   - Live Thinking / Reasoning Stream Box (`💭 thinking…`, auto-collapsing to summary line on turn end)
- *   - Live Token Streaming + Real-Time `TTFT` & `tok/s` Telemetry
- *   - Live Sentinel Hydration (`@sym:*` hydrated locally for operator; `@vault:*` never shown)
- *   - Irreversible Op Approval Gate + Animated Luby-Transform Fountain-QR Pane
+ * Pure ESM (`React.createElement` — zero JSX compiler needed!), combining:
+ *   1. All `baffle` Security & Multi-Modal Panes:
+ *      - Sentinel Hydration (`@sym:*` local, `@vault:*` protected)
+ *      - Modal E2EE KV-Forest 128-Thread CoT Tiles (`BoostTilesPane` + `BoostClusterChoiceGate`)
+ *      - `ModalFlowPane`, `ForgeTrainPane`, `SipSwitchboardPane`, `FountainQrPane`, `TxPane`
+ *   2. Full `davai` Terminal UX Polish:
+ *      - ANSI Markdown + `cli-highlight` code blocks (`renderMarkdown`) in `<Static>` scrollback
+ *      - Live `HighlightedInput` composer (Fish/Zsh `$PATH` & file-existence validation, `@path`,
+ *        `@vault:<slug>`, `@sym:<ID>`, `[[paste#N]]`, and `/slash` command coloring)
+ *      - Persistent `$` Shell Mode (`Ctrl+G` or `$` / `sh`) & one-shot `sh <cmd>` / `$ <cmd>`
+ *      - Live `PerfHud` (`▁▂▃▄▅▆▇█` sparkline, live/avg/peak `tok/s`, `TTFT`, `⚡spec`)
+ *      - Collapsible `ThinkingBox` (`Ctrl+O` expand/collapse, `Alt+A` KV-cached `act_now` cut,
+ *        `Alt+↑/↓` / `Alt+=/Alt+-` / modified mouse wheel live `<think>` & output budget stepping)
+ *      - Interactive `ApprovalPane` with `[e]` inline command editing & `[a]` session YOLO
+ *      - Interactive `ThroughputPane` (`Ctrl+T`), `ContextPane` (`Ctrl+K`), `ArtifactPane` (`Ctrl+A`),
+ *        `ModelPane` (`/model`), `KeyPane` (`/keys`), and `EnvPane` (`/env`)
+ *      - Mid-stream `! <steer>` immediate interrupt steering vs normal queued steering
  */
+import fs from 'node:fs';
+import path from 'node:path';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Box, Text, Static, useApp, useInput, useStdout } from 'ink';
 import Spinner from 'ink-spinner';
@@ -20,180 +34,234 @@ import {
   extractSubProgress,
   renderProgressBar,
 } from './ModalFlowPane.js';
-import { TxPane, formatPreviewBlock, truncateInline } from './TxPane.js';
+import {
+  TxPane,
+  formatPreviewBlock,
+  safeSlice,
+  sanitizeTerminalLine,
+  truncateInline,
+} from './TxPane.js';
 import { SipSwitchboardPane } from './SipSwitchboardPane.js';
 import { BoostTilesPane, BoostClusterChoiceGate, reduceBoostGridState } from './BoostTilesPane.js';
+import { PerfHud } from './PerfHud.js';
+import { ThinkingBox } from './ThinkingBox.js';
+import { StatusBar } from './StatusBar.js';
+import { ApprovalPane } from './ApprovalPane.js';
+import { ThroughputPane } from './ThroughputPane.js';
+import { ContextPane } from './ContextPane.js';
+import { ArtifactPane } from './ArtifactPane.js';
+import { ModelPane, KeyPane, EnvPane } from './ConfigPanes.js';
+import { HighlightedInput } from './highlight.js';
+import { renderMarkdown } from './markdown.js';
+import { stripBfOpsForDisplay } from '../harness/parser.js';
+import { colors, glyphs } from './theme.js';
+
+/** Coalesce streaming token deltas to ~30fps so fast SSE bursts never saturate Ink/V8 on the main thread. */
+const STREAM_FRAME_MS = 33;
+import {
+  SLASH_COMMANDS,
+  completeInput,
+  completeSlashCommand,
+} from './complete.js';
+import {
+  applyBaffleBudgetControl,
+  formatOutBudget,
+  formatThinkBudget,
+  stepOutBudget,
+  stepThinkBudget,
+} from './budgets.js';
+
+export { SLASH_COMMANDS, completeSlashCommand };
 
 const h = React.createElement;
-const COMPOSER_RESERVED_CTRL = new Set(['x']);
+
+/** Ctrl keys intercepted as TUI mode/pane toggles rather than text editing actions. */
+const COMPOSER_RESERVED_CTRL = new Set(['x', 'g', 't', 'k', 'o']);
+
 let nextId = 1;
 
-/** Grounded slash command table for tab completion (strictly matches `commands.js` handlers!). */
-const SLASH_COMMANDS = [
-  { cmd: '/help', desc: 'command reference' },
-  { cmd: '/exit', desc: 'wipe RAM keys, kill GPU & exit' },
-  { cmd: '/quit', desc: 'wipe RAM keys, kill GPU & exit' },
-  { cmd: '/clear', desc: 'drop in-memory conversation context' },
-  { cmd: '/history', desc: 'recent prompts across sessions' },
-  { cmd: '/replay', desc: 're-run a prompt from /history' },
-  { cmd: '/context', desc: 'token usage breakdown & paste manager', subs: ['drop-pastes'] },
-  { cmd: '/compact', desc: 'manual context compaction trigger' },
-  { cmd: '/tps', desc: 'per-turn TTFT & tok/s throughput rollup' },
-  { cmd: '/sessions', desc: 'list recent sentinel-redacted sessions' },
-  { cmd: '/stream', desc: 'read back Turn-N streamed <think> reasoning' },
-  { cmd: '/keys', desc: 'configure provider API keys', subs: ['anthropic', 'openrouter', 'gemini', 'openai', 'grok'] },
-  { cmd: '/env', desc: 'switch ~/.baffle/.env.<profile>' },
-  { cmd: '/config', desc: 'inspect resolved config & posture' },
-  { cmd: '/yolo', desc: 'toggle auto-approve on irreversible ops', subs: ['on', 'off'] },
-  { cmd: '/doctor', desc: 'environment & security posture check' },
-  { cmd: '/status', desc: 'session, vault, router, SIP, Modal & P2P state' },
-  { cmd: '/audit', desc: 'verify SHA-256 receipt hash chain' },
-  { cmd: '/vault', desc: 'Argon2id secret vault', subs: ['unlock', 'set', 'list', 'lock', 'wipe'] },
-  {
-    cmd: '/2fa',
-    desc: 'offline iPhone Pocket TOTP, Acoustic 2FA chirp & voip.ms SMS codes',
-    subs: ['setup', 'add', 'code', 'verify', 'sms', 'remove', 'disable', 'help'],
-  },
-  { cmd: '/totp', desc: 'alias for /2fa authenticator', subs: ['setup', 'add', 'code', 'verify', 'sms', 'remove'] },
-  { cmd: '/obfuscate', desc: 'sentinel redaction level', subs: ['off', 'pii', 'full-ast', 'term'] },
-  { cmd: '/tx', desc: 'Code Mode JS REPL & toggle', subs: ['on', 'off', 'status', 'state', '--state', '--clear-state', '--prompt'] },
-  { cmd: '/repl', desc: 'open Code Mode tx REPL pane', subs: ['on', 'off', 'state', '--clear-state'] },
-  { cmd: '/agentic', desc: 'solo (B=1), Multi-Trunk KV-Forest boost (16..128), or shard Map-Reduce', subs: ['solo', 'boost', 'shard', 'tiles', 'status'] },
-  { cmd: '/shard', desc: 'ZDR multi-provider turn rotation', subs: ['on', 'off'] },
-  { cmd: '/sovereign', desc: 'hard-block 3rd-party clouds', subs: ['on', 'off'] },
-  { cmd: '/chaff', desc: 'synthetic decoy queries per turn', subs: ['0', '1', '2', '3', '4'] },
-  {
-    cmd: '/canary',
-    desc: 'Anti-ARTEX & crypto wallet traps, Pi cluster & replay',
-    subs: ['status', 'personas', 'plant', 'test', 'tarpit', 'sessions', 'replay', 'cluster', 'unlock'],
-  },
-  { cmd: '/model', desc: 'switch model, pair, effort, or teardown', subs: ['pair', 'unpair', 'effort', 'teardown'] },
-  { cmd: '/modal', desc: 'ephemeral E2EE Modal GPU cluster', subs: ['spawn', 'up', 'status', 'logs', 'bench', 'hf-token', 'kill', 'down', 'teardown'] },
-  { cmd: '/forge', desc: 'sovereign LoRA SFT/cDPO & eval', subs: ['profiles', 'dataset', 'cache', 'inspect', 'train', 'resume', 'merge', 'studio', 'jobs', 'diag', 'ctl', 'eval'] },
-  {
-    cmd: '/sip',
-    desc: 'adversarial SIP shield, cell forwarder & thread UI',
-    subs: [
-      'pane',
-      'check',
-      'setup',
-      'forward',
-      'screen',
-      'notify',
-      'book',
-      'books',
-      'threads',
-      'log',
-      'attach',
-      'simulate',
-      'hardening',
-      'asterisk',
-      'listen',
-      'call',
-      'say',
-      'dtmf',
-      'takeover',
-      'hangup',
-      'status',
-    ],
-  },
-  { cmd: '/maneuver', desc: 'Standing-Mandate anti-friction maneuvers', subs: ['list', 'run', 'runs'] },
-  { cmd: '/mail', desc: 'catch-all statutory email & deadlines', subs: ['status', 'dns', 'poll', 'complaint'] },
-  { cmd: '/rendezvous', desc: 'speakerphone cell-call -> P2P SRTP link', subs: ['init', 'join', 'verify-sas', 'status', 'close'] },
-  { cmd: '/sync', desc: 'air-gap iPhone Pocket & Fountain-QR sync', subs: ['pickup', 'dropoff', 'fountain', 'pocket', 'dsss-tx', 'css-tx', 'dsss-rx'] },
-  { cmd: '/modem', desc: 'encrypted AFSK/BPSK/QPSK/DSSS/CSS modem', subs: ['devices', 'test', 'send'] },
-];
-
-/**
- * Tab completion for slash commands and their subcommands.
- * Returns the shape `useLineEditor` expects: null, a single replacement,
- * or a multi-item cycle menu.
- */
-export function completeSlashCommand(value, cursor) {
-  if (!value.startsWith('/')) return null;
-  const typed = value.slice(0, cursor);
-  const spaceIdx = typed.indexOf(' ');
-
-  if (spaceIdx === -1) {
-    // Top-level command completion.
-    const matches = SLASH_COMMANDS.filter((c) => c.cmd.startsWith(typed));
-    if (matches.length === 0) return null;
-    if (matches.length === 1) {
-      const insert = matches[0].cmd + ' ';
-      return { value: insert + value.slice(cursor), cursor: insert.length };
-    }
-    return {
-      value,
-      cursor,
-      replaceRange: [0, cursor],
-      items: matches.map((c) => ({ label: c.cmd, insert: c.cmd + ' ', desc: c.desc })),
-    };
+function renderStaticItem(item) {
+  if (item.role === 'user') {
+    const isShell = item.kind === 'shell';
+    const isTx = item.kind === 'tx';
+    const prefix = isShell ? '$ ' : isTx ? 'tx❯ ' : `${glyphs.prompt} `;
+    const col = isShell ? colors.ok : isTx ? colors.op : colors.user;
+    return h(
+      Box,
+      { key: item.id, paddingX: 1, marginTop: 1 },
+      h(Text, { color: col, bold: true }, prefix),
+      h(Text, { color: 'white', bold: true }, item.text),
+    );
+  }
+  if (item.role === 'assistant') {
+    return h(
+      Box,
+      { key: item.id, paddingX: 1, marginTop: 1, flexDirection: 'column' },
+      h(Text, {}, renderMarkdown(item.text)),
+    );
+  }
+  if (item.role === 'paste') {
+    const previewLines = String(item.text || '').split(/\r?\n/);
+    const clipped =
+      previewLines.length > 8
+        ? `${previewLines.slice(0, 8).join('\n')}\n… (+${previewLines.length - 8} more redacted lines)`
+        : previewLines.join('\n');
+    return h(
+      Box,
+      { key: item.id, paddingX: 1, marginTop: 1, flexDirection: 'column' },
+      h(Text, { color: colors.op, bold: true }, `  📋 ${item.sentinel || `[paste #${item.n}]`} (${item.lines} lines · redacted)`),
+      clipped ? h(Text, { color: colors.dim }, `    ${clipped.replace(/\n/g, '\n    ')}`) : null,
+    );
+  }
+  if (item.role === 'shell') {
+    return h(
+      Box,
+      { key: item.id, paddingX: 1, flexDirection: 'column' },
+      h(
+        Text,
+        { color: item.ok ? colors.dim : colors.err },
+        `  ${item.ok ? glyphs.ok : glyphs.err} exit ${item.exitCode} (${item.durationMs}ms)`,
+      ),
+      item.text
+        ? h(Text, { color: item.ok ? 'white' : colors.warn }, `  ${item.text.replace(/\n/g, '\n  ')}`)
+        : null,
+    );
   }
 
-  // Subcommand completion.
-  const cmdPart = typed.slice(0, spaceIdx);
-  const subPrefix = typed.slice(spaceIdx + 1);
-  const cmd = SLASH_COMMANDS.find((c) => c.cmd === cmdPart);
-  if (!cmd || !cmd.subs) return null;
-
-  const matches = cmd.subs.filter((s) => s.startsWith(subPrefix));
-  if (matches.length === 0) return null;
-  if (matches.length === 1) {
-    const insert = matches[0] + ' ';
-    const newValue = value.slice(0, spaceIdx + 1) + insert + value.slice(cursor);
-    return { value: newValue, cursor: spaceIdx + 1 + insert.length };
-  }
-  return {
-    value,
-    cursor,
-    replaceRange: [spaceIdx + 1, cursor],
-    items: matches.map((s) => ({ label: s, insert: s + ' ', desc: `${cmd.cmd} subcommand` })),
+  const roleColors = {
+    thinking: colors.dim,
+    system: colors.ok,
+    op: colors.op,
+    error: colors.err,
+    info: colors.warn,
+    dim: colors.dim,
   };
-}
-
-function ApprovalGate({ request, onRespond }) {
-  useInput((input, key) => {
-    if (input === 'y' || key.return) onRespond({ allow: true });
-    else if (input === 'n' || key.escape) onRespond({ allow: false, reason: 'denied by operator' });
-  });
-
   return h(
     Box,
-    { flexDirection: 'column', borderStyle: 'round', borderColor: 'yellow', paddingX: 1, marginTop: 1 },
-    h(Text, { bold: true, color: 'yellow' }, `▲ Irreversible Op Approval Required [${request.op.op}]`),
-    h(Text, { color: 'white' }, JSON.stringify(request.hydratedPreview || request.op, null, 2)),
-    h(Text, { color: 'gray' }, 'Press [y / Enter] to approve · [n / Esc] to deny'),
+    { key: item.id, paddingX: 1 },
+    h(Text, { color: roleColors[item.role] || 'white' }, item.text),
   );
+}
+
+function loadResumedScrollback(session) {
+  if (!session?.resumed || !session?.dir) return [];
+  try {
+    const tf = path.join(session.dir, 'transcript.jsonl');
+    if (!fs.existsSync(tf)) return [];
+    const hyd = (s) =>
+      session.sanitizer ? session.sanitizer.hydrate(String(s ?? ''), { includeVault: false }) : String(s ?? '');
+    const items = [];
+    let asstTurn = 0;
+    const raw = fs.readFileSync(tf, 'utf8');
+    for (const ln of raw.split(/\r?\n/).filter(Boolean)) {
+      let ev;
+      try {
+        ev = JSON.parse(ln);
+      } catch {
+        continue;
+      }
+      if (ev.type === 'paste') {
+        const pNum = Number(ev.n) || 1;
+        const body = String(ev.redactedText ?? ev.text ?? '').replace(/^\[paste\s*#\d+\]\r?\n?/i, '');
+        const pLines = Number(ev.lines) || (body ? body.split(/\r?\n/).length : 0);
+        items.push({
+          id: nextId++,
+          role: 'paste',
+          n: pNum,
+          lines: pLines,
+          sentinel: ev.sentinel || `[paste #${pNum}]`,
+          text: body,
+        });
+      } else if (ev.type === 'user' && ev.text) {
+        items.push({ id: nextId++, role: 'user', text: hyd(ev.text) });
+      } else if (ev.type === 'steered' && ev.text) {
+        items.push({ id: nextId++, role: 'info', text: `  ⚡ [steer] ${hyd(ev.text)}` });
+      } else if (ev.type === 'cwd-changed' && ev.cwd) {
+        items.push({
+          id: nextId++,
+          role: 'system',
+          text: `  ✓ Workspace updated on resume → ${hyd(ev.cwd)}${ev.from ? ` (was ${hyd(ev.from)})` : ''}`,
+        });
+      } else if (ev.type === 'assistant') {
+        asstTurn++;
+        const thinkBody = String(ev.thinking || ev.thinkingTail || '').trim();
+        if (thinkBody) {
+          const cleanTail = hyd(thinkBody.length > 2000 ? thinkBody.slice(-2000) : thinkBody);
+          const lineCount = thinkBody.split('\n').length;
+          const preview = cleanTail.split('\n').slice(-3).join(' ').slice(0, 180);
+          items.push({
+            id: nextId++,
+            role: 'thinking',
+            text: `💭 thought (${ev.thinkingChars || thinkBody.length} chars, ${lineCount}L · /stream ${asstTurn}): ${preview}${lineCount > 3 ? '…' : ''}`,
+          });
+        }
+        const cleanProse = stripBfOpsForDisplay(hyd(ev.text || ''));
+        if (cleanProse) {
+          items.push({ id: nextId++, role: 'assistant', text: cleanProse });
+        }
+      } else if (ev.type === 'turn-dropped') {
+        while (
+          items.length &&
+          (items[items.length - 1].role === 'assistant' || items[items.length - 1].role === 'thinking')
+        ) {
+          items.pop();
+        }
+      } else if (ev.type === 'operator-shell' && ev.cmd) {
+        items.push({ id: nextId++, role: 'user', kind: 'shell', text: hyd(ev.cmd) });
+        items.push({
+          id: nextId++,
+          role: 'shell',
+          ok: (ev.exitCode ?? 0) === 0,
+          exitCode: ev.exitCode ?? 0,
+          durationMs: ev.durationMs ?? 0,
+          text: hyd(ev.output || '').slice(0, 6000),
+        });
+      } else if (ev.type === 'operator-tx') {
+        items.push({ id: nextId++, role: 'user', kind: 'tx', text: hyd(ev.code || '') });
+      }
+    }
+    return items.slice(-160);
+  } catch {
+    return [];
+  }
 }
 
 export function App({ session, initialInput, modalAutoSpawn }) {
   const { exit } = useApp();
   const { stdout } = useStdout();
-  const { agent, sanitizer, vault, router, voice, modalManager } = session;
+  const { agent, sanitizer, modalManager, throughput, artifacts } = session;
 
-  const [history, setHistory] = useState([]);
+  const [history, setHistory] = useState(() => loadResumedScrollback(session));
   const [liveThinking, setLiveThinking] = useState('');
   const [liveText, setLiveText] = useState('');
+  const [thinkingExpanded, setThinkingExpanded] = useState(false);
+  const [showThinking, setShowThinking] = useState(true);
+  const [inThinking, setInThinking] = useState(false);
+  const [statusLabel, setStatusLabel] = useState('working');
   const [busy, setBusy] = useState(false);
+  const [shellMode, setShellMode] = useState(false);
+  const [txMode, setTxMode] = useState(false);
+  const [activePane, setActivePane] = useState(null); // 'tps' | 'context' | 'artifacts' | 'tx' | 'sip' | 'model' | 'keys' | 'env' | null
   const [approval, setApproval] = useState(null);
   const [boostGrid, setBoostGrid] = useState(null);
   const [boostTilePage, setBoostTilePage] = useState(0);
   const [boostChoiceReq, setBoostChoiceReq] = useState(null);
-  const [specPaneOpen, setSpecPaneOpen] = useState(false);
   const [fountainState, setFountainState] = useState(null);
   const [forgeController, setForgeController] = useState(null);
   const [modalFlowStore, setModalFlowStore] = useState(null);
-  const [txPaneOpen, setTxPaneOpen] = useState(false);
-  const [sipPaneOpen, setSipPaneOpen] = useState(false);
-  const [txMode, setTxMode] = useState(false);
   const [modalLogs, setModalLogs] = useState([]);
   const [showModalLogs, setShowModalLogs] = useState(true);
   const [perfSnap, setPerfSnap] = useState({ ttftMs: null, tps: 0 });
   const [specSnap, setSpecSnap] = useState(null);
   const [, setSpawnClockTick] = useState(0);
+  const [, forceTick] = useState(0);
 
   const composerHasTextRef = useRef(false);
   const submitLineRef = useRef(null);
+
+  const push = useCallback((entry) => {
+    setHistory((prev) => [...prev, { id: nextId++, ...entry }]);
+  }, []);
 
   const pushModalLog = useCallback((rawLine) => {
     const clean = String(rawLine || '')
@@ -201,25 +269,48 @@ export function App({ session, initialInput, modalAutoSpawn }) {
       .replace(/\r/g, '')
       .trim();
     if (!clean || clean.includes('DeprecationWarning') || clean.includes('WindowsSelectorEventLoopPolicy')) return;
-    // Drop decorative Rich traceback box-drawing filler lines (`│   │`, `┌───┐`, `└───┘`) so the
-    // actual root-cause Python / vLLM error message is NEVER scrolled off the 8-line overlay!
     if (/^[│┌┐└┘├┤─\s]+$/.test(clean)) return;
     setModalLogs((prev) => [...prev.slice(-15), clean]);
   }, []);
-  const [, forceTick] = useState(0);
 
   const liveRef = useRef('');
   const thinkRef = useRef('');
+  const frameTimerRef = useRef(null);
   const timingRef = useRef({ t0: 0, firstByteAt: 0, streamedChars: 0, lastTps: 0, lastTtft: null });
 
-  const push = useCallback((entry) => {
-    setHistory((prev) => [...prev, { id: nextId++, ...entry }]);
-  }, []);
-
   useEffect(() => {
-    const onTurnStart = ({ turn, route, model }) => {
+    const cancelPendingFrame = () => {
+      if (frameTimerRef.current) {
+        clearTimeout(frameTimerRef.current);
+        frameTimerRef.current = null;
+      }
+    };
+
+    const clearLiveStreamUi = () => {
+      cancelPendingFrame();
       liveRef.current = '';
       thinkRef.current = '';
+      setLiveThinking('');
+      setLiveText('');
+      setInThinking(false);
+    };
+
+    const scheduleStreamFrame = () => {
+      if (frameTimerRef.current) return;
+      frameTimerRef.current = setTimeout(() => {
+        frameTimerRef.current = null;
+        const tm = timingRef.current;
+        setLiveThinking(thinkRef.current);
+        setLiveText(liveRef.current);
+        if (tm.firstByteAt) {
+          setPerfSnap({ ttftMs: tm.lastTtft, tps: tm.lastTps });
+        }
+      }, STREAM_FRAME_MS);
+      frameTimerRef.current.unref?.();
+    };
+
+    const onTurnStart = ({ turn, route, model }) => {
+      clearLiveStreamUi();
       timingRef.current = {
         t0: performance.now(),
         firstByteAt: 0,
@@ -227,36 +318,47 @@ export function App({ session, initialInput, modalAutoSpawn }) {
         lastTps: timingRef.current.lastTps,
         lastTtft: timingRef.current.lastTtft,
       };
-      setLiveThinking('');
-      setLiveText('');
+      setStatusLabel(`thinking via ${route}`);
+      throughput?.startTurn({ turn, provider: route, model });
       push({ role: 'dim', text: `── turn ${turn} · ${route}/${model} ──` });
     };
 
-    const recordDeltaPerf = (len) => {
+    const recordDeltaPerf = (kind, delta) => {
       const now = performance.now();
       const tm = timingRef.current;
       if (!tm.firstByteAt) tm.firstByteAt = now;
-      tm.streamedChars += len;
+      tm.streamedChars += delta.length;
       const genSec = Math.max(0.05, (now - tm.firstByteAt) / 1000);
       const estTokens = tm.streamedChars / 3.8;
       tm.lastTps = estTokens / genSec;
       tm.lastTtft = Math.round(tm.firstByteAt - tm.t0);
-      setPerfSnap({ ttftMs: tm.lastTtft, tps: tm.lastTps });
+      throughput?.record(kind, delta);
     };
 
     const onThinking = (delta) => {
+      const firstThinkChunk = !thinkRef.current && !liveRef.current;
       thinkRef.current += delta;
-      recordDeltaPerf(delta.length);
-      setLiveThinking(thinkRef.current);
+      if (firstThinkChunk) {
+        setInThinking(true);
+        setStatusLabel(`thinking via ${session.router.name}`);
+      }
+      recordDeltaPerf('thinking', delta);
+      scheduleStreamFrame();
     };
 
     const onText = (delta) => {
+      const firstTextChunk = !liveRef.current;
       liveRef.current += delta;
-      recordDeltaPerf(delta.length);
-      setLiveText(liveRef.current);
+      if (firstTextChunk) {
+        setInThinking(false);
+        setStatusLabel(`streaming via ${session.router.name}`);
+      }
+      recordDeltaPerf('text', delta);
+      scheduleStreamFrame();
     };
 
     const onUsage = (u) => {
+      throughput?.reconcileUsage(u);
       const tm = timingRef.current;
       if (u.out && tm.firstByteAt) {
         const genSec = Math.max(0.05, (performance.now() - tm.firstByteAt) / 1000);
@@ -265,38 +367,63 @@ export function App({ session, initialInput, modalAutoSpawn }) {
       }
     };
 
-    const onHwTelemetry = (hw) => {
-      if (!hw || hw.specAcceptRate == null) return;
-      setSpecSnap(hw);
-    };
+    const onTurnEnd = ({ text, thinking, ttftMs, durationMs, tps }) => {
+      throughput?.applyTiming({ ttftMs, durationMs });
+      throughput?.endTurn();
+      if (tps) setPerfSnap({ ttftMs, tps });
+      clearLiveStreamUi();
 
-    const onTurnEnd = ({ text, thinking }) => {
-      liveRef.current = '';
-      thinkRef.current = '';
-      setLiveThinking('');
-      setLiveText('');
       if (thinking && thinking.trim()) {
-        const preview = sanitizer
-          .hydrate(thinking.trim(), { includeVault: false })
-          .split('\n')
-          .slice(-4)
-          .join('\n  ');
+        const trimmedThink = thinking.trim();
+        let lineCount = 1;
+        for (let i = 0; i < trimmedThink.length; i++) {
+          if (trimmedThink.charCodeAt(i) === 10) lineCount++;
+        }
+        const tailSlice = trimmedThink.length > 2000 ? trimmedThink.slice(-2000) : trimmedThink;
+        const cleanTail = sanitizer.hydrate(tailSlice, { includeVault: false });
+        const preview = cleanTail.split('\n').slice(-3).join(' ').slice(0, 180);
         push({
           role: 'thinking',
-          text: `💭 thought (${thinking.length} chars):\n  ${preview}`,
+          text: `💭 thought (${thinking.length} chars, ${lineCount}L · /stream ${agent.stats.turns}): ${preview}${lineCount > 3 ? '…' : ''}`,
         });
       }
-      if (text.trim()) {
-        const display = sanitizer.hydrate(text, { includeVault: false });
-        push({ role: 'assistant', text: display });
+
+      // Payload-aware `bf_ops`/`da_ops` stripping so `--baffle:ID--` payloads containing inner ``` fences
+      // never terminate a regex early and dump raw test/template code into `<Static>` scrollback!
+      const cleanProse = stripBfOpsForDisplay(
+        sanitizer.hydrate(text || '', { includeVault: false }),
+      );
+      if (cleanProse) {
+        push({ role: 'assistant', text: cleanProse });
       }
+    };
+
+    const onTurnPreempted = ({ reason }) => {
+      throughput?.endTurn();
+      clearLiveStreamUi();
+      push({
+        role: 'info',
+        text:
+          reason === 'act-now'
+            ? '  ⚡ Preempted <think> stream — issuing immediate action pass!'
+            : '  ⚡ Interrupted active turn with live operator steer!',
+      });
+    };
+
+    const onArtifact = (art) => {
+      if (!artifacts) return;
+      const saved = artifacts.add(art);
+      push({
+        role: 'dim',
+        text: `  📎 artifact #${saved.n} [${saved.lang}] (${saved.lines} lines · Ctrl+A or /copy ${saved.n})`,
+      });
     };
 
     const formatTxSummary = (label, r) => {
       const cols = Math.max(32, (stdout?.columns || 80) - 12);
       const changes = r.changes || [];
       const lines = [
-        `  ✓ ${label}: ${changes.length} file(s) changed (${r.opsCount ?? 0} fs ops)${r.note ? ` [${r.note}]` : ''}`,
+        `  ${glyphs.ok} ${label}: ${changes.length} file(s) changed (${r.opsCount ?? 0} fs ops)${r.note ? ` [${r.note}]` : ''}`,
       ];
       for (const c of changes.slice(0, 6)) {
         const p = sanitizer.hydrate(String(c.path || ''), { includeVault: false });
@@ -311,7 +438,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
         const outHydrated = sanitizer.hydrate(String(r.output), { includeVault: false });
         const prev = formatPreviewBlock(outHydrated, { maxLines: 4, maxCols: cols - 6 });
         prev.lines.forEach((ln, li) => {
-          lines.push(li === 0 ? `      → ${ln}` : `        ${ln}`);
+          lines.push(li === 0 ? `      ${glyphs.arrow} ${ln}` : `        ${ln}`);
         });
         if (prev.truncated) {
           lines.push(`        … (${prev.totalChars} chars, ${prev.totalLines} lines — /tx for full output)`);
@@ -321,6 +448,8 @@ export function App({ session, initialInput, modalAutoSpawn }) {
     };
 
     const onOpsParsed = (ops) => {
+      setStatusLabel(`running ${ops.length} op${ops.length === 1 ? '' : 's'}`);
+      throughput?.startOps({ ops: ops.length });
       push({
         role: 'op',
         text: ops
@@ -328,14 +457,20 @@ export function App({ session, initialInput, modalAutoSpawn }) {
             if (o.op === 'tx') {
               const first = String(o.description || o.code || '').trim().split(/\r?\n/)[0];
               const label = sanitizer.hydrate(first, { includeVault: false });
-              return `  · tx${label ? ` — ${truncateInline(label, 64)}` : ''}`;
+              return `  ${glyphs.bullet} tx${label ? ` — ${truncateInline(label, 64)}` : ''}`;
             }
-            return `  · ${o.op} ${o.path || o.to || o.cmd || o.profile || ''}`;
+            const target = sanitizer.hydrate(String(o.path || o.to || o.cmd || o.profile || ''), {
+              includeVault: false,
+            });
+            return `  ${glyphs.bullet} ${o.op}${target ? ` ${truncateInline(target, 72)}` : ''}`;
           })
           .join('\n'),
       });
     };
+
     const onOpsResult = (outcome) => {
+      throughput?.endOps();
+      setStatusLabel(`thinking via ${session.router.name}`);
       if (outcome.status === 'ok') {
         for (const r of outcome.results || []) {
           if (r.op === 'tx' && r.ok && r.result) {
@@ -344,11 +479,12 @@ export function App({ session, initialInput, modalAutoSpawn }) {
         }
       } else {
         for (const e of outcome.errors || []) {
-          push({ role: 'error', text: `  ✗ [${e.index}] ${e.op}: ${e.message}` });
+          push({ role: 'error', text: `  ${glyphs.err} [${e.index}] ${e.op}: ${e.message}` });
         }
       }
       forceTick((t) => t + 1);
     };
+
     const onTxQueued = ({ queued }) => {
       push({
         role: 'info',
@@ -359,6 +495,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
       });
       forceTick((t) => t + 1);
     };
+
     const onTxApplied = ({ entries = [], immediate }) => {
       if (!immediate && entries.length) {
         push({
@@ -371,19 +508,25 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           push({ role: 'system', text: formatTxSummary(`tx #${entry.seq}`, entry) });
         } else {
           const msg = sanitizer.hydrate(String(entry.error || 'failed'), { includeVault: false });
-          push({ role: 'error', text: `  ✗ tx #${entry.seq} failed (no changes written): ${msg}` });
+          push({ role: 'error', text: `  ${glyphs.err} tx #${entry.seq} failed (no changes written): ${msg}` });
         }
       }
       forceTick((t) => t + 1);
     };
+
     const onPromptsApplied = ({ codeMode }) => {
       push({
         role: 'system',
-        text: `  ✓ Code Mode (${codeMode ? 'ON' : 'OFF'}) applied at turn boundary — system prompt rebuilt.`,
+        text: `  ${glyphs.ok} Code Mode (${codeMode ? 'ON' : 'OFF'}) applied at turn boundary — system prompt rebuilt.`,
       });
       forceTick((t) => t + 1);
     };
-    const onApproval = (req) => setApproval(req);
+
+    const onApproval = (req) => {
+      setStatusLabel(`awaiting approval (${req.op?.op})`);
+      setApproval(req);
+    };
+
     const onBoostProgress = (bev) => {
       if (bev?.type === 'boost-wave-start') setBoostTilePage(0);
       if (bev?.ttftMs != null || bev?.tokPerSec) {
@@ -394,6 +537,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
       }
       setBoostGrid((prev) => reduceBoostGridState(prev, bev));
     };
+
     const onBoostComplete = (info) => {
       setBoostGrid((prev) => (prev ? { ...prev, active: false } : null));
       push({
@@ -404,6 +548,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           `${info.ranSynthArbiter ? ', synth-arbiter=yes' : ''} · ${info.aggregateTokPerSec} tok/s]`,
       });
     };
+
     const onBoostSelectReq = (req) => setBoostChoiceReq(req);
     const onCompact = ({ evictedCount, freedChars }) =>
       push({
@@ -414,12 +559,29 @@ export function App({ session, initialInput, modalAutoSpawn }) {
       push({ role: 'dim', text: `  ↻ [nudge #${attempt}: ${reason} — continuing…]` });
     const onRepair = ({ error }) =>
       push({ role: 'dim', text: `  ↻ [protocol repair: ${error} — retrying…]` });
-    const onError = ({ message }) => push({ role: 'error', text: `Error: ${message}` });
+    const onPasteCommitted = (entry) => {
+      push({
+        role: 'paste',
+        n: entry.n,
+        lines: entry.lines,
+        sentinel: entry.sentinel,
+        text: entry.redactedText,
+      });
+    };
+    const onError = ({ message }) => {
+      throughput?.endTurn();
+      throughput?.endOps();
+      clearLiveStreamUi();
+      setApproval(null);
+      setBoostGrid(null);
+      setBoostChoiceReq(null);
+      push({ role: 'error', text: `Error: ${sanitizer.hydrate(message, { includeVault: false })}` });
+    };
     const onCancelled = () => {
-      liveRef.current = '';
-      thinkRef.current = '';
-      setLiveThinking('');
-      setLiveText('');
+      throughput?.endTurn();
+      throughput?.endOps();
+      clearLiveStreamUi();
+      setApproval(null);
       setBoostGrid(null);
       setBoostChoiceReq(null);
       push({ role: 'dim', text: '  [cancelled]' });
@@ -430,6 +592,9 @@ export function App({ session, initialInput, modalAutoSpawn }) {
     agent.on('text', onText);
     agent.on('usage', onUsage);
     agent.on('turn-end', onTurnEnd);
+    agent.on('turn-preempted', onTurnPreempted);
+    agent.on('artifact', onArtifact);
+    agent.on('paste', onPasteCommitted);
     agent.on('ops-parsed', onOpsParsed);
     agent.on('ops-result', onOpsResult);
     agent.on('tx-queued', onTxQueued);
@@ -446,11 +611,15 @@ export function App({ session, initialInput, modalAutoSpawn }) {
     agent.on('cancelled', onCancelled);
 
     return () => {
+      cancelPendingFrame();
       agent.off('turn-start', onTurnStart);
       agent.off('thinking', onThinking);
       agent.off('text', onText);
       agent.off('usage', onUsage);
       agent.off('turn-end', onTurnEnd);
+      agent.off('turn-preempted', onTurnPreempted);
+      agent.off('artifact', onArtifact);
+      agent.off('paste', onPasteCommitted);
       agent.off('ops-parsed', onOpsParsed);
       agent.off('ops-result', onOpsResult);
       agent.off('tx-queued', onTxQueued);
@@ -466,7 +635,17 @@ export function App({ session, initialInput, modalAutoSpawn }) {
       agent.off('error', onError);
       agent.off('cancelled', onCancelled);
     };
-  }, [agent, push, sanitizer, stdout]);
+  }, [agent, artifacts, push, sanitizer, session.router, stdout, throughput]);
+
+  // Listen to Web GUI / sidecar events mirrored via `session.webMirror` when `--web` / `--port` is active!
+  useEffect(() => {
+    if (!session.webEvents) return undefined;
+    const onWebMsg = (ev) => {
+      if (ev?.role && ev?.text) push(ev);
+    };
+    session.webEvents.on('transcript', onWebMsg);
+    return () => session.webEvents.off('transcript', onWebMsg);
+  }, [push, session.webEvents]);
 
   useEffect(() => {
     const sb = session.switchboard;
@@ -485,18 +664,21 @@ export function App({ session, initialInput, modalAutoSpawn }) {
     return () => sb.off('event', onSbEv);
   }, [push, session.switchboard]);
 
+  const modalOverlayActive = Boolean(
+    approval ||
+      boostChoiceReq ||
+      fountainState ||
+      forgeController ||
+      modalFlowStore ||
+      activePane,
+  );
+
   useInput((ch, key) => {
-    if (
-      key.ctrl &&
-      ch === 'l' &&
-      !approval &&
-      !fountainState &&
-      !forgeController &&
-      !modalFlowStore &&
-      !txPaneOpen &&
-      !sipPaneOpen
-    ) {
+    if (key.ctrl && ch === 'l' && !modalOverlayActive) {
       setShowModalLogs((v) => !v);
+    }
+    if (key.ctrl && ch === 'a' && !composerHasTextRef.current && !modalOverlayActive) {
+      setActivePane('artifacts');
     }
     if (boostGrid && busy && !composerHasTextRef.current && (ch === '[' || key.pageUp)) {
       setBoostTilePage((p) => p - 1);
@@ -504,7 +686,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
     if (boostGrid && busy && !composerHasTextRef.current && (ch === ']' || key.pageDown)) {
       setBoostTilePage((p) => p + 1);
     }
-    if (key.ctrl && ch === 'c' && !forgeController && !modalFlowStore && !txPaneOpen && !sipPaneOpen) {
+    if (key.ctrl && ch === 'c' && !forgeController && !modalFlowStore && !activePane) {
       if (busy) {
         agent.cancel();
       } else if (!composerHasTextRef.current) {
@@ -513,16 +695,105 @@ export function App({ session, initialInput, modalAutoSpawn }) {
     }
   });
 
+  const runDirectShell = useCallback(
+    async (rawCmd) => {
+      const clean = rawCmd.trim();
+      if (!clean) return;
+      session.history.add(sanitizer.scrub(`$ ${clean}`));
+      push({ role: 'user', kind: 'shell', text: clean });
+      throughput?.startOps({ ops: 1 });
+      try {
+        const res = await agent.runOperatorShell(clean);
+        const combined = [res.stdout?.trimEnd(), res.stderr?.trimEnd()].filter(Boolean).join('\n');
+        const hydrated = sanitizer ? sanitizer.hydrate(combined, { includeVault: false }) : combined;
+        const clipped = hydrated.length > 6000 ? `${hydrated.slice(0, 6000)}\n…[truncated]` : hydrated;
+        push({
+          role: 'shell',
+          ok: res.ok,
+          exitCode: res.exitCode,
+          durationMs: res.durationMs,
+          text: clipped,
+        });
+      } catch (err) {
+        push({ role: 'error', text: `shell blocked: ${err.message}` });
+      } finally {
+        throughput?.endOps();
+        forceTick((t) => t + 1);
+      }
+    },
+    [agent, push, sanitizer, session.history, throughput],
+  );
+
   const submitLine = useCallback(
     async (line) => {
       const text = line.trim();
       if (!text) return;
 
-      // Top-level `tx` / `tx <code>`: interactive Code Mode JS REPL (runs now if idle, queues for next boundary if busy!)
+      // Bare `$` or `sh` toggles persistent `$sh` Shell Mode!
+      if ((text === '$' || text === 'sh') && !txMode) {
+        setShellMode((m) => {
+          const next = !m;
+          push({
+            role: 'info',
+            text: next
+              ? '  🐚 Shell mode ON ($sh) — commands execute in sandbox & append to agent context (Ctrl+G or Esc to exit).'
+              : '  🐚 Shell mode OFF — returned to Baffle prompt.',
+          });
+          return next;
+        });
+        return;
+      }
+
+      // Slash commands always take priority (even when `$sh` or `tx` mode is active).
+      if (text.startsWith('/')) {
+        await handleSlashCommand(text, {
+          session,
+          push,
+          pushModalLog,
+          setShowThinking,
+          toggleModalLogs: () => setShowModalLogs((v) => !v),
+          openFountainPane: (st) => setFountainState(st),
+          openForgePane: (ctl) => setForgeController(ctl),
+          openModalFlowPane: (st) => setModalFlowStore(st),
+          closeModalFlowPane: () => setModalFlowStore(null),
+          openTxPane: () => setActivePane('tx'),
+          openSipPane: () => setActivePane('sip'),
+          openThroughputPane: () => setActivePane('tps'),
+          openContextPane: () => setActivePane('context'),
+          openArtifactPane: () => setActivePane('artifacts'),
+          openModelPane: () => setActivePane('model'),
+          openKeyPane: () => setActivePane('keys'),
+          openEnvPane: () => setActivePane('env'),
+          onReplay: (replayText) => submitLineRef.current(replayText),
+          exit,
+        });
+        forceTick((t) => t + 1);
+        return;
+      }
+
+      // Direct shell command (`$ <cmd>`, `sh <cmd>`, or persistent `shellMode`)
+      if (shellMode || text.startsWith('$ ') || text.startsWith('sh ')) {
+        if (busy) {
+          push({
+            role: 'info',
+            text: '  ⏳ Agent turn is active — wait for turn end (or press Esc) before running a shell command.',
+          });
+          return;
+        }
+        const rawCmd = shellMode
+          ? text
+          : text.startsWith('$ ')
+            ? text.slice(2).trim()
+            : text.slice(3).trim();
+        await runDirectShell(rawCmd);
+        return;
+      }
+
+      // Top-level `tx` / `tx <code>`: interactive Code Mode JS REPL
       if (text === 'tx' || /^tx[\s\n]/.test(text)) {
         const rawCode = text.slice(2).trim();
         if (!rawCode) {
-          setTxPaneOpen(true);
+          setActivePane('tx');
           return;
         }
         const { text: expanded, referenced } = session.pastes.expand(rawCode);
@@ -531,7 +802,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           finalCode = finalCode.replace(`[paste#${p.n}]`, p.text);
         }
         session.history.add(sanitizer.scrub(`tx ${rawCode}`));
-        push({ role: 'user', text: `tx ${finalCode}` });
+        push({ role: 'user', kind: 'tx', text: finalCode });
         try {
           agent.runOperatorTx(finalCode);
         } catch (err) {
@@ -541,77 +812,97 @@ export function App({ session, initialInput, modalAutoSpawn }) {
         return;
       }
 
-      if (text.startsWith('/')) {
-        await handleSlashCommand(text, {
-          session,
-          push,
-          pushModalLog,
-          toggleModalLogs: () => setShowModalLogs((v) => !v),
-          openFountainPane: (st) => setFountainState(st),
-          openForgePane: (ctl) => setForgeController(ctl),
-          openModalFlowPane: (st) => setModalFlowStore(st),
-          closeModalFlowPane: () => setModalFlowStore(null),
-          openTxPane: () => setTxPaneOpen(true),
-          openSipPane: () => setSipPaneOpen(true),
-          onReplay: (replayText) => submitLineRef.current(replayText),
-          exit,
+      // Live steering while agent is running (`! <note>` preempts immediately; plain text queues at boundary; bare `!` triggers `actNow`!)
+      // Both prompts and steers keep `[paste #N]` sentinels inline and commit redacted paste segments identically!
+      if (busy && text === '!') {
+        const cut = agent.actNow();
+        push({
+          role: 'info',
+          text: cut.ok
+            ? '  ⚡ Cut active <think> phase — transitioning to action!'
+            : `  (${cut.reason || 'already emitting visible output'})`,
         });
-        forceTick((t) => t + 1);
         return;
       }
 
-      // Expand numbered paste placeholders inline and record the prompt to persistent history.
-      const { text: expanded, referenced } = session.pastes.expand(text);
-      let finalText = expanded;
-      for (const p of referenced) {
-        finalText = finalText.replace(`[paste#${p.n}]`, p.text);
-      }
-      // Always sentinel-scrub before writing `~/.baffle/history.jsonl` so zero raw secrets/PII hit disk!
-      session.history.add(sanitizer.scrub(text));
+      const consumed = session.pastes.consume(text, { sanitizer });
+      const promptWithSentinels = consumed.text;
+      session.history.add(sanitizer.scrub(promptWithSentinels));
 
       if (busy) {
-        agent.steer(finalText);
-        push({ role: 'user', text: `[steer] ${sanitizer.scrub(finalText)}` });
+        const interrupt = promptWithSentinels.startsWith('!');
+        const steerBody = interrupt ? promptWithSentinels.slice(1).trim() : promptWithSentinels;
+        const res = agent.steer(steerBody, { interrupt, pastes: consumed.pastes });
+        push({
+          role: 'user',
+          text: `${res.preempted ? '[!steer:interrupt]' : '[steer]'} ${res.text}`,
+        });
         return;
       }
 
-      const scrubbed = sanitizer.scrub(finalText);
+      const scrubbed = sanitizer.scrub(promptWithSentinels);
       push({
         role: 'user',
-        text: scrubbed !== finalText ? `${finalText}\n  ↳ [cloud/log sentinel view]: ${scrubbed}` : finalText,
+        text:
+          scrubbed !== promptWithSentinels
+            ? `${promptWithSentinels}\n  ↳ [cloud/log sentinel view]: ${scrubbed}`
+            : promptWithSentinels,
       });
 
       setBusy(true);
       try {
-        await agent.run(finalText);
+        await agent.run(promptWithSentinels, { pastes: consumed.pastes });
       } finally {
         setBusy(false);
         forceTick((t) => t + 1);
       }
     },
-    [agent, busy, exit, push, sanitizer, session],
+    [agent, busy, exit, push, pushModalLog, runDirectShell, sanitizer, session, shellMode, txMode],
   );
   submitLineRef.current = submitLine;
 
+  const completeComposer = useCallback(
+    (val, cur) => completeInput(val, cur, session, { shellMode }),
+    [session, shellMode],
+  );
+
+  const handleBudgetStep = useCallback(
+    (target, dir) => {
+      const mSt = modalManager.status();
+      if (target === 'out') {
+        const curOut = mSt.maxTokensOverride ?? session.cfg?.maxTokens ?? 16384;
+        const nextOut = stepOutBudget(curOut, dir);
+        const ctrl = applyBaffleBudgetControl(session, { action: 'set_budgets', maxTokens: nextOut });
+        push({
+          role: 'dim',
+          text: `  🎚 max_output budget → ${formatOutBudget(nextOut)}${ctrl.handledInStream ? ' (applied live to Modal E2EE stream)' : ''}`,
+        });
+      } else {
+        const curThink = mSt.thinkBudgetTokens !== undefined ? mSt.thinkBudgetTokens : (session.cfg?.thinkBudget ?? null);
+        const nextThink = stepThinkBudget(curThink, dir);
+        const ctrl = applyBaffleBudgetControl(session, { action: 'set_budgets', thinkBudget: nextThink });
+        push({
+          role: 'dim',
+          text: `  🎚 <think> budget → ${formatThinkBudget(nextThink)}${ctrl.handledInStream ? ' (applied live to Modal E2EE stream)' : ''}`,
+        });
+      }
+      forceTick((t) => t + 1);
+    },
+    [modalManager, push, session],
+  );
+
   const editor = useLineEditor({
     initialHistory: session.history?.all() ?? [],
-    isActive:
-      !approval &&
-      !boostChoiceReq &&
-      !fountainState &&
-      !forgeController &&
-      !modalFlowStore &&
-      !txPaneOpen &&
-      !sipPaneOpen,
+    isActive: !modalOverlayActive,
     multiline: true,
     enableHistory: true,
     enableSearch: true,
     reservedCtrl: COMPOSER_RESERVED_CTRL,
-    complete: completeSlashCommand,
+    complete: completeComposer,
     onPaste: (raw, { insert }) => {
-      const captured = session.pastes.capture(raw);
+      const captured = session.pastes.capture(raw, { sanitizer });
       if (captured) {
-        insert(captured.placeholder, `paste#${captured.n} stored — expands on submit`);
+        insert(captured.sentinel, `paste #${captured.n} (${captured.lines} lines, redacted) — expands on submit`);
         return true;
       }
       insert(raw.replace(/[\r\n]+/g, ' ').trimEnd());
@@ -628,16 +919,43 @@ export function App({ session, initialInput, modalAutoSpawn }) {
       submitLine(text);
     },
     onEffect: (effect) => {
-      if (effect.type === 'ctrl' && effect.key === 'x') {
-        setTxMode((m) => !m);
+      if (effect.type === 'ctrl') {
+        if (effect.key === 'x') {
+          setShellMode(false);
+          setTxMode((m) => !m);
+        } else if (effect.key === 'g') {
+          setTxMode(false);
+          setShellMode((m) => !m);
+        } else if (effect.key === 't') {
+          setActivePane((p) => (p === 'tps' ? null : 'tps'));
+        } else if (effect.key === 'k') {
+          setActivePane((p) => (p === 'context' ? null : 'context'));
+        } else if (effect.key === 'o') {
+          setThinkingExpanded((v) => !v);
+        }
+      } else if (effect.type === 'budgetStep') {
+        handleBudgetStep(effect.target, effect.dir);
+      } else if (effect.type === 'actNow') {
+        const res = agent.actNow();
+        if (res.ok) {
+          push({
+            role: 'info',
+            text: res.handledInStream
+              ? '  ⚡ Alt+A: Cut active <think> stream in-place on Modal E2EE KV cache!'
+              : '  ⚡ Alt+A: Preempted <think> phase — transitioning to action!',
+          });
+        }
       }
     },
     onEscape: () => {
       if (busy) agent.cancel();
-      else if (specPaneOpen) setSpecPaneOpen(false);
+      else if (shellMode) setShellMode(false);
+      else if (txMode) setTxMode(false);
+      else if (specSnap) setSpecSnap(null);
     },
     onChange: (next) => {
       composerHasTextRef.current = Boolean(next.value.length);
+      throughput?.recordKeystroke();
     },
   });
 
@@ -657,7 +975,6 @@ export function App({ session, initialInput, modalAutoSpawn }) {
     })();
   }, [initialInput, modalAutoSpawn, session.modalManager, submitLine]);
 
-  const vStatus = voice.status();
   const mStatus = modalManager.status();
   const liveSpec = specSnap || mStatus.lastHw || null;
 
@@ -676,40 +993,29 @@ export function App({ session, initialInput, modalAutoSpawn }) {
 
   const spawnPhase = mStatus.state === 'spawning' ? inferModalPhase(modalLogs) : '';
   const spawnSubProgress = mStatus.state === 'spawning' ? extractSubProgress(modalLogs) : null;
-  const roleColors = {
-    user: 'cyan',
-    assistant: 'white',
-    thinking: 'gray',
-    system: 'green',
-    op: 'magenta',
-    error: 'red',
-    info: 'yellow',
-    dim: 'gray',
-  };
+  const effThinkBudget = mStatus.thinkBudgetTokens ?? session.cfg?.thinkBudget ?? null;
 
-  // Show tail 8 lines of live reasoning stream so huge DeepSeek thought chains stay crisp in TUI
-  const thinkingTail = liveThinking
-    ? sanitizer
-        .hydrate(liveThinking, { includeVault: false })
-        .split('\n')
-        .slice(-8)
-        .join('\n')
-    : '';
+  const promptPrefix = shellMode
+    ? h(Text, { color: colors.ok, bold: true }, '$ ')
+    : txMode
+      ? h(Text, { color: colors.op, bold: true }, 'tx❯ ')
+      : busy
+        ? h(Text, { color: colors.warn, bold: true }, 'steer❯ ')
+        : h(Text, { color: colors.accent, bold: true }, `baffle${glyphs.prompt} `);
+
+  const liveView = liveText
+    ? formatLiveWindow(sanitizer.hydrate(liveText, { includeVault: false }), {
+        width: stdout?.columns || 80,
+        rows: stdout?.rows || 30,
+      })
+    : null;
 
   return h(
     Box,
     { flexDirection: 'column' },
-    h(Static, { items: history }, (item) =>
-      h(
-        Box,
-        { key: item.id, paddingX: 1 },
-        h(
-          Text,
-          { color: roleColors[item.role] || 'white' },
-          item.role === 'user' ? `❯ ${item.text}` : item.text,
-        ),
-      ),
-    ),
+    h(Static, { items: history }, renderStaticItem),
+
+    // Live Multi-Trunk KV-Forest CoT Tiles OR Collapsible ThinkingBox
     boostGrid && (boostGrid.active || boostChoiceReq) && session.cfg?.boostTiles !== false
       ? h(BoostTilesPane, {
           grid: boostGrid,
@@ -718,43 +1024,39 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           maxTilesPerPage: 8,
           hydrateFn: (s) => sanitizer.hydrate(s, { includeVault: false }),
         })
-      : thinkingTail
-        ? h(
-            Box,
-            {
-              flexDirection: 'column',
-              borderStyle: 'single',
-              borderColor: 'gray',
-              paddingX: 1,
-              marginTop: 1,
-            },
-            h(Text, { color: 'magenta' }, `💭 thinking (${liveThinking.length} chars)…`),
-            h(Text, { color: 'gray' }, thinkingTail),
-          )
+      : liveThinking
+        ? h(ThinkingBox, {
+            text: liveThinking,
+            expanded: thinkingExpanded,
+            visible: showThinking,
+            thinkBudget: effThinkBudget,
+            sanitizer,
+          })
         : null,
-    liveText
+
+    // Live Streaming Markdown Response (viewport-bounded so 50KB+ multi-file turns never freeze Ink)
+    liveView
       ? h(
           Box,
-          { paddingX: 1, marginTop: 1 },
-          h(Text, { color: 'white' }, sanitizer.hydrate(liveText, { includeVault: false })),
+          { paddingX: 1, marginTop: 1, flexDirection: 'column' },
+          liveView.hiddenLines > 0
+            ? h(Text, { color: colors.dim }, `… +${liveView.hiddenLines} earlier lines streaming`)
+            : null,
+          h(Text, {}, renderMarkdown(liveView.text)),
         )
       : null,
-    busy && !approval && !boostChoiceReq
-      ? h(
-          Box,
-          { paddingX: 1, marginTop: 1 },
-          h(
-            Text,
-            { color: 'cyan' },
-            h(Spinner, { type: 'dots' }),
-            ` streaming via ${router.name}`,
-            perfSnap.tps > 0
-              ? ` · ${perfSnap.tps.toFixed(1)} tok/s · TTFT ${perfSnap.ttftMs}ms`
-              : '',
-            ' (Esc to cancel)…',
-          ),
-        )
+
+    // Real-Time PerfHud (tok/s sparkline, TTFT, elapsed, Alt+A / Alt+↑↓ hints)
+    !approval && !boostChoiceReq && !modalOverlayActive
+      ? h(PerfHud, {
+          tracker: throughput,
+          busy,
+          statusText: statusLabel,
+          inThinking,
+          specSnap: liveSpec,
+        })
       : null,
+
     boostChoiceReq
       ? h(BoostClusterChoiceGate, {
           request: boostChoiceReq,
@@ -765,18 +1067,24 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           },
         })
       : null,
+
     approval
-      ? h(ApprovalGate, {
+      ? h(ApprovalPane, {
           request: approval,
+          session,
           onRespond: (decision) => {
             const cb = approval.respond;
             setApproval(null);
+            if (decision.enabledYolo) {
+              push({ role: 'info', text: '  ⚠ YOLO mode enabled for the remainder of this session (/yolo off to disable).' });
+            }
             cb(decision);
           },
         })
       : null,
-    // Segregated Live Modal Engine Telemetry Overlay (keeps chat scrollback 100% clean; Ctrl+L toggles!)
-    showModalLogs && modalLogs.length > 0 && !forgeController && !modalFlowStore
+
+    // Segregated Live Modal Engine Telemetry Overlay (`Ctrl+L` toggles)
+    showModalLogs && modalLogs.length > 0 && !forgeController && !modalFlowStore && !activePane
       ? h(
           Box,
           {
@@ -821,12 +1129,14 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           ),
         )
       : null,
+
     modalFlowStore
       ? h(ModalFlowPane, {
           store: modalFlowStore,
           onAbort: () => setModalFlowStore(null),
         })
       : null,
+
     forgeController
       ? h(ForgeTrainPane, {
           controller: forgeController,
@@ -839,6 +1149,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           },
         })
       : null,
+
     fountainState
       ? h(FountainQrPane, {
           fountainState,
@@ -848,141 +1159,188 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           },
         })
       : null,
-    txPaneOpen
+
+    activePane === 'tps'
+      ? h(ThroughputPane, {
+          session,
+          width: stdout?.columns || 96,
+          onClose: () => setActivePane(null),
+        })
+      : null,
+
+    activePane === 'context'
+      ? h(ContextPane, {
+          session,
+          onClose: () => setActivePane(null),
+          onNotice: (msg) => push({ role: 'system', text: `  ${msg}` }),
+        })
+      : null,
+
+    activePane === 'artifacts'
+      ? h(ArtifactPane, {
+          session,
+          onClose: () => setActivePane(null),
+          onNotice: (msg) => push({ role: 'system', text: `  ${msg}` }),
+        })
+      : null,
+
+    activePane === 'model'
+      ? h(ModelPane, {
+          session,
+          onClose: () => setActivePane(null),
+          onNotice: (msg) => push({ role: 'system', text: `  ${msg}` }),
+        })
+      : null,
+
+    activePane === 'keys'
+      ? h(KeyPane, {
+          session,
+          onClose: () => setActivePane(null),
+          onNotice: (msg) => push({ role: 'system', text: `  ${msg}` }),
+        })
+      : null,
+
+    activePane === 'env'
+      ? h(EnvPane, {
+          session,
+          onClose: () => setActivePane(null),
+          onNotice: (msg) => push({ role: 'system', text: `  ${msg}` }),
+        })
+      : null,
+
+    activePane === 'tx'
       ? h(TxPane, {
           session,
           width: stdout?.columns || 80,
           rows: stdout?.rows || 30,
-          onClose: () => setTxPaneOpen(false),
+          onClose: () => setActivePane(null),
           onSubmit: submitLine,
         })
       : null,
-    sipPaneOpen
+
+    activePane === 'sip'
       ? h(SipSwitchboardPane, {
           session,
-          onClose: () => setSipPaneOpen(false),
+          onClose: () => setActivePane(null),
           onAttachThread: (tid) => submitLine(`/sip attach ${tid}`),
         })
       : null,
-    liveSpec && liveSpec.specAcceptRate != null && !busy && !approval
-      ? h(
-          Box,
-          { paddingX: 1, marginTop: 1, borderStyle: 'single', borderColor: 'cyan' },
-          h(
-            Text,
-            { color: 'cyan', bold: true },
-            `⚡ Speculative Decode (${mStatus.speculative || 'active'}) — Last Turn`,
-          ),
-          h(
-            Text,
-            { color: 'white' },
-            `  Accept Rate      : ${liveSpec.specAcceptRate.toFixed(1)}%  (${liveSpec.specAcceptedTokens ?? 0} / ${liveSpec.specDraftTokens ?? 0} tokens across ${liveSpec.specDraftSteps ?? 0} draft steps)`,
-          ),
-          h(
-            Text,
-            { color: 'white' },
-            `  Mean Accept Len  : ${liveSpec.specMeanAcceptLen ?? '—'} tokens emitted per target verification pass`,
-          ),
-          h(
-            Text,
-            { color: 'white' },
-            `  Prefix Cache Hit : ${(liveSpec.prefixHitPct ?? 0).toFixed(1)}%  ·  KV Pool: ${(liveSpec.kvUsagePct ?? 0).toFixed(1)}%  ·  Preemptions: ${liveSpec.preemptions ?? 0}`,
-          ),
-          h(Text, { color: 'gray' }, '  (press Esc or run another turn to dismiss)'),
-        )
-      : null,
-    !approval && !boostChoiceReq && !fountainState && !forgeController && !modalFlowStore && !txPaneOpen && !sipPaneOpen
+
+    // Syntax-Highlighted Multi-Line Composer
+    !modalOverlayActive
       ? h(
           Box,
           { flexDirection: 'column', paddingX: 1, marginTop: 1 },
-          h(
-            Box,
-            {},
-            h(
-              Text,
-              { color: txMode ? 'magenta' : busy ? 'yellow' : 'cyan', bold: true },
-              txMode ? 'tx❯ ' : busy ? 'steer❯ ' : 'baffle❯ ',
-            ),
-            editor.value
-              ? h(
-                  Text,
-                  {},
-                  editor.value.slice(0, editor.cursor),
-                  h(
-                    Text,
-                    { inverse: true },
-                    editor.value[editor.cursor] || ' ',
-                  ),
-                  editor.value.slice(editor.cursor + 1),
-                )
-              : h(Text, { inverse: true }, ' '),
-          ),
+          h(HighlightedInput, {
+            value: editor.value,
+            cursor: editor.cursor,
+            shellMode,
+            txMode,
+            sandbox: session.sandbox,
+            prefix: promptPrefix,
+            continuationPrefix: shellMode ? '… ' : `  ${glyphs.bullet} `,
+          }),
           editor.search
             ? h(
                 Text,
-                { color: 'cyan' },
-                `bck-i-search: "${editor.search.query}"`
-                + (editor.search.matchIndex >= 0 ? '' : ' (no match)')
-                + ' · ctrl+r older · tab/→ edit · enter send · esc cancel',
+                { color: colors.accent },
+                `bck-i-search: "${editor.search.query}"` +
+                  (editor.search.matchIndex >= 0 ? '' : ' (no match)') +
+                  ' · Ctrl+R older · Tab/→ edit · Enter send · Esc cancel',
               )
             : null,
-          editor.hint ? h(Text, { color: 'gray' }, `  ${editor.hint}`) : null,
-          busy && editor.value.trim() && !txMode
-            ? h(Text, { color: 'gray' }, '  enter steers the run in progress')
+          editor.hint ? h(Text, { color: colors.dim }, `  ${editor.hint}`) : null,
+          busy && editor.value.trim() && !txMode && !shellMode
+            ? h(
+                Text,
+                { color: colors.dim },
+                editor.value.trim().startsWith('!')
+                  ? '  Enter interrupts active stream immediately (!steer)'
+                  : '  Enter queues steer for next turn boundary (prefix with ! to interrupt now)',
+              )
+            : null,
+          shellMode
+            ? h(
+                Text,
+                { color: colors.dim },
+                `  shell mode ($sh) — runs in ${session.sandbox.writeRoot} with staged-secret leak guard & adds output to context (Ctrl+G or Esc to exit)`,
+              )
             : null,
           txMode
             ? h(
                 Text,
-                { color: 'gray' },
-                `  tx repl mode — ${busy ? 'queues for next turn boundary' : 'sentinel-safe CoW JS sandbox, added to context'} (ctrl+x to exit, /tx for pane)`,
+                { color: colors.dim },
+                `  tx repl mode — ${busy ? 'queues for next turn boundary' : 'sentinel-safe CoW JS sandbox, added to context'} (Ctrl+X or Esc to exit, /tx for pane)`,
               )
             : null,
         )
       : null,
-    h(
-      Box,
-      { paddingX: 1, marginTop: 1 },
-      h(
-        Text,
-        { wrap: 'truncate-end' },
-        h(Text, { color: vault.unlocked ? 'green' : 'yellow' }, vault.unlocked ? '🔓vault' : '🔒vault'),
-        h(Text, { color: 'gray' }, ' · '),
-        h(Text, { color: 'cyan' }, `obf:${sanitizer.level}(${sanitizer.symbolCount} @sym)`),
-        session.cfg?.codeMode ? h(Text, { color: 'magenta' }, ' · tx') : null,
-        session.cfg?.agenticMode === 'boost'
-          ? h(
-              Text,
-              { color: 'cyan' },
-              ` · 🌲boost(${session.cfg.boostTrunks || 4}x${session.cfg.boostLeaves || 4}=${(session.cfg.boostTrunks || 4) * (session.cfg.boostLeaves || 4)})`,
-            )
-          : session.cfg?.agenticMode === 'shard'
-            ? h(Text, { color: 'cyan' }, ' · 🗺shard')
-            : null,
-        h(Text, { color: 'gray' }, ' · '),
-        mStatus.state === 'spawning'
-          ? h(
-              Text,
-              { color: 'yellow' },
-              `modal-e2ee(${mStatus.gpu})[spawning…]/${mStatus.model}${mStatus.lora ? `+${mStatus.lora}` : ''}`,
-            )
-          : h(Text, { color: 'white' }, `${router.name}/${router.model}`),
-        router.chaffCount > 0 ? h(Text, { color: 'magenta' }, ` +${router.chaffCount}chaff`) : null,
-        mStatus.state === 'ready'
-          ? h(Text, { color: 'green' }, ` · modal:${mStatus.gpu.toUpperCase()}[E2EE]`)
-          : null,
-        vStatus.registered ? h(Text, { color: 'green' }, ' · sip:REG') : null,
-        session.p2pSession ? h(Text, { color: 'green' }, ` · P2P[${session.p2pSession.sas}]`) : null,
-        perfSnap.tps > 0 ? h(Text, { color: 'cyan' }, ` · ${perfSnap.tps.toFixed(0)} tok/s`) : null,
-        liveSpec?.specAcceptRate != null
-          ? h(
-              Text,
-              { color: liveSpec.specAcceptRate >= 0.35 ? 'green' : 'yellow' },
-              ` · spec:${liveSpec.specAcceptRate.toFixed(1)}%` +
-                (liveSpec.specMeanAcceptLen != null ? `(${liveSpec.specMeanAcceptLen}t/pass)` : ''),
-            )
-          : null,
-        h(Text, { color: 'gray' }, ` · ${agent.stats.turns}t ${agent.stats.ops}ops`),
-      ),
-    ),
+
+    h(StatusBar, {
+      session,
+      shellMode,
+      txMode,
+      perfSnap,
+      liveSpec,
+    }),
   );
+}
+
+/**
+ * Bound the live streaming region in both lines and visual rows so Ink's dynamic
+ * repaint stays O(viewport) instead of O(turn_size) and never grows taller than
+ * `stdout.rows`. Full untruncated markdown is committed to `<Static>` on `onTurnEnd`.
+ */
+export function formatLiveWindow(raw, { width = 80, rows = 30 } = {}) {
+  const innerCols = Math.max(20, width - 4);
+  const maxVisualRows = Math.max(8, Math.min(40, rows - 10));
+  const TAIL_CHARS = Math.max(4096, innerCols * maxVisualRows * 4);
+  let skippedNewlines = 0;
+  let tail = String(raw || '');
+  if (tail.length > TAIL_CHARS) {
+    const cut = tail.indexOf('\n', tail.length - TAIL_CHARS);
+    if (cut > 0) {
+      for (let i = 0; i <= cut; i++) {
+        if (tail.charCodeAt(i) === 10) skippedNewlines++;
+      }
+      tail = tail.slice(cut + 1);
+    }
+  }
+
+  const lines = tail.replace(/\r\n?/g, '\n').split('\n');
+  const maxLineChars = innerCols * 3;
+  const kept = [];
+  let usedRows = 0;
+  let i = lines.length - 1;
+  for (; i >= 0; i--) {
+    let clean = sanitizeTerminalLine(lines[i]);
+    if (clean.length > maxLineChars) {
+      const keep = Math.max(1, maxLineChars - glyphs.ellipsis.length);
+      clean = `${safeSlice(clean, keep)}${glyphs.ellipsis}`;
+    }
+    const visualRows = Math.max(1, Math.ceil((clean.length || 1) / innerCols));
+    if (kept.length > 0 && usedRows + visualRows > maxVisualRows) break;
+    kept.push(clean);
+    usedRows += visualRows;
+  }
+  kept.reverse();
+
+  let fenceCount = 0;
+  let firstFenceLang = '';
+  for (const l of kept) {
+    const m = l.match(/^\s*(`{3,}|~{3,})\s*([\w+-]*)\s*$/);
+    if (m) {
+      if (fenceCount === 0) firstFenceLang = m[2] || '';
+      fenceCount++;
+    }
+  }
+  const hiddenLines = skippedNewlines + (i + 1);
+  if (hiddenLines > 0 && fenceCount % 2 === 1 && !firstFenceLang) {
+    kept.unshift('```');
+  }
+
+  return {
+    text: kept.join('\n'),
+    hiddenLines,
+  };
 }

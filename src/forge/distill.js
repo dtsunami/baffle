@@ -68,6 +68,7 @@ import {
 } from './verifier.js';
 import { buildDavaiForgeSystemPrompt } from './flows.js';
 import { canonicalizeMultilinePayloads, hashConversationMessages } from './dataset.js';
+import { harvestMoonshinerTasks, toStagedDistillSeed } from './moonshiner_harvest.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DISTILL_SCRIPT = path.resolve(HERE, '..', '..', 'baffle_modal', 'forge_distill.py');
@@ -186,10 +187,19 @@ export const SOVEREIGN_TEACHER_POOLS = {
   deepseek_b200: [{ model: 'deepseek-ai/DeepSeek-V4.1-Flash-1214', gpu: '4xb200' }],
   // Amazon-FMR/Ergo 1.1T MoE (55B active, MXFP4, TP=4 + EP) deep reasoning teacher on 4xB200
   ergo: [{ model: 'Amazon-FMR/Ergo', gpu: '4xb200' }],
+  // Mistral 5 NemoChonk Nano (95B/A7B single-GPU TP=1) & Flash (422B/A24B TP=4) sovereign teachers
+  nemochonk_nano: [{ model: 'mistralai/NemoChonk-Nano-95B-A7B-Preview', gpu: '1xb200' }],
+  nemochonk: [{ model: 'mistralai/NemoChonk-Flash-422B-A24B-Preview', gpu: '4xb200' }],
   // Dual-frontier Best-of-K + natural cDPO sweep pairing DeepSeek-V4.1-Flash-1214 and Ergo 1.1T on 4xB200
   frontier: [
     { model: 'deepseek-ai/DeepSeek-V4.1-Flash-1214', gpu: '4xb200' },
     { model: 'Amazon-FMR/Ergo', gpu: '4xb200' },
+  ],
+  // Tri-frontier Best-of-K + natural cDPO sweep adding NemoChonk-Flash-422B on 4xB200
+  tri_frontier: [
+    { model: 'deepseek-ai/DeepSeek-V4.1-Flash-1214', gpu: '4xb200' },
+    { model: 'Amazon-FMR/Ergo', gpu: '4xb200' },
+    { model: 'mistralai/NemoChonk-Flash-422B-A24B-Preview', gpu: '4xb200' },
   ],
 };
 
@@ -951,6 +961,7 @@ export function rankDistillCandidates(item, candidates = [], opts = {}) {
   const itemTags = Array.isArray(item.tags) ? item.tags : [];
   const evaluated = candidates.map((c) => ({
     model: c.model || 'unknown',
+    ...(c?.logprobsSidecar ? { logprobsSidecar: c.logprobsSidecar } : {}),
     ...scoreDistillCandidate(c, {
       mode: item.mode,
       expectedSentinels: item.expectedSentinels || [],
@@ -988,6 +999,7 @@ export function rankDistillCandidates(item, candidates = [], opts = {}) {
     dialect: effDialect,
     tags: rowTags,
     ...(item.chat_template_kwargs ? { chat_template_kwargs: item.chat_template_kwargs } : {}),
+    ...(winner.logprobsSidecar ? { logprobs_sidecar: winner.logprobsSidecar } : {}),
     teacher: winner.model,
     perturbation: item.perturbation || 'none',
     score: winner.score,
@@ -1008,7 +1020,7 @@ export function rankDistillCandidates(item, candidates = [], opts = {}) {
       teacherRejected: winner.model,
       prompt: item.messages,
       chosen: winner.formatted,
-      ...(winner.thinking ? { chosenReasoning: winner.thinking } : {}),
+      ...(winner.thinking ? { chosenReasoning: winner.thinking, rejectedReasoning: winner.thinking } : {}),
       rejected: winner.rawClean,
     };
   } else {
@@ -1097,6 +1109,10 @@ export function parseForgeDistillArgs(argv = [], { home = resolveBaffleHome() } 
   let evenWeights = false;
   let dumpNormalized = '';
   let perSourceTimeoutS = 900;
+  let moonshinerSlice = ''; // '' | 'all' | 'systems' | 'behavior'
+  let moonshinerDir = '';
+  let logprobsTopK = 0;
+  let logprobsDir = '';
   let outSft = path.join(outDir, 'sft_distilled.jsonl');
   let outDpo = path.join(outDir, 'dpo_distilled.jsonl');
   let outStaged = path.join(outDir, 'staged_seeds.jsonl');
@@ -1106,6 +1122,18 @@ export function parseForgeDistillArgs(argv = [], { home = resolveBaffleHome() } 
     if (a === '--preset') preset = String(argv[++i] || preset).toLowerCase();
     else if (a === '--hf' || a === '--dataset') hfSpecs.push(String(argv[++i] || ''));
     else if (a === '--seeds' || a === '--input') seedsFile = argv[++i] || '';
+    else if (a === '--moonshiner') {
+      const maybeSlice = argv[i + 1] && !argv[i + 1].startsWith('-') ? String(argv[++i]).toLowerCase() : 'all';
+      moonshinerSlice = ['all', 'systems', 'behavior'].includes(maybeSlice) ? maybeSlice : 'all';
+    } else if (a === '--moonshiner-dir') {
+      moonshinerDir = argv[++i] || '';
+      if (!moonshinerSlice) moonshinerSlice = 'all';
+    } else if (a === '--logprobs-topk' || a === '--logprobs') {
+      const rawK = argv[i + 1] && !argv[i + 1].startsWith('-') ? Number(argv[++i]) : 64;
+      logprobsTopK = Math.max(1, Math.min(256, Math.trunc(rawK || 64)));
+    } else if (a === '--logprobs-dir') {
+      logprobsDir = argv[++i] || '';
+    }
     else if (a === '--teachers' || a === '--models' || a === '-m') teachersRaw = argv[++i] || teachersRaw;
     else if (a === '--samples-per-teacher' || a === '-k') samplesPerTeacher = Math.max(1, Number(argv[++i] || 1));
     else if (a === '--count' || a === '-n' || a === '--limit') count = Math.max(1, Number(argv[++i] || count));
@@ -1235,6 +1263,10 @@ export function parseForgeDistillArgs(argv = [], { home = resolveBaffleHome() } 
     evenWeights,
     dumpNormalized,
     perSourceTimeoutS,
+    moonshinerSlice,
+    moonshinerDir,
+    logprobsTopK,
+    logprobsDir: logprobsDir || (logprobsTopK > 0 ? path.join(path.dirname(outSft), 'logprobs') : ''),
     outSft,
     outDpo,
     outStaged,
@@ -1247,7 +1279,9 @@ export function formatForgeDistillDryRun(cfg) {
     .join(', ');
   let srcLines = cfg.seedsFile
     ? `local seeds (${cfg.seedsFile}${cfg.shuffle ? ', stratified+shuffled' : ''})`
-    : cfg.sources.map((s) => `${s.repo} (${Math.round(s.weight * 100)}%)`).join(', ');
+    : cfg.moonshinerSlice
+      ? `local moonshiner seeds (slice=${cfg.moonshinerSlice}${cfg.moonshinerDir ? `, dir=${cfg.moonshinerDir}` : ''})`
+      : cfg.sources.map((s) => `${s.repo} (${Math.round(s.weight * 100)}%)`).join(', ');
   if (cfg.seedsFile && cfg.dryRun && !cfg.stageOnly && fs.existsSync(cfg.seedsFile)) {
     try {
       const preview = selectSeedsFromFileSync(cfg.seedsFile, {
@@ -1278,7 +1312,7 @@ export function formatForgeDistillDryRun(cfg) {
     `Baffle Forge Sovereign Multi-Teacher Distiller [100% Ephemeral Modal — Zero External APIs]\n` +
     `  Target Seeds : ${cfg.count} prompts · Sources: ${srcLines}\n` +
     `  Perturbation : rate=${cfg.perturbRate} · bf_ops=${cfg.bfOpsWrapRate} (tx=${cfg.codeModeWrapRate}) · engineer=${cfg.engineerRate} · CoT=${cfg.cotMode}\n` +
-    `  Teachers (K=${cfg.teachers.length * cfg.samplesPerTeacher}) : ${teacherLines} (concurrency=${cfg.concurrency}, maxTokens=${cfg.maxTokens}, effort=${cfg.reasoningEffort || 'low'}${cfg.temperature !== null && cfg.temperature !== undefined ? `, temp=${cfg.temperature}` : ''}${cfg.allowDsml ? ', allowDsml=on' : ''})\n` +
+    `  Teachers (K=${cfg.teachers.length * cfg.samplesPerTeacher}) : ${teacherLines} (concurrency=${cfg.concurrency}, maxTokens=${cfg.maxTokens}, effort=${cfg.reasoningEffort || 'low'}${cfg.temperature !== null && cfg.temperature !== undefined ? `, temp=${cfg.temperature}` : ''}${cfg.allowDsml ? ', allowDsml=on' : ''}${cfg.logprobsTopK > 0 ? `, logprobsTopK=${cfg.logprobsTopK}` : ''})\n` +
     (cfg.stageOnly
       ? `  Mode         : STAGE ONLY — pull + scrub + perturb seeds, zero teacher GPU spend\n` +
         `  Outputs      : ${cfg.outStaged}\n`
@@ -1362,9 +1396,33 @@ export class ForgeDistillController extends EventEmitter {
     if (!cfg.modalRunnerOverride && runner.prefixArgs[0] === '-m') setModalPythonCmd(runner.cmd);
     const hfTok = discoverLocalHfToken({ home: cfg.home });
 
-    // Step 1: Resolve seed source file (either `--seeds <file.jsonl>` or Modal CPU `--fetch-seeds-only`)
+    // Step 1: Resolve seed source file (`--seeds <file.jsonl>`, local `--moonshiner`, or Modal CPU `--fetch-seeds-only`)
     let seedSourceFile = cfg.seedsFile && fs.existsSync(cfg.seedsFile) ? cfg.seedsFile : '';
-    if (!seedSourceFile) {
+    if (!seedSourceFile && cfg.moonshinerSlice) {
+      const harvested = harvestMoonshinerTasks({
+        seedsRoot: cfg.moonshinerDir || undefined,
+        slice: cfg.moonshinerSlice,
+        count: cfg.count + existingSeedIds.size,
+        dialect: 'bf_ops',
+        codeMode: cfg.codeModeWrapRate > 0,
+      });
+      if (!harvested.ok || harvested.tasks.length === 0) {
+        throw new Error(
+          `No Moonshiner seeds found for slice='${cfg.moonshinerSlice}' (searched ${harvested.seedsRoot || 'default workspace paths'})`,
+        );
+      }
+      const tmpMsOut = path.join(cfg.outDir, '_raw_moonshiner_seeds_cache.jsonl');
+      fs.writeFileSync(
+        tmpMsOut,
+        harvested.tasks.map((t) => JSON.stringify(toStagedDistillSeed(t))).join('\n') + '\n',
+        'utf8',
+      );
+      this.emit(
+        'log',
+        `[distill] Harvested ${harvested.tasks.length} local Moonshiner seeds (${JSON.stringify(harvested.bySlice)}) with $0 GPU/CPU cloud spend.`,
+      );
+      seedSourceFile = tmpMsOut;
+    } else if (!seedSourceFile) {
       this.emit('log', `[distill] Pulling ${cfg.count + existingSeedIds.size} seed prompts from HF (${cfg.preset}) on Modal CPU…`);
       const tmpSeedsOut = path.join(cfg.outDir, '_raw_hf_seeds_cache.jsonl');
       await this.#runModalSubprocess(
@@ -1683,6 +1741,9 @@ export class ForgeDistillController extends EventEmitter {
         String(cfg.maxTokens),
         ...(cfg.explicitMaxTokens ? ['--explicit-max-tokens'] : []),
         ...(cfg.requestTimeoutS > 0 ? ['--request-timeout-s', String(cfg.requestTimeoutS)] : []),
+        ...(cfg.logprobsTopK > 0
+          ? ['--logprobs-top-k', String(cfg.logprobsTopK), '--logprobs-dir', String(cfg.logprobsDir)]
+          : []),
         ...(!cfg.append ? ['--no-reply-cache'] : []),
       ],
       hfTok,
@@ -1973,6 +2034,9 @@ export function validateDatasetRecord(row, { kind = 'auto', index = 0 } = {}) {
   if (isDpo && typeof row.chosenReasoning === 'string' && row.chosenReasoning) {
     reasoningParts.push(row.chosenReasoning);
   }
+  if (isDpo && typeof row.rejectedReasoning === 'string' && row.rejectedReasoning) {
+    reasoningParts.push(row.rejectedReasoning);
+  }
   const convoBlob = nonSys.map((m) => m.content).join('\n');
   const fullCheckBlob = [...textParts, ...reasoningParts].join('\n');
 
@@ -2020,8 +2084,12 @@ export function validateDatasetRecord(row, { kind = 'auto', index = 0 } = {}) {
     }
   }
 
-  // 4. `bf_ops` mode coherence check on staged seeds
-  if (effKind === 'staged' && row.mode === 'bf_ops') {
+  // 4. `bf_ops` mode coherence check on synthetically wrapped HF staged seeds
+  //    (exempts real materialized workspace seeds like `moonshiner/*` executable CLI/SQLite worlds)
+  const isMaterializedWorkspaceSeed =
+    String(row.repo || '').startsWith('moonshiner/') ||
+    String(row.perturbation || '').startsWith('moonshiner_');
+  if (effKind === 'staged' && row.mode === 'bf_ops' && !isMaterializedWorkspaceSeed) {
     const lastUser = nonSys[nonSys.length - 1]?.content || '';
     const preWrapUser = lastUser.replace(/\n\n(?:Write the implementation|Implement this)\b[\s\S]*$/, '');
     if (NON_CODE_ROLEPLAY_RE.test(convoBlob) || !SOFTWARE_INTENT_RE.test(preWrapUser)) {

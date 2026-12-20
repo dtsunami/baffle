@@ -125,14 +125,74 @@ export class BfIgnore {
 }
 
 export class Sandbox {
-  constructor({ cwd, roDirs = [], ignore = null }) {
+  constructor({ cwd, extraWriteDirs = [], roDirs = [], ignore = null, virtualPosixRoots = null }) {
     this.writeRoot = fs.existsSync(cwd) ? fs.realpathSync(path.resolve(cwd)) : path.resolve(cwd);
-    this.roDirs = roDirs.map((d) => path.resolve(d));
+    const seenWrite = new Set([canonical(this.writeRoot)]);
+    this.extraWriteRoots = [];
+    const addExtraWrite = (d) => {
+      if (typeof d !== 'string' || !d.trim() || !fs.existsSync(d)) return;
+      const resolved = fs.realpathSync(path.resolve(d));
+      const key = canonical(resolved);
+      if (!seenWrite.has(key)) {
+        seenWrite.add(key);
+        this.extraWriteRoots.push(resolved);
+      }
+    };
+    for (const d of extraWriteDirs || []) addExtraWrite(d);
+
+    this.roDirs = roDirs.map((d) => (fs.existsSync(d) ? fs.realpathSync(path.resolve(d)) : path.resolve(d)));
+
+    // Optional container POSIX path virtualization (used by `baffle forge ut-bench` when mirroring a Linux
+    // container's `/workdir`, `/app`, `/home/user/input`, `/data`, or `/etc` onto a Windows/macOS/Linux host temp dir):
+    this.virtualPosixMounts = [];
+    if (virtualPosixRoots && typeof virtualPosixRoots === 'object') {
+      const entries = Array.isArray(virtualPosixRoots) ? virtualPosixRoots : Object.entries(virtualPosixRoots);
+      for (const [rawPosix, rawHost, opts] of entries) {
+        if (typeof rawPosix !== 'string' || !rawPosix.startsWith('/') || typeof rawHost !== 'string' || !rawHost) {
+          continue;
+        }
+        const posixPrefix = rawPosix.length > 1 ? rawPosix.replace(/\/+$/, '') : '/';
+        const hostRoot = fs.existsSync(rawHost) ? fs.realpathSync(path.resolve(rawHost)) : path.resolve(rawHost);
+        const readOnly = Boolean(opts?.readOnly);
+        this.virtualPosixMounts.push({ posixPrefix, hostRoot, readOnly });
+        if (readOnly) {
+          this.roDirs.push(hostRoot);
+        } else {
+          addExtraWrite(hostRoot);
+        }
+      }
+      // Longest POSIX prefix matches first (e.g. `/app/data` before `/app` before `/`)
+      this.virtualPosixMounts.sort((a, b) => b.posixPrefix.length - a.posixPrefix.length);
+    }
+
     this.ignore = ignore || BfIgnore.fromDir(this.writeRoot);
   }
 
+  #translateVirtualPath(p) {
+    if (!this.virtualPosixMounts.length || typeof p !== 'string') return p;
+    const trimmed = p.trim();
+    if (!trimmed.startsWith('/')) return p;
+    const normPosix = path.posix.normalize(trimmed);
+    for (const m of this.virtualPosixMounts) {
+      if (m.posixPrefix === '/') {
+        const sub = normPosix.replace(/^\/+/, '');
+        return sub ? path.join(m.hostRoot, ...sub.split('/')) : m.hostRoot;
+      }
+      if (normPosix === m.posixPrefix) return m.hostRoot;
+      if (normPosix.startsWith(m.posixPrefix + '/')) {
+        const sub = normPosix.slice(m.posixPrefix.length + 1);
+        return sub ? path.join(m.hostRoot, ...sub.split('/')) : m.hostRoot;
+      }
+    }
+    return p;
+  }
+
+  get writeRoots() {
+    return [this.writeRoot, ...this.extraWriteRoots];
+  }
+
   get readRoots() {
-    return [this.writeRoot, ...this.roDirs];
+    return [...this.writeRoots, ...this.roDirs];
   }
 
   rel(p) {
@@ -141,6 +201,13 @@ export class Sandbox {
       const r = path.relative(this.writeRoot, abs);
       return r === '' ? '.' : r.split(path.sep).join('/');
     }
+    for (const m of this.virtualPosixMounts) {
+      if (isInside(m.hostRoot, abs)) {
+        const r = path.relative(m.hostRoot, abs).split(path.sep).join('/');
+        if (!r) return m.posixPrefix;
+        return m.posixPrefix === '/' ? `/${r}` : `${m.posixPrefix}/${r}`;
+      }
+    }
     return abs;
   }
 
@@ -148,7 +215,8 @@ export class Sandbox {
     if (typeof p !== 'string' || !p.trim()) {
       throw new SandboxError('path must be a non-empty string', 'EPATH');
     }
-    const abs = realpathAllowingMissing(path.resolve(this.writeRoot, p));
+    const translated = this.#translateVirtualPath(p);
+    const abs = realpathAllowingMissing(path.resolve(this.writeRoot, translated));
     if (!this.readRoots.some((root) => isInside(root, abs))) {
       throw new SandboxError(`read denied: ${this.rel(abs)} is outside workspace and BF_RO_DIRS`);
     }
@@ -162,8 +230,9 @@ export class Sandbox {
     if (typeof p !== 'string' || !p.trim()) {
       throw new SandboxError('path must be a non-empty string', 'EPATH');
     }
-    const abs = realpathAllowingMissing(path.resolve(this.writeRoot, p));
-    if (!isInside(this.writeRoot, abs)) {
+    const translated = this.#translateVirtualPath(p);
+    const abs = realpathAllowingMissing(path.resolve(this.writeRoot, translated));
+    if (!this.writeRoots.some((root) => isInside(root, abs))) {
       throw new SandboxError(`write denied: ${this.rel(abs)} — writes confined to working directory`);
     }
     if (this.isIgnored(abs)) {

@@ -60,8 +60,8 @@ def infer_prompt_protocol_config(
         return default_starts_in_think, default_think_budget, ()
 
     tail = prompt_text[-256:]
-    last_open = tail.rfind("<think>")
-    last_close = tail.rfind("</think>")
+    last_open = max(tail.rfind("<think>"), tail.rfind("[THINK]"))
+    last_close = max(tail.rfind("</think>"), tail.rfind("[/THINK]"))
     if last_open != -1 or last_close != -1:
         starts_in_think = last_open > last_close
     else:
@@ -103,10 +103,12 @@ def inspect_generation_prefix(
 ) -> ProtocolInspection:
     """Inspect a partial assistant generation and return exact FSM constraints for the next token."""
     s = generated_text or ""
-    has_close_think = "</think>" in s
-    has_open_think = "<think>" in s
+    last_close_pos = max(s.rfind("</think>"), s.rfind("[/THINK]"))
+    last_open_pos = max(s.rfind("<think>"), s.rfind("[THINK]"))
+    has_close_think = last_close_pos != -1
+    has_open_think = last_open_pos != -1
     in_think = (starts_in_think and not has_close_think) or (
-        has_open_think and s.rfind("<think>") > s.rfind("</think>")
+        has_open_think and last_open_pos > last_close_pos
     )
 
     if in_think:
@@ -116,7 +118,11 @@ def inspect_generation_prefix(
             at_line_start=(not s) or s.endswith("\n"),
         )
 
-    visible = s.split("</think>", 1)[-1] if has_close_think else s
+    if has_close_think:
+        close_tag_len = 8 if s.find("</think>", last_close_pos) == last_close_pos else 8
+        visible = s[last_close_pos + close_tag_len :]
+    else:
+        visible = s
     fence_matches = list(_OPEN_OPS_FENCE_RE.finditer(visible))
     if not fence_matches:
         sent_m = _TRAILING_SENTINEL_PREFIX_RE.search(visible)
@@ -218,7 +224,7 @@ class BaffleProtocolLogitsProcessor:
 
         explicit_close = [int(t) for t in think_close_token_ids]
         if not explicit_close:
-            explicit_close = [tid for tid, piece in self._pieces.items() if piece == "</think>"]
+            explicit_close = [tid for tid, piece in self._pieces.items() if piece in ("</think>", "[/THINK]")]
         self.think_close_token_ids = tuple(explicit_close)
 
         self._escaped_nl_token_ids: list[int] = []

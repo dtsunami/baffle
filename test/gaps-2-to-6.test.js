@@ -204,7 +204,11 @@ setTimeout(() => {}, 3000);
       expect(parsed.gpuSnapshot).toBe(true);
       expect(parsed.overrides.BAFFLE_MODAL_GPU_SNAPSHOT).toBe('1');
 
-      const sess = await createBaffleSession({ cwd: tmp, fastForTests: true, overrides: parsed.overrides });
+      const sess = await createBaffleSession({
+        cwd: tmp,
+        fastForTests: true,
+        overrides: { ...parsed.overrides, BAFFLE_HOME: path.join(tmp, 'bf-home') },
+      });
       expect(sess.modalManager.gpuSnapshot).toBe(true);
       await sess.teardown('snap-test');
 

@@ -26,7 +26,7 @@ USAGE
   baffle doctor [--json]           check environment, keys, vault, sandbox, audit chain & audio (also /doctor)
       --fix [-y]                   print a fix command for each failing check and run it only on explicit "y"
   baffle model teardown [--all|--dry-run|--json|<ap-...>]  destroy active Modal app instances (also baffle modal ...)
-  baffle forge <profiles|template|pathclear|dflash|dataset|validate|distill|rollout|cache|inspect|train|resume|merge|quantize|eval|jobs|diag>  Sovereign LoRA SFT/RFT/cDPO CLI
+  baffle forge <profiles|template|pathclear|dflash|ut-bench|dataset|validate|distill|rollout|cache|inspect|train|resume|merge|quantize|eval|jobs|diag>  Sovereign LoRA SFT/RFT/cDPO & UltraTerminal CLI
 
 OPTIONS
   -p, --print              headless stdout mode (no TUI)
@@ -43,9 +43,15 @@ OPTIONS
       --obfuscate <level>  off | pii | full-ast (default: pii)
       --shard              rotate turns across uncorrelated ZDR providers
       --chaff <0..4>       dispatch k synthetic decoy queries per turn
-      --port <port>        serve Baffle Studio & Live Telemetry Monitor (/serve.html, /lab.html, /forge.html)
-      --host <addr>        bind address for --port monitor server (default: 127.0.0.1)
+      --web [port]         launch live Agent Web Workbench (/agent.html) alongside TUI (default port: 45960)
+      --web-key <token>    set explicit Web GUI access key (default: random 256-bit ephemeral key per boot; or BAFFLE_WEB_KEY)
+      --no-web-auth        disable Web GUI access key on loopback 127.0.0.1 (refused on non-loopback hosts)
+      --open               auto-open Agent Web Workbench in default browser (implies --web)
+      --copy-url           copy Agent Web Workbench URL (with ?key=...) to clipboard on launch (implies --web)
+      --port <port>        serve Baffle Agent GUI, Studio & Telemetry Monitor (/agent.html, /serve.html, /lab.html, /forge.html)
+      --host <addr>        bind address for --web / --port server (default: 127.0.0.1)
       --pocket             start ephemeral LAN server + QR for offline iPhone PWA install
+      --name <name>        name session & terminal/browser tab as baffle-<name> (also /name <name>)
       --sessions           list local sentinel-redacted sessions
       --resume [id]        reopen prior session
   -C, --cwd <dir>          set workspace directory
@@ -212,6 +218,15 @@ export function parseBaffleArgs(argv) {
       case '--doctor':
         out.doctor = true;
         break;
+      case '--name': {
+        const nm = next();
+        if (!nm || nm.startsWith('--')) {
+          throw new UsageError('--name requires a session name');
+        }
+        out.name = nm;
+        out.overrides.BAFFLE_SESSION_NAME = nm;
+        break;
+      }
       case '--resume':
         out.resume = argv[i + 1] && !argv[i + 1].startsWith('-') ? next() : true;
         break;
@@ -341,6 +356,34 @@ export function parseBaffleArgs(argv) {
         out.port = p;
         break;
       }
+      case '--web': {
+        if (argv[i + 1] && /^\d+$/.test(argv[i + 1])) {
+          out.port = Number(next());
+        } else if (out.port === undefined) {
+          out.port = 45960;
+        }
+        break;
+      }
+      case '--open':
+        out.webOpen = true;
+        if (out.port === undefined) out.port = 45960;
+        break;
+      case '--copy-url':
+        out.copyWebUrl = true;
+        if (out.port === undefined) out.port = 45960;
+        break;
+      case '--web-key': {
+        const k = next();
+        if (!k || k.startsWith('--')) {
+          throw new UsageError('--web-key requires a non-empty token value');
+        }
+        out.webKey = k;
+        if (out.port === undefined) out.port = 45960;
+        break;
+      }
+      case '--no-web-auth':
+        out.webKey = false;
+        break;
       case '--host':
         out.host = next() || '127.0.0.1';
         break;
@@ -1405,6 +1448,7 @@ async function main() {
               'sft_onpolicy_rft_v4.jsonl',
               'sft_onpolicy_rft_v5.jsonl',
               'sft_onpolicy_rft_v6.jsonl',
+              'sft_synthetic_corrections.jsonl',
               'dpo_pairs.jsonl',
               'dpo_onpolicy.jsonl',
             ]
@@ -2305,6 +2349,9 @@ async function main() {
             `  RFT Winners      : ${res.rftWinnersWritten} -> ${res.outRft}\n` +
             `  Ready v3 SFT Mix : ${res.blendedV3Total} rows (${res.replayAdded} 64k replay rows blended) -> ${res.outBlended}${val ? ` [${val.ok ? 'VALID' : 'ISSUES'}]` : ''}\n` +
             `  On-Policy cDPO   : ${res.onPolicyDpoPairs} pairs -> ${res.outDpo}\n` +
+            (res.syntheticCorrectionsWritten > 0
+              ? `  Companion Repairs: ${res.syntheticCorrectionsWritten} reasoning-frozen repairs -> ${res.outCorrections} (${res.sharedCotDpoPairs || 0} shared-CoT cDPO pairs)\n`
+              : '') +
             (failStr ? `  Unsolved reasons : ${failStr}\n` : ''),
         );
         return val && !val.ok ? 1 : 0;
@@ -2419,8 +2466,210 @@ async function main() {
         process.off('SIGTERM', dfSig);
       }
     }
+    if (sub === 'ut-bench' || sub === 'ultraterminal' || sub === 'ut') {
+      const {
+        parseUtBenchArgs,
+        ensureUtManifestsExported,
+        formatUtLeaderboard,
+        formatUtSelfTestReport,
+        UtBenchController,
+      } = await import('../src/forge/index.js');
+      const { shouldUseModalTui, withModalFlowTui } = await import('../src/ui/ModalFlowPane.js');
+      const { reapAllTrackedModalResourcesSync } = await import('../src/baffle/modal_reaper.js');
+      const cfg = parseUtBenchArgs(rawArgv.slice(2), { cwd: process.cwd() });
+      if (cfg.exportManifestsOnly) {
+        const sum = ensureUtManifestsExported(cfg.outDir);
+        process.stdout.write(JSON.stringify(sum, null, 2) + '\n');
+        return 0;
+      }
+      if (cfg.dryRun) {
+        process.stdout.write(JSON.stringify(cfg, null, 2) + '\n');
+        return 0;
+      }
+
+      const ctl = new UtBenchController(cfg);
+      const useUtTui = shouldUseModalTui({ json: cfg.json, noTui: cfg.noTui });
+
+      if (cfg.selfTest) {
+        const lim = cfg.limit > 0 ? cfg.limit : 5;
+        let rep;
+        if (useUtTui) {
+          rep = await withModalFlowTui(
+            {
+              mode: 'ut',
+              utSelfTest: true,
+              utTotal: lim,
+              title: 'Baffle Forge × UltraTerminal Harbor Self-Test (UT-PC-3)',
+              subtitle: `${lim} task(s) · $0 GPU · block_network=True`,
+              gpu: 'cpu-sandbox',
+              phase: 'initializing Modal Harbor sandbox pool…',
+            },
+            async (store) => {
+              ctl.on('log', (l) => store.pushLog(l));
+              ctl.on('ut-event', (ev) => {
+                if (ev.event === 'app_ready') {
+                  store.patch({ appId: ev.appId });
+                } else if (ev.event === 'phase') {
+                  store.patch({ phase: ev.phase });
+                } else if (ev.event === 'task_start') {
+                  store.patch({
+                    utTotal: ev.total,
+                    phase: `[${ev.index}/${ev.total}] calibrating ${ev.taskId}`,
+                    utActive: {
+                      index: ev.index,
+                      total: ev.total,
+                      taskId: ev.taskId,
+                      stratum: ev.stratum,
+                      step: ev.step,
+                    },
+                  });
+                } else if (ev.event === 'task_step') {
+                  store.patch((prev) => ({
+                    utActive: prev.utActive ? { ...prev.utActive, step: ev.step } : null,
+                  }));
+                } else if (ev.event === 'task_done') {
+                  store.patch((prev) => ({
+                    utDone: ev.index,
+                    utActive: null,
+                    utRows: [...prev.utRows, ev.row],
+                  }));
+                }
+              });
+              const outRep = await ctl.runHarborSelfTest();
+              store.patch({ status: outRep.ok ? 'done' : 'error', phase: outRep.ok ? 'all Harbor gates passed' : 'Harbor gate failure' });
+              return outRep;
+            },
+            {
+              onAbort: () => {
+                ctl.abort();
+                reapAllTrackedModalResourcesSync();
+              },
+            },
+          );
+        } else {
+          const stSig = () => {
+            ctl.abort();
+            reapAllTrackedModalResourcesSync();
+            process.exit(130);
+          };
+          process.once('SIGINT', stSig);
+          process.once('SIGTERM', stSig);
+          ctl.on('log', (l) => process.stderr.write(`  [harbor] ${l}\n`));
+          ctl.on('ut-event', (ev) => {
+            if (ev.event === 'phase') process.stderr.write(`[ut-pc-3] ${ev.phase}\n`);
+            else if (ev.event === 'task_start') process.stderr.write(`[ut-pc-3] [${ev.index}/${ev.total}] ${ev.taskId} (${ev.stratum}) — ${ev.step}\n`);
+            else if (ev.event === 'task_step') process.stderr.write(`  ↳ ${ev.taskId}: ${ev.step}\n`);
+            else if (ev.event === 'task_done') {
+              const r = ev.row;
+              process.stderr.write(
+                `  [${r.ok ? '✓ PASS' : '✗ FAIL'}] ${r.task_id} airgap=${r.airgap_ok} noleak=${r.zero_leak_ok} noop=${r.noop_reward} oracle=${r.oracle_reward} (${r.elapsedSec}s)\n`,
+              );
+            }
+          });
+          try {
+            rep = await ctl.runHarborSelfTest();
+          } finally {
+            process.off('SIGINT', stSig);
+            process.off('SIGTERM', stSig);
+          }
+        }
+
+        if (cfg.json) process.stdout.write(JSON.stringify(rep, null, 2) + '\n');
+        else process.stdout.write(formatUtSelfTestReport(rep));
+        return rep.ok ? 0 : 1;
+      }
+
+      if (useUtTui) {
+        const summaries = await withModalFlowTui(
+          {
+            mode: 'ut',
+            utSelfTest: false,
+            targetTotal: cfg.targets.length,
+            targetIndex: 1,
+            title: `Baffle Forge × UltraTerminal [${cfg.suite}${cfg.tag ? ` · ${cfg.tag}` : ''}]`,
+            subtitle: `${cfg.targets.length} model(s) · c=${cfg.concurrency}`,
+            gpu: cfg.targets[0]?.gpu || '',
+            model: cfg.targets[0]?.model || '',
+            phase: 'starting Harbor sandbox bridge…',
+          },
+          async (store) => {
+            ctl.on('log', (l) => store.pushLog(l));
+            ctl.on('target-start', (ev) => {
+              store.patch({
+                targetIndex: ev.index,
+                targetTotal: ev.total,
+                model: ev.model,
+                gpu: ev.gpu,
+                lora: ev.lora || '',
+                utDone: ev.cachedRows?.length || 0,
+                utTotal: ev.totalTasks || 0,
+                utActive: null,
+                utRows: ev.cachedRows || [],
+                phase: `spawning ${ev.model.split('/').pop()} on ${String(ev.gpu || '').toUpperCase()}…`,
+              });
+            });
+            ctl.on('target-done', (sum) => {
+              store.patch((prev) => ({
+                utActive: null,
+                utModelSummaries: [...prev.utModelSummaries, sum],
+              }));
+            });
+            ctl.on('task-start', (ev) => {
+              store.patch({
+                model: ev.model,
+                utTotal: ev.total,
+                phase: `evaluating ${ev.model.split('/').pop()} on UltraTerminal`,
+                utActive: { index: ev.index, total: ev.total, taskId: ev.taskId, step: 'running bf_ops + CoW tx + air-gapped shell' },
+              });
+            });
+            ctl.on('task-done', (r) => {
+              store.patch((prev) => ({
+                utDone: prev.utDone + 1,
+                utActive: null,
+                utRows: [...prev.utRows, r],
+              }));
+            });
+            const out = await ctl.run();
+            store.patch({ status: 'done', phase: 'UltraTerminal sweep complete' });
+            return out;
+          },
+          {
+            onAbort: () => {
+              ctl.abort();
+              reapAllTrackedModalResourcesSync();
+            },
+          },
+        );
+        process.stdout.write(formatUtLeaderboard(summaries));
+        return 0;
+      }
+
+      const utSig = () => {
+        ctl.abort();
+        reapAllTrackedModalResourcesSync();
+        process.exit(130);
+      };
+      process.once('SIGINT', utSig);
+      process.once('SIGTERM', utSig);
+      ctl.on('log', (l) => process.stderr.write(`${l}\n`));
+      ctl.on('task-done', (r) => {
+        const badge = r.status === 'void' ? 'VOID' : r.passed ? '✓ PASS' : '✗ FAIL';
+        process.stderr.write(
+          `  [${badge}] ${r.taskId} (${r.stratum}) r=${r.reward} turns=${r.turns} outTok=${r.outTokens}${r.usedTx ? ' [tx]' : ''}\n`,
+        );
+      });
+      try {
+        const summaries = await ctl.run();
+        if (cfg.json) process.stdout.write(JSON.stringify(summaries, null, 2) + '\n');
+        else process.stdout.write(formatUtLeaderboard(summaries));
+        return 0;
+      } finally {
+        process.off('SIGINT', utSig);
+        process.off('SIGTERM', utSig);
+      }
+    }
     process.stderr.write(
-      'Usage: baffle forge <profiles | template | pathclear | dflash | bench | dataset [outDir] | ds1214-sft | validate [files...] | distill | rollout | cache | inspect | train | resume | merge | push | quantize | eval [A0|A1] | jobs | diag>\n',
+      'Usage: baffle forge <profiles | template | pathclear | dflash | bench | ut-bench | dataset [outDir] | ds1214-sft | validate [files...] | distill | rollout | cache | inspect | train | resume | merge | push | quantize | eval [A0|A1] | jobs | diag>\n',
     );
     return 2;
   }
@@ -2545,24 +2794,36 @@ async function main() {
     return 0;
   }
 
-  // Start local static Studio & SSE Monitor server whenever `--port` is supplied!
+  const interactive = !args.print && process.stdout.isTTY && process.stdin.isTTY;
+
+  // Start local static Studio & SSE Monitor server whenever `--web` / `--port` is supplied!
   let monitorSrv = null;
   if (args.port !== undefined) {
     const { startMonitorServer } = await import('../src/server/monitor_server.js');
     monitorSrv = await startMonitorServer({
       host: args.host || '127.0.0.1',
       port: args.port,
+      webKey: args.webKey,
     });
-    process.stderr.write(
-      `\n  [baffle-monitor] Live Studio & Telemetry Server listening on ${monitorSrv.url}\n` +
-        `    · Modal Launchpad & CLI : ${monitorSrv.serveUrl}\n` +
-        `    · Inference Theory/Lab  : ${monitorSrv.labUrl}\n` +
-        `    · Forge LoRA Workbench  : ${monitorSrv.forgeUrl}\n` +
-        `    · SIP Shield & Threads  : ${monitorSrv.sipUrl}\n\n`,
-    );
+    if (!interactive) {
+      process.stderr.write(
+        `\n  [baffle-monitor] Agent Web Workbench listening on ${monitorSrv.agentAuthUrl}` +
+          (monitorSrv.webAuthEnabled ? ' [🔒 256-bit ephemeral key active]' : ' [unauthenticated loopback]') +
+          `\n\n`,
+      );
+    }
+    if (args.webOpen) {
+      const { spawn } = await import('node:child_process');
+      const openTarget = monitorSrv.agentAuthUrl;
+      if (process.platform === 'win32') {
+        spawn('cmd', ['/c', 'start', '', openTarget], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+      } else if (process.platform === 'darwin') {
+        spawn('open', [openTarget], { detached: true, stdio: 'ignore' }).unref();
+      } else {
+        spawn('xdg-open', [openTarget], { detached: true, stdio: 'ignore' }).unref();
+      }
+    }
   }
-
-  const interactive = !args.print && process.stdout.isTTY && process.stdin.isTTY;
   if (!interactive) {
     // If `--port` was passed without `-p <prompt>` in a non-TTY / daemon invocation, keep serving
     // the monitor studio (and optional `--modal` worker!) cleanly until SIGINT/SIGTERM!
@@ -2572,6 +2833,7 @@ async function main() {
         cwd: args.cwd,
         overrides: args.overrides,
         resume: args.resume,
+        name: args.name,
       });
       if (args.lora) daemonSession.modalManager.activeLora = args.lora;
       if (args.maxModelLen) daemonSession.modalManager.configuredMaxModelLen = args.maxModelLen;
@@ -2609,6 +2871,7 @@ async function main() {
         cwd: args.cwd,
         overrides: args.overrides,
         resume: args.resume,
+        name: args.name,
         modalGpu: args.modalGpu,
         lora: args.lora,
         maxModelLen: args.maxModelLen,
@@ -2626,10 +2889,12 @@ async function main() {
       cwd: args.cwd,
       overrides: args.overrides,
       resume: args.resume,
+      name: args.name,
       modalGpu: args.modalGpu,
       lora: args.lora,
       maxModelLen: args.maxModelLen,
       monitorSrv,
+      copyWebUrl: Boolean(args.copyWebUrl),
     });
   } finally {
     await monitorSrv?.close();

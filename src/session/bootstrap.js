@@ -23,6 +23,7 @@ import { SentinelSanitizer } from '../baffle/sanitizer.js';
 import { SessionKeymap } from '../baffle/keymap.js';
 import { BaffleRouter } from '../baffle/router.js';
 import { ModalEphemeralManager, defaultGpuForModel } from '../baffle/modal_ephemeral.js';
+import { parseMaxModelLen, resolveMaxContextChars } from '../baffle/model_specs.js';
 import { CanaryRegistry, DeceptionSessionRecorder } from '../baffle/artex_baffle.js';
 import { BenchmarkLockdownController } from '../baffle/tarpit_lockdown.js';
 import { AuditChain } from '../harness/audit.js';
@@ -41,9 +42,13 @@ import { StatutoryEmailChannel } from '../channels/email/statutory.js';
 import { ManeuverEngine } from '../maneuvers/engine.js';
 import { createProviderAdapter, DEFAULT_MODELS } from '../providers/index.js';
 import { Pastes } from '../context/pastes.js';
+import { Artifacts } from '../context/artifacts.js';
+import { ThroughputTracker } from '../ui/throughput.js';
 import { PromptHistory } from './history.js';
+import { FlightRecorder } from './flight.js';
 
-export function resolveBaffleHome() {
+export function resolveBaffleHome(overrides = null) {
+  if (overrides?.BAFFLE_HOME?.trim()) return path.resolve(overrides.BAFFLE_HOME.trim());
   if (process.env.BAFFLE_HOME?.trim()) return path.resolve(process.env.BAFFLE_HOME.trim());
   return path.join(os.homedir(), '.baffle');
 }
@@ -58,7 +63,7 @@ function readEnvSafe(file) {
 }
 
 export function loadBaffleConfig({ cwd = process.cwd(), overrides = {} } = {}) {
-  const home = resolveBaffleHome();
+  const home = resolveBaffleHome(overrides);
   const davaiHome = path.join(os.homedir(), '.davai');
 
   // Layer: ~/.davai/.env (convenient API key inheritance!) -> ~/.baffle/.env -> ./.env -> process.env -> CLI flags
@@ -127,6 +132,44 @@ export function loadBaffleConfig({ cwd = process.cwd(), overrides = {} } = {}) {
     boostEarlyCancel: /^(1|true|on|yes)$/i.test(merged.BAFFLE_BOOST_EARLY_CANCEL || ''),
     keepEpisodeCot: /^(1|true|on|yes)$/i.test(merged.BAFFLE_KEEP_EPISODE_COT || ''),
     reasoningEffort: merged.BAFFLE_REASONING_EFFORT ? String(merged.BAFFLE_REASONING_EFFORT).trim() : '',
+    maxModelLen: parseMaxModelLen(
+      merged.BAFFLE_MAX_MODEL_LEN ?? merged.BAFFLE_CONTEXT_LIMIT ?? merged.DAVAI_CONTEXT_LIMIT,
+    ),
+    maxContextChars: (() => {
+      const raw = Number(String(merged.BAFFLE_MAX_CONTEXT_CHARS ?? '').trim().replace(/_/g, ''));
+      return Number.isFinite(raw) && raw >= 16_000 ? Math.trunc(raw) : null;
+    })(),
+    maxTokens: (() => {
+      const raw = String(merged.BAFFLE_MAX_TOKENS ?? merged.DAVAI_MAX_TOKENS ?? '')
+        .trim()
+        .replace(/^["']|["']$/g, '');
+      const km = raw.match(/^(\d+(?:\.\d+)?)k$/i);
+      const val = km ? Math.round(Number(km[1]) * 1024) : Number(raw);
+      // Raise default output ceiling to 32768 so multi-file `bf_ops` + `<think>` turns on Gemini/Claude/GPT
+      // do not truncate mid-payload at 16k tokens!
+      return Number.isFinite(val) && val >= 256 ? Math.min(131072, Math.trunc(val)) : 32768;
+    })(),
+    thinkBudget: (() => {
+      if (merged.BAFFLE_THINK_BUDGET === undefined || merged.BAFFLE_THINK_BUDGET === '') return null;
+      const raw = String(merged.BAFFLE_THINK_BUDGET).trim().toLowerCase();
+      if (/^(?:0|off|none|false)$/.test(raw)) return 0;
+      if (/^(?:auto|max|inf|default)$/.test(raw)) return null;
+      const km = raw.match(/^(\d+(?:\.\d+)?)k$/);
+      const n = km ? Math.round(Number(km[1]) * 1024) : Number(raw);
+      return Number.isFinite(n) && n > 0 ? Math.trunc(n) : null;
+    })(),
+    streamTimeoutMs: (() => {
+      const raw = Number(merged.BAFFLE_STREAM_TIMEOUT_MS ?? merged.DAVAI_STREAM_TIMEOUT_MS ?? 0);
+      return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 180_000;
+    })(),
+    txTimeoutMs: (() => {
+      const raw = Number(
+        String(merged.BAFFLE_TX_TIMEOUT_MS ?? merged.DAVAI_TX_TIMEOUT_MS ?? 0)
+          .trim()
+          .replace(/_/g, ''),
+      );
+      return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 5000;
+    })(),
     temperature:
       merged.BAFFLE_TEMPERATURE !== undefined &&
       merged.BAFFLE_TEMPERATURE !== '' &&
@@ -156,11 +199,75 @@ export function listBaffleSessions(home = resolveBaffleHome()) {
   return out;
 }
 
+function isEphemeralTestSession(meta) {
+  if (!meta) return false;
+  const reason = String(meta.endedReason || '');
+  if (!/^(?:test|test-done|snap-test|test-end|test-end-2|done-1|done-2)$/i.test(reason)) {
+    return false;
+  }
+  const cwd = String(meta.cwd || '');
+  if (!cwd) return false;
+  const tmpRoot = os.tmpdir();
+  const normCwd = process.platform === 'win32' ? path.resolve(cwd).toLowerCase() : path.resolve(cwd);
+  const normTmp = process.platform === 'win32' ? path.resolve(tmpRoot).toLowerCase() : path.resolve(tmpRoot);
+  return normCwd.startsWith(normTmp) && !fs.existsSync(cwd);
+}
+
 export function findBaffleSession(home, prefixOrTrue) {
   const all = listBaffleSessions(home);
   if (!all.length) return null;
-  if (prefixOrTrue === true || !prefixOrTrue) return all[0];
+  if (prefixOrTrue === true || !prefixOrTrue) {
+    return all.find((s) => !isEphemeralTestSession(s)) || all[0];
+  }
   return all.find((s) => s.id.startsWith(String(prefixOrTrue))) || null;
+}
+
+/**
+ * Resolve the ordered ancestor chain `[oldest, ..., prior]` needed to assemble a 100%
+ * cumulative transcript, thought stream set, keyring, and workspace list across unlimited
+ * `--resume` hops — stopping immediately at any ancestor whose `transcript.jsonl` already
+ * carries forward earlier history (`"type":"session-resumed"`).
+ */
+function resolveResumeAncestors(home, prior) {
+  if (!prior) return { transcriptChain: [], fullChain: [] };
+  const byId = new Map();
+  for (const s of listBaffleSessions(home)) {
+    if (s.id && !byId.has(s.id)) byId.set(s.id, s);
+  }
+  const fullChain = [];
+  const transcriptChain = [];
+  const seen = new Set();
+  let cur = prior;
+  let stopTranscriptWalk = false;
+
+  while (cur && cur.id && !seen.has(cur.id) && seen.size < 128) {
+    seen.add(cur.id);
+    fullChain.unshift(cur);
+    if (!stopTranscriptWalk) {
+      transcriptChain.unshift(cur);
+      const tf = path.join(cur.dir, 'transcript.jsonl');
+      if (fs.existsSync(tf)) {
+        try {
+          const raw = fs.readFileSync(tf, 'utf8');
+          if (raw.includes('"type":"session-resumed"')) {
+            stopTranscriptWalk = true;
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    cur = cur.resumedFrom ? byId.get(cur.resumedFrom) || null : null;
+  }
+
+  return { transcriptChain, fullChain };
+}
+
+function sameDirPath(a, b) {
+  if (!a || !b) return false;
+  const ra = fs.existsSync(a) ? fs.realpathSync(path.resolve(a)) : path.resolve(a);
+  const rb = fs.existsSync(b) ? fs.realpathSync(path.resolve(b)) : path.resolve(b);
+  return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
 }
 
 function buildWorkspaceGrounding(sandbox) {
@@ -177,6 +284,9 @@ function buildWorkspaceGrounding(sandbox) {
   return [
     `# Project Grounding`,
     `Working directory: ${sandbox.writeRoot}`,
+    ...(sandbox.extraWriteRoots?.length
+      ? [`Additional writable workspace roots (from prior resumed session): ${sandbox.extraWriteRoots.join(', ')}`]
+      : []),
     `Platform: ${process.platform} (${process.arch})`,
     listing.length ? `Entries:\n${listing.join('\n')}` : '',
   ]
@@ -189,6 +299,19 @@ export async function createBaffleSession(opts = {}) {
   fs.mkdirSync(cfg.home, { recursive: true });
 
   const prior = opts.resume ? findBaffleSession(cfg.home, opts.resume) : null;
+  const { transcriptChain, fullChain } = prior
+    ? resolveResumeAncestors(cfg.home, prior)
+    : { transcriptChain: [], fullChain: [] };
+
+  const priorCwds = [];
+  for (const anc of fullChain) {
+    for (const d of [...(Array.isArray(anc.cwds) ? anc.cwds : []), anc.cwd]) {
+      if (typeof d === 'string' && d.trim() && !priorCwds.some((x) => sameDirPath(x, d))) {
+        priorCwds.push(d);
+      }
+    }
+  }
+
   const sessionId = crypto.randomBytes(4).toString('hex');
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const sessionDir = path.join(cfg.home, 'sessions', `${stamp}-${sessionId}`);
@@ -205,7 +328,28 @@ export async function createBaffleSession(opts = {}) {
   const sanitizer = new SentinelSanitizer({ level: cfg.obfuscate, vault });
   const keymap = new SessionKeymap({ sessionDir, sessionId, vault });
   const audit = new AuditChain({ sessionDir, sanitizer });
-  const sandbox = new Sandbox({ cwd: prior?.cwd || cfg.cwd, roDirs: cfg.roDirs });
+  const flight = new FlightRecorder({
+    dir: sessionDir,
+    sanitizer,
+    checkMs: opts.fastForTests ? 60_000 : 2000,
+  });
+  // Active working directory is always the live invocation directory (`cfg.cwd`), while any
+  // still-existing prior workspace roots are appended onto `sandbox.extraWriteRoots` so both
+  // the new directory and prior resumed paths stay readable & writable.
+  const activeCwd = fs.existsSync(cfg.cwd)
+    ? cfg.cwd
+    : prior?.cwd && fs.existsSync(prior.cwd)
+      ? prior.cwd
+      : cfg.cwd;
+  const sandbox = new Sandbox({
+    cwd: activeCwd,
+    extraWriteDirs: priorCwds,
+    roDirs: cfg.roDirs,
+  });
+  const cumulativeCwds = [...priorCwds];
+  if (!cumulativeCwds.some((d) => sameDirPath(d, sandbox.writeRoot))) {
+    cumulativeCwds.push(sandbox.writeRoot);
+  }
   const journal = new Journal({ dir: sessionDir });
   const switchboard = new AdversarialSwitchboard({
     home: cfg.home,
@@ -255,6 +399,8 @@ export async function createBaffleSession(opts = {}) {
     switchboard,
   });
   const pastes = new Pastes();
+  const artifacts = new Artifacts();
+  const throughput = new ThroughputTracker();
   const history = new PromptHistory({ home: cfg.home, cwd: cfg.cwd });
   const effModalModel =
     opts.overrides?.BAFFLE_MODAL_MODEL || process.env.BAFFLE_MODAL_MODEL || 'ripple-65b-preview';
@@ -265,7 +411,8 @@ export async function createBaffleSession(opts = {}) {
     defaultGpu: effModalGpu,
     vault,
   });
-  const overrideMaxLen = Number(opts.overrides?.BAFFLE_MAX_MODEL_LEN || 0);
+  const overrideMaxLen =
+    cfg.maxModelLen || parseMaxModelLen(opts.overrides?.BAFFLE_MAX_MODEL_LEN) || 0;
   if (Number.isInteger(overrideMaxLen) && overrideMaxLen >= 4096) {
     modalManager.configuredMaxModelLen = overrideMaxLen;
     modalManager.maxModelLen = overrideMaxLen;
@@ -305,6 +452,9 @@ export async function createBaffleSession(opts = {}) {
       provider: cfg.provider,
       model: cfg.model,
       apiKey: cfg.keys[cfg.provider],
+      maxTokens: cfg.maxTokens,
+      streamTimeout: cfg.streamTimeoutMs,
+      liveCfg: cfg,
     });
 
   const router = new BaffleRouter({
@@ -321,18 +471,39 @@ export async function createBaffleSession(opts = {}) {
         provider: target.provider,
         model: target.model,
         apiKey: cfg.keys[target.provider],
+        maxTokens: cfg.maxTokens,
+        streamTimeout: cfg.streamTimeoutMs,
+        liveCfg: cfg,
       }),
   });
 
   const transcriptFile = path.join(sessionDir, 'transcript.jsonl');
   const metaFile = path.join(sessionDir, 'meta.json');
 
+  const normalizeSessionName = (raw) => {
+    const cleaned = String(raw ?? '')
+      .replace(/[\x00-\x1f\x7f]+/g, ' ')
+      .trim()
+      .replace(/^baffle-/i, '')
+      .trim()
+      .slice(0, 80);
+    return cleaned ? sanitizer.scrub(cleaned) : '';
+  };
+
+  let sessionName = normalizeSessionName(
+    opts.name ?? opts.overrides?.BAFFLE_SESSION_NAME ?? prior?.name ?? '',
+  );
+  const formatTabTitle = (nm = sessionName) => (nm ? `baffle-${nm}` : 'baffle');
+  const nameListeners = new Set();
+
   const writeMeta = (endedReason = null) => {
     const doc = {
       id: sessionId,
+      ...(sessionName ? { name: sessionName, tabTitle: formatTabTitle(sessionName) } : {}),
       startedAt: stamp,
       ...(endedReason ? { endedAt: new Date().toISOString(), endedReason } : {}),
       cwd: sandbox.writeRoot,
+      ...(cumulativeCwds.length > 1 ? { cwds: cumulativeCwds } : {}),
       provider: cfg.provider,
       model: cfg.model,
       obfuscate: sanitizer.level,
@@ -341,6 +512,29 @@ export async function createBaffleSession(opts = {}) {
     };
     fs.writeFileSync(metaFile, JSON.stringify(doc, null, 2) + '\n');
   };
+
+  let hydratedSymbols = 0;
+  let anyKeymapPresent = false;
+  if (prior) {
+    for (const anc of fullChain) {
+      const ancKm = new SessionKeymap({ sessionDir: anc.dir, sessionId: anc.id, vault });
+      if (ancKm.exists) {
+        anyKeymapPresent = true;
+        if (vault.unlocked) {
+          try {
+            const map = await ancKm.load();
+            sanitizer.loadMap(map);
+          } catch {
+            /* skip unreadable ancestor keymap */
+          }
+        }
+      }
+    }
+    if (vault.unlocked && sanitizer.symbolCount > 0) {
+      hydratedSymbols = sanitizer.symbolCount;
+      await keymap.save(sanitizer.exportMap()).catch(() => {});
+    }
+  }
   writeMeta();
 
   const logEvent = (type, data = {}) => {
@@ -353,9 +547,74 @@ export async function createBaffleSession(opts = {}) {
     }
   };
 
-  const restoredTx = prior ? restoreBaffleTxSession(prior.dir) : { state: {}, history: [] };
-  if (prior && Object.keys(restoredTx.state).length > 0) {
-    saveBaffleTxState(sessionDir, restoredTx.state, sanitizer);
+  const setSessionName = (rawName, { source = 'operator', silent = false } = {}) => {
+    sessionName = normalizeSessionName(rawName);
+    const tabTitle = formatTabTitle(sessionName);
+    writeMeta();
+    if (!silent) {
+      logEvent('session-name', { name: sessionName, tabTitle, source });
+    }
+    const payload = { name: sessionName, tabTitle, source };
+    for (const fn of nameListeners) {
+      try {
+        fn(payload);
+      } catch {
+        /* ignore listener errors */
+      }
+    }
+    sessionObj?.webEvents?.emit('session-name', payload);
+    return payload;
+  };
+
+  // Carry forward the cumulative transcript + `<think>` stream files into `sessionDir` BEFORE
+  // restoring `txHistory` and `agent.messages` so indefinite `--resume` chains (`S1 -> S2 -> S3 -> ...`)
+  // append monotonically without ever losing earlier sessions' turns, pastes, thoughts, or tool results.
+  const cwdChangedOnResume = Boolean(prior?.cwd && !sameDirPath(prior.cwd, sandbox.writeRoot));
+  if (prior) {
+    const carriedLines = [];
+    for (const anc of transcriptChain) {
+      const ancTf = path.join(anc.dir, 'transcript.jsonl');
+      if (fs.existsSync(ancTf)) {
+        for (const ln of fs.readFileSync(ancTf, 'utf8').split(/\r?\n/).filter(Boolean)) {
+          carriedLines.push(ln);
+          // Advance `@sym:CAT_NN` counters even when vault is locked so new symbols never collide!
+          for (const m of ln.matchAll(/@sym:([A-Z0-9]+)_(\d+)/g)) {
+            sanitizer.counters[m[1]] = Math.max(sanitizer.counters[m[1]] || 0, Number(m[2]));
+          }
+        }
+      }
+    }
+    if (carriedLines.length > 0) {
+      fs.writeFileSync(transcriptFile, carriedLines.join('\n') + '\n');
+    }
+    logEvent('session-resumed', {
+      fromId: prior.id,
+      fromCwd: prior.cwd || null,
+      cwd: sandbox.writeRoot,
+      ...(cumulativeCwds.length > 1 ? { cwds: cumulativeCwds } : {}),
+    });
+    if (cwdChangedOnResume) {
+      logEvent('cwd-changed', {
+        from: prior.cwd,
+        cwd: sandbox.writeRoot,
+        cwds: cumulativeCwds,
+      });
+    }
+  }
+
+  // Restore `txState` from `prior.dir` (preserving `/tx --clear-state` when cleared) and `txHistory`
+  // from the cumulative `sessionDir/transcript.jsonl`.
+  let restoredTx = { state: {}, history: [] };
+  if (prior) {
+    const txFromCumulative = restoreBaffleTxSession(sessionDir);
+    const priorTx = restoreBaffleTxSession(prior.dir);
+    restoredTx = {
+      state: priorTx.state,
+      history: txFromCumulative.history,
+    };
+    if (Object.keys(restoredTx.state).length > 0) {
+      saveBaffleTxState(sessionDir, restoredTx.state, sanitizer);
+    }
   }
 
   const systemPrompt = buildBaffleSystemPrompt({
@@ -379,44 +638,164 @@ export async function createBaffleSession(opts = {}) {
     deception,
     sandbox,
     journal,
+    pastes,
+    setSessionName,
     sessionDir,
     systemPrompt,
     logEvent,
+    flight,
     txState: restoredTx.state,
     txHistory: restoredTx.history,
   });
 
-  // Restore prior sentinel transcript (including `ops-result` + `operator-tx` + `steered` blocks so strict
-  // user/assistant role alternation, shared REPL `txState`, AND previously read file slices survive `--resume`!)
+  // Restore full cumulative sentinel transcript (pastes, thoughts, assistant turns, tool results,
+  // operator shell/tx, steers, cwd updates, and explicit drops) so indefinite `--resume` never loses context.
   let resumedInfo = null;
   if (prior) {
-    const priorTranscript = path.join(prior.dir, 'transcript.jsonl');
     let restoredTurns = 0;
     let restoredOpsResults = 0;
-    const appendRoleMerged = (role, text) => {
+    let restoredAssistantTurns = 0;
+    let restoredThoughts = 0;
+
+    const streamsOutDir = path.join(sessionDir, 'streams');
+    const priorStreamsDir = path.join(prior.dir, 'streams');
+    if (fs.existsSync(priorStreamsDir)) {
+      try {
+        fs.mkdirSync(streamsOutDir, { recursive: true });
+        for (const sf of fs.readdirSync(priorStreamsDir)) {
+          if (/^turn-\d+\.txt$/.test(sf)) {
+            fs.copyFileSync(path.join(priorStreamsDir, sf), path.join(streamsOutDir, sf));
+          }
+        }
+      } catch {
+        /* non-fatal */
+      }
+    }
+
+    const appendRoleMerged = (role, text, extra = null) => {
       if (!text) return;
       const prev = agent.messages[agent.messages.length - 1];
-      if (prev && prev.role === role) {
+      if (prev && prev.role === role && prev._kind !== 'paste') {
         prev.content[0].text = `${prev.content[0].text}\n\n${text}`;
+        if (extra?._thinking) {
+          prev._thinking = prev._thinking ? `${prev._thinking}\n\n${extra._thinking}` : extra._thinking;
+        }
+        if (extra?.reasoning_content) {
+          prev.reasoning_content = prev.reasoning_content
+            ? `${prev.reasoning_content}\n\n${extra.reasoning_content}`
+            : extra.reasoning_content;
+        }
       } else {
-        agent.messages.push({ role, content: [{ type: 'text', text }] });
+        agent.messages.push({
+          role,
+          content: [{ type: 'text', text }],
+          ...(extra || {}),
+        });
       }
     };
-    if (fs.existsSync(priorTranscript)) {
-      for (const line of fs.readFileSync(priorTranscript, 'utf8').split(/\r?\n/).filter(Boolean)) {
+
+    if (fs.existsSync(transcriptFile)) {
+      for (const line of fs.readFileSync(transcriptFile, 'utf8').split(/\r?\n/).filter(Boolean)) {
         let ev;
         try {
           ev = JSON.parse(line);
         } catch {
           continue;
         }
-        if (ev.type === 'user' && ev.text) {
+        if (ev.type === 'paste' && (ev.text || ev.redactedText)) {
+          const pNum = Number(ev.n) || pastes.n + 1;
+          pastes.n = Math.max(pastes.n, pNum);
+          const segText = ev.text || `[paste #${pNum}]\n${ev.redactedText}`;
+          const body = String(ev.redactedText ?? segText).replace(/^\[paste\s*#\d+\]\r?\n?/i, '');
+          const lineCount = Number(ev.lines) || body.split(/\r?\n/).length;
+          pastes.items.set(pNum, {
+            n: pNum,
+            text: body,
+            redactedText: body,
+            lines: lineCount,
+            committed: true,
+            createdAt: Date.now(),
+          });
+          agent.messages.push({
+            role: 'user',
+            _kind: 'paste',
+            _pasteId: pNum,
+            _pasteLines: lineCount,
+            content: [{ type: 'text', text: segText }],
+          });
+        } else if (ev.type === 'session-name' && typeof ev.name === 'string' && !opts.name) {
+          setSessionName(ev.name, { source: 'resume', silent: true });
+        } else if (ev.type === 'user' && ev.text) {
+          // New human episode prunes prior episodes' active `reasoning_content` while keeping `_thinking` metadata.
+          for (const m of agent.messages) {
+            if (m.role === 'assistant' && m.reasoning_content) delete m.reasoning_content;
+          }
           appendRoleMerged('user', ev.text);
           restoredTurns++;
         } else if (ev.type === 'steered' && ev.text) {
           appendRoleMerged('user', `Operator steer (supersedes prior instruction):\n${ev.text}`);
-        } else if (ev.type === 'assistant' && ev.text) {
-          appendRoleMerged('assistant', stripResidualThinkTags(ev.text).cleanText);
+        } else if (ev.type === 'cwd-changed' && ev.cwd) {
+          appendRoleMerged(
+            'user',
+            `[Session resumed in working directory: ${ev.cwd}${ev.from ? ` (previous working directory: ${ev.from})` : ''}. Relative paths and file writes now target ${ev.cwd}.]`,
+          );
+        } else if (ev.type === 'assistant') {
+          restoredAssistantTurns++;
+          const stripped = stripResidualThinkTags(ev.text || '');
+          let fullThink = ev.thinking || stripped.extractedThink || '';
+          const streamFile = path.join(streamsOutDir, `turn-${restoredAssistantTurns}.txt`);
+          if (!fullThink && fs.existsSync(streamFile)) {
+            try {
+              fullThink = fs.readFileSync(streamFile, 'utf8').trim();
+            } catch {
+              /* ignore */
+            }
+          }
+          if (!fullThink && ev.thinkingTail) {
+            fullThink = ev.thinkingTail;
+          }
+          if (fullThink) {
+            restoredThoughts++;
+            if (!fs.existsSync(streamFile)) {
+              try {
+                fs.mkdirSync(streamsOutDir, { recursive: true });
+                fs.writeFileSync(streamFile, fullThink + '\n');
+              } catch {
+                /* non-fatal */
+              }
+            }
+          }
+          if (stripped.cleanText && stripped.cleanText.trim()) {
+            appendRoleMerged('assistant', stripped.cleanText, {
+              ...(fullThink ? { _thinking: fullThink } : {}),
+              ...(cfg.keepEpisodeCot && fullThink ? { reasoning_content: fullThink } : {}),
+            });
+          }
+          if (ev.usage?.contextIn || ev.usage?.in) {
+            agent.notePromptTokenUsage(ev.usage.contextIn || ev.usage.in);
+          }
+        } else if (ev.type === 'turn-dropped') {
+          const last = agent.messages[agent.messages.length - 1];
+          if (last && last.role === 'assistant') {
+            agent.messages.pop();
+          }
+        } else if (ev.type === 'segment-dropped' && Number.isInteger(ev.index)) {
+          const target = agent.messages[ev.index];
+          if (target && !target._pinned) {
+            target.content = [
+              { type: 'text', text: `[segment #${ev.index + 1} (${target.role}) dropped by operator via /context]` },
+            ];
+          }
+        } else if (ev.type === 'operator-shell' && ev.cmd) {
+          const outPart = ev.output ? `Output:\n\`\`\`\n${ev.output}\n\`\`\`` : '(no output)';
+          const shText = [
+            `The operator ran a shell command:`,
+            `\`\`\`sh\n$ ${ev.cmd}\n\`\`\``,
+            `Exit code: ${ev.exitCode ?? 0} (${ev.durationMs ?? 0}ms)`,
+            outPart,
+          ].join('\n');
+          appendRoleMerged('user', shText);
+          restoredOpsResults++;
         } else if (ev.type === 'operator-tx') {
           const opTxText =
             ev.text ||
@@ -438,22 +817,21 @@ export async function createBaffleSession(opts = {}) {
           restoredOpsResults++;
         }
       }
-      // Compact oversized historical `bf_results` payloads on resume so long prior runs never overflow context!
-      compactMessagesInPlace(agent.messages, cfg.maxContextChars || 550_000);
+      agent.stats.turns = restoredAssistantTurns;
     }
-    let hydratedSymbols = 0;
-    const priorKeymap = new SessionKeymap({ sessionDir: prior.dir, sessionId: prior.id, vault });
-    if (priorKeymap.exists && vault.unlocked) {
-      const map = await priorKeymap.load();
-      sanitizer.loadMap(map);
-      hydratedSymbols = Object.keys(map).length;
-    }
+
     resumedInfo = {
       id: prior.id,
       turns: restoredTurns,
+      assistantTurns: restoredAssistantTurns,
+      thoughts: restoredThoughts,
       opsResults: restoredOpsResults,
       hydratedSymbols,
-      keymapPresent: priorKeymap.exists,
+      keymapPresent: anyKeymapPresent,
+      cwdChanged: cwdChangedOnResume,
+      priorCwd: prior.cwd || null,
+      cwd: sandbox.writeRoot,
+      cwds: cumulativeCwds,
     };
   }
 
@@ -469,6 +847,7 @@ export async function createBaffleSession(opts = {}) {
   const teardown = async (reason = 'exit') => {
     if (tornDown) return;
     tornDown = true;
+    flight.close(reason);
     saveBaffleTxState(sessionDir, agent.txState, sanitizer);
     if (vault.unlocked) {
       await keymap.save(sanitizer.exportMap()).catch(() => {});
@@ -495,12 +874,24 @@ export async function createBaffleSession(opts = {}) {
 
   sessionObj = {
     id: sessionId,
+    get name() {
+      return sessionName;
+    },
+    get tabTitle() {
+      return formatTabTitle(sessionName);
+    },
+    setName: setSessionName,
+    onNameChange(fn) {
+      nameListeners.add(fn);
+      return () => nameListeners.delete(fn);
+    },
     dir: sessionDir,
     cfg,
     vault,
     sanitizer,
     keymap,
     audit,
+    flight,
     sandbox,
     journal,
     switchboard,
@@ -513,6 +904,8 @@ export async function createBaffleSession(opts = {}) {
     email,
     maneuvers,
     pastes,
+    artifacts,
+    throughput,
     history,
     modalManager,
     router,

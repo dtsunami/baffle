@@ -540,8 +540,9 @@ describe('3. Asterisk 22 (`orata`) Install Bundle, `/sip.html` Web GUI & Phase 4
         },
       });
       mon = await startMonitorServer({ host: '127.0.0.1', port: 0, home: iso.home, session: sess });
+      const authJsonHeaders = { 'content-type': 'application/json', ...mon.authHeaders };
 
-      const sipHtml = await (await fetch(`${mon.url}/sip.html`)).text();
+      const sipHtml = await (await fetch(`${mon.url}/sip.html`, { headers: mon.authHeaders })).text();
       expect(sipHtml).toContain('Baffle Adversarial SIP Switchboard');
       expect(sipHtml).toContain('Attach Baffle Agent');
 
@@ -549,7 +550,7 @@ describe('3. Asterisk 22 (`orata`) Install Bundle, `/sip.html` Web GUI & Phase 4
       const cfgRes = await (
         await fetch(`${mon.url}/api/sip/config`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: authJsonHeaders,
           body: JSON.stringify({ cellNumber: '+14155550188', screeningMode: 'gate-then-forward' }),
         })
       ).json();
@@ -560,7 +561,7 @@ describe('3. Asterisk 22 (`orata`) Install Bundle, `/sip.html` Web GUI & Phase 4
       const callRes = await (
         await fetch(`${mon.url}/api/sip/threads`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: authJsonHeaders,
           body: JSON.stringify({ from: '+12125550177', callerName: 'Pharmacy', dtmfDigit: '1' }),
         })
       ).json();
@@ -572,7 +573,7 @@ describe('3. Asterisk 22 (`orata`) Install Bundle, `/sip.html` Web GUI & Phase 4
       const attRes = await (
         await fetch(`${mon.url}/api/sip/threads/${tid}/attach`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: authJsonHeaders,
           body: JSON.stringify({ goal: 'Confirm refill status', awaitCompletion: true }),
         })
       ).json();
@@ -584,7 +585,7 @@ describe('3. Asterisk 22 (`orata`) Install Bundle, `/sip.html` Web GUI & Phase 4
       const astRes = await (
         await fetch(`${mon.url}/api/sip/install/asterisk`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: authJsonHeaders,
           body: JSON.stringify({ pop: 'seattle1.voip.ms', cellNumber: '14155550188' }),
         })
       ).json();

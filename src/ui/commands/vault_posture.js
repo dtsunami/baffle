@@ -3,7 +3,9 @@
  */
 import { OBFUSCATE_LEVELS } from '../../baffle/sanitizer.js';
 import { listBaffleSessions } from '../../session/bootstrap.js';
+import { readBreadcrumbs } from '../../session/flight.js';
 import {
+  analyzeSessionContext,
   formatContextBreakdown,
   runManualCompact,
   formatTpsReport,
@@ -34,6 +36,33 @@ export async function handleVaultAndPostureCommand(cmdLower, rest, argStr, deps)
       session.agent.messages = [];
       session.agent.cowBeams = [];
       push({ role: 'system', text: 'Cleared in-memory conversation context.' });
+      return true;
+    }
+
+    case '/name':
+    case '/rename':
+    case '/title': {
+      const raw = argStr.trim();
+      if (!raw) {
+        push({
+          role: 'info',
+          text: session.name
+            ? `Session name: ${session.name} (tab title: ${session.tabTitle})\nUsage: /name <session-name> · /name clear`
+            : `Session is unnamed (tab title: ${session.tabTitle || 'baffle'})\nUsage: /name <session-name>`,
+        });
+        return true;
+      }
+      const shouldClear = /^(?:clear|--clear|none|off|reset)$/i.test(raw);
+      const updated =
+        typeof session.setName === 'function'
+          ? session.setName(shouldClear ? '' : raw, { source: 'operator' })
+          : { name: shouldClear ? '' : raw, tabTitle: shouldClear ? 'baffle' : `baffle-${raw}` };
+      push({
+        role: 'system',
+        text: updated.name
+          ? `✓ Session named "${updated.name}" → tab title "${updated.tabTitle}"`
+          : '✓ Cleared session name → tab title "baffle"',
+      });
       return true;
     }
 
@@ -153,7 +182,7 @@ export async function handleVaultAndPostureCommand(cmdLower, rest, argStr, deps)
       push({
         role: 'system',
         text: [
-          `Session ${session.id} (${process.platform}/${process.arch})`,
+          `Session ${session.id}${session.name ? ` [${session.tabTitle}]` : ''} (${process.platform}/${process.arch})`,
           `  Vault       : ${session.vault.unlocked ? `UNLOCKED (${session.vault.list().length} secrets)` : 'LOCKED'}`,
           `  Obfuscator  : level=${session.sanitizer.level} · ${session.sanitizer.symbolCount} active @sym:* sentinels`,
           `  Code Mode   : ${session.cfg.codeMode ? 'ON' : 'OFF'} (${Object.keys(session.agent.txState || {}).length} state key(s), ${session.agent.txHistory?.length || 0} tx run(s))`,
@@ -166,9 +195,98 @@ export async function handleVaultAndPostureCommand(cmdLower, rest, argStr, deps)
               : ''
           }`,
           `  KV / Prefix : ${mStatus.lastHw ? `kv=${mStatus.lastHw.kvUsagePct ?? 0}% · prefixHit=${mStatus.lastHw.prefixHitPct ?? 0}% · preemptions=${mStatus.lastHw.preemptions ?? 0}` : '—'}`,
+          `  Web GUI     : ${session.monitorSrv ? `${session.monitorUrl} (${session.monitorSrv.webAuthEnabled ? '🔒 256-bit key active' : 'unauthenticated loopback'})` : 'off (run `/web start` or launch with `--web`)'}`,
           `  SIP Line    : ${vStatus.mode}${vStatus.registered ? ` REGISTERED @ ${vStatus.server}` : ''}${vStatus.call ? ` · CALL ${vStatus.call.state}` : ''}`,
           `  P2P CellUp  : ${p2p}`,
           `  Audit Chain : ${auditRes.ok ? `VERIFIED (${auditRes.count} links, head ${auditRes.headHash.slice(0, 12)}…)` : `BROKEN: ${auditRes.reason}`}`,
+        ].join('\n'),
+      });
+      return true;
+    }
+
+    case '/web': {
+      const sub = (rest[0] || 'status').toLowerCase();
+      if (sub === 'start' || (!session.monitorSrv && /^\d+$/.test(sub))) {
+        if (session.monitorSrv) {
+          push({
+            role: 'info',
+            text: `Web GUI already running -> ${session.monitorSrv.agentAuthUrl}`,
+          });
+          return true;
+        }
+        const reqPort = /^\d+$/.test(sub) ? Number(sub) : /^\d+$/.test(rest[1] || '') ? Number(rest[1]) : 45960;
+        const { startMonitorServer } = await import('../../server/monitor_server.js');
+        const srv = await startMonitorServer({
+          host: '127.0.0.1',
+          port: reqPort,
+          home: session.cfg.home,
+          session,
+        });
+        session.monitorSrv = srv;
+        session.monitorUrl = srv.agentUrl;
+        session.monitorAuthUrl = srv.agentAuthUrl;
+        push({
+          role: 'system',
+          text:
+            `✓ Web GUI started on ${srv.url} [🔒 256-bit ephemeral key]\n` +
+            `  Agent Workbench : ${srv.agentAuthUrl}\n` +
+            `  Access Key      : ${srv.webKey}`,
+        });
+        return true;
+      }
+      if (!session.monitorSrv) {
+        push({
+          role: 'info',
+          text: 'Web GUI is not active. Run `/web start [port]` right here or launch with `baffle --web`.',
+        });
+        return true;
+      }
+      if (sub === 'stop') {
+        await session.monitorSrv.close();
+        session.monitorSrv = null;
+        session.monitorUrl = null;
+        session.monitorAuthUrl = null;
+        push({ role: 'system', text: '✓ Stopped Web GUI server and invalidated ephemeral session key.' });
+        return true;
+      }
+      if (sub === 'rotate') {
+        const nextKey = session.monitorSrv.rotateWebKey(rest[1]);
+        session.monitorAuthUrl = session.monitorSrv.agentAuthUrl;
+        push({
+          role: 'system',
+          text: nextKey
+            ? `✓ Rotated Web GUI key & invalidated prior browser cookies/SSE streams.\n  New URL : ${session.monitorSrv.agentAuthUrl}\n  New Key : ${nextKey}`
+            : 'Web GUI auth is disabled on this server (`--no-web-auth`).',
+        });
+        return true;
+      }
+      if (sub === 'copy') {
+        const { writeClipboard } = await import('../../context/artifacts.js');
+        await writeClipboard(session.monitorSrv.agentAuthUrl);
+        push({ role: 'system', text: `✓ Copied authenticated Web GUI URL to clipboard.` });
+        return true;
+      }
+      if (sub === 'open') {
+        const { spawn } = await import('node:child_process');
+        const target = session.monitorSrv.agentAuthUrl;
+        if (process.platform === 'win32') {
+          spawn('cmd', ['/c', 'start', '', target], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+        } else if (process.platform === 'darwin') {
+          spawn('open', [target], { detached: true, stdio: 'ignore' }).unref();
+        } else {
+          spawn('xdg-open', [target], { detached: true, stdio: 'ignore' }).unref();
+        }
+        push({ role: 'system', text: `✓ Opened ${session.monitorSrv.agentUrl} in default browser.` });
+        return true;
+      }
+      push({
+        role: 'system',
+        text: [
+          `Web GUI Server (${session.monitorSrv.url})`,
+          `  Auth Mode       : ${session.monitorSrv.webAuthEnabled ? '🔒 256-bit ephemeral key + HttpOnly SameSite=Strict cookie' : 'unauthenticated loopback'}`,
+          ...(session.monitorSrv.webKey ? [`  Access Key      : ${session.monitorSrv.webKey}`] : []),
+          `  Agent Workbench : ${session.monitorSrv.agentAuthUrl}`,
+          `  Commands        : /web copy · /web open · /web rotate · /web stop`,
         ].join('\n'),
       });
       return true;
@@ -196,8 +314,32 @@ export async function handleVaultAndPostureCommand(cmdLower, rest, argStr, deps)
         const info = await session.vault.unlock(pass);
         if (session.priorDir) {
           const { SessionKeymap } = await import('../../baffle/keymap.js');
-          const pk = new SessionKeymap({ sessionDir: session.priorDir, sessionId: session.resumed?.id, vault: session.vault });
-          if (pk.exists) session.sanitizer.loadMap(await pk.load());
+          const { listBaffleSessions } = await import('../../session/bootstrap.js');
+          const byId = new Map(listBaffleSessions(session.cfg.home).map((s) => [s.id, s]));
+          const chain = [];
+          const seen = new Set();
+          let cur = session.resumed?.id ? byId.get(session.resumed.id) : null;
+          while (cur && !seen.has(cur.id)) {
+            seen.add(cur.id);
+            chain.unshift(cur);
+            cur = cur.resumedFrom ? byId.get(cur.resumedFrom) : null;
+          }
+          if (!chain.length && session.resumed?.id) {
+            chain.push({ dir: session.priorDir, id: session.resumed.id });
+          }
+          for (const anc of chain) {
+            const pk = new SessionKeymap({ sessionDir: anc.dir, sessionId: anc.id, vault: session.vault });
+            if (pk.exists) {
+              try {
+                session.sanitizer.loadMap(await pk.load());
+              } catch {
+                /* ignore */
+              }
+            }
+          }
+          if (session.sanitizer.symbolCount > 0) {
+            await session.keymap?.save(session.sanitizer.exportMap()).catch(() => {});
+          }
         }
         push({
           role: 'system',
@@ -419,6 +561,10 @@ export async function handleVaultAndPostureCommand(cmdLower, rest, argStr, deps)
         push({ role: 'system', text: '✓ Cleared stored multi-line paste buffer.' });
         return true;
       }
+      if (deps.openContextPane && (sub === 'pane' || !sub)) {
+        deps.openContextPane();
+        return true;
+      }
       push({ role: 'system', text: formatContextBreakdown(session) });
       return true;
     }
@@ -442,7 +588,130 @@ export async function handleVaultAndPostureCommand(cmdLower, rest, argStr, deps)
     }
 
     case '/tps': {
+      const sub = (rest[0] || '').toLowerCase();
+      if (deps.openThroughputPane && sub !== 'table' && sub !== 'text') {
+        deps.openThroughputPane();
+        return true;
+      }
       push({ role: 'system', text: formatTpsReport(session) });
+      return true;
+    }
+
+    case '/artifacts': {
+      if (deps.openArtifactPane) {
+        deps.openArtifactPane();
+        return true;
+      }
+      const items = session.artifacts?.items || [];
+      if (!items.length) {
+        push({ role: 'info', text: 'No code artifacts captured in this session yet.' });
+        return true;
+      }
+      push({
+        role: 'system',
+        text: [
+          `Captured Artifacts (${items.length}):`,
+          ...items.map((it) => `  #${it.n} [${it.lang}] ${it.lines} lines (${it.bytes} bytes)`),
+          '',
+          'Use /copy [n] or /save [n] <path>.',
+        ].join('\n'),
+      });
+      return true;
+    }
+
+    case '/copy': {
+      const items = session.artifacts?.items || [];
+      if (!items.length) {
+        push({ role: 'info', text: 'No code artifacts captured yet.' });
+        return true;
+      }
+      const targetN = rest[0] ? parseInt(rest[0], 10) : items[items.length - 1].n;
+      const item = await session.artifacts.copy(targetN, { sanitizer: session.sanitizer });
+      push({ role: 'system', text: `✓ Copied artifact #${item.n} (${item.lang}, ${item.lines} lines) to clipboard.` });
+      return true;
+    }
+
+    case '/save': {
+      const items = session.artifacts?.items || [];
+      if (!items.length) {
+        push({ role: 'info', text: 'No code artifacts captured yet.' });
+        return true;
+      }
+      let targetN = items[items.length - 1].n;
+      let destPath = argStr.trim();
+      if (rest.length >= 2 && /^\d+$/.test(rest[0])) {
+        targetN = parseInt(rest[0], 10);
+        destPath = argStr.replace(/^\d+\s+/, '').trim();
+      }
+      if (!destPath) {
+        const { suggestName } = await import('../../context/artifacts.js');
+        destPath = suggestName(session.artifacts.get(targetN));
+      }
+      const saved = session.artifacts.save(targetN, destPath, session);
+      push({
+        role: 'system',
+        text: `✓ Saved artifact #${targetN} → ${saved.path} (${saved.bytes} bytes${saved.overwrote ? ', overwritten' : ''}).`,
+      });
+      return true;
+    }
+
+    case '/think':
+    case '/budget': {
+      const {
+        applyBaffleBudgetControl,
+        formatOutBudget,
+        formatThinkBudget,
+        parseOutBudget,
+        parseThinkBudget,
+      } = await import('../budgets.js');
+      const sub = (rest[0] || '').toLowerCase();
+      if (!sub) {
+        const mSt = session.modalManager?.status?.() || {};
+        const tb = mSt.thinkBudgetTokens ?? session.cfg?.thinkBudget ?? null;
+        const ob = mSt.maxTokensOverride ?? session.cfg?.maxTokens ?? 16384;
+        push({
+          role: 'info',
+          text:
+            `Budgets: think=${formatThinkBudget(tb)} · max_output=${formatOutBudget(ob)}\n` +
+            `Usage: /think <off | 512 | 1k | 2k | 4k | 8k | 16k | 32k | auto | show | hide> · /budget <think> [out]`,
+        });
+        return true;
+      }
+      if (sub === 'show' || sub === 'hide') {
+        deps.setShowThinking?.(sub === 'show');
+        push({ role: 'system', text: `✓ Live <think> stream display: ${sub === 'show' ? 'VISIBLE' : 'HIDDEN'}` });
+        return true;
+      }
+      const nextThink = parseThinkBudget(rest[0]);
+      const nextOut = rest[1] ? parseOutBudget(rest[1]) : undefined;
+      const ctrl = applyBaffleBudgetControl(session, {
+        action: 'set_budgets',
+        thinkBudget: nextThink,
+        ...(nextOut !== undefined ? { maxTokens: nextOut } : {}),
+      });
+      push({
+        role: 'system',
+        text:
+          `✓ Live budgets updated: think=${formatThinkBudget(nextThink)}` +
+          (nextOut !== undefined ? ` · out=${formatOutBudget(nextOut)}` : '') +
+          (ctrl.handledInStream ? ' (applied to active Modal E2EE stream!)' : ''),
+      });
+      return true;
+    }
+
+    case '/act': {
+      const note = argStr.trim();
+      const res = session.agent.actNow(note);
+      if (res.ok) {
+        push({
+          role: 'system',
+          text: res.handledInStream
+            ? '⚡ Cut active <think> stream in-place on Modal E2EE KV cache — transitioning to action!'
+            : '⚡ Preempted <think> phase — transitioning immediately to visible output!',
+        });
+      } else {
+        push({ role: 'info', text: `Nothing to cut (${res.reason || 'agent is not currently in <think> phase'}).` });
+      }
       return true;
     }
 
@@ -461,7 +730,8 @@ export async function handleVaultAndPostureCommand(cmdLower, rest, argStr, deps)
           const cur = s.id === session.id ? '*' : ' ';
           const mdl = `${s.provider || '?'}/${s.model || '?'}`.slice(0, 32).padEnd(32);
           const syms = `${s.obfuscate || 'pii'}(${s.symbolCount ?? 0})`.padEnd(9);
-          return `${cur} ${String(s.id).padEnd(8)}  ${String(s.startedAt).slice(0, 24).padEnd(24)}  ${mdl}  ${syms}  ${s.cwd || ''}`;
+          const tag = s.name ? `[baffle-${s.name}] ` : '';
+          return `${cur} ${String(s.id).padEnd(8)}  ${String(s.startedAt).slice(0, 24).padEnd(24)}  ${mdl}  ${syms}  ${tag}${s.cwd || ''}`;
         }),
         '',
         'Resume any session from shell with: baffle --resume <id>',
@@ -487,10 +757,46 @@ export async function handleVaultAndPostureCommand(cmdLower, rest, argStr, deps)
       return true;
     }
 
+    case '/breadcrumbs': {
+      const max = Math.max(1, Math.min(200, parseInt(rest[0], 10) || 30));
+      const rows = readBreadcrumbs(session.dir, { max });
+      if (!rows.length) {
+        push({ role: 'info', text: 'No flight-recorder breadcrumbs recorded in this session yet.' });
+        return true;
+      }
+      const lines = [
+        `Flight Recorder Breadcrumbs (last ${rows.length} of ${session.id}):`,
+        ...rows.map((r) => {
+          const t = String(r.ts || '').slice(11, 23);
+          if (r.kind === 'stall-heartbeat') {
+            return `  ⚠ ${t} [stall-heartbeat] phase=${r.phase} idle=${Math.round((r.idleMs || 0) / 1000)}s elapsed=${Math.round((r.elapsedMs || 0) / 1000)}s rss=${r.rssMb ?? '?'}MB heap=${r.heapMb ?? '?'}MB`;
+          }
+          if (r.kind === 'event-loop-lag') {
+            return `  ⚠ ${t} [event-loop-lag] lag=${r.lagMs}ms phase=${r.phase} rss=${r.rssMb ?? '?'}MB heap=${r.heapMb ?? '?'}MB`;
+          }
+          if (r.kind === 'note') {
+            return `  · ${t} [note:${r.event}] phase=${r.phase} (${r.phaseElapsedMs ?? 0}ms)${r.message ? ` — ${r.message}` : ''}`;
+          }
+          if (r.kind === 'close') {
+            return `  ✓ ${t} [close:${r.reason}] lastPhase=${r.lastPhase} (${r.lastPhaseMs ?? 0}ms)`;
+          }
+          const turnTag = r.turn ? ` turn=${r.turn}` : '';
+          const prevTag = r.prev ? ` (prev=${r.prev} ${r.prevMs ?? 0}ms)` : '';
+          return `  → ${t} [${r.phase}]${turnTag}${prevTag}`;
+        }),
+      ];
+      push({ role: 'system', text: lines.join('\n') });
+      return true;
+    }
+
     case '/keys': {
       const prov = (rest[0] || '').toLowerCase();
       const keyVal = rest[1] ? argStr.replace(/^\S+\s+/, '').trim() : '';
       if (!prov) {
+        if (deps.openKeyPane) {
+          deps.openKeyPane();
+          return true;
+        }
         const rows = Object.entries(PROVIDER_ENV_VARS).map(([p, envVar]) => {
           const present = Boolean(session.cfg.keys?.[p]);
           return `  ${p.padEnd(12)} (${envVar.padEnd(20)}) : ${present ? '✓ configured (value hidden)' : '· not set'}`;
@@ -522,6 +828,10 @@ export async function handleVaultAndPostureCommand(cmdLower, rest, argStr, deps)
       const name = (rest[0] || '').trim();
       const profiles = listEnvProfiles(session.cfg.home);
       if (!name) {
+        if (deps.openEnvPane) {
+          deps.openEnvPane();
+          return true;
+        }
         push({
           role: 'system',
           text:
@@ -548,6 +858,8 @@ export async function handleVaultAndPostureCommand(cmdLower, rest, argStr, deps)
         roDirs: session.cfg.roDirs,
         provider: session.router.name,
         model: session.router.model,
+        contextWindowTokens: analyzeSessionContext(session).windowTokens,
+        maxModelLen: session.cfg.maxModelLen ?? null,
         envProfile: session.cfg.envProfile || 'default',
         obfuscate: session.sanitizer.level,
         activeSentinels: session.sanitizer.symbolCount,

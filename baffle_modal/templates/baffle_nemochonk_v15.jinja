@@ -1,0 +1,106 @@
+{#- Baffle Custom Tekken-v15 Agentic Template for Mistral 5 NemoChonk (95B Nano & 422B Flash) -#}
+{%- set has_sys = (messages | length > 0) and (messages[0]['role'] == 'system') -%}
+{%- set raw_sys = messages[0]['content'] if has_sys else '' -%}
+{%- if enable_ops is defined -%}
+    {%- set eff_ops = true if enable_ops else false -%}
+{%- elif enable_da_ops is defined -%}
+    {%- set eff_ops = true if enable_da_ops else false -%}
+{%- elif enable_bf_ops is defined -%}
+    {%- set eff_ops = true if enable_bf_ops else false -%}
+{%- elif ops_mode is defined -%}
+    {%- set eff_ops = false if ops_mode in ['none', 'off', 'false', ''] else true -%}
+{%- else -%}
+    {%- set eff_ops = ('# The bf_ops protocol' in raw_sys or '# The da_ops protocol' in raw_sys or '```bf_ops' in raw_sys or '```da_ops' in raw_sys) -%}
+{%- endif -%}
+{%- if enable_tx is defined -%}
+    {%- set eff_tx = true if enable_tx else false -%}
+{%- elif code_mode is defined -%}
+    {%- set eff_tx = true if code_mode else false -%}
+{%- else -%}
+    {%- set eff_tx = ('Code Mode (`tx` op' in raw_sys) -%}
+{%- endif -%}
+{%- if enable_engineer is defined -%}
+    {%- set eff_eng = true if enable_engineer else false -%}
+{%- elif engineer_mode is defined -%}
+    {%- set eff_eng = true if engineer_mode else false -%}
+{%- elif enable_next_steps is defined -%}
+    {%- set eff_eng = true if enable_next_steps else false -%}
+{%- else -%}
+    {%- set eff_eng = ('Engineer mode:' in raw_sys or 'Next Steps' in raw_sys) -%}
+{%- endif -%}
+{%- set eff_ag = (agentic_mode if agentic_mode is defined and agentic_mode else '') -%}
+{%- set eff_tail = (tail_turn_mode if tail_turn_mode is defined else true) -%}
+{%- set eff_drop_cot = (drop_thinking if drop_thinking is defined else true) -%}
+{%- set raw_re = (reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 'high') -%}
+{%- set eff_think = (enable_thinking if enable_thinking is defined else (false if raw_re in ['none', '0', 0] else true)) -%}
+{%- if raw_re in ['max', 'xhigh'] or (raw_re is integer and raw_re >= 76) -%}
+    {%- set nc_effort = 'max' -%}
+{%- elif raw_re in ['none', 'minimal', 'low', '0'] or (raw_re is integer and raw_re <= 30) -%}
+    {%- set nc_effort = 'low' -%}
+{%- else -%}
+    {%- set nc_effort = 'high' -%}
+{%- endif -%}
+{%- set ns = namespace(last_human_idx=-1, last_user_idx=-1) -%}
+{%- for m in messages -%}
+    {%- if m['role'] == 'user' -%}
+        {%- set ns.last_user_idx = loop.index0 -%}
+        {%- set mtxt = m['content'] or '' -%}
+        {%- if '```bf_results' not in mtxt and '```da_results' not in mtxt and not mtxt.startswith('Results of your bf_ops batch') and not mtxt.startswith('Results of your da_ops batch') -%}
+            {%- set ns.last_human_idx = loop.index0 -%}
+        {%- endif -%}
+    {%- endif -%}
+{%- endfor -%}
+{{- '<s>' -}}
+{%- set any_kw = (enable_ops is defined) or (enable_tx is defined) or (code_mode is defined) or (enable_engineer is defined) or (eff_ag != '') -%}
+{%- if has_sys or any_kw or eff_ops or eff_tx or eff_eng -%}
+    {{- '[SYSTEM_PROMPT]' -}}
+    {%- if (any_kw or eff_ops or eff_tx or eff_eng) and '<harness_mode ' not in raw_sys -%}
+        {{- '<harness_mode ops="' ~ ('enabled' if eff_ops else 'disabled') ~ '" tx="' ~ ('enabled' if eff_tx else 'disabled') ~ '" engineer="' ~ ('enabled' if eff_eng else 'disabled') ~ '"' ~ (' agentic="' ~ eff_ag ~ '"' if eff_ag else '') ~ ' />' -}}
+        {%- if eff_ops and '# The bf_ops protocol' not in raw_sys and '# The da_ops protocol' not in raw_sys and '```bf_ops' not in raw_sys and '```da_ops' not in raw_sys -%}
+            {{- '\nExpress actions as at most ONE ```bf_ops (or ```da_ops alias) fenced block `{"ops": [...]}`. Reference multi-line strings as `"@NAME"` with `--baffle:NAME--` ... `--baffle:end--` (or `--davai:NAME--` ... `--davai:end--`) payload blocks, and preserve `@vault:*` and `@sym:*` sentinels verbatim.' -}}
+        {%- endif -%}
+        {%- if eff_tx and 'Code Mode (`tx` op' not in raw_sys -%}
+            {{- '\n## Code Mode (`tx` op — enabled)\nFor multi-file queries, bulk exploration, or cross-file refactors, emit `{"op": "tx", "description": "...", "code": "@1"}` inside ```bf_ops (or ```da_ops). `code` runs synchronously in a sealed Copy-on-Write JS sandbox (`read`, `exists`, `list`, `glob`, `grep`, `write`, `replace`, `remove`, `move`, `fileset`, `state`, `preview`, `log` — no `await`, `require`, `import`, or `process`) and must return a compact summary rather than raw full files.' -}}
+        {%- endif -%}
+        {%- if eff_eng and 'Engineer mode:' not in raw_sys -%}
+            {{- '\nEngineer mode: be concise and direct. When concluding an engineering edit, CLI/config change, build, or operational workflow, end with a `Next Steps` fenced shell block showing exact copy-pasteable operator runargs and key flag options.' -}}
+        {%- endif -%}
+        {%- if raw_sys -%}{{- '\n\n' ~ raw_sys -}}{%- endif -%}
+    {%- else -%}
+        {{- raw_sys -}}
+    {%- endif -%}
+    {{- '[/SYSTEM_PROMPT]' -}}
+{%- endif -%}
+{%- for m in messages -%}
+    {%- set idx = loop.index0 -%}
+    {%- if idx == 0 and has_sys -%}
+    {%- elif m['role'] == 'user' -%}
+        {{- '[INST]' ~ (m['content'] or '') -}}
+        {%- if eff_tail and idx == ns.last_user_idx and ((turn_role is defined and turn_role) or (turn_lens is defined and turn_lens) or (eff_ag in ['boost', 'shard'])) -%}
+            {{- '\n<turn_mode effort="' ~ nc_effort ~ '" think="' ~ ('on' if eff_think else 'off') ~ '" role="' ~ (turn_role if turn_role is defined and turn_role else 'candidate') ~ '"' ~ (' lens="' ~ turn_lens ~ '"' if turn_lens is defined and turn_lens else '') ~ ' />' -}}
+        {%- endif -%}
+        {{- '[/INST]' -}}
+    {%- elif m['role'] == 'assistant' -%}
+        {%- set keep_cot = (not eff_drop_cot) or (idx > ns.last_human_idx) -%}
+        {%- set hist_effort = m.get('reasoning_effort', 'high') if m.get('reasoning_effort') in ['low', 'high', 'max'] else 'high' -%}
+        {{- '[MODEL_SETTINGS]{"reasoning_effort": "' ~ hist_effort ~ '"}[/MODEL_SETTINGS]' -}}
+        {%- if keep_cot and m.get('reasoning_content') -%}
+            {{- '[THINK]' ~ m['reasoning_content'] ~ '[/THINK]' -}}
+        {%- endif -%}
+        {{- (m['content'] or '') -}}
+        {%- if not m.get('wo_eos', false) -%}{{- '</s>' -}}{%- endif -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '[MODEL_SETTINGS]{"reasoning_effort": "' ~ nc_effort ~ '"}[/MODEL_SETTINGS]' -}}
+    {%- if prefill_thinking is defined and prefill_thinking -%}
+        {{- '[THINK]' ~ prefill_thinking ~ '[/THINK]' -}}
+    {%- elif not eff_think -%}
+        {{- '[THINK][/THINK]' -}}
+    {%- else -%}
+        {{- '[THINK]' -}}
+    {%- endif -%}
+    {%- if prefill_assistant is defined and prefill_assistant -%}
+        {{- prefill_assistant -}}
+    {%- endif -%}
+{%- endif -%}

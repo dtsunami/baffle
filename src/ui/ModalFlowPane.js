@@ -75,6 +75,9 @@ export function inferModalPhase(logs = []) {
     if (/Staging checkpoint|Staged .* to local NVMe|draft_model_nvme|local_model_nvme|model_nvme/i.test(l)) {
       return 'staging weights to local NVMe';
     }
+    if (/Pre-staging \d+ UltraTerminal|Pre-staged \d+\/\d+ UltraTerminal/i.test(l)) {
+      return 'pre-staging task bundles ($0 GPU)';
+    }
     if (/Pre-caching|Fetching \d+ files|Caching '.*' on CPU/i.test(l)) return 'CPU pre-caching weights ($0 GPU)';
     if (/Created objects\.|Initialized\. View run/i.test(l)) return 'initializing Modal app';
   }
@@ -87,8 +90,13 @@ export function inferModalPhase(logs = []) {
 export function extractSubProgress(logs = []) {
   for (let i = logs.length - 1; i >= Math.max(0, logs.length - 8); i--) {
     const l = logs[i];
+    // UltraTerminal Harbor pre-stager progress: `Pre-staged 30/75 UltraTerminal task bundles`
+    let m = /\bPre-staged\s+(\d+)\s*\/\s*(\d+)\s+UltraTerminal/i.exec(l);
+    if (m) {
+      return { done: Number(m[1]), total: Number(m[2]), label: `staged ${m[1]}/${m[2]}` };
+    }
     // Batch distill / rollout progress: `Completed 120/280`
-    let m = /\bCompleted\s+(\d+)\s*\/\s*(\d+)\b/i.exec(l);
+    m = /\bCompleted\s+(\d+)\s*\/\s*(\d+)\b/i.exec(l);
     if (m) {
       return { done: Number(m[1]), total: Number(m[2]), label: 'batch' };
     }
@@ -119,7 +127,7 @@ export function createModalFlowStore(initial = {}) {
   const emitter = new EventEmitter();
   const startedAt = initial.startedAt || Date.now();
   let state = {
-    mode: 'job', // 'eval' | 'bench' | 'dflash' | 'job'
+    mode: 'job', // 'eval' | 'bench' | 'dflash' | 'ut' | 'job'
     title: 'Baffle Modal Studio',
     subtitle: '',
     status: 'running', // 'running' | 'ready' | 'teardown' | 'done' | 'error'
@@ -155,6 +163,13 @@ export function createModalFlowStore(initial = {}) {
     dflashStage: 'starting',
     dflashReadiness: null,
     dflashRegimes: null,
+    // `ut` mode fields (`baffle forge ut-bench` & `--self-test`)
+    utSelfTest: false,
+    utDone: 0,
+    utTotal: 0,
+    utActive: null, // { index, total, taskId, stratum, step }
+    utRows: [],
+    utModelSummaries: [],
     // `bridge` live fields (`baffle serve --headless`)
     bridgeUrl: '',
     hw: null,
@@ -186,11 +201,12 @@ export function createModalFlowStore(initial = {}) {
       }
       const appM = /\b(ap-[A-Za-z0-9]{12,})\b/.exec(clean);
       const nextLogs = [...state.logs.slice(-79), clean];
+      const inferred = inferModalPhase(nextLogs);
       state = {
         ...state,
         appId: state.appId || (appM ? appM[1] : null),
         logs: nextLogs,
-        phase: inferModalPhase(nextLogs),
+        phase: state.mode === 'ut' && inferred === 'allocating Modal container' && state.phase ? state.phase : inferred,
         subProgress: extractSubProgress(nextLogs),
       };
       emit();
@@ -448,6 +464,126 @@ function DflashBody({ snap }) {
   );
 }
 
+function UtBody({ snap }) {
+  const rows = snap.utRows || [];
+  const active = snap.utActive;
+  const pct = snap.utTotal > 0 ? ((snap.utDone / snap.utTotal) * 100).toFixed(0) : '0';
+
+  if (snap.utSelfTest) {
+    const passCount = rows.filter((r) => r.ok).length;
+    return h(
+      Box,
+      { flexDirection: 'column', marginTop: 0 },
+      snap.utTotal > 0
+        ? h(
+            Text,
+            { color: 'white' },
+            `Gates   : [${renderProgressBar(snap.utDone, snap.utTotal, 22)}] `,
+            h(Text, { bold: true, color: 'cyan' }, `${snap.utDone}/${snap.utTotal}`),
+            ` (${pct}%)`,
+            rows.length > 0 ? ` · Verified ${passCount}/${rows.length} (No-Op=0.0 · Oracle=1.0 · AirGap=ON)` : '',
+          )
+        : null,
+      active
+        ? h(
+            Box,
+            { flexDirection: 'column', borderStyle: 'single', borderColor: 'cyan', paddingX: 1, marginTop: 0 },
+            h(
+              Text,
+              { color: 'cyan' },
+              h(Spinner, { type: 'dots' }),
+              ` [${active.index}/${active.total}] `,
+              h(Text, { bold: true, color: 'white' }, active.taskId),
+              active.stratum ? ` (${active.stratum})` : '',
+              ` — ${active.step || 'running…'}`,
+            ),
+          )
+        : null,
+      rows.length > 0
+        ? h(
+            Box,
+            { flexDirection: 'column', marginTop: 0 },
+            ...rows.slice(-10).map((r, idx) => {
+              const badge = r.ok ? '✓ PASS' : '✗ FAIL';
+              const col = r.ok ? 'green' : 'red';
+              const air = r.airgap_ok ? 'airgap=✓' : 'airgap=✗';
+              const leak = r.zero_leak_ok ? 'noleak=✓' : 'noleak=✗';
+              const noop = `noop=${Number(r.noop_reward ?? 0).toFixed(1)}`;
+              const ora = r.oracle_tested ? `oracle=${Number(r.oracle_reward ?? 0).toFixed(1)}` : 'oracle=n/a';
+              return h(
+                Text,
+                { key: `${r.task_id}-${idx}`, wrap: 'truncate-end' },
+                '  ',
+                h(Text, { color: col, bold: true }, badge),
+                `  ${String(r.task_id).padEnd(32)} ${air}  ${leak}  ${noop}  ${ora}  (${r.elapsedSec ?? 0}s)`,
+              );
+            }),
+          )
+        : null,
+    );
+  }
+
+  const valid = rows.filter((r) => r.status !== 'void');
+  const solved = valid.filter((r) => r.passed).length;
+  const voids = rows.filter((r) => r.status === 'void').length;
+  const solvePct = valid.length > 0 ? ((solved / valid.length) * 100).toFixed(1) : '0.0';
+
+  return h(
+    Box,
+    { flexDirection: 'column', marginTop: 0 },
+    snap.targetTotal > 1
+      ? h(
+          Text,
+          { color: 'white' },
+          `Models  : [${renderProgressBar(snap.targetIndex, snap.targetTotal, 18)}] `,
+          h(Text, { bold: true, color: 'cyan' }, `${snap.targetIndex}/${snap.targetTotal}`),
+          snap.model ? ` · active ${snap.model}` : '',
+        )
+      : null,
+    snap.utTotal > 0
+      ? h(
+          Text,
+          { color: 'white' },
+          `Tasks   : [${renderProgressBar(snap.utDone, snap.utTotal, 22)}] `,
+          h(Text, { bold: true, color: 'cyan' }, `${snap.utDone}/${snap.utTotal}`),
+          ` (${pct}%)`,
+          rows.length > 0 ? ` · Pass@1 ${solvePct}% (${solved}/${valid.length}) · Void ${voids}` : '',
+        )
+      : null,
+    active
+      ? h(
+          Box,
+          { flexDirection: 'column', borderStyle: 'single', borderColor: 'cyan', paddingX: 1, marginTop: 0 },
+          h(
+            Text,
+            { color: 'cyan' },
+            h(Spinner, { type: 'dots' }),
+            ` [${active.index}/${active.total}] `,
+            h(Text, { bold: true, color: 'white' }, active.taskId),
+            ` — ${active.step || 'evaluating in air-gapped Harbor sandbox…'}`,
+          ),
+        )
+      : null,
+    rows.length > 0
+      ? h(
+          Box,
+          { flexDirection: 'column', marginTop: 0 },
+          ...rows.slice(-8).map((r, idx) => {
+            const badge = r.status === 'void' ? '! VOID' : r.passed ? '✓ PASS' : '✗ FAIL';
+            const col = r.status === 'void' ? 'yellow' : r.passed ? 'green' : 'red';
+            return h(
+              Text,
+              { key: `${r.taskId}-${idx}`, wrap: 'truncate-end' },
+              '  ',
+              h(Text, { color: col, bold: true }, badge),
+              `  ${String(r.taskId).padEnd(32)} ${String(r.stratum || '').padEnd(20)} r=${Number(r.reward || 0).toFixed(2)}  turns=${String(r.turns).padStart(2)}  out=${r.outTokens}tok${r.usedTx ? ' [tx]' : ''}`,
+            );
+          }),
+        )
+      : null,
+  );
+}
+
 function JobBody({ snap, cols = 120 }) {
   const hw = snap.hw;
   return h(
@@ -621,7 +757,9 @@ export function ModalFlowPane({ store, onAbort }) {
         ? h(BenchBody, { snap })
         : snap.mode === 'dflash'
           ? h(DflashBody, { snap })
-          : h(JobBody, { snap, cols }),
+          : snap.mode === 'ut'
+            ? h(UtBody, { snap })
+            : h(JobBody, { snap, cols }),
     // Segregated Collapsible Modal Container Log Viewport
     showLogs && snap.logs.length > 0
       ? h(

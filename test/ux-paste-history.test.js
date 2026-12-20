@@ -263,6 +263,7 @@ describe('completeSlashCommand', () => {
     expect(res.cursor).toBe(2);
     expect(res.replaceRange).toEqual([0, 2]);
     expect(res.items.map((i) => i.label)).toEqual([
+      '/save',
       '/sessions',
       '/stream',
       '/status',

@@ -65,6 +65,7 @@ Note: \`@vault:<slug>\` and \`@sym:<ID>\` are live security sentinels, NOT paylo
 | \`modem.send\` | \`payload\`, \`profile\`? (\`dsss\`\|\`css\`\|\`acoustic-fsk\`\|\`pstn-qpsk\`\|\`bt-bpsk\`), \`dest\`?, \`wavPath\`? | irreversible |
 | \`modem.decode\` | \`wavPath\`, \`profile\`? | write |
 | \`sync.fountain\` | \`compactOnly\`? | write (prepares Fountain-QR sync stream) |
+| \`session.name\` | \`name\` | write (sets session & TUI/GUI tab title to \`baffle-<name>\`) |
 
 ## Execution Rules
 

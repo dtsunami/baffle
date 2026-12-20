@@ -79,10 +79,15 @@ def ensure_dflash_repo_cached(model_repo: str, hf_token: str = "") -> dict[str, 
     """Zero-GPU Xet pre-downloader bound directly to `baffle-forge-dflash` (shares `/cache/hf/.baffle_cached_<sha>`
     Volume markers with `ephemeral_vllm`, avoiding cross-App unhydrated `modal.Function` errors).
     """
+    os.environ.setdefault("HF_XET_CACHE", "/tmp/hf_xet_cache")
     from huggingface_hub import snapshot_download
 
     t0 = time.monotonic()
-    hf_vol.reload()
+    try:
+        hf_vol.reload()
+    except Exception as exc:
+        if "open files preventing the operation" not in str(exc):
+            raise
     slug_hash = hashlib.sha256(model_repo.encode("utf-8")).hexdigest()[:16]
     marker = Path(f"/cache/hf/.baffle_cached_{slug_hash}")
 

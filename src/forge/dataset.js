@@ -215,6 +215,7 @@ export const FAILURE_MODES = [
  *     action eagerness into infinite read loops!
  */
 export const DPO_FAILURE_MODE_WEIGHTS = Object.freeze({
+  'shared-cot-minimal-repair': 1.0,
   'real-session-inline-json': 1.0,
   'distill-inline-json': 1.0,
   'native-tool-bleed': 1.0,

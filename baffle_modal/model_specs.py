@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from baffle_modal.deepseek_v41_template import BAFFLE_DEEPSEEK_V41_TEMPLATE
+from baffle_modal.nemochonk_template import BAFFLE_NEMOCHONK_V15_TEMPLATE, NEMOCHONK_BAD_WORDS
 
 
 SOVEREIGN_CHATML_TEMPLATE = """{%- set has_sys = (messages | length > 0) and (messages[0]['role'] == 'system') -%}
@@ -123,11 +124,14 @@ class ModelFamilySpec:
     # Route to the official `vllm/vllm-openai:amazon-fmr-ergo` image (vLLM PR #71118). Required for
     # `Amazon-FMR/Ergo`: upstream Ergo support (PR #71117) is NOT merged, so no wheel recognizes it.
     use_ergo_image: bool = False
+    # Route to `nemochonk_image` (`mistral/Mistral5-NemoChonk-Preview` precompiled wheel + FlashInfer 0.7.6.post1
+    # + Humming/QuACK/TokenSpeed-MLA kernels + `mistral_common >= 2.0.0rc1` Tekken v15 + `[runai]` streamer).
+    use_nemochonk_image: bool = False
     # Ergo applies a per-expert output RMSNorm BEFORE the top-k sum, which needs every expert output
     # resident on a single rank. Plain tensor parallelism shards expert outputs across ranks, so
     # vLLM hard-fails with `NotImplementedError` unless `--enable-expert-parallel` is passed at TP>1.
     requires_expert_parallel: bool = False
-    # Newer vLLM builds (the Ergo image included) size an EXTENSIBLE KV cache from memory measured
+    # Newer vLLM builds (the Ergo & NemoChonk images included) size an EXTENSIBLE KV cache from memory measured
     # AFTER warmup and CUDA-graph capture, so they need no headroom below 1.0. Passing
     # `--gpu-memory-utilization 0.92` there is actively harmful — vLLM warned it was holding
     # 9.82 GiB out of the KV cache, leaving only 10.8 GiB (123k tokens, 1.88x concurrency) when
@@ -146,6 +150,7 @@ class ModelFamilySpec:
     unified_tool_call_parser: str | None = None
     default_temperature: float = 0.2
     default_top_p: float | None = None
+    default_min_p: float | None = None
     default_top_k: int | None = None
     default_presence_penalty: float | None = None
     supports_enable_thinking_kwarg: bool = False
@@ -208,6 +213,15 @@ MODEL_ALIASES: dict[str, str] = {
     "ergo-bf16": "Amazon-FMR/Ergo-bf16",
     "qwen3.6-35b-a3b": "Qwen/Qwen3.6-35B-A3B",
     "qwen3.6-35b": "Qwen/Qwen3.6-35B-A3B",
+    "nemochonk-flash": "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+    "nemochonk-422b": "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+    "nemochonk": "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+    "mistral-5-flash": "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+    "mistral5-flash": "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+    "nemochonk-nano": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "nemochonk-95b": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "mistral-5-nano": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "mistral5-nano": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
 }
 
 
@@ -501,6 +515,41 @@ FAMILY_SPECS: dict[str, ModelFamilySpec] = {
         default_ctx_75g=32768,
         default_ctx_small=32768,
     ),
+    # Mistral 5 `NemoChonk` (`mistralai/NemoChonk-Nano-95B-A7B-Preview` & `mistralai/NemoChonk-Flash-422B-A24B-Preview`):
+    #   - Consolidated safetensors + `params.json` + `tekken.json` (v15) hybrid GDP + DSA Sparse-MQA MoE with built-in 3-token MTP.
+    #   - Uses `baffle_nemochonk_v15.jinja` compiled directly into exact Tekken v15 control token IDs (`1..37`) via
+    #     `--tokenizer-mode baffle_mistral` (`baffle_modal/nemochonk_template.py`), preserving KV-prefix invariance across Boost leaves.
+    #   - Sampling MUST send `temperature=1.0, top_p=1.0, min_p=0.005` (`top_p=0.95` risks endless decode loops) and pure TP (`requires_expert_parallel=False`).
+    "nemochonk_moe": ModelFamilySpec(
+        family="nemochonk_moe",
+        default_load_in_4bit=False,
+        min_vram_gib_for_16bit_lora=140.0,
+        use_unsloth_auto_lora_modules=False,
+        instruction_part="[INST]",
+        response_part="[/MODEL_SETTINGS]",
+        fallback_instruction_parts=("[INST]",),
+        fallback_response_parts=("[/INST]",),
+        supports_reasoning_effort_kwarg=True,
+        use_nightly_vllm=False,
+        use_nemochonk_image=True,
+        requires_expert_parallel=False,
+        omit_gpu_memory_utilization=True,
+        direct_reasoning_parser="mistral",
+        reasoning_parser_candidates=("mistral",),
+        unified_tool_call_parser="mistral",
+        default_temperature=1.0,
+        default_top_p=1.0,
+        default_min_p=0.005,
+        supports_enable_thinking_kwarg=True,
+        default_max_tokens=32768,
+        speculative_method="mtp",
+        speculative_num_tokens=3,
+        disable_multimodal_images=True,
+        default_ctx_140g=262144,
+        default_ctx_75g=131072,
+        default_ctx_small=65536,
+        extra_bad_words=NEMOCHONK_BAD_WORDS,
+    ),
 }
 
 
@@ -524,6 +573,8 @@ def get_model_family_spec(model_repo: str) -> ModelFamilySpec:
         return FAMILY_SPECS["qwen_dense"]
     if "gemma" in low:
         return FAMILY_SPECS["gemma"]
+    if "nemochonk" in low or "mistral-5" in low or "mistral5" in low:
+        return FAMILY_SPECS["nemochonk_moe"]
     if "ergo" in low:
         return FAMILY_SPECS["ergo_moe"]
     if "deepseek" in low or "kimi" in low:
@@ -550,6 +601,7 @@ def detect_response_delimiters(rendered_sample: str, spec: ModelFamilySpec) -> t
             ("<|start_header_id|>user<|end_header_id|>\n\n", "<|start_header_id|>assistant<|end_header_id|>\n\n"),
             ("<start_of_turn>user\n", "<start_of_turn>model\n"),
             ("<｜User｜>", "<｜Assistant｜>"),
+            ("[INST]", "[/MODEL_SETTINGS]"),
         ]
     )
     for inst_p, resp_p in candidates:
@@ -590,6 +642,8 @@ def resolve_baffle_chat_template_for_family(family_spec: ModelFamilySpec) -> str
         return SOVEREIGN_CHATML_TEMPLATE
     if family_spec.family == "deepseek_frontier":
         return BAFFLE_DEEPSEEK_V41_TEMPLATE
+    if family_spec.family == "nemochonk_moe":
+        return BAFFLE_NEMOCHONK_V15_TEMPLATE
     return None
 
 

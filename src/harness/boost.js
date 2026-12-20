@@ -565,7 +565,7 @@ function simulateCandidateInCow(candidateText, verifyCtx = {}) {
           vault: verifyCtx.vault || null,
           cfg: verifyCtx.cfg || {},
           txState: verifyCtx.txState || {},
-          txTimeoutMs: verifyCtx.txTimeoutMs || 2500,
+          txTimeoutMs: verifyCtx.txTimeoutMs || verifyCtx.cfg?.txTimeoutMs || 2500,
           initialOverlay: overlay,
           initialPending: pending,
           dryRun: true,

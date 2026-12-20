@@ -127,6 +127,7 @@ export function classifyOp(op) {
     case 'browse.press':
     case 'browse.wait':
     case 'mail.poll':
+    case 'session.name':
       return 'write';
 
     case 'shell':

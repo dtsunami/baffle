@@ -15,6 +15,10 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
       const { getModelSpec } = await import('../../baffle/model_specs.js');
       const sub = (rest[0] || '').toLowerCase();
       if (!sub) {
+        if (deps.openModelPane) {
+          deps.openModelPane();
+          return true;
+        }
         push({
           role: 'info',
           text: `Active route: ${session.router.name} · ${session.router.model}\nUsage: /model <provider:model | inkling-2-mini | arex-2 | pair <architect> <executor> | unpair | teardown [--all]>`,
@@ -101,11 +105,18 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
           const [prov, ...mParts] = specStr.split(':');
           const pLower = prov.toLowerCase();
           if (['anthropic', 'openrouter', 'gemini', 'openai', 'grok', 'ollama', 'llamacpp'].includes(pLower)) {
-            return createProviderAdapter({ provider: pLower, model: mParts.join(':'), apiKey: session.cfg.keys[pLower] });
+            return createProviderAdapter({
+              provider: pLower,
+              model: mParts.join(':'),
+              apiKey: session.cfg.keys[pLower],
+              maxTokens: session.cfg?.maxTokens,
+              streamTimeout: session.cfg?.streamTimeoutMs,
+              liveCfg: session.cfg,
+            });
           }
         }
         if (low.includes('gguf')) {
-          return createProviderAdapter({ provider: 'llamacpp', model: specStr });
+          return createProviderAdapter({ provider: 'llamacpp', model: specStr, liveCfg: session.cfg });
         }
         const resolvedId = getModelSpec(specStr).id.toLowerCase();
         if (
@@ -117,12 +128,15 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
           return ad;
         }
         if (low.startsWith('inkling') || low.startsWith('qwen') || low.startsWith('arex')) {
-          return createProviderAdapter({ provider: 'ollama', model: specStr });
+          return createProviderAdapter({ provider: 'ollama', model: specStr, liveCfg: session.cfg });
         }
         return createProviderAdapter({
           provider: session.cfg.provider,
           model: specStr,
           apiKey: session.cfg.keys[session.cfg.provider],
+          maxTokens: session.cfg?.maxTokens,
+          streamTimeout: session.cfg?.streamTimeoutMs,
+          liveCfg: session.cfg,
         });
       };
       if (sub === 'pair' && rest[1] && rest[2]) {
@@ -155,8 +169,16 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
         return { provider: session.cfg.provider, model: specStr };
       };
       const spec = parseSpec(rest[0]);
+      session.cfg.provider = spec.provider;
+      session.cfg.model = spec.model;
       session.router.setPrimary(
-        createProviderAdapter({ ...spec, apiKey: session.cfg.keys[spec.provider] }),
+        createProviderAdapter({
+          ...spec,
+          apiKey: session.cfg.keys[spec.provider],
+          maxTokens: session.cfg?.maxTokens,
+          streamTimeout: session.cfg?.streamTimeoutMs,
+          liveCfg: session.cfg,
+        }),
       );
       session.router.setExecutor(null);
       push({ role: 'system', text: `✓ Switched primary model -> ${spec.provider}/${spec.model}` });

@@ -10,10 +10,13 @@
 import { EventEmitter } from 'node:events';
 import { extractBfOps } from './parser.js';
 import { normalizeBfBatch } from './planner.js';
-import { executeBfBatch, formatBfResults } from './executor.js';
+import { executeBfBatch, formatBfResults, execShellCommand } from './executor.js';
+import { isRepoPublishCommand, scanForRawSecrets } from '../baffle/leak_guard.js';
 import { opBfTx, saveBaffleTxState } from './tx.js';
 import { runBoostedTurn } from './boost.js';
 import { buildBaffleSystemPrompt, buildSwaSyntaxAnchor } from './prompt.js';
+import { isTransientStreamError } from '../providers/watchdog.js';
+import { resolveMaxContextChars } from '../baffle/model_specs.js';
 
 const MAX_STEPS = 48;
 const MAX_REPAIRS = 2;
@@ -48,13 +51,22 @@ const DEFAULT_MAX_CONTEXT_CHARS = 160_000;
  * approach the model's context ceiling — preserving the initial user goal (`messages[0]`), all assistant
  * reasoning/decisions, and the most recent 2 turns verbatim (`davai/src/context/compact.js` Rule 1!).
  */
-export function compactMessagesInPlace(messages, maxChars = DEFAULT_MAX_CONTEXT_CHARS) {
+export function isContextOverflowError(err) {
+  if (!err || err.cancelled || err.name === 'AbortError') return false;
+  const msg = String(err.message || err);
+  return /exceeds the maximum|maximum number of tokens|maximum context length|context_length_exceeded|prompt is too long|token count.*exceeds|input_tokens.*exceed/i.test(
+    msg,
+  );
+}
+
+export function compactMessagesInPlace(messages, maxChars = DEFAULT_MAX_CONTEXT_CHARS, opts = {}) {
+  const baseChars = Math.max(0, Number(opts?.systemChars) || 0);
   const measure = () =>
-    messages.reduce((sum, m) => sum + (m.content?.[0]?.text?.length || 0), 0);
+    baseChars + messages.reduce((sum, m) => sum + (m.content?.[0]?.text?.length || 0), 0);
 
   const beforeChars = measure();
   if (beforeChars <= maxChars || messages.length <= 4) {
-    return { compacted: false, freedChars: 0, evictedCount: 0 };
+    return { compacted: false, freedChars: 0, evictedCount: 0, beforeChars, afterChars: beforeChars };
   }
 
   const targetChars = Math.floor(maxChars * 0.72);
@@ -63,8 +75,9 @@ export function compactMessagesInPlace(messages, maxChars = DEFAULT_MAX_CONTEXT_
 
   for (let i = 1; i < protectedFrom && measure() > targetChars; i++) {
     const m = messages[i];
+    if (m?._pinned) continue;
     const txt = m.content?.[0]?.text || '';
-    if (m.role === 'user' && txt.includes('```bf_results') && txt.length > 900) {
+    if (m.role === 'user' && txt.slice(0, 256).includes('```bf_results') && txt.length > 900) {
       // Extract the header lines (`[0] read: baffle/foo.js lines 1-500...`) so the model still knows WHAT it read!
       const headerLines = txt
         .split('\n')
@@ -83,6 +96,7 @@ export function compactMessagesInPlace(messages, maxChars = DEFAULT_MAX_CONTEXT_
   // Second pass if still over target: trim huge older assistant outputs (> 8 KB) outside the protected tail
   for (let i = 1; i < protectedFrom && measure() > targetChars; i++) {
     const m = messages[i];
+    if (m?._pinned) continue;
     const txt = m.content?.[0]?.text || '';
     if (m.role === 'assistant' && txt.length > 8000) {
       m.content = [
@@ -95,11 +109,46 @@ export function compactMessagesInPlace(messages, maxChars = DEFAULT_MAX_CONTEXT_
     }
   }
 
+  // Third pass if still over target (e.g. paste-heavy / operator-shell / 170-turn medium assistant blocks):
+  // trim older paste/shell user payloads > 1.8 KB and assistant blocks > 3.2 KB outside protected tail.
+  for (let i = 1; i < protectedFrom && measure() > targetChars; i++) {
+    const m = messages[i];
+    if (m?._pinned) continue;
+    const txt = m.content?.[0]?.text || '';
+    if (
+      m.role === 'user' &&
+      txt.length > 1800 &&
+      (m._kind === 'paste' ||
+        /^\[paste\s*#\d+\]/i.test(txt) ||
+        txt.startsWith('The operator ran a shell command') ||
+        txt.startsWith('The operator ran a `tx` script'))
+    ) {
+      const head = txt.split('\n').slice(0, 6).join('\n').slice(0, 900);
+      m.content = [
+        {
+          type: 'text',
+          text: `${head}\n…[earlier operator segment truncated by auto-compact (~${Math.round(txt.length / 1024)} KB)]`,
+        },
+      ];
+      evictedCount++;
+    } else if (m.role === 'assistant' && txt.length > 3200) {
+      m.content = [
+        {
+          type: 'text',
+          text: `${txt.slice(0, 1200)}\n…[earlier assistant turn truncated by auto-compact]…\n${txt.slice(-800)}`,
+        },
+      ];
+      evictedCount++;
+    }
+  }
+
   const afterChars = measure();
   return {
     compacted: evictedCount > 0,
     freedChars: Math.max(0, beforeChars - afterChars),
     evictedCount,
+    beforeChars,
+    afterChars,
   };
 }
 
@@ -151,19 +200,25 @@ export function stripResidualThinkTags(rawText) {
 
   s = mask(s);
 
-  // 1. Strip complete `<think>...</think>` AND Ergo `<ctrl1>...<ctrl2>` spans outside code/payloads
-  s = s.replace(/(?:<think>([\s\S]*?)<\/think>|<ctrl1>([\s\S]*?)<ctrl2>)\s*/gi, (_, b1, b2) => {
-    const body = unmask(b1 ?? b2 ?? '');
+  // 1. Strip complete `<think>...</think>`, Ergo `<ctrl1>...<ctrl2>`, AND NemoChonk `[THINK]...[/THINK]` spans outside code/payloads
+  s = s.replace(/(?:<think>([\s\S]*?)<\/think>|<ctrl1>([\s\S]*?)<ctrl2>|\[THINK\]([\s\S]*?)\[\/THINK\])\s*/gi, (_, b1, b2, b3) => {
+    const body = unmask(b1 ?? b2 ?? b3 ?? '');
     if (body && body.trim()) extracted.push(body.trim());
     return '';
   });
 
-  // 2. Strip prompt-prefilled CoT where `<think>` / `<ctrl1>` was in the prompt and the output has `...</think>` / `...<ctrl2>`
+  // 2. Strip prompt-prefilled CoT where `<think>` / `<ctrl1>` / `[THINK]` was in the prompt and output has closing tag
   const lastCtrl2 = s.lastIndexOf('<ctrl2>');
   if (lastCtrl2 !== -1) {
     const preCtrl = unmask(s.slice(0, lastCtrl2)).trim();
     if (preCtrl) extracted.push(preCtrl);
     s = s.slice(lastCtrl2 + 7).replace(/^\r?\n/, '');
+  }
+  const lastCloseBracketThink = s.lastIndexOf('[/THINK]');
+  if (lastCloseBracketThink !== -1) {
+    const preBt = unmask(s.slice(0, lastCloseBracketThink)).trim();
+    if (preBt) extracted.push(preBt);
+    s = s.slice(lastCloseBracketThink + 8).replace(/^\r?\n/, '');
   }
   //    (use `lastIndexOf` so double `...\n</think>\n...\n</think>\n` strips all CoT cleanly up to the real reply!)
   const lastClose = s.lastIndexOf('</think>');
@@ -173,7 +228,13 @@ export function stripResidualThinkTags(rawText) {
     s = s.slice(lastClose + 8).replace(/^\r?\n/, '');
   }
 
-  // 3. Strip dangling unclosed `<think>...` if generation hit max_tokens mid-thought
+  // 3. Strip dangling unclosed `<think>...` or `[THINK]...` if generation hit max_tokens mid-thought
+  const danglingBracket = s.indexOf('[THINK]');
+  if (danglingBracket !== -1) {
+    const tailBt = unmask(s.slice(danglingBracket + 7)).trim();
+    if (tailBt) extracted.push(tailBt);
+    s = s.slice(0, danglingBracket).trimEnd();
+  }
   const danglingOpen = s.indexOf('<think>');
   if (danglingOpen !== -1) {
     const tailThink = unmask(s.slice(danglingOpen + 7)).trim();
@@ -345,19 +406,204 @@ export class BaffleAgent extends EventEmitter {
       this.nextTxSeq = maxSeq + 1;
     }
     this.stats = { turns: 0, ops: 0, inTokens: 0, outTokens: 0, cost: 0 };
+    /** Live provider token-density calibration (`chars / promptTokenCount`) so 1M-window sessions compact on time. */
+    this.tokenCalibration = {
+      charsPerToken: null,
+      lastContextTokens: null,
+      lastMeasuredChars: 0,
+    };
     /** Per-turn TTFT & throughput telemetry for `/tps`. */
     this.perfTurns = [];
     /** Persistent Copy-on-Write runner-up beams across Multi-Trunk KV-Forest boost steps. */
     this.cowBeams = [];
+    this._activeTurnAbort = null;
+    this._inThinkingPhase = false;
+    this._preemptReason = null;
+    this._skipThinkingOnce = false;
   }
 
-  steer(text) {
-    const scrubbed = this.sanitizer.scrub(text);
-    this.steers.push(scrubbed);
-    this.emit('steer-queued', { text: scrubbed });
+  get inThinkingPhase() {
+    return Boolean(this.busy && this._inThinkingPhase);
+  }
+
+  totalPromptChars() {
+    let sum = (this.systemPrompt || '').length;
+    for (const m of this.messages) {
+      sum += m?.content?.[0]?.text?.length || 0;
+    }
+    return sum;
+  }
+
+  notePromptTokenUsage(contextTokens) {
+    const actual = Number(contextTokens || 0);
+    if (!Number.isFinite(actual) || actual < 512) return;
+    const curChars = this.totalPromptChars();
+    const observed = curChars / actual;
+    if (Number.isFinite(observed) && observed >= 1.2 && observed <= 6.0) {
+      const prev = this.tokenCalibration.charsPerToken;
+      this.tokenCalibration.charsPerToken =
+        prev == null ? observed : prev * 0.3 + observed * 0.7;
+    }
+    this.tokenCalibration.lastContextTokens = actual;
+    this.tokenCalibration.lastMeasuredChars = curChars;
+  }
+
+  /**
+   * Append redacted multi-line paste segments to `this.messages` and `transcript.jsonl`.
+   */
+  commitPastes(pastes = [], { emitEvent = true } = {}) {
+    const committed = [];
+    for (const p of pastes) {
+      if (!p) continue;
+      const rawBody = p.redactedText ?? p.text ?? '';
+      const redactedText = this.sanitizer ? this.sanitizer.scrub(String(rawBody)) : String(rawBody);
+      const lines = Number(p.lines) || redactedText.split(/\r?\n/).length;
+      const n = Number(p.n) || 1;
+      const sentinel = `[paste #${n}]`;
+      const label = `paste #${n} (${lines} lines)`;
+      const segText = `${sentinel}\n${redactedText}`;
+      this.messages.push({
+        role: 'user',
+        _kind: 'paste',
+        _pasteId: n,
+        _pasteLines: lines,
+        content: [{ type: 'text', text: segText }],
+      });
+      const entry = { n, lines, sentinel, label, redactedText, text: segText };
+      this.logEvent?.('paste', entry);
+      if (emitEvent) this.emit('paste', entry);
+      committed.push(entry);
+    }
+    if (committed.length > 0) {
+      void this.#persistKeymap();
+    }
+    return committed;
+  }
+
+  steer(text, { interrupt = false, pastes = null } = {}) {
+    const consumed = Array.isArray(pastes)
+      ? { text, pastes }
+      : this.pastes && typeof this.pastes.consume === 'function'
+        ? this.pastes.consume(text, { sanitizer: this.sanitizer })
+        : { text, pastes: [] };
+    const scrubbed = this.sanitizer.scrub(consumed.text);
+    const normPastes = (consumed.pastes || []).map((p) => {
+      const redactedText = this.sanitizer
+        ? this.sanitizer.scrub(String(p.redactedText ?? p.text ?? ''))
+        : String(p.redactedText ?? p.text ?? '');
+      const lines = Number(p.lines) || redactedText.split(/\r?\n/).length;
+      const entry = {
+        n: Number(p.n) || 1,
+        lines,
+        sentinel: `[paste #${Number(p.n) || 1}]`,
+        label: `paste #${Number(p.n) || 1} (${lines} lines)`,
+        redactedText,
+        text: `[paste #${Number(p.n) || 1}]\n${redactedText}`,
+      };
+      this.emit('paste', entry);
+      return entry;
+    });
+    if (normPastes.length > 0) void this.#persistKeymap();
+    this.steers.push({ text: scrubbed, pastes: normPastes });
+    const preempted = Boolean(interrupt && this.busy && this._activeTurnAbort);
+    this.emit('steer-queued', { text: scrubbed, pastes: normPastes, interrupt: preempted });
+    if (preempted) {
+      this._preemptReason = 'steer';
+      this._activeTurnAbort.abort();
+    }
+    return { queued: true, preempted, text: scrubbed, pastes: normPastes };
+  }
+
+  /**
+   * Cut an active `<think>` stream and transition directly into visible output / `bf_ops`!
+   * Uses KV-cached Modal E2EE mid-stream cut when connected to a Modal worker, or aborts
+   * and immediately retries with `enable_thinking: false` on standard cloud streams.
+   */
+  actNow(steerNote = '') {
+    const cleanNote = String(steerNote || '').trim();
+    if (cleanNote) {
+      const scrubbed = this.sanitizer.scrub(cleanNote);
+      this.steers.push(scrubbed);
+    }
+    const modalMgr = this.router?.modalManager;
+    if (modalMgr && typeof modalMgr.control === 'function' && modalMgr.activeStreamCtrl?.inThink?.()) {
+      const res = modalMgr.control({ action: 'act_now', steerNote: cleanNote });
+      if (res?.handledInStream) {
+        this.emit('act-now', { handledInStream: true, note: Boolean(cleanNote) });
+        return { ok: true, handledInStream: true };
+      }
+    }
+    if (this.busy && this._inThinkingPhase && this._activeTurnAbort) {
+      this._preemptReason = 'act-now';
+      this._skipThinkingOnce = true;
+      this._activeTurnAbort.abort();
+      this.emit('act-now', { handledInStream: false, preempted: true, note: Boolean(cleanNote) });
+      return { ok: true, handledInStream: false, preempted: true };
+    }
+    return { ok: false, reason: this.busy ? 'already emitting visible output' : 'idle' };
+  }
+
+  /**
+   * Execute an operator shell command (`$ <cmd>` / `sh <cmd>`) inside `sandbox.writeRoot`,
+   * enforcing anti-`xorl` staged secret checks, hydrating `@vault:*`/`@sym:*` in RAM for execution,
+   * and appending sentinel-scrubbed output to the agent conversation context & audit chain!
+   */
+  async runOperatorShell(rawCmd, { cwd = null, signal = null } = {}) {
+    const trimmed = String(rawCmd || '').trim();
+    if (!trimmed) throw new Error('empty shell command');
+    const targetCwd = cwd ? this.sandbox.resolveForWrite(cwd) : this.sandbox.writeRoot;
+    const hydratedCmd = this.sanitizer
+      ? this.sanitizer.hydrate(trimmed, { includeVault: true })
+      : trimmed;
+
+    if (!this.cfg?.allowSecretWrite && isRepoPublishCommand(hydratedCmd)) {
+      const diffRes = await execShellCommand('git diff --cached', targetCwd, 10_000, signal);
+      if (diffRes.exitCode === 0 && diffRes.stdout) {
+        const leak = scanForRawSecrets(diffRes.stdout);
+        if (!leak.clean) {
+          throw new Error(
+            `Blocked "${trimmed}": staged git diff contains exposed credential (${leak.findings[0].label}: ${leak.findings[0].preview}). Move it to @vault:<slug> first!`,
+          );
+        }
+      }
+    }
+
+    const res = await execShellCommand(hydratedCmd, targetCwd, this.cfg?.shellTimeout || 120_000, signal);
+    const safeCmd = this.sanitizer ? this.sanitizer.scrub(trimmed) : trimmed;
+    const safeOut = this.sanitizer ? this.sanitizer.scrub(res.stdout || '') : res.stdout || '';
+    const safeErr = this.sanitizer ? this.sanitizer.scrub(res.stderr || '') : res.stderr || '';
+    const combined = [safeOut.trimEnd(), safeErr.trimEnd()].filter(Boolean).join('\n');
+    const clipped = combined.length > 16_000 ? `${combined.slice(0, 16_000)}\n…[truncated]` : combined;
+
+    const ledgerMsg = [
+      `The operator ran a shell command in ${this.sandbox.rel(targetCwd) || '.'}:`,
+      `\`\`\`sh\n$ ${safeCmd}\n\`\`\``,
+      `Exit code: ${res.exitCode} (${res.durationMs}ms)`,
+      clipped ? `Output:\n\`\`\`\n${clipped}\n\`\`\`` : '(no output)',
+    ].join('\n');
+
+    this.#appendUserMessage(ledgerMsg);
+    this.audit?.append('op.operator-shell', { cmd: safeCmd, exitCode: res.exitCode, durationMs: res.durationMs });
+    this.logEvent?.('operator-shell', {
+      cmd: safeCmd,
+      exitCode: res.exitCode,
+      durationMs: res.durationMs,
+      output: clipped,
+    });
+    void this.#persistKeymap();
+    return {
+      ok: res.exitCode === 0,
+      cmd: safeCmd,
+      exitCode: res.exitCode,
+      durationMs: res.durationMs,
+      stdout: res.stdout || '',
+      stderr: res.stderr || '',
+      safeOutput: clipped,
+    };
   }
 
   cancel() {
+    this._preemptReason = null;
     this.controller?.abort();
   }
 
@@ -474,7 +720,7 @@ export class BaffleAgent extends EventEmitter {
   #appendUserMessage(text) {
     if (!text) return;
     const prev = this.messages[this.messages.length - 1];
-    if (prev && prev.role === 'user') {
+    if (prev && prev.role === 'user' && prev._kind !== 'paste') {
       prev.content[0].text = `${prev.content[0].text}\n\n${text}`;
     } else {
       this.messages.push({ role: 'user', content: [{ type: 'text', text }] });
@@ -500,6 +746,7 @@ export class BaffleAgent extends EventEmitter {
           vault: this.vault,
           cfg: this.cfg,
           txState: this.txState,
+          txTimeoutMs: this.cfg?.txTimeoutMs,
         },
       );
       const durationMs = Date.now() - started;
@@ -616,7 +863,7 @@ export class BaffleAgent extends EventEmitter {
   /**
    * Run an interactive or headless user prompt to completion.
    */
-  async run(rawUserInput) {
+  async run(rawUserInput, opts = {}) {
     if (this.busy) throw new Error('Agent is already busy');
     this.busy = true;
     this.controller = new AbortController();
@@ -632,8 +879,17 @@ export class BaffleAgent extends EventEmitter {
         }
       }
 
-      // 1. Scrub raw user input into `@vault:*` & `@sym:*` sentinels BEFORE logging or sending!
-      const safeInput = this.sanitizer.scrub(rawUserInput);
+      // 1. Consume any numbered multi-line pastes into dedicated redacted `paste` segments while
+      //    keeping `[paste #N]` sentinels in the prompt text, then scrub into `@vault:*` & `@sym:*`!
+      const consumed = Array.isArray(opts.pastes)
+        ? { text: rawUserInput, pastes: opts.pastes }
+        : this.pastes && typeof this.pastes.consume === 'function'
+          ? this.pastes.consume(rawUserInput, { sanitizer: this.sanitizer })
+          : { text: rawUserInput, pastes: [] };
+      if (consumed.pastes.length > 0) {
+        this.commitPastes(consumed.pastes, { emitEvent: !opts.suppressPasteEmit });
+      }
+      const safeInput = this.sanitizer.scrub(consumed.text);
       await this.#persistKeymap();
 
       this.#appendUserMessage(safeInput);
@@ -655,26 +911,47 @@ export class BaffleAgent extends EventEmitter {
           return;
         }
 
-        // Drain mid-run operator `tx` REPL interactions, steers, and staged Code-Mode prompt toggles
-        // atomically at the turn boundary so neither `txState` nor `systemPrompt` mutates mid-stream!
+        // Drain mid-run operator `tx` REPL interactions, steers (with any attached pastes!), and staged
+        // Code-Mode prompt toggles atomically at the turn boundary!
         this.#applyPendingTx();
         if (this.steers.length > 0) {
-          const combined = this.steers.splice(0).join('\n');
-          this.#appendUserMessage(`Operator steer (supersedes prior instruction):\n${combined}`);
-          this.logEvent?.('steered', { text: combined });
+          const steerBatch = this.steers.splice(0);
+          const steerLines = [];
+          for (const item of steerBatch) {
+            if (typeof item === 'string') {
+              steerLines.push(item);
+            } else if (item) {
+              if (item.pastes?.length) {
+                this.commitPastes(item.pastes, { emitEvent: false });
+              }
+              if (item.text) steerLines.push(item.text);
+            }
+          }
+          const combined = steerLines.join('\n');
+          if (combined) {
+            this.#appendUserMessage(`Operator steer (supersedes prior instruction):\n${combined}`);
+            this.logEvent?.('steered', { text: combined });
+          }
         }
         this.#applyPendingSystemPrompt();
 
-        // Auto-compact older multi-file `bf_results` payloads ONLY when approaching ~80% of the active
-        // context window (e.g. ~680 KB / ~210k tokens on 256k B200, or ~2.5 MB on `--ctx 1m`!).
-        const modalCtxToks = this.router?.modalManager?.isReady()
-          ? this.router.modalManager.maxModelLen || 262144
-          : 0;
-        const maxCtxChars = modalCtxToks > 0
-          ? Math.max(48_000, Math.floor((modalCtxToks - Math.min(36_000, Math.floor(modalCtxToks * 0.2))) * 3.1))
-          : this.cfg?.maxContextChars || 550_000;
-        const comp = compactMessagesInPlace(this.messages, maxCtxChars);
+        // Auto-compact older multi-file `bf_results` payloads when approaching ~80% of the active context
+        // window, calibrated by the provider's actual `promptTokenCount` (`charsPerToken`, ~2.8 on dense code/JSON!).
+        const maxCtxChars = resolveMaxContextChars({
+          cfg: this.cfg,
+          router: this.router,
+          modalManager: this.router?.modalManager,
+          charsPerToken: this.tokenCalibration.charsPerToken,
+        });
+        const comp = compactMessagesInPlace(this.messages, maxCtxChars, {
+          systemChars: (this.systemPrompt || '').length,
+        });
         if (comp.compacted) {
+          this.flight?.note('context:auto-compact', {
+            evictedCount: comp.evictedCount,
+            freedChars: comp.freedChars,
+            maxCtxChars,
+          });
           this.logEvent?.('compact', comp);
           this.emit('compact', comp);
         }
@@ -683,6 +960,15 @@ export class BaffleAgent extends EventEmitter {
         const turnNumber = this.stats.turns;
         const turnT0 = performance.now();
         let turnFirstByteAt = 0;
+        this.flight?.mark('llm:await-first-byte', {
+          turn: turnNumber,
+          step,
+          route: this.router.name,
+          model: this.router.model,
+          messages: this.messages.length,
+          promptChars: this.totalPromptChars(),
+          lastContextTokens: this.tokenCalibration.lastContextTokens,
+        });
         this.emit('turn-start', { turn: turnNumber, route: this.router.name, model: this.router.model });
 
         let fullText = '';
@@ -693,10 +979,15 @@ export class BaffleAgent extends EventEmitter {
         let checkedTextLen = 0;
         let checkedThinkLen = 0;
         const turnAbort = new AbortController();
+        this._activeTurnAbort = turnAbort;
+        this._inThinkingPhase = false;
+        this._preemptReason = null;
         const onOuterAbort = () => turnAbort.abort();
         signal.addEventListener('abort', onOuterAbort, { once: true });
-        const disableThinkingThisTurn = forceDisableThinkingNext;
+        const disableThinkingThisTurn =
+          forceDisableThinkingNext || this._skipThinkingOnce || this.cfg?.thinkBudget === 0;
         forceDisableThinkingNext = false;
+        this._skipThinkingOnce = false;
 
         const effAgentic = String(this.cfg?.agenticMode || 'solo').toLowerCase();
         const baseTurnTplKw = {
@@ -708,6 +999,7 @@ export class BaffleAgent extends EventEmitter {
           ...(disableThinkingThisTurn ? { enable_thinking: false } : {}),
         };
 
+        let preemptedThisTurn = null;
         try {
           if (effAgentic === 'boost' && !disableThinkingThisTurn && !forcedSynthesisSent) {
             const activeAdapter = this.router.pickAdapter({ isFollowUpStep: step > 0 });
@@ -722,6 +1014,7 @@ export class BaffleAgent extends EventEmitter {
                 vault: this.vault,
                 cfg: this.cfg,
                 txState: this.txState,
+                txTimeoutMs: this.cfg?.txTimeoutMs,
                 codeMode: Boolean(this.cfg?.codeMode),
                 priorMessages: this.messages,
                 platform: process.platform,
@@ -771,52 +1064,165 @@ export class BaffleAgent extends EventEmitter {
               aggregateTokPerSec: boostRes.aggregateTokPerSec,
             });
           } else {
-            for await (const ev of this.router.send({
-              system: this.systemPrompt,
-              messages: this.messages,
-              signal: turnAbort.signal,
-              isFollowUpStep: step > 0,
-              chatTemplateKwargs: baseTurnTplKw,
-            })) {
-              if (ev.t === 'thinking') {
-                if (!turnFirstByteAt) turnFirstByteAt = performance.now();
-                fullThinking += ev.delta;
-                this.emit('thinking', ev.delta);
-                if (!degenerateHit && fullThinking.length - checkedThinkLen >= REPEAT_CHECK_EVERY) {
-                  checkedThinkLen = fullThinking.length;
-                  const rep = detectStreamRepetition(fullThinking);
-                  if (rep) {
-                    degenerateHit = { channel: 'thinking', ...rep };
-                    turnAbort.abort();
-                    break;
+            let streamAttempts = 0;
+            let lastLiveStreamFlushAt = 0;
+            const flushLiveStreamSnapshot = () => {
+              if (!fullThinking || !this.sessionDir) return;
+              const nowMs = Date.now();
+              if (nowMs - lastLiveStreamFlushAt < 2000) return;
+              lastLiveStreamFlushAt = nowMs;
+              try {
+                const streamsDir = path.join(this.sessionDir, 'streams');
+                fs.mkdirSync(streamsDir, { recursive: true });
+                fs.writeFileSync(
+                  path.join(streamsDir, `turn-${turnNumber}.txt`),
+                  this.sanitizer.scrub(fullThinking) + '\n',
+                );
+              } catch {
+                /* non-fatal */
+              }
+            };
+            for (;;) {
+              try {
+                for await (const ev of this.router.send({
+                  system: this.systemPrompt,
+                  messages: this.messages,
+                  signal: turnAbort.signal,
+                  maxTokens: this.cfg?.maxTokens || undefined,
+                  isFollowUpStep: step > 0,
+                  chatTemplateKwargs: baseTurnTplKw,
+                })) {
+                  if (ev.t === 'thinking') {
+                    if (!turnFirstByteAt) {
+                      turnFirstByteAt = performance.now();
+                      this.flight?.mark('llm:streaming', {
+                        turn: turnNumber,
+                        ttftMs: Math.round(turnFirstByteAt - turnT0),
+                        channel: 'thinking',
+                      });
+                    } else {
+                      this.flight?.touch();
+                    }
+                    if (!fullText) this._inThinkingPhase = true;
+                    fullThinking += ev.delta;
+                    this.emit('thinking', ev.delta);
+                    flushLiveStreamSnapshot();
+                    if (!degenerateHit && fullThinking.length - checkedThinkLen >= REPEAT_CHECK_EVERY) {
+                      checkedThinkLen = fullThinking.length;
+                      const rep = detectStreamRepetition(fullThinking);
+                      if (rep) {
+                        degenerateHit = { channel: 'thinking', ...rep };
+                        turnAbort.abort();
+                        break;
+                      }
+                    }
+                  } else if (ev.t === 'text') {
+                    if (!turnFirstByteAt) {
+                      turnFirstByteAt = performance.now();
+                      this.flight?.mark('llm:streaming', {
+                        turn: turnNumber,
+                        ttftMs: Math.round(turnFirstByteAt - turnT0),
+                        channel: 'text',
+                      });
+                    } else {
+                      this.flight?.touch();
+                    }
+                    this._inThinkingPhase = false;
+                    fullText += ev.delta;
+                    this.emit('text', ev.delta);
+                    if (!degenerateHit && fullText.length - checkedTextLen >= REPEAT_CHECK_EVERY) {
+                      checkedTextLen = fullText.length;
+                      const rep = detectStreamRepetition(fullText);
+                      if (rep) {
+                        degenerateHit = { channel: 'text', ...rep };
+                        turnAbort.abort();
+                        break;
+                      }
+                    }
+                  } else if (ev.t === 'usage') {
+                    turnUsage = ev;
+                    this.stats.inTokens += ev.contextIn || ev.in || 0;
+                    this.stats.outTokens += ev.out || 0;
+                    this.notePromptTokenUsage(ev.contextIn || ev.in || 0);
+                    this.emit('usage', ev);
+                  } else if (ev.t === 'stop' && ev.reason) {
+                    turnStopReason = ev.reason;
                   }
                 }
-              } else if (ev.t === 'text') {
-                if (!turnFirstByteAt) turnFirstByteAt = performance.now();
-                fullText += ev.delta;
-                // Hydrate `@sym:*` (never `@vault:*`!) for live operator TUI display if desired
-                this.emit('text', ev.delta);
-                if (!degenerateHit && fullText.length - checkedTextLen >= REPEAT_CHECK_EVERY) {
-                  checkedTextLen = fullText.length;
-                  const rep = detectStreamRepetition(fullText);
-                  if (rep) {
-                    degenerateHit = { channel: 'text', ...rep };
-                    turnAbort.abort();
-                    break;
+                break;
+              } catch (streamErr) {
+                this.flight?.note('llm:stream-error', {
+                  turn: turnNumber,
+                  attempt: streamAttempts,
+                  status: streamErr?.status ?? null,
+                  message: streamErr?.message || String(streamErr),
+                });
+                // Emergency context-overflow recovery: if the provider rejected the prompt for exceeding
+                // the model's context window, compact aggressively in-place and retry once immediately!
+                if (
+                  !signal.aborted &&
+                  !this._preemptReason &&
+                  !degenerateHit &&
+                  !fullText &&
+                  !fullThinking &&
+                  streamAttempts < 1 &&
+                  isContextOverflowError(streamErr)
+                ) {
+                  const emergencyBudget = Math.max(32_000, Math.floor(this.totalPromptChars() * 0.62));
+                  const emComp = compactMessagesInPlace(this.messages, emergencyBudget, {
+                    systemChars: (this.systemPrompt || '').length,
+                  });
+                  if (emComp.compacted) {
+                    streamAttempts++;
+                    this.logEvent?.('compact', { ...emComp, emergency: true });
+                    this.emit('compact', emComp);
+                    this.emit('nudge', {
+                      attempt: streamAttempts,
+                      reason: 'context limit hit — emergency auto-compact applied',
+                    });
+                    continue;
                   }
                 }
-              } else if (ev.t === 'usage') {
-                turnUsage = ev;
-                this.stats.inTokens += ev.contextIn || ev.in || 0;
-                this.stats.outTokens += ev.out || 0;
-                this.emit('usage', ev);
-              } else if (ev.t === 'stop' && ev.reason) {
-                turnStopReason = ev.reason;
+                const canRetryClean =
+                  !signal.aborted &&
+                  !this._preemptReason &&
+                  !degenerateHit &&
+                  !fullText &&
+                  !fullThinking &&
+                  streamAttempts < 1 &&
+                  isTransientStreamError(streamErr);
+                if (!canRetryClean) throw streamErr;
+                streamAttempts++;
+                const safeReason = this.sanitizer.scrub(streamErr.message || String(streamErr));
+                this.flight?.mark('llm:await-first-byte', {
+                  turn: turnNumber,
+                  step,
+                  retry: streamAttempts,
+                  route: this.router.name,
+                  model: this.router.model,
+                });
+                this.emit('nudge', { attempt: streamAttempts, reason: `transient stream stall (${safeReason})` });
+                await new Promise((r) => setTimeout(r, 750));
               }
             }
           }
         } catch (err) {
-          if (!degenerateHit && (signal.aborted || err?.cancelled || err?.name === 'AbortError')) {
+          if (fullThinking && this.sessionDir) {
+            try {
+              const streamsDir = path.join(this.sessionDir, 'streams');
+              fs.mkdirSync(streamsDir, { recursive: true });
+              fs.writeFileSync(
+                path.join(streamsDir, `turn-${turnNumber}.txt`),
+                this.sanitizer.scrub(fullThinking) + '\n',
+              );
+            } catch {
+              /* non-fatal */
+            }
+          }
+          if (!signal.aborted && this._preemptReason) {
+            preemptedThisTurn = this._preemptReason;
+            this._preemptReason = null;
+          } else if (!degenerateHit && (signal.aborted || err?.cancelled || err?.name === 'AbortError')) {
             this.logEvent?.('cancelled', {
               step,
               thinkingChars: fullThinking.length,
@@ -824,8 +1230,7 @@ export class BaffleAgent extends EventEmitter {
             });
             this.emit('cancelled');
             return;
-          }
-          if (!degenerateHit) {
+          } else if (!degenerateHit) {
             const safeErr = this.sanitizer.scrub(err.message || String(err));
             this.logEvent?.('error', { message: safeErr });
             this.emit('error', { message: safeErr });
@@ -833,6 +1238,15 @@ export class BaffleAgent extends EventEmitter {
           }
         } finally {
           signal.removeEventListener('abort', onOuterAbort);
+          this._activeTurnAbort = null;
+          this._inThinkingPhase = false;
+        }
+
+        if (!signal.aborted && (preemptedThisTurn || this._preemptReason)) {
+          const why = preemptedThisTurn || this._preemptReason;
+          this._preemptReason = null;
+          this.emit('turn-preempted', { reason: why, thinkingChars: fullThinking.length });
+          continue;
         }
 
         if (degenerateHit) {
@@ -862,6 +1276,7 @@ export class BaffleAgent extends EventEmitter {
           const cycMsg =
             `Halted runaway ${degenerateHit.period}-char repetition cycle in ${degenerateHit.channel} ` +
             `(~${degenerateHit.repeats} repeats).`;
+          this.logEvent?.('error', { message: cycMsg });
           this.emit('error', { message: cycMsg });
           return;
         }
@@ -916,9 +1331,11 @@ export class BaffleAgent extends EventEmitter {
         this.messages.push({
           role: 'assistant',
           content: [{ type: 'text', text: safeAssistantText.trim() ? safeAssistantText : '(no output)' }],
+          ...(safeThinking ? { _thinking: safeThinking } : {}),
           ...(this.cfg?.keepEpisodeCot && safeThinking ? { reasoning_content: safeThinking } : {}),
         });
         this.logEvent?.('assistant', {
+          turn: turnNumber,
           text: safeAssistantText,
           stop: turnStopReason,
           provider: this.router.name,
@@ -928,11 +1345,21 @@ export class BaffleAgent extends EventEmitter {
           tps: turnTps,
           ...(safeThinking
             ? {
+                thinking: safeThinking,
                 thinkingChars: safeThinking.length,
                 thinkingTail: safeThinking.slice(-400),
               }
             : {}),
           ...(turnUsage ? { usage: turnUsage } : {}),
+        });
+        this.flight?.mark('llm:stream-done', {
+          turn: turnNumber,
+          stop: turnStopReason,
+          ttftMs,
+          durationMs,
+          tps: turnTps,
+          textChars: safeAssistantText.length,
+          thinkingChars: safeThinking.length,
         });
         this.emit('turn-end', {
           text: safeAssistantText,
@@ -960,9 +1387,9 @@ export class BaffleAgent extends EventEmitter {
             this.emit('nudge', { attempt: emptyThinkingRetries, reason: `empty thinking turn (${turnStopReason})` });
             continue;
           }
-          this.emit('error', {
-            message: `The model returned ${emptyThinkingRetries} thinking-only empty turns in a row (stop: ${turnStopReason}).`,
-          });
+          const emptyMsg = `The model returned ${emptyThinkingRetries} thinking-only empty turns in a row (stop: ${turnStopReason}).`;
+          this.logEvent?.('error', { message: emptyMsg });
+          this.emit('error', { message: emptyMsg });
           return;
         }
         emptyThinkingRetries = 0;
@@ -977,6 +1404,11 @@ export class BaffleAgent extends EventEmitter {
             // Prune the malformed assistant turn once we append the compact `[PROTOCOL_ERROR]` prompt
             // so broken small-model syntax never pollutes subsequent in-context KV history (`baffle.md` §9.2)!
             this.messages.pop();
+            this.logEvent?.('turn-dropped', {
+              turn: turnNumber,
+              reason: 'protocol-repair',
+              error: extracted.parseError,
+            });
             const msg =
               `[PROTOCOL_ERROR] Your previous bf_ops block failed to parse (${extracted.parseError}). ` +
               `Re-emit strictly ONE valid \`\`\`bf_ops block with \`{"ops":[...]}\` and closed \`--baffle:ID-- ... --baffle:end--\` payloads.`;
@@ -984,7 +1416,9 @@ export class BaffleAgent extends EventEmitter {
             this.emit('repair', { error: extracted.parseError });
             continue;
           }
-          this.emit('error', { message: `bf_ops parse failed: ${extracted.parseError}` });
+          const parseMsg = `bf_ops parse failed: ${extracted.parseError}`;
+          this.logEvent?.('error', { message: parseMsg });
+          this.emit('error', { message: parseMsg });
           return;
         }
 
@@ -1033,6 +1467,7 @@ export class BaffleAgent extends EventEmitter {
         if (norm.errors.length > 0) {
           const errBlock = formatBfResults({ status: 'plan-failed', errors: norm.errors, results: [] });
           this.messages.push({ role: 'user', content: [{ type: 'text', text: errBlock }] });
+          this.logEvent?.('ops-result', { status: 'plan-failed', errors: norm.errors, results: [] });
           this.emit('ops-result', { status: 'plan-failed', errors: norm.errors, results: [] });
           continue;
         }
@@ -1044,9 +1479,10 @@ export class BaffleAgent extends EventEmitter {
         if ((curOpsSig === lastFailedOpsSignature && lastFailedOpsSignature !== '') || (forcedSynthesisSent && batchAllReadOnly)) {
           duplicateBatchBreaks++;
           if (duplicateBatchBreaks >= 2) {
-            this.emit('error', {
-              message: 'Halted repeated bf_ops loop — model failed to transition to prose synthesis after [CONVERGENCE_REQUIRED].',
-            });
+            const loopMsg =
+              'Halted repeated bf_ops loop — model failed to transition to prose synthesis after [CONVERGENCE_REQUIRED].';
+            this.logEvent?.('error', { message: loopMsg });
+            this.emit('error', { message: loopMsg });
             return;
           }
           this.messages.push({
@@ -1063,6 +1499,11 @@ export class BaffleAgent extends EventEmitter {
           continue;
         }
 
+        this.flight?.mark('ops:running', {
+          turn: turnNumber,
+          count: norm.ops.length,
+          ops: norm.ops.map((o) => o.op),
+        });
         this.emit('ops-parsed', norm.ops);
 
         const outcome = await executeBfBatch(norm.ops, {
@@ -1082,16 +1523,32 @@ export class BaffleAgent extends EventEmitter {
           mandate: this.cfg?.mandate,
           cfg: this.cfg,
           txState: this.txState,
+          txTimeoutMs: this.cfg?.txTimeoutMs,
+          setSessionName: this.setSessionName,
           sessionDir: this.sessionDir,
           shellTimeout: this.cfg?.shellTimeout || 120_000,
           signal,
           approve: (req) => {
+            if (signal.aborted) return Promise.resolve({ allow: false, reason: 'cancelled by operator' });
             if (this.cfg?.yolo) return Promise.resolve({ allow: true });
+            this.flight?.mark('approval-wait', { turn: turnNumber, op: req.op?.op });
             if (typeof this.approvalHandler === 'function') {
-              return this.approvalHandler(req);
+              return Promise.resolve(this.approvalHandler(req)).finally(() => {
+                this.flight?.mark('ops:running', { turn: turnNumber, resumedAfterApproval: true });
+              });
             }
             return new Promise((resolve) => {
-              this.emit('approval-request', { ...req, respond: resolve });
+              let settled = false;
+              const finish = (decision) => {
+                if (settled) return;
+                settled = true;
+                signal.removeEventListener('abort', onAbort);
+                this.flight?.mark('ops:running', { turn: turnNumber, resumedAfterApproval: true });
+                resolve(decision);
+              };
+              const onAbort = () => finish({ allow: false, reason: 'cancelled by operator' });
+              signal.addEventListener('abort', onAbort, { once: true });
+              this.emit('approval-request', { ...req, respond: finish });
             });
           },
         });
@@ -1230,10 +1687,11 @@ export class BaffleAgent extends EventEmitter {
       }
 
       // Safety net if `MAX_STEPS` is ever reached: surface a clear message instead of exiting silently!
-      this.emit('error', {
-        message: `Stopped after ${MAX_STEPS} turns without a final prose conclusion (try narrowing the prompt or steering with follow-up instructions).`,
-      });
+      const maxStepsMsg = `Stopped after ${MAX_STEPS} turns without a final prose conclusion (try narrowing the prompt or steering with follow-up instructions).`;
+      this.logEvent?.('error', { message: maxStepsMsg });
+      this.emit('error', { message: maxStepsMsg });
     } finally {
+      this.flight?.mark('idle', { turns: this.stats.turns, ops: this.stats.ops });
       this.#applyPendingTx();
       this.#applyPendingSystemPrompt();
       this.busy = false;

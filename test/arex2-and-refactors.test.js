@@ -273,6 +273,170 @@ describe('Refactor #4: --resume Full Transcript & ops-result Reconstruction', ()
     }
   });
 
+  it('appends cwd, transcripts, pastes, full thoughts, and tool results across indefinite multi-hop --resume chains (while pruning dropped tool calls and skipping temp test sessions)', async () => {
+    const { findBaffleSession } = await import('../src/session/bootstrap.js');
+    const { readSessionThinkingStream } = await import('../src/session/perf_context.js');
+    const iso = isolatedHome();
+    try {
+      const dirA = path.join(iso.work, 'projA');
+      const dirB = path.join(iso.work, 'projB');
+      const dirC = path.join(iso.work, 'projC');
+      fs.mkdirSync(dirA, { recursive: true });
+      fs.mkdirSync(dirB, { recursive: true });
+      fs.mkdirSync(dirC, { recursive: true });
+      fs.writeFileSync(path.join(dirA, 'a.txt'), 'alpha-data for ops@corp.example\n');
+      fs.writeFileSync(path.join(dirB, 'b.txt'), 'beta-data\n');
+
+      // Session 1 in dirA: paste #1 + full <think> + read tool result
+      let s1Call = 0;
+      const prov1 = {
+        name: 'mock',
+        model: 'm1',
+        async *send() {
+          s1Call++;
+          if (s1Call === 1) {
+            yield { t: 'thinking', delta: 'S1_THOUGHT_TURN_1: reading a.txt in projA' };
+            yield { t: 'text', delta: '```bf_ops\n{"ops":[{"op":"read","path":"a.txt"}]}\n```' };
+          } else {
+            yield { t: 'thinking', delta: 'S1_THOUGHT_TURN_2: summarizing a.txt' };
+            yield { t: 'text', delta: 'Read a.txt (@sym:EMAIL_01).' };
+          }
+          yield { t: 'stop', reason: 'end_turn' };
+        },
+      };
+
+      const s1 = await createBaffleSession({
+        cwd: dirA,
+        vaultPassphrase: 'chain-pass',
+        fastForTests: true,
+        providerOverride: prov1,
+      });
+      const cap1 = s1.pastes.capture('Paste line 1 from projA\nPaste line 2 with bob@corp.example', {
+        sanitizer: s1.sanitizer,
+      });
+      await s1.agent.run(`Inspect a.txt and ${cap1.placeholder}`);
+      const s1Id = s1.id;
+      await s1.teardown('user-exit');
+
+      // Simulate a leaked ephemeral test session written more recently with a deleted os.tmpdir() cwd:
+      const ghostSessionDir = path.join(iso.home, 'sessions', '9999-12-31T23-59-59-999Z-deadbeef');
+      fs.mkdirSync(ghostSessionDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(ghostSessionDir, 'meta.json'),
+        JSON.stringify({
+          id: 'deadbeef',
+          startedAt: '9999-12-31T23-59-59-999Z',
+          endedReason: 'test-done',
+          cwd: path.join(path.dirname(iso.root), 'nonexistent-bf-shard-work-xyz'),
+        }),
+      );
+      // Bare `--resume` (`resume: true`) must skip the dead temp test session and pick `s1Id`!
+      expect(findBaffleSession(iso.home, true)?.id).toBe(s1Id);
+      fs.rmSync(ghostSessionDir, { recursive: true, force: true });
+
+      // Session 2 resumed in dirB: active writeRoot is dirB, dirA is appended as writable!
+      // Also emits a broken bf_ops turn first (dropped by protocol-repair) before writing to BOTH dirB and dirA.
+      let s2Call = 0;
+      const prov2 = {
+        name: 'mock',
+        model: 'm1',
+        async *send() {
+          s2Call++;
+          if (s2Call === 1) {
+            yield { t: 'thinking', delta: 'S2_DROPPED_THOUGHT' };
+            yield { t: 'text', delta: '```bf_ops\n{"ops": [BROKEN_JSON\n```' };
+          } else if (s2Call === 2) {
+            yield { t: 'thinking', delta: 'S2_THOUGHT_VALID: writing to both dirB and prior dirA' };
+            yield {
+              t: 'text',
+              delta:
+                '```bf_ops\n' +
+                JSON.stringify({
+                  ops: [
+                    { op: 'write', path: 'out-b.txt', text: 'written in dirB\n', overwrite: true },
+                    {
+                      op: 'write',
+                      path: path.join(dirA, 'from-s2.txt'),
+                      text: 'written back to prior dirA\n',
+                      overwrite: true,
+                    },
+                  ],
+                }) +
+                '\n```',
+            };
+          } else {
+            yield { t: 'thinking', delta: 'S2_THOUGHT_DONE' };
+            yield { t: 'text', delta: 'Wrote both files across dirB and dirA.' };
+          }
+          yield { t: 'stop', reason: 'end_turn' };
+        },
+      };
+
+      const s2 = await createBaffleSession({
+        cwd: dirB,
+        resume: s1Id,
+        vaultPassphrase: 'chain-pass',
+        fastForTests: true,
+        providerOverride: prov2,
+      });
+      expect(s2.sandbox.writeRoot).toBe(fs.realpathSync(dirB));
+      expect(s2.sandbox.extraWriteRoots).toContain(fs.realpathSync(dirA));
+
+      const cap2 = s2.pastes.capture('Second session multiline paste\nLine two in dirB', {
+        sanitizer: s2.sanitizer,
+      });
+      expect(cap2.n).toBe(2); // monotonic paste numbering across resume!
+      await s2.agent.run(`Now write files using ${cap2.placeholder}`);
+      expect(fs.existsSync(path.join(dirB, 'out-b.txt'))).toBe(true);
+      expect(fs.existsSync(path.join(dirA, 'from-s2.txt'))).toBe(true);
+      const s2Id = s2.id;
+      await s2.teardown('user-exit');
+
+      // Session 3 resumed in dirC: must have cumulative cwds [dirA, dirB, dirC], both pastes,
+      // all valid turns + tool results from S1 & S2, all full thoughts via /stream, and NO dropped broken turn!
+      const s3 = await createBaffleSession({
+        cwd: dirC,
+        resume: s2Id,
+        vaultPassphrase: 'chain-pass',
+        fastForTests: true,
+        providerOverride: { name: 'mock', model: 'm1', async *send() {} },
+      });
+
+      expect(s3.sandbox.writeRoot).toBe(fs.realpathSync(dirC));
+      expect(s3.sandbox.extraWriteRoots).toEqual(
+        expect.arrayContaining([fs.realpathSync(dirA), fs.realpathSync(dirB)]),
+      );
+      expect(s3.resumed.cwds).toHaveLength(3);
+
+      // Both pastes from S1 and S2 survived intact:
+      expect(s3.pastes.get(1)?.text).toContain('Paste line 1 from projA');
+      expect(s3.pastes.get(2)?.text).toContain('Second session multiline paste');
+
+      // Bijective @sym hydration from S1 survived across S1 -> S2 -> S3:
+      expect(s3.sanitizer.hydrate('@sym:EMAIL_01')).toBe('bob@corp.example');
+      expect(s3.sanitizer.hydrate('@sym:EMAIL_02')).toBe('ops@corp.example');
+
+      // Full message context preserves S1 read result, S2 write result, cwd change notices, and drops BROKEN_JSON:
+      const allMsgText = s3.agent.messages.map((m) => m.content[0].text).join('\n');
+      expect(allMsgText).toContain('alpha-data for @sym:EMAIL_02');
+      expect(allMsgText).toContain('out-b.txt');
+      expect(allMsgText).toContain('Session resumed in working directory');
+      expect(allMsgText).not.toContain('BROKEN_JSON');
+
+      // Full `<think>` streams from S1 and S2 are readable via `readSessionThinkingStream`:
+      const st1 = readSessionThinkingStream(s3, 1);
+      expect(st1.found).toBe(true);
+      expect(st1.text).toContain('S1_THOUGHT_TURN_1: reading a.txt in projA');
+      const stLast = readSessionThinkingStream(s3);
+      expect(stLast.found).toBe(true);
+      expect(stLast.text).toContain('S2_THOUGHT_DONE');
+
+      await s3.teardown('done-3');
+    } finally {
+      iso.dispose();
+    }
+  });
+
   it('renders a clear terminal Results Card for baffle forge eval reports', () => {
     const card = formatForgeEvalCard(
       {

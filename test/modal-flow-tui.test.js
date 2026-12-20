@@ -335,7 +335,7 @@ setTimeout(() => {}, 5000);
       const sess = await createBaffleSession({
         cwd: tmp,
         fastForTests: true,
-        overrides: parsed.overrides,
+        overrides: { ...parsed.overrides, BAFFLE_HOME: path.join(tmp, 'bf-home') },
       });
       expect(sess.modalManager.configuredMaxModelLen).toBe(65536);
       expect(sess.modalManager.disableSpeculative).toBe(true);
@@ -534,7 +534,11 @@ setTimeout(() => {}, 5000);
     expect(parsedTb.thinkBudget).toBe('2048');
     const tmp = makeTmpDir();
     try {
-      const s = await createBaffleSession({ cwd: tmp, fastForTests: true, overrides: parsedTb.overrides });
+      const s = await createBaffleSession({
+        cwd: tmp,
+        fastForTests: true,
+        overrides: { ...parsedTb.overrides, BAFFLE_HOME: path.join(tmp, 'bf-home') },
+      });
       expect(s.modalManager.thinkBudgetTokens).toBe(2048);
       await s.teardown('test');
     } finally {

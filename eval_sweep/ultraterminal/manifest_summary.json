@@ -1,0 +1,25 @@
+{
+  "dev_panel_100": 100,
+  "det_75": 75,
+  "dev_strata": {
+    "smoldataenvs_eval": 30,
+    "seta_evolve_heldout": 20,
+    "dataworld_bench": 25,
+    "termgrade_heldout": 25
+  },
+  "smoke_5": 5,
+  "train_tasks": 3426,
+  "train_rl_prime_tasks": 1098,
+  "val_tasks": 357,
+  "train_groups": 3092,
+  "val_groups": 323,
+  "group_overlap": 0,
+  "dropped": {
+    "crashes_fix_binary": 12,
+    "quarantine_only": 1014,
+    "not_strict_offline_ready": 4,
+    "brittle_verifier": 5,
+    "missing_docker_image": 5
+  },
+  "out_dir": "G:\\dfstar\\baffle\\eval_sweep\\ultraterminal"
+}

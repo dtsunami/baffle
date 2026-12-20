@@ -27,7 +27,8 @@ const API_KEY_RE =
 const PEM_KEY_RE =
   /-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----[\s\S]{16,}?-----END (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----/g;
 // Scrapeable HTTP(S) URLs (Dragos / MiniMax anti-crawler defense: upstream routers/models never see real URLs!)
-const URL_RE = /\bhttps?:\/\/[^\s"'<>`)\]]+/gi;
+// Exclude `\` so JSON-escaped quotes (`\"https://...\"`) never lose their trailing escape backslash!
+const URL_RE = /\bhttps?:\/\/[^\s"'\\<>`)\]]+/gi;
 
 // Common JS/Node reserved words & globals skipped in `full-ast` symbol tokenization
 const JS_BUILTINS = new Set([

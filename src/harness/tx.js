@@ -821,7 +821,7 @@ export function evaluateBfTx(op, ctx) {
     throw new Error(`tx syntax error: ${err.message}`, { cause: err });
   }
 
-  const timeout = ctx.txTimeoutMs || DEFAULT_TIMEOUT_MS;
+  const timeout = ctx.txTimeoutMs || ctx.cfg?.txTimeoutMs || DEFAULT_TIMEOUT_MS;
   let rawReturn;
   try {
     rawReturn = script.runInContext(vmContext, { timeout });

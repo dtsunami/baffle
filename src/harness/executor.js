@@ -322,7 +322,10 @@ async function applySingleOp(op, ctx) {
           }
         }
       }
-      const res = await execShellCommand(op.cmd, cwd, ctx.shellTimeout || 120_000, ctx.signal);
+      const res =
+        typeof ctx.shellExecOverride === 'function'
+          ? await ctx.shellExecOverride(op.cmd, { cwd, rawCwd: op.cwd || '', timeoutMs: ctx.shellTimeout || 120_000, signal: ctx.signal })
+          : await execShellCommand(op.cmd, cwd, ctx.shellTimeout || 120_000, ctx.signal);
       return { result: res };
     }
 
@@ -523,12 +526,27 @@ async function applySingleOp(op, ctx) {
       };
     }
 
+    case 'session.name': {
+      const cleanRaw = String(op.name ?? '').replace(/[\r\n\t]+/g, ' ').trim();
+      const safeName = ctx.sanitizer ? ctx.sanitizer.scrub(cleanRaw) : cleanRaw;
+      const updated =
+        typeof ctx.setSessionName === 'function'
+          ? ctx.setSessionName(safeName, { source: 'agent' })
+          : { name: safeName, tabTitle: safeName ? `baffle-${safeName}` : 'baffle' };
+      return {
+        result: {
+          name: updated.name,
+          tabTitle: updated.tabTitle,
+        },
+      };
+    }
+
     default:
       throw new Error(`Unhandled op "${op.op}"`);
   }
 }
 
-function execShellCommand(cmd, cwd, timeoutMs, signal) {
+export function execShellCommand(cmd, cwd, timeoutMs, signal) {
   return new Promise((resolve) => {
     const t0 = Date.now();
     const child = WIN

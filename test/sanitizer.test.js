@@ -66,6 +66,16 @@ describe('sanitizer: PII coverage', () => {
     expect(s.scrub(`keep ${SYM}EMAIL_07`)).toBe(`keep ${SYM}EMAIL_07`);
     expect(OBFUSCATE_LEVELS).toEqual(['off', 'pii', 'full-ast']);
   });
+
+  it('preserves JSON-escaped backslashes after external URLs so JSON.parse never breaks', () => {
+    const s = new SentinelSanitizer({ level: 'pii' });
+    const innerCode = `const endpoint = "${EXTERNAL_URL}";\nreturn endpoint;`;
+    const jsonEncoded = JSON.stringify({ code: innerCode });
+    const scrubbed = s.scrub(jsonEncoded);
+    expect(scrubbed).toContain(`${SYM}URL_01`);
+    expect(() => JSON.parse(scrubbed)).not.toThrow();
+    expect(s.hydrate(JSON.parse(scrubbed).code)).toBe(innerCode);
+  });
 });
 
 describe('sanitizer: vault literals', () => {

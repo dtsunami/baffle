@@ -194,14 +194,49 @@ export function tokenizeRawInput(raw, pasteState) {
       flushText();
       const tail = s.slice(i);
 
+      // SGR Mouse tracking (`\x1b[<btn;cx;cyM` or `m`): wheel up/down adjusts thinking/output budgets
+      // on the fly, middle-click triggers `actNow`, and all other mouse clicks are swallowed cleanly!
+      const sgrMouse = tail.slice(1).match(/^\[<(\d+);(\d+);(\d+)([Mm])/);
+      if (sgrMouse) {
+        const btn = Number(sgrMouse[1]);
+        const isPress = sgrMouse[4] === 'M';
+        const shift = Boolean(btn & 4);
+        const alt = Boolean(btn & 8);
+        const ctrl = Boolean(btn & 16);
+        if (btn & 64) {
+          const dir = (btn & 1) === 1 ? 'down' : 'up';
+          events.push({ type: 'wheel', dir, shift, alt, ctrl });
+        } else if (isPress && (btn & 3) === 1 && !(btn & 32)) {
+          events.push({ type: 'middleClick' });
+        }
+        i += 1 + sgrMouse[0].length;
+        continue;
+      }
+
+      // Legacy X10 mouse sequence (`\x1b[M<cb><cx><cy>`)
+      if (tail.startsWith('\x1b[M') && tail.length >= 6) {
+        const cb = tail.charCodeAt(3) - 32;
+        if (cb & 64) {
+          events.push({
+            type: 'wheel',
+            dir: (cb & 1) === 1 ? 'down' : 'up',
+            shift: Boolean(cb & 4),
+            alt: Boolean(cb & 8),
+            ctrl: Boolean(cb & 16),
+          });
+        }
+        i += 6;
+        continue;
+      }
+
       // Double-ESC + arrow (`\x1b\x1b[D` / `\x1b\x1b[C` — macOS Terminal Alt+Arrow)
       const dblArrow = tail[1] === '\x1b' ? tail.slice(2).match(/^\[([ABCD])/) : null;
       if (dblArrow) {
         const d = dblArrow[1];
         if (d === 'D') events.push({ type: 'wordLeft' });
         else if (d === 'C') events.push({ type: 'wordRight' });
-        else if (d === 'A') events.push({ type: 'up' });
-        else if (d === 'B') events.push({ type: 'down' });
+        else if (d === 'A') events.push({ type: 'budgetStep', target: 'think', dir: 'up' });
+        else if (d === 'B') events.push({ type: 'budgetStep', target: 'think', dir: 'down' });
         i += 2 + dblArrow[0].length;
         continue;
       }
@@ -215,12 +250,18 @@ export function tokenizeRawInput(raw, pasteState) {
         const mod = parts.length >= 2 ? parts[1] : 1;
         const hasWordMod = mod === 3 || mod === 4 || mod === 5 || mod === 6 || mod === 7 || mod === 8;
         const hasCtrl = mod === 5 || mod === 6 || mod === 7 || mod === 8;
+        const hasAlt = mod === 3 || mod === 4 || mod === 7 || mod === 8;
+        const hasShift = mod === 2 || mod === 4 || mod === 6 || mod === 8;
 
         if (final === 'D') events.push({ type: hasWordMod ? 'wordLeft' : 'left' });
         else if (final === 'C') events.push({ type: hasWordMod ? 'wordRight' : 'right' });
-        else if (final === 'A') events.push({ type: 'up', ctrl: hasCtrl });
-        else if (final === 'B') events.push({ type: 'down', ctrl: hasCtrl });
-        else if (final === 'H') events.push({ type: hasCtrl ? 'bufferStart' : 'home' });
+        else if (final === 'A') {
+          if (hasAlt) events.push({ type: 'budgetStep', target: hasShift || hasCtrl ? 'out' : 'think', dir: 'up' });
+          else events.push({ type: 'up', ctrl: hasCtrl });
+        } else if (final === 'B') {
+          if (hasAlt) events.push({ type: 'budgetStep', target: hasShift || hasCtrl ? 'out' : 'think', dir: 'down' });
+          else events.push({ type: 'down', ctrl: hasCtrl });
+        } else if (final === 'H') events.push({ type: hasCtrl ? 'bufferStart' : 'home' });
         else if (final === 'F') events.push({ type: hasCtrl ? 'bufferEnd' : 'end' });
         else if (final === 'Z') events.push({ type: 'tab', shift: true });
         else if (final === 'u') {
@@ -234,6 +275,16 @@ export function tokenizeRawInput(raw, pasteState) {
             events.push({ type: 'escape' });
           } else if (code === 127 || code === 8) {
             events.push({ type: hasWordMod ? 'deleteWordBack' : 'backspace' });
+          } else if (hasAlt && (code === 97 || code === 65)) {
+            events.push({ type: 'actNow', via: 'key' });
+          } else if (hasAlt && (code === 61 || code === 43)) {
+            events.push({ type: 'budgetStep', target: hasCtrl ? 'out' : 'think', dir: 'up' });
+          } else if (hasAlt && (code === 45 || code === 95)) {
+            events.push({ type: 'budgetStep', target: hasCtrl ? 'out' : 'think', dir: 'down' });
+          } else if (hasAlt && (code === 46 || code === 62)) {
+            events.push({ type: 'budgetStep', target: 'out', dir: 'up' });
+          } else if (hasAlt && (code === 44 || code === 60)) {
+            events.push({ type: 'budgetStep', target: 'out', dir: 'down' });
           } else if (hasCtrl && code >= 97 && code <= 122) {
             events.push({ type: 'ctrl', key: String.fromCharCode(code) });
           } else if (code >= 32 && mod <= 2) {
@@ -246,7 +297,20 @@ export function tokenizeRawInput(raw, pasteState) {
           else if (code === 3) events.push({ type: hasWordMod ? 'deleteWordForward' : 'delete' });
           else if (code === 5) events.push({ type: 'pageUp' });
           else if (code === 6) events.push({ type: 'pageDown' });
-          else if (code === 27 && parts[2] === 13) events.push({ type: 'newline' });
+          else if (code === 27 && parts.length >= 3) {
+            const chCode = parts[2];
+            if (chCode === 13) events.push({ type: 'newline' });
+            else if (hasAlt && (chCode === 97 || chCode === 65)) events.push({ type: 'actNow', via: 'key' });
+            else if (hasAlt && (chCode === 61 || chCode === 43)) {
+              events.push({ type: 'budgetStep', target: hasCtrl ? 'out' : 'think', dir: 'up' });
+            } else if (hasAlt && (chCode === 45 || chCode === 95)) {
+              events.push({ type: 'budgetStep', target: hasCtrl ? 'out' : 'think', dir: 'down' });
+            } else if (hasAlt && (chCode === 46 || chCode === 62)) {
+              events.push({ type: 'budgetStep', target: 'out', dir: 'up' });
+            } else if (hasAlt && (chCode === 44 || chCode === 60)) {
+              events.push({ type: 'budgetStep', target: 'out', dir: 'down' });
+            }
+          }
         }
         i += 1 + csi[0].length;
         continue;
@@ -293,6 +357,31 @@ export function tokenizeRawInput(raw, pasteState) {
         }
         if (next === 'd' || next === 'D') {
           events.push({ type: 'deleteWordForward' });
+          i += 2;
+          continue;
+        }
+        if (next === 'a' || next === 'A') {
+          events.push({ type: 'actNow', via: 'key' });
+          i += 2;
+          continue;
+        }
+        if (next === '=' || next === '+') {
+          events.push({ type: 'budgetStep', target: 'think', dir: 'up' });
+          i += 2;
+          continue;
+        }
+        if (next === '-' || next === '_') {
+          events.push({ type: 'budgetStep', target: 'think', dir: 'down' });
+          i += 2;
+          continue;
+        }
+        if (next === '.' || next === '>') {
+          events.push({ type: 'budgetStep', target: 'out', dir: 'up' });
+          i += 2;
+          continue;
+        }
+        if (next === ',' || next === '<') {
+          events.push({ type: 'budgetStep', target: 'out', dir: 'down' });
           i += 2;
           continue;
         }
@@ -757,6 +846,34 @@ export function applyEditorEvent(state, ev, opts = {}) {
 
     case 'paste': {
       return { state, effect: { type: 'paste', text: ev.text, bracketed: ev.bracketed } };
+    }
+
+    case 'wheel': {
+      if (!ev.shift && !ev.alt && !ev.ctrl) {
+        return { state };
+      }
+      const isOut = ev.ctrl || (ev.alt && ev.shift);
+      return {
+        state,
+        effect: {
+          type: 'budgetStep',
+          target: isOut ? 'out' : 'think',
+          dir: ev.dir,
+          via: 'wheel',
+        },
+      };
+    }
+
+    case 'budgetStep': {
+      return { state, effect: { type: 'budgetStep', target: ev.target, dir: ev.dir, via: 'key' } };
+    }
+
+    case 'actNow': {
+      return { state, effect: { type: 'actNow', via: ev.via || 'key' } };
+    }
+
+    case 'middleClick': {
+      return { state, effect: { type: 'actNow', via: 'mouse' } };
     }
 
     case 'ctrl': {

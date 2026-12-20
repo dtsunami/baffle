@@ -49,6 +49,8 @@ import { scoreCompletion } from './verifier.js';
 import { buildDavaiForgeSystemPrompt } from './flows.js';
 import { hashConversationMessages, canonicalizeMultilinePayloads } from './dataset.js';
 import { validateDatasetRecord } from './distill.js';
+import { harvestMoonshinerTasks } from './moonshiner_harvest.js';
+import { harvestSyntheticCorrectionForTask } from './synthetic_corrections.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DISTILL_SCRIPT = path.resolve(HERE, '..', '..', 'baffle_modal', 'forge_distill.py');
@@ -81,7 +83,14 @@ function makeSystem(dialect, { codeMode = true, plat = 'linux', cwd = '/workspac
  * Deterministically build grounded workspace tasks (`files` + `scoreCompletion` assertions)
  * for execution-verified on-policy rollouts.
  */
-export function buildRolloutTasks({ count = 240, zeroCotRate = 0.2 } = {}) {
+export function buildRolloutTasks({
+  count = 240,
+  zeroCotRate = 0.2,
+  moonshinerSlice = '',
+  moonshinerDir = '',
+  moonshinerOnly = false,
+  moonshinerRatio = 0.4,
+} = {}) {
   const pool = [];
 
   // 1. Multi-File `tx` Refactors (72 tasks: symbols + endpoints + sentinels + `${...}` template strings + multi-match files)
@@ -1425,6 +1434,7 @@ export function buildRolloutTasks({ count = 240, zeroCotRate = 0.2 } = {}) {
     }
   }
 
+  let baseSelected = withZeroCot;
   if (count > 0 && count < withZeroCot.length) {
     // Stratified stride across categories so every slice stays represented even on `--count 40` smoke sweeps!
     const step = withZeroCot.length / count;
@@ -1432,9 +1442,46 @@ export function buildRolloutTasks({ count = 240, zeroCotRate = 0.2 } = {}) {
     for (let i = 0; i < count; i++) {
       picked.push(withZeroCot[Math.min(withZeroCot.length - 1, Math.floor(i * step))]);
     }
-    return picked;
+    baseSelected = picked;
   }
-  return withZeroCot;
+
+  if (!moonshinerSlice && !moonshinerOnly) {
+    return baseSelected;
+  }
+
+  const effSlice = moonshinerSlice || 'all';
+  const wantMsCount = moonshinerOnly
+    ? Math.max(1, count || 120)
+    : Math.max(1, Math.round((count || baseSelected.length) * Math.min(1, Math.max(0.05, moonshinerRatio))));
+  const msHarvest = harvestMoonshinerTasks({
+    seedsRoot: moonshinerDir || undefined,
+    slice: effSlice,
+    count: wantMsCount,
+    dialect: 'bf_ops',
+    codeMode: true,
+  });
+  if (!msHarvest.ok || msHarvest.tasks.length === 0) {
+    return moonshinerOnly ? [] : baseSelected;
+  }
+  if (moonshinerOnly) {
+    return msHarvest.tasks.slice(0, count > 0 ? count : msHarvest.tasks.length);
+  }
+
+  const keepBuiltinCount = Math.max(0, (count || baseSelected.length) - msHarvest.tasks.length);
+  const builtinTrimmed =
+    keepBuiltinCount < baseSelected.length ? baseSelected.slice(0, keepBuiltinCount) : baseSelected;
+  // Interleave harvested real Moonshiner workspaces evenly across the built-in task pool
+  const combined = [];
+  let msIdx = 0;
+  const stride = Math.max(1, builtinTrimmed.length / Math.max(1, msHarvest.tasks.length));
+  for (let i = 0; i < builtinTrimmed.length; i++) {
+    combined.push(builtinTrimmed[i]);
+    while (msIdx < msHarvest.tasks.length && i + 1 >= Math.floor((msIdx + 1) * stride)) {
+      combined.push(msHarvest.tasks[msIdx++]);
+    }
+  }
+  while (msIdx < msHarvest.tasks.length) combined.push(msHarvest.tasks[msIdx++]);
+  return combined;
 }
 
 /**
@@ -1504,6 +1551,7 @@ export function evaluateRolloutCandidate(task, cand) {
     mustContain: task.mustContain,
     mustNotContain: task.mustNotContain,
     minReplaceHunks: task.minReplaceHunks,
+    verifyPostState: task.verifyPostState,
   });
 
   // Reject 2-line inline `\n` JSON strings on `write`/`replace` RFT candidates (which otherwise slip past
@@ -1594,15 +1642,21 @@ export function evaluateRolloutCandidate(task, cand) {
     cleanBody,
     thinking,
     recoverableError,
+    ...(cand?.logprobsSidecar ? { logprobsSidecar: cand.logprobsSidecar } : {}),
     concisenessCost: cleanBody.length + Math.round(thinking.length * 0.25),
   };
 }
 
 /**
  * Select the shortest `1.10` execution-verified winner (`sftRow`), optional on-policy preference pair (`dpoPair`),
- * and optional Turn-2 recovery seed (`recoveryTask`) across $K$ rollouts of `task`.
+ * optional Turn-2 recovery seed (`recoveryTask`), and optional opt-in Shared-CoT minimal synthetic correction
+ * (`syntheticCorrection`) across $K$ rollouts of `task`.
  */
-export function selectBestRolloutForTask(task, candidates = [], { allowCanonicalFallback = false } = {}) {
+export function selectBestRolloutForTask(
+  task,
+  candidates = [],
+  { allowCanonicalFallback = false, enableSyntheticCorrections = false } = {},
+) {
   const evaluated = candidates.map((c) => evaluateRolloutCandidate(task, c));
   const wantZeroCot = task.chat_template_kwargs?.enable_thinking === false;
 
@@ -1663,6 +1717,7 @@ export function selectBestRolloutForTask(task, candidates = [], { allowCanonical
       dialect: task.dialect || 'da_ops',
       tags: outTags,
       chat_template_kwargs: task.chat_template_kwargs,
+      ...(best.logprobsSidecar ? { logprobs_sidecar: best.logprobsSidecar } : {}),
       messages: [...task.messages, asstMsg],
     };
 
@@ -1716,6 +1771,17 @@ export function selectBestRolloutForTask(task, candidates = [], { allowCanonical
     };
   }
 
+  // Opt-in Shared-CoT Minimal Synthetic Corrections (`synthetic_corrections.js` — Moonshiner Pattern C):
+  // Fires ONLY on never-accepted on-policy tasks (`winners.length === 0`), keeps `reasoning_content`
+  // byte-for-byte frozen, and routes the repaired SFT row strictly to an isolated companion file!
+  let syntheticCorrection = null;
+  if (enableSyntheticCorrections && winners.length === 0 && !wantZeroCot) {
+    const corr = harvestSyntheticCorrectionForTask(task, candidates, evaluated);
+    if (corr.repaired) {
+      syntheticCorrection = corr;
+    }
+  }
+
   return {
     accepted: Boolean(sftRow),
     rescuedByCanonical,
@@ -1724,6 +1790,7 @@ export function selectBestRolloutForTask(task, candidates = [], { allowCanonical
     sftRow,
     dpoPair,
     recoveryTask,
+    syntheticCorrection,
     evaluated,
   };
 }
@@ -1899,6 +1966,14 @@ export function parseForgeRolloutArgs(argv = [], { home = resolveBaffleHome() } 
   let outRft = path.join(dataDir, 'sft_onpolicy_rft.jsonl');
   let outBlended = path.join(dataDir, 'sft_onpolicy_rft_v7.jsonl');
   let outDpo = path.join(dataDir, 'dpo_onpolicy.jsonl');
+  let outCorrections = path.join(dataDir, 'sft_synthetic_corrections.jsonl');
+  let moonshinerSlice = ''; // '' | 'all' | 'systems' | 'behavior'
+  let moonshinerDir = '';
+  let moonshinerOnly = false;
+  let moonshinerRatio = 0.4;
+  let logprobsTopK = 0;
+  let logprobsDir = '';
+  let syntheticCorrections = false;
   let turn2Recovery = true;
   let maxRecovery = 48;
   let canonicalFallback = true;
@@ -1925,7 +2000,27 @@ export function parseForgeRolloutArgs(argv = [], { home = resolveBaffleHome() } 
     else if (a === '--out') outRft = argv[++i] || outRft;
     else if (a === '--out-blended') outBlended = argv[++i] || outBlended;
     else if (a === '--out-dpo') outDpo = argv[++i] || outDpo;
-    else if (a === '--no-turn2-recovery') turn2Recovery = false;
+    else if (a === '--out-corrections') outCorrections = argv[++i] || outCorrections;
+    else if (a === '--synthetic-corrections') syntheticCorrections = true;
+    else if (a === '--no-synthetic-corrections') syntheticCorrections = false;
+    else if (a === '--moonshiner') {
+      const maybeSlice = argv[i + 1] && !argv[i + 1].startsWith('-') ? String(argv[++i]).toLowerCase() : 'all';
+      moonshinerSlice = ['all', 'systems', 'behavior'].includes(maybeSlice) ? maybeSlice : 'all';
+    } else if (a === '--moonshiner-dir') {
+      moonshinerDir = argv[++i] || '';
+      if (!moonshinerSlice) moonshinerSlice = 'all';
+    } else if (a === '--moonshiner-only') {
+      moonshinerOnly = true;
+      if (!moonshinerSlice) moonshinerSlice = 'all';
+    } else if (a === '--moonshiner-ratio') {
+      moonshinerRatio = Math.min(1, Math.max(0.05, Number(argv[++i] ?? moonshinerRatio)));
+      if (!moonshinerSlice) moonshinerSlice = 'all';
+    } else if (a === '--logprobs-topk' || a === '--logprobs') {
+      const rawK = argv[i + 1] && !argv[i + 1].startsWith('-') ? Number(argv[++i]) : 64;
+      logprobsTopK = Math.max(1, Math.min(256, Math.trunc(rawK || 64)));
+    } else if (a === '--logprobs-dir') {
+      logprobsDir = argv[++i] || '';
+    } else if (a === '--no-turn2-recovery') turn2Recovery = false;
     else if (a === '--max-recovery') maxRecovery = Math.max(0, Number(argv[++i] ?? maxRecovery));
     else if (a === '--no-canonical-fallback' || a === '--strict-onpolicy-only') canonicalFallback = false;
     else if (a === '--append') append = true;
@@ -1962,6 +2057,14 @@ export function parseForgeRolloutArgs(argv = [], { home = resolveBaffleHome() } 
     outRft,
     outBlended,
     outDpo,
+    outCorrections,
+    moonshinerSlice,
+    moonshinerDir,
+    moonshinerOnly,
+    moonshinerRatio,
+    logprobsTopK,
+    logprobsDir: logprobsDir || (logprobsTopK > 0 ? path.join(path.dirname(outRft), 'logprobs') : ''),
+    syntheticCorrections,
     turn2Recovery,
     maxRecovery,
     canonicalFallback,
@@ -1973,7 +2076,13 @@ export function parseForgeRolloutArgs(argv = [], { home = resolveBaffleHome() } 
 }
 
 export function formatForgeRolloutDryRun(cfg) {
-  const tasks = buildRolloutTasks({ count: cfg.count });
+  const tasks = buildRolloutTasks({
+    count: cfg.count,
+    moonshinerSlice: cfg.moonshinerSlice,
+    moonshinerDir: cfg.moonshinerDir,
+    moonshinerOnly: cfg.moonshinerOnly,
+    moonshinerRatio: cfg.moonshinerRatio,
+  });
   const byCat = {};
   let zeroCot = 0;
   for (const t of tasks) {
@@ -1991,9 +2100,10 @@ export function formatForgeRolloutDryRun(cfg) {
     `Baffle Forge On-Policy Execution-Verified Rollout Generator (Phase 3 RFT)\n` +
     `  Policy Model : ${cfg.model}${cfg.lora ? ` (checkpoint=${cfg.lora})` : ' (base)'} @ Modal ${cfg.gpu.toUpperCase()}\n` +
     `  Task Pool    : ${tasks.length} grounded workspace snapshots (${zeroCot} zero-CoT) [${catStr}]\n` +
-    `  Sampling     : K=${cfg.samples} rollouts/task (${tasks.length * cfg.samples} completions) · temp=${cfg.temperature} · effort=${cfg.reasoningEffort || 'low'}${cfg.allowDsml ? ' · allowDsml=on' : ''} · concurrency=${cfg.concurrency} · maxTokens=${cfg.maxTokens}\n` +
+    `  Sampling     : K=${cfg.samples} rollouts/task (${tasks.length * cfg.samples} completions) · temp=${cfg.temperature} · effort=${cfg.reasoningEffort || 'low'}${cfg.allowDsml ? ' · allowDsml=on' : ''}${cfg.logprobsTopK > 0 ? ` · logprobsTopK=${cfg.logprobsTopK}` : ''} · concurrency=${cfg.concurrency} · maxTokens=${cfg.maxTokens}\n` +
     `  Turn-2 CoW   : ${cfg.turn2Recovery ? `enabled (up to ${cfg.maxRecovery} live Turn-1 sandbox failures re-sampled & loss-masked)` : 'disabled'}\n` +
     `  0/K Rescue   : ${cfg.canonicalFallback !== false ? 'enabled (V8-verified canonical fallback on 0/K blind spots)' : 'disabled'}\n` +
+    `  Synth Repair : ${cfg.syntheticCorrections ? `enabled (reasoning-frozen companion -> ${cfg.outCorrections})` : 'disabled (--synthetic-corrections to enable)'}\n` +
     `  Outputs      : winners -> ${cfg.outRft}\n` +
     `                 blended -> ${cfg.outBlended} (blended w/ ${replayNote})\n` +
     `                 on-DPO  -> ${cfg.outDpo}\n`
@@ -2062,6 +2172,9 @@ export class ForgeRolloutController extends EventEmitter {
             '--max-tokens',
             String(cfg.maxTokens),
             '--explicit-max-tokens',
+            ...(cfg.logprobsTopK > 0
+              ? ['--logprobs-top-k', String(cfg.logprobsTopK), '--logprobs-dir', String(cfg.logprobsDir)]
+              : []),
             ...(cfg.noReplyCache ? ['--no-reply-cache'] : []),
           ],
           {
@@ -2171,7 +2284,13 @@ export class ForgeRolloutController extends EventEmitter {
 
   async run() {
     const { cfg } = this;
-    const tasks = buildRolloutTasks({ count: cfg.count });
+    const tasks = buildRolloutTasks({
+      count: cfg.count,
+      moonshinerSlice: cfg.moonshinerSlice,
+      moonshinerDir: cfg.moonshinerDir,
+      moonshinerOnly: cfg.moonshinerOnly,
+      moonshinerRatio: cfg.moonshinerRatio,
+    });
     this.emit(
       'log',
       `[rollout] Pass 1: sampling K=${cfg.samples} rollouts × ${tasks.length} grounded tasks from ${cfg.model}${cfg.lora ? `+${cfg.lora}` : ''} on ${cfg.gpu}…`,
@@ -2185,6 +2304,8 @@ export class ForgeRolloutController extends EventEmitter {
 
     const winners = [];
     const dpoPairs = [];
+    const companionCorrections = [];
+    let sharedCotDpoPairs = 0;
     const liveRecoveryQueue = [];
     const failureReasons = {};
     let pass1Solved = 0;
@@ -2193,7 +2314,10 @@ export class ForgeRolloutController extends EventEmitter {
 
     for (const task of tasks) {
       const cands = pass1Replies.get(task.id) || [];
-      const res = selectBestRolloutForTask(task, cands, { allowCanonicalFallback: allowFallback });
+      const res = selectBestRolloutForTask(task, cands, {
+        allowCanonicalFallback: allowFallback,
+        enableSyntheticCorrections: Boolean(cfg.syntheticCorrections),
+      });
       if (res.accepted && res.sftRow) {
         const v = validateDatasetRecord(res.sftRow, { kind: 'sft' });
         if (v.ok) {
@@ -2207,6 +2331,16 @@ export class ForgeRolloutController extends EventEmitter {
       }
       if (res.dpoPair && validateDatasetRecord(res.dpoPair, { kind: 'dpo' }).ok) {
         dpoPairs.push(res.dpoPair);
+      }
+      if (res.syntheticCorrection?.companionSftRow) {
+        companionCorrections.push(res.syntheticCorrection.companionSftRow);
+        if (
+          res.syntheticCorrection.sharedCotDpoPair &&
+          validateDatasetRecord(res.syntheticCorrection.sharedCotDpoPair, { kind: 'dpo' }).ok
+        ) {
+          dpoPairs.push(res.syntheticCorrection.sharedCotDpoPair);
+          sharedCotDpoPairs++;
+        }
       }
       if (cfg.turn2Recovery && res.recoveryTask && liveRecoveryQueue.length < cfg.maxRecovery) {
         liveRecoveryQueue.push(res.recoveryTask);
@@ -2250,8 +2384,17 @@ export class ForgeRolloutController extends EventEmitter {
     fs.writeFileSync(cfg.outDpo, dpoPairs.map((p) => JSON.stringify(p)).join('\n') + (dpoPairs.length ? '\n' : ''), {
       flag: writeMode,
     });
+    if (cfg.syntheticCorrections && cfg.outCorrections) {
+      fs.mkdirSync(path.dirname(cfg.outCorrections), { recursive: true });
+      fs.writeFileSync(
+        cfg.outCorrections,
+        companionCorrections.map((r) => JSON.stringify(r)).join('\n') + (companionCorrections.length ? '\n' : ''),
+        { flag: writeMode },
+      );
+    }
 
     // Build ready-to-train `sft_onpolicy_rft_v3.jsonl` blending all saved on-policy RFT winners + `replayRatio` 64k replay!
+    // NOTE: `companionCorrections` are intentionally NEVER blended into `outRft` or `outBlended` (Moonshiner isolation invariant).
     const allSavedRft = fs
       .readFileSync(cfg.outRft, 'utf8')
       .split(/\r?\n/)
@@ -2276,10 +2419,13 @@ export class ForgeRolloutController extends EventEmitter {
       blendedV3Total: blended.rows.length,
       replayAdded: blended.replayAdded,
       onPolicyDpoPairs: dpoPairs.length,
+      syntheticCorrectionsWritten: companionCorrections.length,
+      sharedCotDpoPairs,
       failureReasons,
       outRft: cfg.outRft,
       outBlended: cfg.outBlended,
       outDpo: cfg.outDpo,
+      outCorrections: cfg.outCorrections,
     };
   }
 

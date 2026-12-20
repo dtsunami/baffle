@@ -214,9 +214,11 @@ def resolve_gpu_preset(gpu_arg: str) -> tuple[str, int]:
     if key in GPU_PRESETS:
         return GPU_PRESETS[key]
     if ":" in gpu_arg:
-        _, count_s = gpu_arg.split(":", 1)
-        return gpu_arg, max(1, int(count_s))
-    return gpu_arg, 1
+        base_g, count_s = gpu_arg.split(":", 1)
+        if base_g.strip().upper() in ("B200", "B300", "H100", "H200", "A100", "A100-80GB", "L40S", "RTX-PRO-6000", "A10G", "T4"):
+            return f"{base_g.strip().upper()}:{max(1, int(count_s))}", max(1, int(count_s))
+    known = ", ".join(sorted(k for k in GPU_PRESETS if not k.startswith("rtc-")))
+    raise ValueError(f"Unknown Modal GPU preset {gpu_arg!r}. Valid presets: {known}")
 
 
 # `resolve_model_repo` provided by `baffle_modal.model_specs`
@@ -231,6 +233,7 @@ def resolve_gpu_preset(gpu_arg: str) -> tuple[str, int]:
 )
 def ensure_model_cached(model_repo: str, hf_token: str = "") -> dict:
     """Zero-GPU Xet pre-downloader: caches weights in `baffle-hf-cache` before booting 4xH100/4xB200!"""
+    os.environ.setdefault("HF_XET_CACHE", "/tmp/hf_xet_cache")
     from huggingface_hub import snapshot_download
 
     t0 = time.monotonic()
@@ -323,7 +326,11 @@ def _run_ephemeral_worker_impl(
     # The official Ergo image pins its own CUDA/FlashInfer build. Our cached JIT bundles were produced
     # against cu130/cu132 wheels, so restoring them here would risk loading kernels compiled against a
     # mismatched runtime. Cold-compile instead — slower first boot, but correct.
-    src_tar = None if variant == "ergo" else (jit_tar if jit_tar.is_file() else (legacy_jit_tar if legacy_jit_tar.is_file() else None))
+    src_tar = (
+        None
+        if variant in ("ergo", "nemochonk")
+        else (jit_tar if jit_tar.is_file() else (legacy_jit_tar if legacy_jit_tar.is_file() else None))
+    )
     if src_tar:
         print(f"[baffle-modal] Extracting warm JIT kernel bundle ({src_tar}) -> local NVMe...", flush=True)
         subprocess.run(["tar", "-xf", str(src_tar), "-C", "/"], stderr=subprocess.DEVNULL, check=False)
@@ -381,7 +388,7 @@ def _run_ephemeral_worker_impl(
                 )
                 effective_max_len = d_max_pos
 
-    use_protocol_logits = bool(variant != "ergo" and probe_vllm_protocol_logits_support())
+    use_protocol_logits = bool(variant not in ("ergo", "nemochonk") and probe_vllm_protocol_logits_support())
 
     def _build_vllm_cmd(
         ctx_len: int,
@@ -389,6 +396,7 @@ def _run_ephemeral_worker_impl(
         fp8_kv: bool = False,
         draft_dir: str | None = local_draft_dir,
         protocol_logits: bool = use_protocol_logits,
+        no_spec: bool = spec_disabled,
     ) -> list[str]:
         cmd = build_vllm_serve_cmd(
             local_model_dir=local_model_dir,
@@ -403,6 +411,7 @@ def _run_ephemeral_worker_impl(
             lora_name=lora_name,
             enable_dspark=enable_dspark,
             draft_model_dir=draft_dir,
+            disable_speculative=no_spec,
             loop_passes=loop_passes,
             fp8_kv=fp8_kv,
             total_cluster_vram_gib=total_cluster_vram_gib,
@@ -426,7 +435,7 @@ def _run_ephemeral_worker_impl(
     _tar_lock = threading.Lock()
 
     def _sync_jit_to_volume() -> None:
-        if variant == "ergo" or not _tar_lock.acquire(blocking=False):
+        if variant in ("ergo", "nemochonk") or not _tar_lock.acquire(blocking=False):
             return
         try:
             existing = [d for d in jit_dirs if Path(d).is_dir()]
@@ -456,7 +465,17 @@ def _run_ephemeral_worker_impl(
             tick_interval_s=60.0,
         )
 
-    spec_label = f"{family_spec.speculative_method}(k={family_spec.speculative_num_tokens})" if local_draft_dir else ("dspark" if use_dspark else "off")
+    has_builtin_mtp = bool(
+        not spec_disabled
+        and family_spec.family == "nemochonk_moe"
+        and family_spec.speculative_method == "mtp"
+        and family_spec.speculative_num_tokens > 0
+    )
+    spec_label = (
+        f"{family_spec.speculative_method}(k={family_spec.speculative_num_tokens})"
+        if (local_draft_dir or has_builtin_mtp)
+        else ("dspark" if use_dspark else "off")
+    )
     print(
         f"[baffle-modal] Launching vLLM (variant={variant}, TP={tp_size}, sm={sm_tag}, cluster_vram={total_cluster_vram_gib}GiB, "
         f"ctx={effective_max_len}, spec={spec_label}, lora={lora_name or 'none'}, loops={loop_passes or 'default'}, "
@@ -574,7 +593,11 @@ def _run_ephemeral_worker_impl(
                 "lora": lora_name,
                 "servingMerged": serving_merged,
                 "dspark": bool(is_inkling_model and use_dspark),
-                "speculative": f"{family_spec.speculative_method}(k={family_spec.speculative_num_tokens})" if local_draft_dir else None,
+                "speculative": (
+                    f"{family_spec.speculative_method}(k={family_spec.speculative_num_tokens})"
+                    if (local_draft_dir or has_builtin_mtp)
+                    else None
+                ),
                 "maxModelLen": effective_max_len,
                 "tp": tp_size,
                 "cachedOffline": cached_offline,
@@ -652,6 +675,106 @@ ergo_image = (
     timeout=86400,
 )
 def run_ephemeral_worker_ergo(
+    model_repo: str,
+    tp_size: int = 4,
+    max_model_len: int = 65536,
+    idle_kill_sec: int = 300,
+    hf_token: str = "",
+    lora_name: str = "",
+    loop_passes: int = 0,
+    disable_speculative: bool = False,
+) -> None:
+    _run_ephemeral_worker_impl(
+        model_repo, tp_size, max_model_len, idle_kill_sec, hf_token, lora_name, loop_passes, disable_speculative
+    )
+
+
+# Mistral 5 `NemoChonk` (`NemoChonk-Nano-95B-A7B-Preview` & `NemoChonk-Flash-422B-A24B-Preview`) uses Mistral's
+# maintained `Mistral5-NemoChonk-Preview` vLLM fork (`vllm-0.35.0rc1.dev1031+g5443de9e9` precompiled wheel +
+# `mistral_common >= 2.0.0rc1` Tekken v15 + FlashInfer 0.7.6.post1 + Humming/QuACK/TokenSpeed-MLA + `[runai]`).
+nemochonk_image = (
+    modal.Image.debian_slim(python_version="3.11")
+    .apt_install(
+        "git",
+        "build-essential",
+        "ninja-build",
+        "cmake",
+        "curl",
+        "ffmpeg",
+        "libnuma-dev",
+        "numactl",
+        "libibverbs-dev",
+        "libgl1",
+        "libsm6",
+        "libxext6",
+    )
+    .pip_install(
+        "uv>=0.5.0",
+        "setuptools>=78.1.1,<81.0.0",
+        "setuptools-scm>=8.0",
+        "setuptools-rust>=1.9.0,<1.14",
+        "packaging>=24.2",
+        "wheel",
+        "jinja2>=3.1.6",
+        "regex",
+        "build",
+        "pynacl>=1.5.0",
+    )
+    # Step 1: Install PyTorch 2.14.0+cu132 + CUDA 13.2 JIT headers/nvcc FIRST (`setup.py` imports `torch` at top-level
+    # under `--no-build-isolation`). Use `--override /opt/nemochonk-overrides.txt` so `uv` overrides `torch==2.14.0+cu132`'s
+    # hard-pinned `nvidia-nccl-cu13==2.30.7` metadata with NemoChonk's required `>=2.32.3` + `nvidia-cublas==13.8.2.12`!
+    .run_commands(
+        "printf 'nvidia-nccl-cu13>=2.32.3\\nnvidia-cublas==13.8.2.12\\n' > /opt/nemochonk-overrides.txt && "
+        "uv pip install --system --prerelease=allow "
+        "--extra-index-url https://download.pytorch.org/whl/cu132 "
+        "--index-strategy unsafe-best-match "
+        "--override /opt/nemochonk-overrides.txt "
+        "'torch==2.14.0' 'torchvision==0.29.2' 'torchaudio==2.11.1' "
+        "'nvidia-cublas==13.8.2.12' 'nvidia-nccl-cu13>=2.32.3' "
+        "'nvidia-cuda-nvcc>=13.2' 'nvidia-cuda-nvrtc>=13.2' 'nvidia-cuda-runtime>=13.2' "
+        "'nvidia-cuda-cccl>=13.2' 'nvidia-nvvm>=13.2'"
+    )
+    # Step 2: Install Mistral's `Mistral5-NemoChonk-Preview` fork using their verified `cu132` precompiled wheel commit
+    # (`vllm-0.35.0rc1.dev1031+g5443de9e9`) + `mistral_common >= 2.0.0rc1` + FlashInfer 0.7.6.post1 + Humming/QuACK/TokenSpeed-MLA + `[runai]`!
+    .run_commands(
+        "git clone --depth 1 https://github.com/mistral/Mistral5-NemoChonk-Preview.git /opt/nemochonk-vllm && "
+        "cd /opt/nemochonk-vllm && "
+        "VLLM_TARGET_DEVICE=cuda "
+        "VLLM_MAIN_CUDA_VERSION=13.2 "
+        "VLLM_PRECOMPILED_WHEEL_VARIANT=cu132 "
+        "VLLM_USE_PRECOMPILED=1 "
+        "VLLM_PRECOMPILED_WHEEL_COMMIT=5443de9e975463966b139b7d0432f074b3f0cfc2 "
+        "uv pip install --system --prerelease=allow "
+        "--extra-index-url https://download.pytorch.org/whl/cu132 "
+        "--index-strategy unsafe-best-match "
+        "--override /opt/nemochonk-overrides.txt "
+        "--no-build-isolation '.[runai]' && "
+        "uv pip install --system --prerelease=allow "
+        "--override /opt/nemochonk-overrides.txt "
+        "'huggingface_hub[hf_transfer]>=0.34.0' 'fastapi>=0.115.0' 'httpx>=0.28.0' 'uvicorn>=0.34.0'"
+    )
+    .env(
+        {
+            "DO_NOT_TRACK": "1",
+            "VLLM_NO_USAGE_STATS": "1",
+            "HF_HUB_DISABLE_TELEMETRY": "1",
+            "HF_XET_HIGH_PERFORMANCE": "1",
+            "HF_HOME": "/cache/hf",
+        }
+    )
+    .add_local_python_source("baffle_modal")
+)
+
+
+@app.function(
+    image=nemochonk_image,
+    gpu="B200:4",  # Overridden dynamically via `.with_options(gpu=...)` (`1xb200` for 95B Nano, `2xb200`/`4xb200` for 422B Flash)!
+    max_containers=1,
+    ephemeral_disk=524288,
+    volumes={"/cache": hf_vol},
+    timeout=86400,
+)
+def run_ephemeral_worker_nemochonk(
     model_repo: str,
     tp_size: int = 4,
     max_model_len: int = 65536,
@@ -1229,9 +1352,11 @@ def create_e2ee_fastapi_app(
             max_tokens=inner.get("max_tokens"),
             temperature=inner.get("temperature"),
             top_p=inner.get("top_p"),
+            min_p=inner.get("min_p"),
             top_k=inner.get("top_k"),
             presence_penalty=inner.get("presence_penalty"),
             bad_words=inner.get("bad_words"),
+            allow_native_tools=bool(inner.get("allowNativeTools") or inner.get("allow_native_tools")),
             stop_token_ids=stop_token_ids,
             reasoning_effort=inner.get("reasoning_effort", "low"),
             chat_template_kwargs=inner.get("chat_template_kwargs"),
@@ -1249,6 +1374,8 @@ def create_e2ee_fastapi_app(
             prev_tok_t = req_t0
             first_tok_emitted = False
             vllm_finish_reason: str | None = None
+            streamed_tool_calls: dict[int, dict[str, str]] = {}
+            saw_visible_content = False
             try:
                 async with httpx.AsyncClient(timeout=None) as client:
                     active_payload = dict(vllm_payload)
@@ -1287,6 +1414,21 @@ def create_e2ee_fastapi_app(
                                     continue
                                 data_str = raw_line[6:].strip()
                                 if data_str == "[DONE]":
+                                    # Graceful rescue when a unified parser (`mistral`, `ergo`, etc.) intercepted a native
+                                    # `delta.tool_calls` chunk instead of streaming into `content`: emit a `<tool_call>` JSON
+                                    # envelope so `transpileNativeToolCallsToBfOps()` translates it losslessly into `bf_ops`!
+                                    if streamed_tool_calls and not saw_visible_content:
+                                        assembled_calls = [
+                                            {"name": tc["name"], "arguments": tc["arguments"]}
+                                            for _, tc in sorted(streamed_tool_calls.items())
+                                            if tc.get("name")
+                                        ]
+                                        if assembled_calls:
+                                            tc_blob = f"<tool_call>{json.dumps(assembled_calls, ensure_ascii=False)}</tool_call>"
+                                            await q.put(
+                                                seal_stream_event({"t": "text", "delta": tc_blob, "itlMs": 0.0}, reply_key, seq)
+                                            )
+                                            seq += 1
                                     if callable(on_first_turn_done):
                                         on_first_turn_done()
                                     hw_end = await asyncio.to_thread(_sample_vllm_and_gpu_metrics)
@@ -1329,6 +1471,18 @@ def create_e2ee_fastapi_app(
                                 delta = choices[0].get("delta") or {}
                                 reasoning = delta.get("reasoning_content") or delta.get("reasoning")
                                 content = delta.get("content")
+                                raw_tcs = delta.get("tool_calls")
+                                if isinstance(raw_tcs, list):
+                                    for tc_idx, tc_item in enumerate(raw_tcs):
+                                        if not isinstance(tc_item, dict):
+                                            continue
+                                        slot = int(tc_item.get("index", tc_idx) or 0)
+                                        ent = streamed_tool_calls.setdefault(slot, {"name": "", "arguments": ""})
+                                        fn_obj = tc_item.get("function") if isinstance(tc_item.get("function"), dict) else tc_item
+                                        if isinstance(fn_obj.get("name"), str) and fn_obj["name"]:
+                                            ent["name"] += fn_obj["name"]
+                                        if isinstance(fn_obj.get("arguments"), str) and fn_obj["arguments"]:
+                                            ent["arguments"] += fn_obj["arguments"]
                                 if reasoning or content:
                                     itl_ms = round((now_t - (req_t0 if not first_tok_emitted else prev_tok_t)) * 1000, 3)
                                     first_tok_emitted = True
@@ -1345,6 +1499,8 @@ def create_e2ee_fastapi_app(
                                     )
                                     seq += 1
                                 if content:
+                                    if content.strip():
+                                        saw_visible_content = True
                                     await q.put(
                                         seal_stream_event(
                                             {"t": "text", "delta": content, "itlMs": itl_ms},
@@ -1899,7 +2055,9 @@ def main(
 
     # Dispatch container image variant via `vllm_runtime.select_worker_variant` (shared w/ `forge_distill.py`)!
     variant = select_worker_variant(family_spec)
-    if variant == "ergo":
+    if variant == "nemochonk":
+        base_fn = run_ephemeral_worker_nemochonk
+    elif variant == "ergo":
         base_fn = run_ephemeral_worker_ergo
     elif variant == "nightly":
         base_fn = run_ephemeral_worker_nightly

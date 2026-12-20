@@ -401,6 +401,19 @@ export function extractBfOps(text) {
   const artifacts = blocks.filter((b) => b.kind === 'artifact');
 
   if (!opBlocks.length) {
+    // Graceful multi-dialect fallback: if no `bf_ops`/`da_ops` block was emitted, check whether an
+    // un-adapted open-weight or cloud checkpoint emitted native `<｜DSML｜ calls>`, `<tool_call>`, or
+    // Mistral `[TOOL_CALLS]` syntax and transpile it losslessly into canonical `bf_ops` + `--baffle:N--`!
+    const nativeFallback = transpileNativeToolCallsToBfOps(text);
+    if (nativeFallback.transpiled) {
+      const reparsed = extractBfOps(nativeFallback.text);
+      if (reparsed.ops) {
+        return {
+          ...reparsed,
+          recovered: [reparsed.recovered, `native ${nativeFallback.sourceFormat} transpiled`].filter(Boolean).join(', '),
+        };
+      }
+    }
     return {
       ops: null,
       parseError: null,
@@ -573,4 +586,317 @@ export function transpileDsmlToBfOps(rawText, { dialect = 'bf_ops' } = {}) {
   const trimmedProse = proseWithoutCalls.trim();
   const combined = trimmedProse ? `${trimmedProse}\n\n${blockLines.join('\n')}` : blockLines.join('\n');
   return { transpiled: true, text: combined, opsCount: liftedOps.length };
+}
+
+const GENERIC_TOOL_CALL_TAG_RE = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi;
+// Mistral Tekken v11–v15 native tool calls:
+//   - v13+/v15: `[TOOL_CALLS]fnName[CALL_ID]abc123456[ARGS]{"path":"..."}` or `[TOOL_CALLS]fnName[ARGS]{...}`
+//   - pre-v11 / JSON list: `[TOOL_CALLS][{"name":"read","arguments":{"path":"..."}}]`
+const MISTRAL_V15_CALL_RE =
+  /\[TOOL_CALLS\]\s*([A-Za-z0-9_.:-]+)(?:\s*\[CALL_ID\]\s*[A-Za-z0-9_-]+)?\s*\[ARGS\]\s*(\{[\s\S]*?\})(?=\s*(?:\[TOOL_CALLS\]|$))/g;
+const MISTRAL_JSON_CALLS_RE = /\[TOOL_CALLS\]\s*(\[\s*\{[\s\S]*?\}\s*\])/g;
+
+function normalizeForeignToolOp(rawName, rawArgs) {
+  const cleanName = String(rawName || '')
+    .trim()
+    .replace(/^functions?\./i, '')
+    .split('::')
+    .pop();
+  let argsObj = rawArgs;
+  if (typeof argsObj === 'string') {
+    try {
+      argsObj = JSON.parse(argsObj);
+    } catch {
+      return null;
+    }
+  }
+  if (!argsObj || typeof argsObj !== 'object' || Array.isArray(argsObj)) return null;
+
+  // Map common foreign terminal-harness aliases (`bash`/`exec_command`, `read_file`, `write_file`, `edit_file`)
+  // cleanly onto canonical `bf_ops` primitives so stock open-weight models never lose points on naming!
+  const low = cleanName.toLowerCase();
+  if ((low === 'bf_ops' || low === 'da_ops') && Array.isArray(argsObj.ops)) {
+    return argsObj.ops.filter((o) => o && typeof o === 'object');
+  }
+  if (low === 'bash' || low === 'execute_bash' || low === 'run_command' || low === 'exec_command') {
+    return [{ op: 'shell', cmd: argsObj.cmd ?? argsObj.command ?? '', ...(argsObj.cwd ? { cwd: argsObj.cwd } : {}) }];
+  }
+  if (low === 'read_file' || low === 'view_file') {
+    return [{ op: 'read', path: argsObj.path ?? argsObj.file_path ?? '', ...(argsObj.lines ? { lines: argsObj.lines } : {}) }];
+  }
+  if (low === 'write_file' || low === 'create_file') {
+    return [{ op: 'write', path: argsObj.path ?? argsObj.file_path ?? '', text: argsObj.text ?? argsObj.content ?? '', overwrite: true }];
+  }
+  if (low === 'edit_file' || low === 'str_replace' || low === 'replace_in_file') {
+    return [
+      {
+        op: 'replace',
+        path: argsObj.path ?? argsObj.file_path ?? '',
+        old: argsObj.old ?? argsObj.old_str ?? argsObj.old_string ?? '',
+        new: argsObj.new ?? argsObj.new_str ?? argsObj.new_string ?? '',
+      },
+    ];
+  }
+  if (low === 'list_dir' || low === 'list_directory' || low === 'ls') {
+    return [{ op: 'list', path: argsObj.path ?? '.' }];
+  }
+  return [{ op: cleanName, ...argsObj }];
+}
+
+/**
+ * Universal native tool-call -> `bf_ops` transpiler supporting:
+ *   1. DeepSeek `<｜DSML｜ calls>`
+ *   2. Qwen / Hermes / vLLM unified-parser `<tool_call>...</tool_call>` (object or array of calls)
+ *   3. Mistral / NemoChonk Tekken `[TOOL_CALLS]name[CALL_ID]id[ARGS]{...}` & `[TOOL_CALLS][{...}]`
+ *
+ * Automatically lifts multi-line string fields and `tx.code` into verbatim `--baffle:N--` payload blocks.
+ *
+ * @param {string} rawText
+ * @param {{ dialect?: 'bf_ops'|'da_ops' }} [opts]
+ * @returns {{ transpiled: boolean, sourceFormat: string|null, text: string, opsCount: number }}
+ */
+export function transpileNativeToolCallsToBfOps(rawText, { dialect = 'bf_ops' } = {}) {
+  const src = String(rawText || '');
+  if (!src) return { transpiled: false, sourceFormat: null, text: src, opsCount: 0 };
+
+  if (src.includes('DSML')) {
+    const dsml = transpileDsmlToBfOps(src, { dialect });
+    if (dsml.transpiled) return { ...dsml, sourceFormat: 'dsml' };
+  }
+
+  const collectedOps = [];
+  let sourceFormat = null;
+  let remainingProse = src;
+
+  if (/<tool_call>/i.test(remainingProse)) {
+    remainingProse = remainingProse.replace(GENERIC_TOOL_CALL_TAG_RE, (full, inner) => {
+      try {
+        const parsed = JSON.parse(inner.trim());
+        const items = Array.isArray(parsed) ? parsed : [parsed];
+        let matchedAny = false;
+        for (const it of items) {
+          if (!it || typeof it !== 'object') continue;
+          const fn = it.function && typeof it.function === 'object' ? it.function : it;
+          const name = fn.name || it.op;
+          const args = fn.arguments !== undefined ? fn.arguments : it.parameters !== undefined ? it.parameters : it;
+          if (!name) continue;
+          const mapped = normalizeForeignToolOp(name, args);
+          if (mapped && mapped.length) {
+            collectedOps.push(...mapped);
+            matchedAny = true;
+          }
+        }
+        if (matchedAny) {
+          sourceFormat = 'tool_call';
+          return '';
+        }
+      } catch {
+        /* leave untouched if not valid JSON tool_call */
+      }
+      return full;
+    });
+  }
+
+  if (remainingProse.includes('[TOOL_CALLS]')) {
+    remainingProse = remainingProse.replace(MISTRAL_V15_CALL_RE, (full, fnName, jsonArgs) => {
+      const mapped = normalizeForeignToolOp(fnName, jsonArgs);
+      if (mapped && mapped.length) {
+        collectedOps.push(...mapped);
+        sourceFormat = 'mistral_tool_calls';
+        return '';
+      }
+      return full;
+    });
+    if (!collectedOps.length) {
+      remainingProse = remainingProse.replace(MISTRAL_JSON_CALLS_RE, (full, jsonArr) => {
+        try {
+          const arr = JSON.parse(jsonArr);
+          if (Array.isArray(arr)) {
+            let ok = false;
+            for (const it of arr) {
+              const fn = it?.function || it;
+              const mapped = fn?.name ? normalizeForeignToolOp(fn.name, fn.arguments ?? {}) : null;
+              if (mapped && mapped.length) {
+                collectedOps.push(...mapped);
+                ok = true;
+              }
+            }
+            if (ok) {
+              sourceFormat = 'mistral_tool_calls';
+              return '';
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+        return full;
+      });
+    }
+  }
+
+  if (!collectedOps.length) {
+    return { transpiled: false, sourceFormat: null, text: src, opsCount: 0 };
+  }
+
+  const ns = dialect === 'da_ops' ? 'davai' : 'baffle';
+  const payloads = [];
+  let nextId = 1;
+  const lift = (key, val, opName) => {
+    if (typeof val !== 'string') return val;
+    if (val.includes('\n') || (opName === 'tx' && key === 'code')) {
+      const id = String(nextId++);
+      payloads.push({ id, body: val });
+      return `@${id}`;
+    }
+    return val;
+  };
+
+  const liftedOps = collectedOps.map((opObj) => {
+    const out = {};
+    for (const [k, v] of Object.entries(opObj)) {
+      if (k === 'edits' && Array.isArray(v)) {
+        out.edits = v.map((h) =>
+          h && typeof h === 'object'
+            ? Object.fromEntries(Object.entries(h).map(([hk, hv]) => [hk, lift(hk, hv, opObj.op)]))
+            : h,
+        );
+      } else {
+        out[k] = lift(k, v, opObj.op);
+      }
+    }
+    return out;
+  });
+
+  const lines = [`\`\`\`${dialect}`, JSON.stringify({ ops: liftedOps }, null, 2)];
+  for (const p of payloads) {
+    // Preserve `p.body` verbatim (including any trailing `\n`!) so `content.join('\n')` in `parseBfOps`
+    // round-trips `"return 0\n"` 100% byte-for-byte without dropping trailing newlines!
+    lines.push(`--${ns}:${p.id}--`, p.body, `--${ns}:end--`);
+  }
+  lines.push('```');
+  const prose = remainingProse.trim();
+  return {
+    transpiled: true,
+    sourceFormat,
+    text: prose ? `${prose}\n\n${lines.join('\n')}` : lines.join('\n'),
+    opsCount: liftedOps.length,
+  };
+}
+
+/**
+ * Strip `bf_ops` / `da_ops` blocks and out-of-band `--baffle:ID-- ... --baffle:end--` payloads
+ * for TUI `<Static>` scrollback and Web GUI display while preserving normal markdown prose and
+ * non-ops fenced code artifacts (` ```js ... ``` `).
+ *
+ * Unlike a non-greedy `/```bf_ops[\s\S]*?```/` regex, this tracks active `--baffle:ID--` payload
+ * state identically to `scanBlocks()`, so literal `` ``` `` fences inside test/template payloads
+ * never terminate stripping early and dump raw 20 KB code payloads into terminal scrollback.
+ *
+ * @param {string} text
+ * @returns {string}
+ */
+export function stripBfOpsForDisplay(text) {
+  const lines = String(text || '').split('\n');
+  const kept = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    let m = lines[i].match(FENCE);
+    if (!m) {
+      const inline = lines[i].match(INLINE_BF_OPS_FENCE);
+      if (inline) {
+        kept.push(inline[1]);
+        m = [lines[i], '', inline[2], inline[3]];
+      } else if (XML_OPS_OPEN.test(lines[i])) {
+        const xmlTag = lines[i].match(XML_OPS_OPEN)[1].toLowerCase();
+        const xmlClose = new RegExp(`^[ \\t]*<\\/${xmlTag}>[ \\t]*\\r?$`, 'i');
+        i++;
+        let activePayloadNs = null;
+        while (i < lines.length) {
+          const cur = lines[i];
+          if (!activePayloadNs) {
+            const om = cur.match(PAYLOAD_OPEN) || cur.match(PAYLOAD_OPEN_RELAXED);
+            if (om && om[2].toLowerCase() !== 'end') activePayloadNs = om[1] || 'any';
+          } else if (payloadCloseFor(activePayloadNs === 'any' ? '' : activePayloadNs).test(cur)) {
+            activePayloadNs = null;
+          }
+          if (!activePayloadNs && xmlClose.test(cur)) {
+            i++;
+            break;
+          }
+          i++;
+        }
+        continue;
+      } else if (PAYLOAD_OPEN.test(lines[i])) {
+        const ns = lines[i].match(PAYLOAD_OPEN)[1];
+        const closeRe = payloadCloseFor(ns);
+        i++;
+        while (i < lines.length) {
+          if (closeRe.test(lines[i])) {
+            i++;
+            break;
+          }
+          i++;
+        }
+        continue;
+      } else {
+        kept.push(lines[i]);
+        i++;
+        continue;
+      }
+    }
+
+    const [, indent, fence, lang] = m;
+    const closer = new RegExp(`^[ \\t]*${fence[0]}{${fence.length},}[ \\t]*$`);
+    const inlineOpsCloser = new RegExp(`^[ \\t]*(${fence[0]}{${fence.length},})[ \\t]*(\\S.*)$`);
+    const lowerLang = lang.toLowerCase();
+    const isOps = lowerLang === 'bf_ops' || lowerLang === 'da_ops';
+
+    if (!isOps) {
+      kept.push(lines[i]);
+      i++;
+      while (i < lines.length) {
+        kept.push(lines[i]);
+        if (closer.test(lines[i])) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+
+    i++;
+    let activePayloadNs = null;
+    const body = [];
+    while (i < lines.length) {
+      const line = lines[i].startsWith(indent) ? lines[i].slice(indent.length) : lines[i];
+      if (!activePayloadNs) {
+        const om = line.match(PAYLOAD_OPEN) || line.match(PAYLOAD_OPEN_RELAXED);
+        if (om && om[2].toLowerCase() !== 'end') activePayloadNs = om[1] || 'any';
+      } else if (payloadCloseFor(activePayloadNs === 'any' ? '' : activePayloadNs).test(line)) {
+        activePayloadNs = null;
+      }
+      if (closer.test(lines[i])) {
+        if (!activePayloadNs || i === lines.length - 1) {
+          i++;
+          break;
+        }
+      }
+      if (!activePayloadNs && body.length > 0) {
+        const inlineClose = lines[i].match(inlineOpsCloser);
+        if (inlineClose) {
+          const prevTrim = body[body.length - 1].trim();
+          if (PAYLOAD_CLOSE.test(prevTrim) || prevTrim.endsWith('}') || prevTrim.endsWith(']')) {
+            lines[i] = inlineClose[2];
+            break;
+          }
+        }
+      }
+      body.push(line);
+      i++;
+    }
+  }
+
+  return kept.join('\n').trim();
 }

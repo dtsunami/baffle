@@ -49,6 +49,15 @@ export const MODAL_MODEL_ALIASES = {
   'ergo-bf16': 'Amazon-FMR/Ergo-bf16',
   'qwen3.6-35b-a3b': 'Qwen/Qwen3.6-35B-A3B',
   'qwen3.6-35b': 'Qwen/Qwen3.6-35B-A3B',
+  'nemochonk-flash': 'mistralai/NemoChonk-Flash-422B-A24B-Preview',
+  'nemochonk-422b': 'mistralai/NemoChonk-Flash-422B-A24B-Preview',
+  'nemochonk': 'mistralai/NemoChonk-Flash-422B-A24B-Preview',
+  'mistral-5-flash': 'mistralai/NemoChonk-Flash-422B-A24B-Preview',
+  'mistral5-flash': 'mistralai/NemoChonk-Flash-422B-A24B-Preview',
+  'nemochonk-nano': 'mistralai/NemoChonk-Nano-95B-A7B-Preview',
+  'nemochonk-95b': 'mistralai/NemoChonk-Nano-95B-A7B-Preview',
+  'mistral-5-nano': 'mistralai/NemoChonk-Nano-95B-A7B-Preview',
+  'mistral5-nano': 'mistralai/NemoChonk-Nano-95B-A7B-Preview',
 };
 
 /**
@@ -263,6 +272,53 @@ export const SOVEREIGN_MODEL_PROFILES = {
     strengths:
       '61.1 Terminal-Bench 4.1 · 83.3 OSWorld · RL-aligned parallel multi-tool batching (low effort matches 1017 max in <1/3 time; 132.5 tok/s on 4xB200)',
   },
+  'nemochonk-nano': {
+    id: 'mistralai/NemoChonk-Nano-95B-A7B-Preview',
+    family: 'nemochonk_moe',
+    license: 'Mistral 5 Ecosystem Open-Weight License',
+    architecture: 'Mistral 5 Nano · Hybrid GDP Linear Attention + DSA Sparse-MQA MoE (MXFP8 trunk + MXFP4 routed experts, 3-token MTP, 1M ctx)',
+    totalParams: '95B',
+    activeParams: '7B per token',
+    diskFootprint: '~58 GiB MXFP4 (4 consolidated safetensors + tekken.json v15)',
+    contextWindow: '1M tokens (fp8_ds_mla KV cache)',
+    recommendedGpu: '1xb200 (TP=1, 256k-1M ctx) or rtx-pro-6000 (96GB) / 1xh200 / 1xh100',
+    defaultTrainGpu: 'B200',
+    defaultServeGpu: '1xb200',
+    defaultTemperature: 1.0,
+    defaultTopP: 1.0,
+    defaultMinP: 0.005,
+    defaultMaxTokens: 32768,
+    promptPrefillsThink: true,
+    supportsEnableThinking: true,
+    supportsReasoningEffort: true,
+    strengths: '97.0 GSM8K · 94.2 AIME25 · Single-GPU 95B/A7B agentic MoE with built-in 3-token MTP & 1M context',
+    watchouts:
+      'Uses Tekken v15 control tokens (`baffle_nemochonk_v15.jinja` + `baffle_mistral` renderer) and requires `temperature=1.0, top_p=1.0, min_p=0.005` (`top_p=0.95` risks endless decode loops).',
+  },
+  'nemochonk-flash': {
+    id: 'mistralai/NemoChonk-Flash-422B-A24B-Preview',
+    family: 'nemochonk_moe',
+    license: 'Mistral 5 Ecosystem Open-Weight License',
+    architecture: 'Mistral 5 Flash · 92-Sublayer Hybrid GDP + DSA Sparse-MQA MoE (512 MXFP4 experts top-10 + 1 shared, 3-token MTP, 1M ctx)',
+    totalParams: '422.1B',
+    activeParams: '24.1B per token',
+    diskFootprint: '258 GB (~241 GiB MXFP4, 13 consolidated safetensors + tekken.json v15)',
+    contextWindow: '1M tokens (fp8_ds_mla KV cache)',
+    recommendedGpu: '4xb200 (TP=4, 1M ctx + Boost) or 2xb200 / 2xb300 (TP=2) / 4xh200 (TP=4)',
+    defaultTrainGpu: '4xb200',
+    defaultServeGpu: '4xb200',
+    defaultTemperature: 1.0,
+    defaultTopP: 1.0,
+    defaultMinP: 0.005,
+    defaultMaxTokens: 32768,
+    promptPrefillsThink: true,
+    supportsEnableThinking: true,
+    supportsReasoningEffort: true,
+    strengths:
+      '65.0 AA Cyber Index (#1 open-weight: 82.4 CyberGym-E2E, 67.5 CWE-Bench) · 47.0 Terminal-Bench 4.1 · 71.4 AutomationBench · 93.8 AIME25',
+    watchouts:
+      'Pure Tensor Parallelism ONLY (`TP=2/4/8`, no `--enable-expert-parallel`); uses `baffle_nemochonk_v15.jinja` Tekken v15 control renderer with `temperature=1.0, top_p=1.0, min_p=0.005`.',
+  },
 };
 
 export function resolveHfModelId(raw = 'deepseek-v4.1-flash') {
@@ -289,6 +345,11 @@ export function getModelSpec(modelId) {
   }
   if (low.includes('deepseek-v4')) return SOVEREIGN_MODEL_PROFILES['deepseek-v4.1-flash'];
   if (low.includes('kimi-k3')) return SOVEREIGN_MODEL_PROFILES['kimi-k3.1-pro'];
+  if (low.includes('nemochonk') || low.includes('mistral-5') || low.includes('mistral5')) {
+    return low.includes('nano') || low.includes('95b')
+      ? SOVEREIGN_MODEL_PROFILES['nemochonk-nano']
+      : SOVEREIGN_MODEL_PROFILES['nemochonk-flash'];
+  }
   if (low.includes('ergo')) return SOVEREIGN_MODEL_PROFILES['ergo'];
   if (low.includes('qwen3.6')) return SOVEREIGN_MODEL_PROFILES['qwen3.6-35b-a3b'];
   return {
@@ -317,6 +378,8 @@ export function defaultForgeAdapterName(modelId) {
   }
   if (resolved.includes('arex-2') || resolved.includes('arex2')) return 'arex2_27b_bf_ops_v1';
   if (resolved.includes('qwen3.8-27b')) return 'qwen38_27b_bf_ops_v1';
+  if (resolved.includes('nemochonk-nano') || resolved.includes('95b-a7b')) return 'nemochonk_nano_95b_bf_ops_v1';
+  if (resolved.includes('nemochonk')) return 'nemochonk_flash_422b_bf_ops_v1';
   if (resolved.includes('deepseek-v4.1-flash-1214')) return 'ds1214_agent_sft_v1';
   if (resolved.includes('deepseek-v4')) return 'deepseek_v41_bf_ops_v1';
   const slug = resolved
@@ -408,6 +471,111 @@ export function defaultMaxModelLenForConfig(modelId, gpuPreset) {
     if (g.includes('h100') || g.includes('80gb')) return 32768;
     return 32768;
   }
+  if (resolved.includes('nemochonk') || resolved.includes('mistral-5')) {
+    const isNano = resolved.includes('nano') || resolved.includes('95b');
+    if (isNano) {
+      if (g.includes('b300') || g.includes('b200')) return 262144;
+      if (g.includes('h200') || g.includes('6000')) return 131072;
+      return 65536;
+    }
+    if (g.includes('4xb300') || g.includes('4xb200') || g.includes('8xb200')) return 262144;
+    if (g.includes('2xb300') || g.includes('2xb200') || g.includes('4xh200')) return 131072;
+    return 65536;
+  }
   if (resolved.includes('deepseek-v4') && (g.includes('b300') || g.includes('b200'))) return 131072;
   return 65536;
+}
+
+const FALLBACK_MAX_CONTEXT_CHARS = 550_000;
+const FALLBACK_WINDOW_TOKENS = Math.round(FALLBACK_MAX_CONTEXT_CHARS / 3.6);
+
+/**
+ * Parse `BAFFLE_MAX_MODEL_LEN` / `BAFFLE_CONTEXT_LIMIT` / `DAVAI_CONTEXT_LIMIT` strings
+ * (e.g. `"1000000"`, `"1_000_000"`, `"256k"`, `"1m"`, `"2m"`). Returns integer >= 4096 or `null`.
+ */
+export function parseMaxModelLen(raw) {
+  if (raw === undefined || raw === null) return null;
+  const s = String(raw)
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .replace(/_/g, '');
+  if (!s) return null;
+  const km = s.match(/^(\d+(?:\.\d+)?)([km])?$/i);
+  if (!km) return null;
+  const mult = !km[2] ? 1 : km[2].toLowerCase() === 'm' ? 1048576 : 1024;
+  const val = Math.round(Number(km[1]) * mult);
+  if (!Number.isFinite(val) || val < 4096) return null;
+  return Math.min(10_485_760, val);
+}
+
+/**
+ * Default context window (in tokens) for cloud & local routes when `BAFFLE_MAX_MODEL_LEN` is unset.
+ */
+export function defaultContextWindowTokens(provider = '', modelId = '') {
+  const prov = String(provider || '').trim().toLowerCase();
+  const m = String(modelId || '').trim().toLowerCase();
+  if (prov === 'gemini' || m.includes('gemini')) {
+    if (m.includes('1.5-pro')) return 2_000_000;
+    return 1_000_000;
+  }
+  if (m.includes('gpt-4.1')) return 1_000_000;
+  if (m.includes('gpt-5')) return 400_000;
+  if (prov === 'openai' || m.startsWith('gpt-4o') || /^o[134]\b/.test(m)) return 200_000;
+  if (prov === 'anthropic' || m.includes('claude')) return 200_000;
+  if (m.includes('grok-4')) return 256_000;
+  if (prov === 'grok' || m.includes('grok')) return 131_072;
+  if (m.includes('deepseek-v4') || m.includes('kimi-k3') || m.includes('ergo')) return 1_000_000;
+  return FALLBACK_WINDOW_TOKENS;
+}
+
+/**
+ * Resolve the effective context window (in tokens) for a live session across Modal E2EE,
+ * explicit `BAFFLE_MAX_MODEL_LEN` / `BAFFLE_CONTEXT_LIMIT` / `DAVAI_CONTEXT_LIMIT`, and provider defaults.
+ */
+export function resolveContextWindowTokens({ cfg = null, router = null, modalManager = null } = {}) {
+  const mgr = modalManager || router?.modalManager || null;
+  if (mgr?.isReady?.()) {
+    return mgr.maxModelLen || cfg?.maxModelLen || 262144;
+  }
+  if (Number.isFinite(cfg?.maxModelLen) && cfg.maxModelLen >= 4096) {
+    return Math.trunc(cfg.maxModelLen);
+  }
+  if (Number.isFinite(cfg?.maxContextChars) && cfg.maxContextChars > 0) {
+    return Math.round(cfg.maxContextChars / 3.6);
+  }
+  const prov = router?.primary?.name || router?.name || cfg?.provider || '';
+  const mdl = router?.primary?.model || router?.model || cfg?.model || '';
+  return defaultContextWindowTokens(prov, mdl);
+}
+
+/**
+ * Compute the character budget before auto-compaction triggers (~80% of the active context window).
+ *
+ * Uses a proportional 20% headroom across all window sizes (never capped at 36k on 1M–2M windows!)
+ * and honors live provider token calibration (`charsPerToken`, ~2.6–2.9 on dense code/JSON vs ~3.6 on prose)
+ * so 1M-context sessions compact cleanly around ~800k tokens instead of running uncompacted into 1,000,000.
+ */
+export function resolveMaxContextChars({
+  cfg = null,
+  router = null,
+  modalManager = null,
+  charsPerToken = null,
+} = {}) {
+  const mgr = modalManager || router?.modalManager || null;
+  if (!mgr?.isReady?.() && Number.isFinite(cfg?.maxContextChars) && cfg.maxContextChars > 0) {
+    return Math.trunc(cfg.maxContextChars);
+  }
+  const winToks = resolveContextWindowTokens({ cfg, router, modalManager: mgr });
+  if (winToks === FALLBACK_WINDOW_TOKENS && !mgr?.isReady?.() && !cfg?.maxModelLen) {
+    return FALLBACK_MAX_CONTEXT_CHARS;
+  }
+  if (winToks > 0) {
+    const triggerTokens = Math.floor(winToks * 0.8);
+    const effCpt =
+      typeof charsPerToken === 'number' && Number.isFinite(charsPerToken) && charsPerToken >= 1.5 && charsPerToken <= 5.5
+        ? charsPerToken
+        : 3.2;
+    return Math.max(48_000, Math.floor(triggerTokens * effCpt));
+  }
+  return FALLBACK_MAX_CONTEXT_CHARS;
 }

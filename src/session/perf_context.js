@@ -15,39 +15,91 @@ import dotenv from 'dotenv';
 import { listBaffleSessions } from './bootstrap.js';
 import { compactMessagesInPlace } from '../harness/loop.js';
 import { createProviderAdapter, DEFAULT_MODELS } from '../providers/index.js';
+import { parseMaxModelLen, resolveContextWindowTokens } from '../baffle/model_specs.js';
 
-export function estimateTokens(text) {
+export function estimateTokens(text, charsPerToken = null) {
   const s = String(text || '');
   if (!s) return 0;
-  return Math.ceil(s.length / 3.6);
+  const cpt =
+    typeof charsPerToken === 'number' && Number.isFinite(charsPerToken) && charsPerToken >= 1.2 && charsPerToken <= 6.0
+      ? charsPerToken
+      : 3.6;
+  return Math.ceil(s.length / cpt);
+}
+
+export function estimateTokensFromChars(charCount, charsPerToken = null) {
+  const n = Math.max(0, Number(charCount) || 0);
+  if (!n) return 0;
+  const cpt =
+    typeof charsPerToken === 'number' && Number.isFinite(charsPerToken) && charsPerToken >= 1.2 && charsPerToken <= 6.0
+      ? charsPerToken
+      : 3.6;
+  return Math.ceil(n / cpt);
+}
+
+/**
+ * Fast, zero-regex, allocation-free context meter for `StatusBar` (~0.01ms even on 3 MB / 350-turn histories).
+ * Avoids scanning or copying multi-megabyte message bodies on every streaming TUI frame.
+ */
+export function summarizeSessionContextMeter(session) {
+  const agent = session.agent;
+  const cal = agent?.tokenCalibration || null;
+  const cpt = cal?.charsPerToken || null;
+  let totalChars = (agent?.systemPrompt || '').length;
+  const msgs = agent?.messages || [];
+  for (let i = 0; i < msgs.length; i++) {
+    totalChars += msgs[i]?.content?.[0]?.text?.length || 0;
+  }
+  let totalTokens;
+  if (cal?.lastContextTokens && cal.lastMeasuredChars > 0) {
+    const deltaChars = totalChars - cal.lastMeasuredChars;
+    const deltaToks =
+      deltaChars >= 0
+        ? estimateTokensFromChars(deltaChars, cpt)
+        : -estimateTokensFromChars(-deltaChars, cpt);
+    totalTokens = Math.max(estimateTokensFromChars(totalChars, cpt), cal.lastContextTokens + deltaToks);
+  } else {
+    totalTokens = estimateTokensFromChars(totalChars, cpt);
+  }
+  const windowTokens = resolveContextWindowTokens(session);
+  const usagePct = windowTokens > 0 ? +((totalTokens / windowTokens) * 100).toFixed(1) : 0;
+  return { totalChars, totalTokens, windowTokens, usagePct };
 }
 
 /**
  * Compute a granular token & character breakdown of the live session context for `/context`.
+ * Slices prefix snippets (`slice(0, 240)`) BEFORE regex normalization so 65 KB `bf_results`
+ * segments never trigger multi-megabyte regex string allocations.
  */
 export function analyzeSessionContext(session) {
   const agent = session.agent;
-  const sysChars = (agent.systemPrompt || '').length;
-  const sysTokens = estimateTokens(agent.systemPrompt || '');
+  const cpt = agent?.tokenCalibration?.charsPerToken || null;
+  const sysText = agent?.systemPrompt || '';
+  const sysChars = sysText.length;
+  const sysTokens = estimateTokensFromChars(sysChars, cpt);
 
   const buckets = {
     system: { count: 1, chars: sysChars, tokens: sysTokens },
     user: { count: 0, chars: 0, tokens: 0 },
+    paste: { count: 0, chars: 0, tokens: 0 },
     assistant: { count: 0, chars: 0, tokens: 0 },
     bf_results: { count: 0, chars: 0, tokens: 0 },
     operator_tx: { count: 0, chars: 0, tokens: 0 },
   };
 
   const segments = [];
-  (agent.messages || []).forEach((m, idx) => {
+  (agent?.messages || []).forEach((m, idx) => {
     const txt = m.content?.[0]?.text || '';
     const chars = txt.length;
-    const tokens = estimateTokens(txt);
+    const tokens = estimateTokensFromChars(chars, cpt);
+    const head = chars > 240 ? txt.slice(0, 240) : txt;
     let kind = m.role === 'assistant' ? 'assistant' : 'user';
     if (m.role === 'user') {
-      if (txt.includes('```bf_results') || txt.includes('[earlier bf_results compacted')) {
+      if (m._kind === 'paste' || /^\[paste\s*#\d+\]\r?\n/i.test(head)) {
+        kind = 'paste';
+      } else if (head.includes('```bf_results') || head.includes('[earlier bf_results compacted')) {
         kind = 'bf_results';
-      } else if (txt.includes('ran a `tx` script')) {
+      } else if (head.includes('ran a `tx` script')) {
         kind = 'operator_tx';
       }
     }
@@ -60,15 +112,17 @@ export function analyzeSessionContext(session) {
       kind,
       chars,
       tokens,
-      preview: txt.replace(/\s+/g, ' ').trim().slice(0, 72),
+      pinned: Boolean(m._pinned),
+      preview: head.replace(/\s+/g, ' ').trim().slice(0, 72),
     });
   });
 
   const totalChars = Object.values(buckets).reduce((s, b) => s + b.chars, 0);
-  const totalTokens = Object.values(buckets).reduce((s, b) => s + b.tokens, 0);
+  const rawBucketTokens = Object.values(buckets).reduce((s, b) => s + b.tokens, 0);
+  const meter = summarizeSessionContextMeter(session);
+  const totalTokens = Math.max(rawBucketTokens, meter.totalTokens);
 
-  const modalCtx = session.modalManager?.isReady() ? session.modalManager.maxModelLen || 262144 : 0;
-  const windowTokens = modalCtx > 0 ? modalCtx : Math.round((session.cfg?.maxContextChars || 550_000) / 3.6);
+  const windowTokens = meter.windowTokens;
   const usagePct = windowTokens > 0 ? +((totalTokens / windowTokens) * 100).toFixed(1) : 0;
 
   // Stored pastes (`Pastes` map if any)
@@ -78,8 +132,8 @@ export function analyzeSessionContext(session) {
       const txt = typeof p === 'string' ? p : p?.text || '';
       pasteEntries.push({
         id: n,
-        lines: txt ? txt.split(/\r?\n/).length : p?.lines || 0,
-        tokens: estimateTokens(txt),
+        lines: p?.lines || (txt ? txt.split(/\r?\n/).length : 0),
+        tokens: estimateTokensFromChars(txt.length, cpt),
       });
     }
   }
@@ -138,22 +192,56 @@ export function formatContextBreakdown(session) {
 }
 
 /**
+ * Pin or unpin a message segment (`1`-based index in `session.agent.messages`) so `compactMessagesInPlace`
+ * protects it from eviction.
+ */
+export function pinContextSegment(session, indexOneBased, pinned = true) {
+  const idx = Number(indexOneBased) - 1;
+  const msgs = session?.agent?.messages;
+  if (!Array.isArray(msgs) || idx < 0 || idx >= msgs.length) return false;
+  msgs[idx]._pinned = Boolean(pinned);
+  return true;
+}
+
+/**
+ * Drop or compact a single message segment (`1`-based index in `session.agent.messages`) while
+ * preserving strict user/assistant alternation (replaces content with a compact `[segment #N dropped]` stub
+ * rather than leaving two consecutive same-role turns!).
+ */
+export function dropContextSegment(session, indexOneBased) {
+  const idx = Number(indexOneBased) - 1;
+  const msgs = session?.agent?.messages;
+  if (!Array.isArray(msgs) || idx < 0 || idx >= msgs.length) return { ok: false, freedTokens: 0 };
+  const m = msgs[idx];
+  if (m._pinned) return { ok: false, reason: 'segment is pinned', freedTokens: 0 };
+  const oldTxt = m.content?.[0]?.text || '';
+  const stub = `[segment #${idx + 1} (${m.role}) dropped by operator via /context]`;
+  if (oldTxt === stub) return { ok: false, reason: 'already dropped', freedTokens: 0 };
+  const freedChars = Math.max(0, oldTxt.length - stub.length);
+  m.content = [{ type: 'text', text: stub }];
+  session?.agent?.logEvent?.('segment-dropped', { index: idx, role: m.role });
+  return { ok: true, freedChars, freedTokens: estimateTokens('x'.repeat(freedChars)) };
+}
+
+/**
  * Trigger immediate manual compaction (`/compact [targetTokens]`), even below the 80% auto-compact ceiling!
  */
 export function runManualCompact(session, targetCharsOverride = null) {
   const msgs = session.agent.messages;
-  const currentChars = msgs.reduce((s, m) => s + (m.content?.[0]?.text?.length || 0), 0);
-  if (msgs.length <= 4 || currentChars === 0) {
+  const sysChars = (session.agent.systemPrompt || '').length;
+  const cpt = session.agent.tokenCalibration?.charsPerToken || null;
+  const currentChars = sysChars + msgs.reduce((s, m) => s + (m.content?.[0]?.text?.length || 0), 0);
+  if (msgs.length <= 4 || currentChars <= sysChars) {
     return { compacted: false, freedChars: 0, freedTokens: 0, evictedCount: 0, reason: 'fewer than 5 messages' };
   }
   const budget =
     targetCharsOverride && Number.isFinite(targetCharsOverride) && targetCharsOverride > 1000
       ? targetCharsOverride
-      : Math.max(2000, Math.floor(currentChars * 0.55));
-  const res = compactMessagesInPlace(msgs, budget);
+      : Math.max(sysChars + 2000, Math.floor(currentChars * 0.55));
+  const res = compactMessagesInPlace(msgs, budget, { systemChars: sysChars });
   return {
     ...res,
-    freedTokens: estimateTokens('x'.repeat(res.freedChars)),
+    freedTokens: estimateTokensFromChars(res.freedChars, cpt),
   };
 }
 
@@ -334,11 +422,17 @@ export function readSessionThinkingStream(session, turnSpec = null) {
 
     const idx = targetTurn > 0 ? targetTurn - 1 : assistantTurns.length - 1;
     const picked = assistantTurns[idx];
-    if (picked?.thinkingTail) {
+    const storedThinking = picked?.thinking || picked?.thinkingTail || '';
+    if (storedThinking) {
       const hydrated = session.sanitizer
-        ? session.sanitizer.hydrate(picked.thinkingTail, { includeVault: false })
-        : picked.thinkingTail;
-      return { found: true, turn: idx + 1, source: 'transcript-tail', text: hydrated };
+        ? session.sanitizer.hydrate(storedThinking, { includeVault: false })
+        : storedThinking;
+      return {
+        found: true,
+        turn: idx + 1,
+        source: picked?.thinking ? 'transcript' : 'transcript-tail',
+        text: hydrated,
+      };
     }
   }
 
@@ -418,12 +512,39 @@ export function applyEnvProfile(session, profileName) {
   session.cfg.provider = nextProv;
   session.cfg.model = nextModel;
   session.cfg.envProfile = clean;
+  if (
+    parsed.BAFFLE_MAX_MODEL_LEN !== undefined ||
+    parsed.BAFFLE_CONTEXT_LIMIT !== undefined ||
+    parsed.DAVAI_CONTEXT_LIMIT !== undefined
+  ) {
+    const parsedMaxLen = parseMaxModelLen(
+      parsed.BAFFLE_MAX_MODEL_LEN ?? parsed.BAFFLE_CONTEXT_LIMIT ?? parsed.DAVAI_CONTEXT_LIMIT,
+    );
+    session.cfg.maxModelLen = parsedMaxLen;
+    if (parsedMaxLen && session.modalManager) {
+      session.modalManager.configuredMaxModelLen = parsedMaxLen;
+      if (!session.modalManager.isReady?.()) session.modalManager.maxModelLen = parsedMaxLen;
+    }
+  }
+  if (parsed.BAFFLE_TX_TIMEOUT_MS !== undefined || parsed.DAVAI_TX_TIMEOUT_MS !== undefined) {
+    const rawTxTimeout = Number(
+      String(parsed.BAFFLE_TX_TIMEOUT_MS ?? parsed.DAVAI_TX_TIMEOUT_MS ?? 0)
+        .trim()
+        .replace(/_/g, ''),
+    );
+    if (Number.isFinite(rawTxTimeout) && rawTxTimeout > 0) {
+      session.cfg.txTimeoutMs = Math.trunc(rawTxTimeout);
+    }
+  }
 
   const adapter = createProviderAdapter({
     provider: nextProv,
     model: nextModel,
     apiKey: session.cfg.keys[nextProv],
     baseURL: parsed.BAFFLE_BASE_URL || undefined,
+    maxTokens: session.cfg?.maxTokens,
+    streamTimeout: session.cfg?.streamTimeoutMs,
+    liveCfg: session.cfg,
   });
   session.router.primary = adapter;
   return { profile: clean, file, provider: nextProv, model: nextModel };

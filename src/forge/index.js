@@ -111,6 +111,27 @@ export {
   ForgeRolloutController,
 } from './rollout.js';
 export {
+  discoverMoonshinerSeedsRoot,
+  isSyntheticToolContractSeed,
+  parseUnifiedDiffSummary,
+  loadCandidateWorkspaceFiles,
+  classifyMoonshinerSeed,
+  interleaveByCategory,
+  harvestMoonshinerTasks,
+  toStagedDistillSeed,
+  runLocalMoonshinerVerification,
+} from './moonshiner_harvest.js';
+export {
+  SYNTHETIC_CORRECTION_TAG,
+  SHARED_COT_DPO_FAILURE_MODE,
+  assessSyntheticCorrectionEligibility,
+  computeCorrectionDelta,
+  validateSyntheticCorrectionDelta,
+  buildSyntheticCorrectionPrompt,
+  attemptMinimalSyntheticCorrection,
+  harvestSyntheticCorrectionForTask,
+} from './synthetic_corrections.js';
+export {
   ForgeTrainController,
   parseForgeTrainArgs,
   formatForgeDryRunSummary,
@@ -119,11 +140,26 @@ export {
   summarizeForgeTelemetry,
   makeForgeJobId,
 } from './client.js';
-export { transpileDsmlToBfOps } from '../harness/parser.js';
+export { transpileDsmlToBfOps, transpileNativeToolCallsToBfOps } from '../harness/parser.js';
+export {
+  UT_GPU_HOURLY_USD,
+  UT_BENCH_POOLS,
+  normalizeUtExperimentTag,
+  buildUtTaskGrounding,
+  parseUtBenchArgs,
+  ensureUtManifestsExported,
+  HarborRpcBridge,
+  evaluateSingleUtTask,
+  summarizeUtModelRun,
+  formatUtLeaderboard,
+  formatUtSelfTestReport,
+  UtBenchController,
+} from './ultraterminal.js';
 export {
   CHAT_TEMPLATE_CATALOG,
   GUIDED_TEMPLATE_SCENARIOS,
   loadBaffleDeepseekV41Jinja,
+  loadBaffleNemochonkV15Jinja,
   resolveTemplateIdForModel,
   getTemplateEntry,
   renderChatTemplatePreview,

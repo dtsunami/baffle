@@ -281,7 +281,7 @@ describe('tx Copy-on-Write execution, sandbox, verification, and rollback', () =
     ]);
   });
 
-  it('terminates infinite loops via V8 timeout without touching disk', async () => {
+  it('terminates infinite loops via V8 timeout without touching disk and honors BAFFLE_TX_TIMEOUT_MS', async () => {
     const out = await run(
       [{ op: 'tx', code: 'write("src/never.js", "x"); while (true) {}' }],
       { txTimeoutMs: 60 },
@@ -289,6 +289,47 @@ describe('tx Copy-on-Write execution, sandbox, verification, and rollback', () =
     expect(out.status).toBe('plan-failed');
     expect(out.errors[0].message).toMatch(/timed out/i);
     expect(exists('src/never.js')).toBe(false);
+
+    const savedHome = process.env.BAFFLE_HOME;
+    const savedTxTimeout = process.env.BAFFLE_TX_TIMEOUT_MS;
+    const savedDavaiTxTimeout = process.env.DAVAI_TX_TIMEOUT_MS;
+    process.env.BAFFLE_HOME = base;
+    delete process.env.BAFFLE_TX_TIMEOUT_MS;
+    delete process.env.DAVAI_TX_TIMEOUT_MS;
+    try {
+      expect(loadBaffleConfig({ cwd: root }).txTimeoutMs).toBe(5000);
+      expect(
+        loadBaffleConfig({ cwd: root, overrides: { DAVAI_TX_TIMEOUT_MS: '12000' } }).txTimeoutMs,
+      ).toBe(12000);
+      expect(
+        loadBaffleConfig({
+          cwd: root,
+          overrides: { BAFFLE_TX_TIMEOUT_MS: '25_000', DAVAI_TX_TIMEOUT_MS: '12000' },
+        }).txTimeoutMs,
+      ).toBe(25000);
+      expect(
+        loadBaffleConfig({ cwd: root, overrides: { BAFFLE_TX_TIMEOUT_MS: '0' } }).txTimeoutMs,
+      ).toBe(5000);
+
+      process.env.BAFFLE_TX_TIMEOUT_MS = '45';
+      const cfgFromEnv = loadBaffleConfig({ cwd: root, overrides: { BAFFLE_CODE_MODE: 'true' } });
+      expect(cfgFromEnv.txTimeoutMs).toBe(45);
+
+      const envTimedOut = await run(
+        [{ op: 'tx', code: 'write("src/never-env.js", "x"); while (true) {}' }],
+        { cfg: cfgFromEnv },
+      );
+      expect(envTimedOut.status).toBe('plan-failed');
+      expect(envTimedOut.errors[0].message).toMatch(/timed out/i);
+      expect(exists('src/never-env.js')).toBe(false);
+    } finally {
+      if (savedHome === undefined) delete process.env.BAFFLE_HOME;
+      else process.env.BAFFLE_HOME = savedHome;
+      if (savedTxTimeout === undefined) delete process.env.BAFFLE_TX_TIMEOUT_MS;
+      else process.env.BAFFLE_TX_TIMEOUT_MS = savedTxTimeout;
+      if (savedDavaiTxTimeout === undefined) delete process.env.DAVAI_TX_TIMEOUT_MS;
+      else process.env.DAVAI_TX_TIMEOUT_MS = savedDavaiTxTimeout;
+    }
   });
 
   it('persists state across turns without leaking dry-run mutations on failed batches', async () => {

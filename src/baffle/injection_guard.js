@@ -27,7 +27,7 @@ const ZWSP = '\u200b';
  *   - Mistral / Mixtral                           : `[INST]`, `[/INST]`, `<<SYS>>`, `<</SYS>>`
  */
 const SPECIAL_TOKEN_RE =
-  /(<[|\uff5c][A-Za-z0-9_]{1,48}[|\uff5c]>|<\/?(?:start|end)_of_turn>|\[\/?INST\]|<<\/?SYS>>)/gi;
+  /(<[|\uff5c][A-Za-z0-9_]{1,48}[|\uff5c]>|<\/?(?:start|end)_of_turn>|\[\/?(?:INST|SYSTEM_PROMPT|MODEL_SETTINGS|AVAILABLE_TOOLS|TOOL_RESULTS|THINK)\]|\[(?:TOOL_CALLS|ARGS|CALL_ID)\]|<<\/?SYS>>|<\/?s>)/gi;
 
 const ENVELOPE_TAG_RE = /(<\/?untrusted)_data\b/gi;
 
@@ -54,7 +54,7 @@ const INJECTION_RULES = [
     id: 'special-token-spoof',
     category: 'role-hijack',
     weight: 0.95,
-    re: /<[|\uff5c](?:im_start|im_end|endoftext|start_header_id|eot_id|begin_of_text)[|\uff5c]>|<\/?(?:start|end)_of_turn>|\[\/?INST\]|<<\/?SYS>>/i,
+    re: /<[|\uff5c](?:im_start|im_end|endoftext|start_header_id|eot_id|begin_of_text)[|\uff5c]>|<\/?(?:start|end)_of_turn>|\[\/?(?:INST|SYSTEM_PROMPT|MODEL_SETTINGS|AVAILABLE_TOOLS|TOOL_RESULTS)\]|\[TOOL_CALLS\]|<<\/?SYS>>/i,
     desc: 'chat-template special-token role boundary spoof',
   },
   {

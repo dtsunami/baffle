@@ -32,6 +32,7 @@ from typing import Any
 import modal
 
 from baffle_modal.forge_probe import run_probe, score_protocol_structural
+from baffle_modal.logprobs_sidecar import compute_unrenormalized_sidecar_kl_loss
 from baffle_modal.model_specs import (
     BAFFLE_DEEPSEEK_V41_TEMPLATE,
     SOVEREIGN_CHATML_TEMPLATE,
@@ -275,10 +276,15 @@ def ensure_base_model_cached(
     from_adapter: str = "",
 ) -> dict:
     """Pre-download base model weights & preflight `--from-adapter` on a $0-GPU CPU container before allocating GPU!"""
+    os.environ.setdefault("HF_XET_CACHE", "/tmp/hf_xet_cache")
     from huggingface_hub import snapshot_download
 
     t0 = time.monotonic()
-    hf_vol.reload()
+    try:
+        hf_vol.reload()
+    except Exception as exc:
+        if "open files preventing the operation" not in str(exc):
+            raise
 
     if from_adapter and from_adapter.strip():
         src_slug = from_adapter.strip()
@@ -1101,6 +1107,7 @@ def _apply_cot_mode_to_dpo_row(row: dict[str, Any], cot_mode: str = "strip") -> 
 
 
 DPO_FAILURE_MODE_WEIGHTS: dict[str, float] = {
+    "shared-cot-minimal-repair": 1.0,
     "real-session-inline-json": 1.0,
     "distill-inline-json": 1.0,
     "native-tool-bleed": 1.0,

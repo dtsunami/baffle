@@ -197,7 +197,7 @@ export function executeShardWorkerOutput(workerText, shardSpec, ctx = {}) {
         vault: ctx.vault || null,
         cfg: ctx.cfg || {},
         txState: {},
-        txTimeoutMs: ctx.txTimeoutMs || 3000,
+        txTimeoutMs: ctx.txTimeoutMs || ctx.cfg?.txTimeoutMs || 3000,
         dryRun: true,
       });
       if (staged.mutations.size > 0) {

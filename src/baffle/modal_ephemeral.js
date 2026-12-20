@@ -22,6 +22,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sealToPublicKey, aeadDecrypt, generateX25519Keypair } from '../vault/secretbox.js';
+import { iterateWithIdleTimeout, raceWithAbort } from '../providers/watchdog.js';
 import {
   setModalPythonCmd,
   trackModalChildPid,
@@ -142,7 +143,15 @@ export {
 export function normalizeGpuPreset(raw = '4xh100') {
   const k = String(raw || '4xh100').trim().toLowerCase();
   if (MODAL_GPU_CONFIGS[k]) return MODAL_GPU_CONFIGS[k];
-  return { gpu: raw, modalSpec: raw, tp: raw.includes(':') ? Number(raw.split(':')[1]) || 1 : 1, label: raw };
+  if (/^(?:b200|b300|h100|h200|a100|a100-80gb|l40s|rtx-pro-6000|a10g|t4)(?::\d+)?$/i.test(k)) {
+    const tp = k.includes(':') ? Number(k.split(':')[1]) || 1 : 1;
+    return { gpu: raw, modalSpec: raw.toUpperCase(), tp, label: raw };
+  }
+  const suggestions = Object.keys(MODAL_GPU_CONFIGS).filter((p) => !p.startsWith('rtc-') && (p.startsWith(k) || k.startsWith(p)));
+  const hint = suggestions.length ? ` (did you mean "${suggestions[0]}"?)` : '';
+  throw new Error(
+    `Unknown Modal GPU preset "${raw}"${hint}. Valid presets: 1xb200, 2xb200, 4xb200, 8xb200, 1xb300, 2xb300, 4xb300, rtx-pro-6000, 1xh100, 4xh100, 1xh200, 4xh200, a100-80gb, l40s`,
+  );
 }
 
 /**
@@ -267,8 +276,11 @@ export class ThinkTagStreamSplitter {
   #findStructuralCloseThink() {
     let searchFrom = 0;
     for (;;) {
-      const idx = this.buf.indexOf('</think>', searchFrom);
+      const iXml = this.buf.indexOf('</think>', searchFrom);
+      const iBrk = this.buf.indexOf('[/THINK]', searchFrom);
+      const idx = iXml === -1 ? iBrk : iBrk === -1 ? iXml : Math.min(iXml, iBrk);
       if (idx === -1) return { index: -1, waitMore: false };
+      // Both `</think>` and `[/THINK]` are 8 characters long!
       const prev = idx > 0 ? this.buf[idx - 1] : this.lastThinkChar;
       if (prev === '`' || prev === '"' || prev === "'") {
         if (idx + 8 >= this.buf.length) {
@@ -296,7 +308,7 @@ export class ThinkTagStreamSplitter {
       if (!this.inThink) {
         // Once non-whitespace visible reply text has started, pass ALL subsequent prose and
         // `da_ops`/`bf_ops` payloads straight through verbatim so source files containing literal
-        // `<think>` / `</think>` are NEVER corrupted!
+        // `<think>` / `</think>` / `[THINK]` are NEVER corrupted!
         if (this.sawVisibleText) {
           if (this.buf) {
             this.#emitText(out, this.buf);
@@ -304,10 +316,14 @@ export class ThinkTagStreamSplitter {
           }
           break;
         }
-        const openIdx = this.buf.indexOf('<think>');
-        const orphanCloseIdx = this.closedOnce ? -1 : this.buf.indexOf('</think>');
-        // If an orphaned `</think>` appears BEFORE any `<think>` (prompt-prefilled `<think>\n`!),
-        // treat the span before `</think>` as `thinking` and strip the `</think>` tag cleanly!
+        const oXml = this.buf.indexOf('<think>');
+        const oBrk = this.buf.indexOf('[THINK]');
+        const openIdx = oXml === -1 ? oBrk : oBrk === -1 ? oXml : Math.min(oXml, oBrk);
+        const cXml = this.closedOnce ? -1 : this.buf.indexOf('</think>');
+        const cBrk = this.closedOnce ? -1 : this.buf.indexOf('[/THINK]');
+        const orphanCloseIdx = cXml === -1 ? cBrk : cBrk === -1 ? cXml : Math.min(cXml, cBrk);
+        // If an orphaned `</think>` or `[/THINK]` appears BEFORE any open tag (prompt-prefilled `<think>`/`[THINK]`),
+        // treat the span before the close tag as `thinking` and strip the close tag cleanly!
         if (orphanCloseIdx !== -1 && (openIdx === -1 || orphanCloseIdx < openIdx)) {
           if (orphanCloseIdx > 0) this.#emitThinking(out, this.buf.slice(0, orphanCloseIdx));
           this.buf = this.buf.slice(orphanCloseIdx + 8).replace(/^\r?\n/, '');
@@ -316,15 +332,18 @@ export class ThinkTagStreamSplitter {
           continue;
         }
         if (openIdx !== -1 && !/\S/.test(this.buf.slice(0, openIdx))) {
+          // Both `<think>` and `[THINK]` are 7 characters long!
           this.buf = this.buf.slice(openIdx + 7);
           this.inThink = true;
           this.lastThinkChar = '';
           continue;
         }
-        // Hold back partial `<think` or `</think>` prefix at the tail of `this.buf` only at turn start
+        // Hold back partial `<think`, `</think>`, `[THINK`, or `[/THINK]` prefix at the tail of `this.buf` only at turn start
         const hold = Math.max(
           partialSuffixMatch(this.buf, '<think>'),
           partialSuffixMatch(this.buf, '</think>'),
+          partialSuffixMatch(this.buf, '[THINK]'),
+          partialSuffixMatch(this.buf, '[/THINK]'),
         );
         const safeLen = this.buf.length - hold;
         if (safeLen > 0) {
@@ -333,8 +352,8 @@ export class ThinkTagStreamSplitter {
         }
         break;
       } else {
-        // Strip redundant leading `<think>` if `startsInThink` was true AND model also emitted `<think>`
-        if (this.buf.startsWith('<think>') && !this.lastThinkChar) {
+        // Strip redundant leading `<think>` / `[THINK]` if `startsInThink` was true AND model also emitted it
+        if ((this.buf.startsWith('<think>') || this.buf.startsWith('[THINK]')) && !this.lastThinkChar) {
           this.buf = this.buf.slice(7).replace(/^\r?\n/, '');
         }
         const { index: closeIdx, waitMore } = this.#findStructuralCloseThink();
@@ -347,14 +366,17 @@ export class ThinkTagStreamSplitter {
         }
         if (closeIdx !== -1) {
           if (closeIdx > 0) this.#emitThinking(out, this.buf.slice(0, closeIdx));
-          // Strip single leading newline right after `</think>\n`
+          // Strip single leading newline right after `</think>\n` or `[/THINK]\n`
           this.buf = this.buf.slice(closeIdx + 8).replace(/^\r?\n/, '');
           this.inThink = false;
           this.closedOnce = true;
           this.lastThinkChar = '';
           continue;
         }
-        const hold = partialSuffixMatch(this.buf, '</think>');
+        const hold = Math.max(
+          partialSuffixMatch(this.buf, '</think>'),
+          partialSuffixMatch(this.buf, '[/THINK]'),
+        );
         const safeLen = this.buf.length - hold;
         if (safeLen > 0) {
           this.#emitThinking(out, this.buf.slice(0, safeLen));
@@ -368,7 +390,7 @@ export class ThinkTagStreamSplitter {
 
   flush() {
     if (!this.buf) return [];
-    if (this.inThink && this.buf === '</think>') {
+    if (this.inThink && (this.buf === '</think>' || this.buf === '[/THINK]')) {
       this.buf = '';
       this.inThink = false;
       this.lastThinkChar = '';
@@ -1423,12 +1445,17 @@ export class ModalEphemeralManager {
             leaves: preparedLeaves,
           };
           const sealed = await sealToPublicKey(JSON.stringify(inner), self.workerPubKey);
-          const res = await fetch(`${self.workerUrl}/e2ee/chat/boost`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(sealed),
-            signal: boostAc.signal,
-          });
+          const streamIdleMs = Number(self.streamIdleTimeoutMs) > 0 ? Number(self.streamIdleTimeoutMs) : 180_000;
+          const res = await raceWithAbort(
+            fetch(`${self.workerUrl}/e2ee/chat/boost`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(sealed),
+              signal: boostAc.signal,
+            }),
+            boostAc.signal,
+            streamIdleMs,
+          );
           if (!res.ok || !res.body) {
             throw new Error(`Modal E2EE boost HTTP ${res.status}`);
           }
@@ -1437,7 +1464,11 @@ export class ModalEphemeralManager {
           let lineBuf = '';
           let expectedSeq = 0;
 
-          for await (const chunkBytes of res.body) {
+          for await (const chunkBytes of iterateWithIdleTimeout(res.body, {
+            signal: boostAc.signal,
+            firstChunkMs: streamIdleMs,
+            idleMs: streamIdleMs,
+          })) {
             lineBuf += decoder.decode(chunkBytes, { stream: true });
             let nl;
             while ((nl = lineBuf.indexOf('\n')) !== -1) {
@@ -1504,7 +1535,16 @@ export class ModalEphemeralManager {
           replyKey.fill(0);
         }
       },
-      async *send({ system, messages, signal, maxTokens, temperature, reasoningEffort, chatTemplateKwargs }) {
+      async *send({
+        system,
+        messages,
+        signal,
+        maxTokens,
+        temperature,
+        reasoningEffort,
+        chatTemplateKwargs,
+        cancelPrior = true,
+      }) {
         if (!self.isReady()) {
           throw new Error('Modal E2EE worker is not running — run `/modal spawn 4xh100` or `/modal spawn 4xb200` first');
         }
@@ -1541,9 +1581,18 @@ export class ModalEphemeralManager {
                   (modelSpec.supportsEnableThinking && explicitEnableThinking === true),
               );
         const isInkling = Boolean(modelSpec.supportsReasoningEffort);
+        const coalescedMsgs = [];
+        for (const m of messages) {
+          const prev = coalescedMsgs[coalescedMsgs.length - 1];
+          if (prev && prev.role === 'user' && m.role === 'user' && Array.isArray(prev.content) && Array.isArray(m.content)) {
+            prev.content = [...prev.content, ...m.content];
+          } else {
+            coalescedMsgs.push(Array.isArray(m.content) ? { ...m, content: [...m.content] } : m);
+          }
+        }
         const flatMessages = [
           ...(typeof system === 'string' && system.length > 0 ? [{ role: 'system', content: system }] : []),
-          ...messages.map((m) => {
+          ...coalescedMsgs.map((m) => {
             const text =
               typeof m.content === 'string'
                 ? m.content
@@ -1620,7 +1669,7 @@ export class ModalEphemeralManager {
             turnCtrlState.activePassCtrl?.actNow(steerNote, reason);
           },
         };
-        if (startsInThink) self.activeStreamCtrl = turnCtrl;
+        if (startsInThink && cancelPrior) self.activeStreamCtrl = turnCtrl;
 
         /**
          * Stream one E2EE pass. Supports live mid-`<think>` `actNow(steerNote)` interruption + dynamic
@@ -1722,7 +1771,7 @@ export class ModalEphemeralManager {
           try {
             const inner = {
               streamId,
-              cancelPrior: true,
+              cancelPrior: Boolean(cancelPrior),
               model: self.model,
               ...(self.activeLora ? { lora: self.activeLora } : {}),
               ...(self.guidedProtocol ? { guidedProtocol: true } : {}),
@@ -1731,7 +1780,9 @@ export class ModalEphemeralManager {
                 ? { chat_template_kwargs: passTplKwargs }
                 : {}),
               ...(modelSpec.defaultTopP !== undefined ? { top_p: modelSpec.defaultTopP } : {}),
+              ...(modelSpec.defaultMinP !== undefined ? { min_p: modelSpec.defaultMinP } : {}),
               ...(modelSpec.defaultTopK !== undefined ? { top_k: modelSpec.defaultTopK } : {}),
+              ...(self.allowNativeTools ? { allowNativeTools: true } : {}),
               ...(passPresencePenalty !== undefined
                 ? { presence_penalty: passPresencePenalty }
                 : {}),
@@ -1741,12 +1792,17 @@ export class ModalEphemeralManager {
               messages: flatMessages,
             };
             const sealed = await sealToPublicKey(JSON.stringify(inner), self.workerPubKey);
-            const res = await fetch(`${self.workerUrl}/e2ee/chat/stream`, {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify(sealed),
-              signal: passAc.signal,
-            });
+            const streamIdleMs = Number(self.streamIdleTimeoutMs) > 0 ? Number(self.streamIdleTimeoutMs) : 180_000;
+            const res = await raceWithAbort(
+              fetch(`${self.workerUrl}/e2ee/chat/stream`, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify(sealed),
+                signal: passAc.signal,
+              }),
+              passAc.signal,
+              streamIdleMs,
+            );
             if (!res.ok || !res.body) {
               throw new Error(`Modal E2EE worker HTTP ${res.status}`);
             }
@@ -1756,7 +1812,11 @@ export class ModalEphemeralManager {
             let expectedSeq = 0;
             let sawStop = false;
 
-            outerStream: for await (const chunkBytes of res.body) {
+            outerStream: for await (const chunkBytes of iterateWithIdleTimeout(res.body, {
+              signal: passAc.signal,
+              firstChunkMs: streamIdleMs,
+              idleMs: streamIdleMs,
+            })) {
               lineBuf += decoder.decode(chunkBytes, { stream: true });
               let nl;
               while ((nl = lineBuf.indexOf('\n')) !== -1) {
@@ -1839,6 +1899,7 @@ export class ModalEphemeralManager {
                   }
                 }
               }
+              throw new Error('Modal E2EE stream premature close before stop event');
             }
           } catch (err) {
             if (!cycledThink && !forcedActNow && !repeatedOpsHit) {

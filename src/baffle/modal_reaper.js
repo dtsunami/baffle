@@ -20,6 +20,7 @@ export const BAFFLE_EPHEMERAL_DESCRIPTIONS = new Set([
   'baffle-forge-distill',
   'baffle-forge-dflash',
   'baffle-inkling-quant',
+  'baffle-ut-harbor',
 ]);
 
 export function isBaffleModalApp(row) {
@@ -34,7 +35,8 @@ export function isBaffleModalApp(row) {
     low.includes('forge_trainer.py') ||
     low.includes('forge_distill.py') ||
     low.includes('forge_dflash.py') ||
-    low.includes('inkling_quant.py')
+    low.includes('inkling_quant.py') ||
+    low.includes('harbor_runner.py')
   );
 }
 

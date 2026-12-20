@@ -10,13 +10,108 @@ import { createBaffleSession } from '../src/session/bootstrap.js';
 import { isolatedHome } from './helpers/tmp.js';
 
 describe('monitor_server & CLI --port / --host flags', () => {
-  it('parses --port and --host cleanly in parseBaffleArgs', () => {
-    const parsed = parseBaffleArgs(['--port', '45960', '--host', '0.0.0.0', '-m', 'inkling-2-mini']);
+  it('parses --port, --host, --web-key, and --no-web-auth cleanly in parseBaffleArgs', () => {
+    const parsed = parseBaffleArgs([
+      '--port',
+      '45960',
+      '--host',
+      '0.0.0.0',
+      '--web-key',
+      'bfw_custom_test_key',
+      '-m',
+      'inkling-2-mini',
+    ]);
     expect(parsed.port).toBe(45960);
     expect(parsed.host).toBe('0.0.0.0');
+    expect(parsed.webKey).toBe('bfw_custom_test_key');
     expect(parsed.overrides.BAFFLE_MODEL).toBe('inkling-2-mini');
 
+    const noAuth = parseBaffleArgs(['--web', '--no-web-auth']);
+    expect(noAuth.port).toBe(45960);
+    expect(noAuth.webKey).toBe(false);
+
     expect(() => parseBaffleArgs(['--port', '99999'])).toThrow(/Invalid --port/);
+    expect(() => parseBaffleArgs(['--web-key'])).toThrow(/requires a non-empty token/);
+  });
+
+  it('enforces 256-bit ephemeral Web GUI key, cookie exchange, cross-origin CSRF lockdown, key rotation, and throttle', async () => {
+    const iso = isolatedHome();
+    let mon = null;
+    try {
+      // Refuses `--no-web-auth` when bound to non-loopback `0.0.0.0`
+      await expect(
+        startMonitorServer({ host: '0.0.0.0', port: 0, home: iso.home, webKey: false }),
+      ).rejects.toThrow(/Refusing to start unauthenticated Web GUI on non-loopback host/);
+
+      mon = await startMonitorServer({ host: '127.0.0.1', port: 0, home: iso.home });
+      expect(mon.webAuthEnabled).toBe(true);
+      expect(mon.webKey).toMatch(/^bfw_[A-Za-z0-9_-]{40,}$/);
+
+      // Unauthenticated HTML & API requests are rejected with 401 + zero wildcard CORS
+      const unauthHtml = await fetch(`${mon.url}/agent.html`);
+      expect(unauthHtml.status).toBe(401);
+      expect(unauthHtml.headers.get('access-control-allow-origin')).toBeNull();
+      expect(await unauthHtml.text()).toContain('Access Key Required');
+
+      const unauthApi = await fetch(`${mon.url}/api/monitor/status`);
+      expect(unauthApi.status).toBe(401);
+
+      // Cross-origin browser POST with mismatched Origin is blocked (`403`) even if key is present
+      const csrfRes = await fetch(`${mon.url}/api/web/auth`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: 'https://evil.example',
+        },
+        body: JSON.stringify({ key: mon.webKey }),
+      });
+      expect(csrfRes.status).toBe(403);
+
+      // `POST /api/web/auth` mints an HttpOnly SameSite=Strict session cookie
+      const loginRes = await fetch(`${mon.url}/api/web/auth`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ key: mon.webKey }),
+      });
+      expect(loginRes.status).toBe(200);
+      const setCookie = loginRes.headers.get('set-cookie') || '';
+      expect(setCookie).toContain('HttpOnly');
+      expect(setCookie).toContain('SameSite=Strict');
+      const cookiePair = setCookie.split(';')[0];
+
+      const authedSt = await (
+        await fetch(`${mon.url}/api/monitor/status`, { headers: { cookie: cookiePair } })
+      ).json();
+      expect(authedSt.ok).toBe(true);
+
+      // Rotating the ephemeral key invalidates both the old key and existing session cookies
+      const oldKey = mon.webKey;
+      const nextKey = mon.rotateWebKey();
+      expect(nextKey).not.toBe(oldKey);
+      const staleCookieRes = await fetch(`${mon.url}/api/monitor/status`, {
+        headers: { cookie: cookiePair },
+      });
+      expect(staleCookieRes.status).toBe(401);
+
+      // Repeated bad keys trigger 429 brute-force throttle
+      for (let i = 0; i < 8; i++) {
+        const bad = await fetch(`${mon.url}/api/web/auth`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ key: `wrong_${i}` }),
+        });
+        expect(bad.status).toBe(401);
+      }
+      const throttled = await fetch(`${mon.url}/api/web/auth`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ key: 'wrong_again' }),
+      });
+      expect(throttled.status).toBe(429);
+    } finally {
+      await mon?.close();
+      iso.dispose();
+    }
   });
 
   it('serves /serve.html, /lab.html, /forge.html, SSE stream, Forge jobs, and live constraining probes', async () => {
@@ -59,44 +154,45 @@ describe('monitor_server & CLI --port / --host flags', () => {
         home: iso.home,
         session: sess,
       });
+      const authHdr = mon.authHeaders;
 
       // 1. Static HTML pages + Ripple-65B, Ergo & Chat Template Studio wired across GUIs
       for (const route of ['/', '/serve.html', '/lab.html', '/forge.html', '/template.html', '/inference.html']) {
-        const r = await fetch(`${mon.url}${route}`);
+        const r = await fetch(`${mon.url}${route}`, { headers: authHdr });
         expect(r.status).toBe(200);
         const html = await r.text();
         expect(html).toContain('<!DOCTYPE html>');
       }
-      const tplApi = await (await fetch(`${mon.url}/api/forge/templates`)).json();
+      const tplApi = await (await fetch(`${mon.url}/api/forge/templates`, { headers: authHdr })).json();
       expect(tplApi.ok).toBe(true);
       expect(tplApi.templates['baffle-deepseek-v41'].source).toContain('<｜latest_reminder｜>');
-      const serveHtml = await (await fetch(`${mon.url}/serve.html`)).text();
+      const serveHtml = await (await fetch(`${mon.url}/serve.html`, { headers: authHdr })).text();
       expect(serveHtml).toContain('ripple-65b');
       expect(serveHtml).toContain('ergo-4xb200');
       expect(serveHtml).toContain('--tool-call-parser ergo');
-      const forgeHtml = await (await fetch(`${mon.url}/forge.html`)).text();
+      const forgeHtml = await (await fetch(`${mon.url}/forge.html`, { headers: authHdr })).text();
       expect(forgeHtml).toContain('ripple65b_bf_ops_v1');
       expect(forgeHtml).toContain('base-runon-user-turn');
       expect(forgeHtml).toContain('--probe-every');
 
       // 2. Status & Forge job endpoints
-      const st = await (await fetch(`${mon.url}/api/monitor/status`)).json();
+      const st = await (await fetch(`${mon.url}/api/monitor/status`, { headers: authHdr })).json();
       expect(st.ok).toBe(true);
       expect(st.session.id).toBe(sess.id);
 
-      const fj = await (await fetch(`${mon.url}/api/forge/jobs`)).json();
+      const fj = await (await fetch(`${mon.url}/api/forge/jobs`, { headers: authHdr })).json();
       expect(fj.jobs.some((j) => j.jobId === 'inkling2_test_job')).toBe(true);
-      const fjRaw = await (await fetch(`${mon.url}/api/forge/jobs/inkling2_test_job`)).text();
+      const fjRaw = await (await fetch(`${mon.url}/api/forge/jobs/inkling2_test_job`, { headers: authHdr })).text();
       expect(fjRaw).toContain('"step":305');
 
       // 3. Seeded reference runs + live constraining probe execution & persistence
-      const beforeRuns = await (await fetch(`${mon.url}/api/monitor/runs`)).json();
+      const beforeRuns = await (await fetch(`${mon.url}/api/monitor/runs`, { headers: authHdr })).json();
       expect(beforeRuns.runs.length).toBeGreaterThanOrEqual(4);
 
       const probeRes = await (
         await fetch(`${mon.url}/api/monitor/probe`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: { 'content-type': 'application/json', ...authHdr },
           body: JSON.stringify({ scenario: 'wall1-memory-floor' }),
         })
       ).json();
@@ -104,13 +200,18 @@ describe('monitor_server & CLI --port / --host flags', () => {
       expect(probeRes.run.steps.length).toBe(2);
 
       // Verify persisted to disk & retrievable via `/api/monitor/runs/:id`
-      const reloaded = await (await fetch(`${mon.url}/api/monitor/runs/${probeRes.run.runId}`)).json();
+      const reloaded = await (
+        await fetch(`${mon.url}/api/monitor/runs/${probeRes.run.runId}`, { headers: authHdr })
+      ).json();
       expect(reloaded.ok).toBe(true);
       expect(reloaded.run.steps.length).toBe(2);
 
       // 4. SSE hello frame
       const sseAbort = new AbortController();
-      const sseRes = await fetch(`${mon.url}/api/monitor/stream`, { signal: sseAbort.signal });
+      const sseRes = await fetch(`${mon.url}/api/monitor/stream`, {
+        headers: authHdr,
+        signal: sseAbort.signal,
+      });
       expect(sseRes.status).toBe(200);
       const reader = sseRes.body.getReader();
       const { value } = await reader.read();

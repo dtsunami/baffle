@@ -82,6 +82,9 @@ export const BF_OPS_SPEC = {
   'modem.send': { required: ['payload'], optional: ['dest', 'profile', 'psk', 'keySlot', 'wavPath'] },
   'modem.decode': { required: ['wavPath'], optional: ['profile', 'psk'] },
   'sync.fountain': { required: [], optional: ['psk', 'compactOnly'] },
+
+  // Session organization
+  'session.name': { required: ['name'], optional: [] },
 };
 
 const FIELD_ALIASES = {
@@ -89,6 +92,7 @@ const FIELD_ALIASES = {
   command: 'cmd',
   src: 'from',
   destination: 'to',
+  title: 'name',
 };
 
 export function normalizeBfBatch(rawOps) {
@@ -405,7 +409,7 @@ export function planBfBatch(ops, ctx) {
             vault: ctx.vault,
             cfg: ctx.cfg,
             txState: ctx.txState,
-            txTimeoutMs: ctx.txTimeoutMs,
+            txTimeoutMs: ctx.txTimeoutMs || ctx.cfg?.txTimeoutMs,
             initialOverlay: overlay,
             initialPending: pending,
             dryRun: true,

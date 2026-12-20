@@ -38,8 +38,16 @@ from baffle_modal.ephemeral_vllm import (
     ergo_image,
     hf_vol,
     image as vllm_stable_image,
+    nemochonk_image,
     resolve_gpu_preset,
     vllm_nightly_image,
+)
+from baffle_modal.logprobs_sidecar import (
+    LogprobsUnavailable,
+    check_vllm_http_error_for_logprobs,
+    extract_vllm_choice_logprobs,
+    materialize_candidate_logprob_sidecars,
+    serialize_tokens_compact,
 )
 from baffle_modal.model_specs import get_model_family_spec, resolve_model_repo
 from baffle_modal.vllm_runtime import (
@@ -92,10 +100,15 @@ def ensure_teacher_cached(model_repo: str, hf_token: str = "") -> dict:
     `@app.function` from another `modal.App` is not callable from `baffle-forge-distill`'s
     `local_entrypoint`, which previously raised `ExecutionError: Function has not been hydrated`.
     """
+    os.environ.setdefault("HF_XET_CACHE", "/tmp/hf_xet_cache")
     from huggingface_hub import snapshot_download
 
     t0 = time.monotonic()
-    hf_vol.reload()
+    try:
+        hf_vol.reload()
+    except Exception as exc:
+        if "open files preventing the operation" not in str(exc):
+            raise
     slug_hash = hashlib.sha256(model_repo.encode("utf-8")).hexdigest()[:16]
     marker = Path(f"/cache/hf/.baffle_cached_{slug_hash}")
 
@@ -498,6 +511,7 @@ def _prompt_cache_key(
     reasoning_effort: Any = None,
     temperature: Any = None,
     allow_dsml: bool = False,
+    logprobs_top_k: int = 0,
 ) -> str:
     h = hashlib.sha256()
     kw_tag = json.dumps(chat_template_kwargs or {}, sort_keys=True, separators=(",", ":"))
@@ -508,6 +522,8 @@ def _prompt_cache_key(
         extra += f"|temp={temperature}"
     if allow_dsml:
         extra += "|dsml=1"
+    if logprobs_top_k and int(logprobs_top_k) > 0:
+        extra += f"|lp={int(logprobs_top_k)}"
     h.update(f"{model_repo}|lora={lora_name}|k={samples_per_teacher}|kw={kw_tag}{extra}\0".encode("utf-8"))
     for m in messages or []:
         role = str(m.get("role") or "")
@@ -518,12 +534,19 @@ def _prompt_cache_key(
     return h.hexdigest()[:24]
 
 
-def _is_cacheable_candidates(cands: list[dict[str, Any]], expected_k: int) -> bool:
+def _is_cacheable_candidates(
+    cands: list[dict[str, Any]],
+    expected_k: int,
+    *,
+    require_logprobs: bool = False,
+) -> bool:
     if len(cands) < max(1, expected_k):
         return False
     for c in cands:
         fin = str(c.get("finishReason") or "")
         if fin.startswith("http_") or fin.startswith("err:"):
+            return False
+        if require_logprobs and not c.get("logprobsBlob"):
             return False
     return True
 
@@ -548,6 +571,7 @@ def try_rehydrate_cached_batch_cpu(
     prompts_gz: bytes,
     samples_per_teacher: int = 1,
     lora_name: str = "",
+    logprobs_top_k: int = 0,
 ) -> dict[str, Any]:
     """Zero-GPU pre-check against `/cache/forge_distill_ckpt/...` on `baffle-hf-cache`.
 
@@ -564,6 +588,7 @@ def try_rehydrate_cached_batch_cpu(
     if not prompts or not ckpt_file.is_file():
         return {"complete": False, "rehydrated": 0, "total": len(prompts), "gz": b""}
 
+    want_lp = bool(logprobs_top_k and int(logprobs_top_k) > 0)
     cached_by_hash: dict[str, list[dict[str, Any]]] = {}
     try:
         with open(ckpt_file, "r", encoding="utf-8", newline="\n") as cf:
@@ -574,7 +599,7 @@ def try_rehydrate_cached_batch_cpu(
                     rec = json.loads(raw_ln)
                     ph = rec.get("promptHash")
                     cands = rec.get("candidates") or []
-                    if ph and _is_cacheable_candidates(cands, samples_per_teacher):
+                    if ph and _is_cacheable_candidates(cands, samples_per_teacher, require_logprobs=want_lp):
                         cached_by_hash[ph] = cands
                 except ValueError:
                     continue
@@ -592,6 +617,7 @@ def try_rehydrate_cached_batch_cpu(
             reasoning_effort=item.get("reasoning_effort"),
             temperature=item.get("temperature"),
             allow_dsml=bool(item.get("allow_dsml")),
+            logprobs_top_k=logprobs_top_k,
         )
         if ph in cached_by_hash:
             out_rows.append({"seedId": item["seedId"], "candidates": cached_by_hash[ph]})
@@ -638,12 +664,15 @@ def _run_batch_vllm_impl(
     use_reply_cache: bool = True,
     request_timeout_s: float = 0.0,
     lora_name: str = "",
+    logprobs_top_k: int = 0,
 ) -> bytes:
     import httpx
 
     t0 = time.monotonic()
     family_spec = get_model_family_spec(model_repo)
     variant = select_worker_variant(family_spec)
+    eff_lp_topk = max(0, int(logprobs_top_k or 0))
+    want_lp = eff_lp_topk > 0
 
     # CRITICAL: split strictly on `\n` (NEVER `.splitlines()`!), because JS `JSON.stringify` emits literal
     # Unicode U+2028 / U+2029 / U+0085 / U+000B / U+000C inside string literals, and Python's `.splitlines()`
@@ -675,6 +704,7 @@ def _run_batch_vllm_impl(
             reasoning_effort=p.get("reasoning_effort"),
             temperature=p.get("temperature"),
             allow_dsml=bool(p.get("allow_dsml")),
+            logprobs_top_k=eff_lp_topk,
         )
         for p in prompts
     ]
@@ -690,7 +720,7 @@ def _run_batch_vllm_impl(
                         rec = json.loads(raw_ln)
                         ph = rec.get("promptHash")
                         cands = rec.get("candidates") or []
-                        if ph and _is_cacheable_candidates(cands, samples_per_teacher):
+                        if ph and _is_cacheable_candidates(cands, samples_per_teacher, require_logprobs=want_lp):
                             cached_by_hash[ph] = cands
                     except ValueError:
                         continue
@@ -761,12 +791,14 @@ def _run_batch_vllm_impl(
         serving_merged=serving_merged,
         lora_name=lora_name if serving_lora else "",
         concurrency=concurrency,
+        max_logprobs=eff_lp_topk,
     )
 
     print(
         f"[baffle-distill] Booting batch teacher '{model_repo}' "
         f"(variant={variant}, tp={tp_size}, sm={sm_tag}, vram={total_vram}GiB, ctx={ctx_len}, "
-        f"reasoning={chosen_reasoning_parser or 'think-tag'})...",
+        f"reasoning={chosen_reasoning_parser or 'think-tag'}"
+        f"{f', logprobs_top_k={eff_lp_topk}' if want_lp else ''})...",
         flush=True,
     )
     proc, err_tail = boot_vllm_and_wait_healthy(cmd, vllm_env, port=8001, timeout_s=1800.0)
@@ -779,6 +811,29 @@ def _run_batch_vllm_impl(
     dirty_ckpt_rows = 0
     try:
         boot_s = round(time.monotonic() - t0, 1)
+
+        # 1-token preflight probe when `--logprobs-topk` is active: fail closed immediately if vLLM
+        # ignores `return_tokens_as_token_ids=True` or caps `top_logprobs < eff_lp_topk`.
+        if want_lp:
+            probe_body = {
+                "model": eff_served_model,
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 1,
+                "temperature": 0.0,
+                "logprobs": True,
+                "top_logprobs": eff_lp_topk,
+                "return_tokens_as_token_ids": True,
+            }
+            probe_r = httpx.post("http://127.0.0.1:8001/v1/chat/completions", json=probe_body, timeout=120.0)
+            check_vllm_http_error_for_logprobs(probe_r.status_code, probe_r.text, eff_lp_topk)
+            if probe_r.status_code != 200:
+                raise LogprobsUnavailable(
+                    f"vLLM logprobs preflight probe failed (HTTP {probe_r.status_code}): {probe_r.text[:240]}"
+                )
+            probe_json = probe_r.json()
+            probe_ch = (probe_json.get("choices") or [{}])[0]
+            extract_vllm_choice_logprobs(probe_ch, top_k=eff_lp_topk, usage=probe_json.get("usage"))
+
         sample_payload = build_vllm_chat_payload(
             model=model_repo,
             messages=[],
@@ -787,6 +842,7 @@ def _run_batch_vllm_impl(
             mode="batch",
             explicit_max_tokens=explicit_max_tokens,
             ctx_len=ctx_len,
+            logprobs_top_k=eff_lp_topk,
         )
         eff_max_tok = sample_payload["max_tokens"]
         eff_req_timeout_s = compute_batch_request_timeout_s(
@@ -848,6 +904,7 @@ def _run_batch_vllm_impl(
                             mode="batch",
                             explicit_max_tokens=explicit_max_tokens,
                             ctx_len=ctx_len,
+                            logprobs_top_k=eff_lp_topk,
                         )
                         model_label = f"{model_repo}{f'#s{s_i + 1}' if samples_per_teacher > 1 else ''}"
                         async with sem:
@@ -855,6 +912,8 @@ def _run_batch_vllm_impl(
                                 active_payload = dict(payload)
                                 r = await client.post("http://127.0.0.1:8001/v1/chat/completions", json=active_payload)
                                 if r.status_code == 400:
+                                    if want_lp:
+                                        check_vllm_http_error_for_logprobs(r.status_code, r.text, eff_lp_topk)
                                     clamped = clamp_max_tokens_from_400(r.text)
                                     if clamped is not None and clamped < int(active_payload.get("max_tokens", 8192)):
                                         active_payload["max_tokens"] = clamped
@@ -874,14 +933,22 @@ def _run_batch_vllm_impl(
                                     # surface it explicitly so `scoreDistillCandidate` flags `native-tool-bleed`!
                                     if not text_out.strip() and msg.get("tool_calls"):
                                         text_out = f"<tool_call>{json.dumps(msg['tool_calls'])}</tool_call>"
-                                    cands.append(
-                                        {
-                                            "model": model_label,
-                                            "text": text_out,
-                                            "thinking": msg.get("reasoning_content") or msg.get("reasoning") or "",
-                                            "finishReason": fin_reason,
-                                        }
-                                    )
+                                    cand_obj: dict[str, Any] = {
+                                        "model": model_label,
+                                        "text": text_out,
+                                        "thinking": msg.get("reasoning_content") or msg.get("reasoning") or "",
+                                        "finishReason": fin_reason,
+                                    }
+                                    if want_lp:
+                                        lp_tokens = extract_vllm_choice_logprobs(
+                                            ch,
+                                            top_k=eff_lp_topk,
+                                            usage=usage,
+                                        )
+                                        cand_obj["logprobsBlob"] = serialize_tokens_compact(lp_tokens)
+                                        if isinstance(usage.get("prompt_tokens"), int):
+                                            cand_obj["promptTokens"] = int(usage["prompt_tokens"])
+                                    cands.append(cand_obj)
                                 else:
                                     err_snip = re.sub(r"\s+", " ", (r.text or "").strip())[:220]
                                     if logged_http_errs < 5:
@@ -899,6 +966,9 @@ def _run_batch_vllm_impl(
                                             "finishReason": f"http_{r.status_code}:{err_snip}",
                                         }
                                     )
+                            except LogprobsUnavailable:
+                                # Fail closed: degraded/missing token-ID logprob capture is never softened!
+                                raise
                             except Exception as req_err:
                                 err_snip = re.sub(r"\s+", " ", str(req_err).strip())[:160]
                                 if logged_http_errs < 5:
@@ -919,7 +989,7 @@ def _run_batch_vllm_impl(
                     results[idx] = {"seedId": item["seedId"], "candidates": cands}
 
                     # Stream completed HTTP-200 replies to Modal Volume every 20 prompts (or >= 45s)
-                    if _is_cacheable_candidates(cands, samples_per_teacher):
+                    if _is_cacheable_candidates(cands, samples_per_teacher, require_logprobs=want_lp):
                         async with ckpt_lock:
                             ckpt_fp.write(
                                 json.dumps(
@@ -990,6 +1060,7 @@ def run_vllm_batch_teacher(
     use_reply_cache: bool = True,
     request_timeout_s: float = 0.0,
     lora_name: str = "",
+    logprobs_top_k: int = 0,
 ) -> bytes:
     return _run_batch_vllm_impl(
         model_repo,
@@ -1002,6 +1073,7 @@ def run_vllm_batch_teacher(
         use_reply_cache,
         request_timeout_s,
         lora_name=lora_name,
+        logprobs_top_k=logprobs_top_k,
     )
 
 
@@ -1024,6 +1096,7 @@ def run_vllm_batch_teacher_nightly(
     use_reply_cache: bool = True,
     request_timeout_s: float = 0.0,
     lora_name: str = "",
+    logprobs_top_k: int = 0,
 ) -> bytes:
     return _run_batch_vllm_impl(
         model_repo,
@@ -1036,6 +1109,7 @@ def run_vllm_batch_teacher_nightly(
         use_reply_cache,
         request_timeout_s,
         lora_name=lora_name,
+        logprobs_top_k=logprobs_top_k,
     )
 
 
@@ -1058,6 +1132,7 @@ def run_vllm_batch_teacher_ergo(
     use_reply_cache: bool = True,
     request_timeout_s: float = 0.0,
     lora_name: str = "",
+    logprobs_top_k: int = 0,
 ) -> bytes:
     return _run_batch_vllm_impl(
         model_repo,
@@ -1070,6 +1145,43 @@ def run_vllm_batch_teacher_ergo(
         use_reply_cache,
         request_timeout_s,
         lora_name=lora_name,
+        logprobs_top_k=logprobs_top_k,
+    )
+
+
+@app.function(
+    image=nemochonk_image,
+    gpu="B200:4",
+    memory=393216,
+    ephemeral_disk=524288,
+    volumes={"/cache": hf_vol},
+    timeout=43200,
+)
+def run_vllm_batch_teacher_nemochonk(
+    model_repo: str,
+    tp_size: int,
+    prompts_gz: bytes,
+    samples_per_teacher: int = 1,
+    concurrency: int = 32,
+    max_tokens: int = 24576,
+    explicit_max_tokens: bool = False,
+    use_reply_cache: bool = True,
+    request_timeout_s: float = 0.0,
+    lora_name: str = "",
+    logprobs_top_k: int = 0,
+) -> bytes:
+    return _run_batch_vllm_impl(
+        model_repo,
+        tp_size,
+        prompts_gz,
+        samples_per_teacher,
+        concurrency,
+        max_tokens,
+        explicit_max_tokens,
+        use_reply_cache,
+        request_timeout_s,
+        lora_name=lora_name,
+        logprobs_top_k=logprobs_top_k,
     )
 
 
@@ -1088,6 +1200,8 @@ def main(
     no_reply_cache: bool = False,
     request_timeout_s: float = 0.0,
     per_source_timeout_s: float = 900.0,
+    logprobs_top_k: int = 0,
+    logprobs_dir: str = "",
 ) -> None:
     if getattr(app, "app_id", None):
         print(f"BAFFLE_MODAL_APP_ID {app.app_id}", flush=True)
@@ -1108,6 +1222,20 @@ def main(
     prompts_bytes = Path(prompts_file).read_bytes()
     prompts_gz = gzip.compress(prompts_bytes, compresslevel=6)
     teachers = json.loads(teachers_json)
+    eff_lp_topk = max(0, int(logprobs_top_k or 0))
+    assistant_turn_idx_by_seed: dict[str, int] = {}
+    if eff_lp_topk > 0:
+        for raw_ln in prompts_bytes.decode("utf-8").split("\n"):
+            if not raw_ln.strip():
+                continue
+            try:
+                p_obj = json.loads(raw_ln)
+                prior_asst = sum(
+                    1 for m in (p_obj.get("messages") or []) if isinstance(m, dict) and m.get("role") == "assistant"
+                )
+                assistant_turn_idx_by_seed[str(p_obj.get("seedId") or "")] = prior_asst + 1
+            except ValueError:
+                continue
 
     # Pre-warm all teacher weights on $0-GPU CPU containers first (parallel fan-out, $0 GPU burn).
     # De-duplicate so a repeated teacher repo isn't downloaded twice.
@@ -1130,6 +1258,7 @@ def main(
                 prompts_gz=prompts_gz,
                 samples_per_teacher=samples_per_teacher,
                 lora_name=lora_slug,
+                logprobs_top_k=eff_lp_topk,
             )
             if cpu_hit.get("complete") and cpu_hit.get("gz"):
                 print(
@@ -1149,7 +1278,9 @@ def main(
             modal_gpu, tp_size = resolve_gpu_preset(t.get("gpu") or "1xb200")
             f_spec = get_model_family_spec(m_repo)
             variant = select_worker_variant(f_spec)
-            if variant == "ergo":
+            if variant == "nemochonk":
+                base_fn = run_vllm_batch_teacher_nemochonk
+            elif variant == "ergo":
                 base_fn = run_vllm_batch_teacher_ergo
             elif variant == "nightly":
                 base_fn = run_vllm_batch_teacher_nightly
@@ -1168,6 +1299,7 @@ def main(
                 use_reply_cache=not no_reply_cache,
                 request_timeout_s=request_timeout_s,
                 lora_name=lora_slug,
+                logprobs_top_k=eff_lp_topk,
             )
         for ln in gzip.decompress(res_gz).decode("utf-8").split("\n"):
             if not ln.strip():
@@ -1175,6 +1307,20 @@ def main(
             obj = json.loads(ln)
             sid = obj["seedId"]
             merged_by_seed.setdefault(sid, []).extend(obj.get("candidates") or [])
+
+    if eff_lp_topk > 0:
+        eff_lp_dir = Path(logprobs_dir) if logprobs_dir else (Path(out_file).resolve().parent / "logprobs")
+        manifest = materialize_candidate_logprob_sidecars(
+            merged_by_seed,
+            eff_lp_dir,
+            eff_lp_topk,
+            assistant_turn_index_by_seed=assistant_turn_idx_by_seed,
+        )
+        print(
+            f"[baffle-distill] ✓ Wrote {manifest['total_trajectories']} token-ID logprob sidecar(s) "
+            f"({manifest['total_tokens']} tokens, top_k={eff_lp_topk}) -> {eff_lp_dir}",
+            flush=True,
+        )
 
     out_lines = [
         json.dumps({"seedId": sid, "candidates": cands}, ensure_ascii=False)

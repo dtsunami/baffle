@@ -21,6 +21,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { resolveBaffleHome, listBaffleSessions } from '../session/bootstrap.js';
+import { stripBfOpsForDisplay } from '../harness/parser.js';
 import { listForgeJobs, summarizeForgeTelemetry } from '../forge/client.js';
 import { AdversarialSwitchboard } from '../channels/voice/switchboard.js';
 import { autoProvisionVoipms, rankVoipmsPops } from '../channels/voice/voipms_onboarding.js';
@@ -277,15 +278,210 @@ function readJsonBody(req, maxBytes = 512 * 1024) {
   });
 }
 
+const WEB_KEY_COOKIE_NAME = 'bf_web_sess';
+const WEB_KEY_SESSION_TTL_SEC = 12 * 3600;
+const WEB_AUTH_MAX_ATTEMPTS = 8;
+const WEB_AUTH_WINDOW_MS = 60_000;
+
+function timingSafeStringEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  const ha = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const hb = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(ha, hb) && a.length === b.length;
+}
+
+function isLoopbackBindHost(h) {
+  const clean = String(h || '').trim().toLowerCase();
+  return clean === '127.0.0.1' || clean === 'localhost' || clean === '::1' || clean === '[::1]';
+}
+
+function parseNamedCookie(cookieHeader = '', targetName = WEB_KEY_COOKIE_NAME) {
+  if (!cookieHeader || typeof cookieHeader !== 'string') return '';
+  for (const part of cookieHeader.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq === -1) continue;
+    const k = part.slice(0, eq).trim();
+    if (k === targetName) return part.slice(eq + 1).trim();
+  }
+  return '';
+}
+
+function isSameOriginRequest(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    const origUrl = new URL(String(origin));
+    const reqHost = String(req.headers.host || '').trim().toLowerCase();
+    return Boolean(reqHost) && origUrl.host.toLowerCase() === reqHost;
+  } catch {
+    return false;
+  }
+}
+
+const BAFFLE_FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#070b14"/><rect x="1.5" y="1.5" width="61" height="61" rx="12.5" fill="none" stroke="#203052" stroke-width="1.5"/><path d="M32 10l18 7.5v13.5c0 12-7.6 22.5-18 26-10.4-3.5-18-14-18-26V17.5L32 10z" fill="#111c33" stroke="#38bdf8" stroke-width="3.5"/><path d="M23 27l6 5-6 5" fill="none" stroke="#22c55e" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M33 37h8" fill="none" stroke="#a855f7" stroke-width="3.8" stroke-linecap="round"/></svg>`;
+
+const KEY_SCRUB_BOOTSTRAP_SCRIPT = `<script>(function(){try{if(location.search&&location.search.indexOf('key=')!==-1){var u=new URL(location.href);if(u.searchParams.has('key')){u.searchParams.delete('key');history.replaceState(null,'',u.pathname+u.search+u.hash);}}}catch(e){}})();</script>`;
+
+function injectHtmlKeyScrubber(htmlText) {
+  const idx = htmlText.indexOf('<head>');
+  if (idx !== -1) {
+    return htmlText.slice(0, idx + 6) + '\n' + KEY_SCRUB_BOOTSTRAP_SCRIPT + htmlText.slice(idx + 6);
+  }
+  return KEY_SCRUB_BOOTSTRAP_SCRIPT + htmlText;
+}
+
+function renderWebAuthGateHtml({ targetPath = '/agent.html', tabTitle = 'baffle' } = {}) {
+  const safeTarget = String(targetPath || '/agent.html').replace(/[<>"'&]/g, '');
+  const safeTitle = String(tabTitle || 'baffle').replace(/[<>"'&]/g, '');
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+<title>${safeTitle} — Access Key Required</title>
+<style>
+  :root {
+    --bg: #070b14; --panel: #0e1526; --border: #203052; --text: #e6eefc;
+    --muted: #8ea3c8; --cyan: #38bdf8; --green: #22c55e; --red: #ef4444;
+    --mono: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
+    --sans: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    background: radial-gradient(circle at 20% 0%, #101c38 0%, var(--bg) 60%);
+    color: var(--text); font-family: var(--sans); padding: 20px;
+  }
+  .card {
+    width: 100%; max-width: 460px; background: var(--panel); border: 1px solid var(--border);
+    border-radius: 14px; padding: 26px 28px; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+  }
+  h1 { margin: 0 0 8px; font-size: 19px; display: flex; align-items: center; gap: 8px; }
+  p { margin: 0 0 16px; color: var(--muted); font-size: 13.5px; line-height: 1.5; }
+  code { font-family: var(--mono); color: var(--cyan); background: rgba(56, 189, 248, 0.1); padding: 2px 6px; border-radius: 5px; }
+  input {
+    width: 100%; padding: 11px 13px; border-radius: 8px; border: 1px solid var(--border);
+    background: #060912; color: var(--text); font-family: var(--mono); font-size: 13px; margin-bottom: 12px;
+  }
+  input:focus { outline: none; border-color: var(--cyan); }
+  button {
+    width: 100%; padding: 11px 14px; border-radius: 8px; border: 1px solid rgba(56, 189, 248, 0.45);
+    background: rgba(56, 189, 248, 0.16); color: var(--cyan); font-weight: 700; font-size: 13.5px; cursor: pointer;
+  }
+  button:hover { background: rgba(56, 189, 248, 0.25); }
+  #err { margin-top: 10px; color: var(--red); font-family: var(--mono); font-size: 12px; min-height: 16px; }
+</style>
+</head>
+<body>
+  <form class="card" id="auth-form">
+    <h1>🔒 Baffle Web Workbench</h1>
+    <p>Enter the ephemeral Web GUI access key printed on launch (or run <code>/web</code> in your Baffle terminal) to unlock <code>${safeTarget}</code>.</p>
+    <input type="password" id="inp-key" placeholder="bfw_..." autocomplete="off" autofocus required />
+    <button type="submit">Unlock Session</button>
+    <div id="err"></div>
+  </form>
+  <script>
+    document.getElementById('auth-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const errEl = document.getElementById('err');
+      errEl.textContent = '';
+      const key = document.getElementById('inp-key').value.trim();
+      if (!key) return;
+      try {
+        const res = await fetch('/api/web/auth', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ key }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          errEl.textContent = data.error || ('HTTP ' + res.status);
+          return;
+        }
+        location.reload();
+      } catch (err) {
+        errEl.textContent = String(err.message || err);
+      }
+    });
+  </script>
+</body>
+</html>`;
+}
+
 export async function startMonitorServer({
   host = '127.0.0.1',
   port = 45960,
   home = resolveBaffleHome(),
   session = null,
   applianceMode = false,
+  webKey = undefined,
   fastForTests = false,
   fetchImpl = fetch,
 } = {}) {
+  const rawWebKey = webKey !== undefined ? webKey : process.env.BAFFLE_WEB_KEY;
+  const disableWebAuth =
+    rawWebKey === false || /^(off|none|false|0)$/i.test(String(rawWebKey ?? '').trim());
+  if (!applianceMode && disableWebAuth && !isLoopbackBindHost(host)) {
+    throw new Error(
+      `Refusing to start unauthenticated Web GUI on non-loopback host "${host}" — remove --no-web-auth / BAFFLE_WEB_KEY=off or bind 127.0.0.1.`,
+    );
+  }
+  const webAuthEnabled = !applianceMode && !disableWebAuth;
+  let activeWebKey = webAuthEnabled
+    ? typeof rawWebKey === 'string' && rawWebKey.trim()
+      ? rawWebKey.trim()
+      : `bfw_${crypto.randomBytes(32).toString('base64url')}`
+    : null;
+  let webCookieSecret = crypto.randomBytes(32);
+  const webFailedAttempts = new Map();
+
+  const isWebIpThrottled = (ip) => {
+    const now = Date.now();
+    const rec = webFailedAttempts.get(ip);
+    if (!rec) return false;
+    const recent = rec.filter((t) => now - t < WEB_AUTH_WINDOW_MS);
+    if (recent.length === 0) {
+      webFailedAttempts.delete(ip);
+      return false;
+    }
+    webFailedAttempts.set(ip, recent);
+    return recent.length >= WEB_AUTH_MAX_ATTEMPTS;
+  };
+
+  const recordWebAuthFailure = (ip) => {
+    const now = Date.now();
+    const rec = (webFailedAttempts.get(ip) || []).filter((t) => now - t < WEB_AUTH_WINDOW_MS);
+    rec.push(now);
+    webFailedAttempts.set(ip, rec);
+  };
+
+  const issueWebSessionCookie = () => {
+    const exp = Math.floor(Date.now() / 1000) + WEB_KEY_SESSION_TTL_SEC;
+    const nonce = crypto.randomBytes(12).toString('base64url');
+    const payload = `${exp}.${nonce}`;
+    const sig = crypto.createHmac('sha256', webCookieSecret).update(payload).digest('base64url');
+    return `${WEB_KEY_COOKIE_NAME}=${payload}.${sig}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${WEB_KEY_SESSION_TTL_SEC}`;
+  };
+
+  const clearWebSessionCookie = () =>
+    `${WEB_KEY_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0`;
+
+  const verifyWebSessionCookie = (cookieHeader = '') => {
+    const raw = parseNamedCookie(cookieHeader, WEB_KEY_COOKIE_NAME);
+    if (!raw) return false;
+    const parts = raw.split('.');
+    if (parts.length !== 3) return false;
+    const [expStr, nonce, sig] = parts;
+    const exp = Number(expStr);
+    if (!Number.isFinite(exp) || exp <= Math.floor(Date.now() / 1000)) return false;
+    const expected = crypto
+      .createHmac('sha256', webCookieSecret)
+      .update(`${expStr}.${nonce}`)
+      .digest('base64url');
+    return timingSafeStringEqual(sig, expected);
+  };
+
   const runsDir = path.join(home, 'inference_runs');
   fs.mkdirSync(runsDir, { recursive: true });
   const db = await openTelemetryDb(home);
@@ -406,6 +602,10 @@ export async function startMonitorServer({
   let activeTurnT0 = 0;
   let unsubForge = null;
   let unsubSwitchboard = null;
+  let unsubAgent = null;
+  let unsubSessionName = null;
+  const webApprovals = new Map();
+  let nextWebApprovalId = 1;
 
   const wireSwitchboard = (sb) => {
     unsubSwitchboard?.();
@@ -472,8 +672,151 @@ export async function startMonitorServer({
       if (applianceMode && sess.agent && !sess.agent.approvalHandler) {
         sess.agent.approvalHandler = (req) => approvalQueue.requestApproval(req);
       }
+      if (sess.agent) {
+        unsubAgent?.();
+        const ag = sess.agent;
+        const hyd = (s) => (sess.sanitizer ? sess.sanitizer.hydrate(String(s ?? ''), { includeVault: false }) : String(s ?? ''));
+        const hasTuiListener = () => ag.listenerCount('turn-start') > 1;
+        const onTurnStart = (info) => {
+          if (!hasTuiListener()) {
+            sess.throughput?.startTurn({
+              turn: info?.turn,
+              provider: info?.route || sess.router?.name,
+              model: info?.model || sess.router?.model,
+            });
+          }
+          broadcast({ event: 'agent_turn_start', ...info });
+        };
+        const onThinking = (delta) => {
+          if (!hasTuiListener()) sess.throughput?.record('thinking', delta);
+          broadcast({ event: 'agent_thinking', delta: hyd(delta) });
+        };
+        const onText = (delta) => {
+          if (!hasTuiListener()) sess.throughput?.record('text', delta);
+          broadcast({ event: 'agent_text', delta: hyd(delta) });
+        };
+        const onUsage = (u) => {
+          if (!hasTuiListener()) sess.throughput?.reconcileUsage(u);
+        };
+        const onOpsParsed = (ops) => {
+          if (!hasTuiListener()) sess.throughput?.startOps({ ops: ops.length });
+          const summary = ops
+            .map((o) => `${o.op}${o.path || o.cmd ? `(${hyd(o.path || o.cmd).slice(0, 40)})` : ''}`)
+            .join(', ');
+          broadcast({ event: 'agent_ops', count: ops.length, summary });
+        };
+        const onOpsResult = (out) => {
+          if (!hasTuiListener()) sess.throughput?.endOps();
+          broadcast({ event: 'agent_ops_result', status: out.status });
+        };
+        const onArtifact = (art) => {
+          if (ag.listenerCount('artifact') <= 1 && sess.artifacts) {
+            sess.artifacts.add(art);
+          }
+          broadcast({ event: 'agent_artifact', lang: art.lang });
+        };
+        const onPaste = (entry) => {
+          // Keep paste payloads sentinel-redacted in transcript & Web GUI!
+          broadcast({
+            event: 'agent_paste',
+            n: entry.n,
+            lines: entry.lines,
+            sentinel: entry.sentinel || `[paste #${entry.n}]`,
+            label: entry.label || `paste #${entry.n} (${entry.lines} lines)`,
+            text: entry.redactedText ?? entry.text ?? '',
+          });
+        };
+        const onTurnEnd = ({ text, thinking, ttftMs, durationMs, tps }) => {
+          if (!hasTuiListener()) {
+            sess.throughput?.applyTiming({ ttftMs, durationMs });
+            sess.throughput?.endTurn();
+          }
+          const prose = stripBfOpsForDisplay(hyd(text || ''));
+          broadcast({
+            event: 'agent_turn_end',
+            prose,
+            thinkingChars: (thinking || '').length,
+            ttftMs,
+            durationMs,
+            tps,
+          });
+        };
+        const onTurnPreempted = (info) => {
+          if (!hasTuiListener()) sess.throughput?.endTurn();
+          broadcast({ event: 'agent_turn_preempted', ...info });
+        };
+        const onTxApplied = ({ entries = [] }) => {
+          broadcast({
+            event: 'agent_tx_applied',
+            entries: entries.map((e) => ({
+              seq: e.seq,
+              ok: e.ok,
+              changes: e.changes,
+              output: e.output !== undefined ? hyd(e.output) : undefined,
+              error: e.error ? hyd(e.error) : undefined,
+            })),
+          });
+        };
+        const onApprovalReq = (req) => {
+          const id = `wap_${nextWebApprovalId++}`;
+          webApprovals.set(id, {
+            id,
+            op: req.op,
+            hydratedPreview: req.hydratedPreview || req.op,
+            respond: (decision) => {
+              webApprovals.delete(id);
+              broadcast({ event: 'agent_approvals_updated' });
+              req.respond?.(decision);
+            },
+          });
+          broadcast({ event: 'agent_approval', id, op: req.hydratedPreview || req.op });
+        };
+        const onErr = ({ message }) => broadcast({ event: 'agent_error', message: hyd(message) });
+        const onDone = () => broadcast({ event: 'agent_done' });
+        const onCancel = () => broadcast({ event: 'agent_cancelled' });
+
+        ag.on('turn-start', onTurnStart);
+        ag.on('thinking', onThinking);
+        ag.on('text', onText);
+        ag.on('usage', onUsage);
+        ag.on('ops-parsed', onOpsParsed);
+        ag.on('ops-result', onOpsResult);
+        ag.on('artifact', onArtifact);
+        ag.on('paste', onPaste);
+        ag.on('turn-end', onTurnEnd);
+        ag.on('turn-preempted', onTurnPreempted);
+        ag.on('tx-applied', onTxApplied);
+        ag.on('approval-request', onApprovalReq);
+        ag.on('error', onErr);
+        ag.on('done', onDone);
+        ag.on('cancelled', onCancel);
+        unsubAgent = () => {
+          ag.off('turn-start', onTurnStart);
+          ag.off('thinking', onThinking);
+          ag.off('text', onText);
+          ag.off('usage', onUsage);
+          ag.off('ops-parsed', onOpsParsed);
+          ag.off('ops-result', onOpsResult);
+          ag.off('artifact', onArtifact);
+          ag.off('paste', onPaste);
+          ag.off('turn-end', onTurnEnd);
+          ag.off('turn-preempted', onTurnPreempted);
+          ag.off('tx-applied', onTxApplied);
+          ag.off('approval-request', onApprovalReq);
+          ag.off('error', onErr);
+          ag.off('done', onDone);
+          ag.off('cancelled', onCancel);
+        };
+      }
+      unsubSessionName?.();
+      unsubSessionName =
+        typeof sess.onNameChange === 'function'
+          ? sess.onNameChange(({ name, tabTitle, source }) => {
+              broadcast({ event: 'agent_session_name', name, tabTitle, source });
+            })
+          : null;
     }
-    if (!sess?.modalManager) return;
+    if (typeof sess?.modalManager?.onTelemetry !== 'function') return;
     unsubModal?.();
     unsubModal = sess.modalManager.onTelemetry((ev) => {
       broadcast(ev);
@@ -530,7 +873,7 @@ export async function startMonitorServer({
 
     if (pollTimer) clearInterval(pollTimer);
     pollTimer = setInterval(() => {
-      if (sess.modalManager?.isReady() && sseClients.size > 0) {
+      if (sess.modalManager?.isReady?.() && sseClients.size > 0) {
         sess.modalManager.sampleHardwareTelemetry().catch(() => {});
       }
     }, 1200);
@@ -545,7 +888,7 @@ export async function startMonitorServer({
         'No active Baffle session attached — launch with a prompt/TUI or pass `--modal 1xb200 -m inkling-2-mini --port 45960`.',
       );
     }
-    const adapter = session.modalManager?.isReady()
+    const adapter = session.modalManager?.isReady?.()
       ? session.modalManager.asProviderAdapter()
       : session.router;
 
@@ -637,6 +980,8 @@ export async function startMonitorServer({
 
   const staticPages = new Map([
     ['/', path.join(REPO_ROOT, applianceMode ? 'app.html' : 'serve.html')],
+    ['/agent', path.join(REPO_ROOT, 'agent.html')],
+    ['/agent.html', path.join(REPO_ROOT, 'agent.html')],
     ['/app', path.join(REPO_ROOT, 'app.html')],
     ['/app.html', path.join(REPO_ROOT, 'app.html')],
     ['/serve', path.join(REPO_ROOT, 'serve.html')],
@@ -658,14 +1003,142 @@ export async function startMonitorServer({
       const u = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
       const pathname = u.pathname;
       const clientIp = req.socket?.remoteAddress || '127.0.0.1';
-      const isAuthed = !applianceMode || applianceAuth.verifyRequestCookie(req.headers.cookie || '');
 
-      res.setHeader('access-control-allow-origin', '*');
-      res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
-      res.setHeader('access-control-allow-headers', 'content-type');
+      res.setHeader('x-content-type-options', 'nosniff');
+      res.setHeader('x-frame-options', 'DENY');
+      res.setHeader('referrer-policy', 'no-referrer');
+
+      const isTrapRoute =
+        pathname === '/mcp' ||
+        pathname.startsWith('/mcp/') ||
+        pathname.startsWith('/rpc/') ||
+        pathname.startsWith('/s3/') ||
+        pathname.startsWith('/trap/') ||
+        pathname === '/v1/models' ||
+        pathname === '/v1/chat/completions' ||
+        pathname === '/v1/messages' ||
+        pathname === '/api/tags' ||
+        pathname === '/api/generate' ||
+        pathname === '/v2/models' ||
+        pathname === '/invocations' ||
+        pathname === '/api/web/user/role_permissions' ||
+        pathname === '/api/web/permissions/all';
+
       if (req.method === 'OPTIONS') {
+        if (isTrapRoute) {
+          res.setHeader('access-control-allow-origin', '*');
+          res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
+          res.setHeader('access-control-allow-headers', 'content-type, authorization, mcp-session-id, mcp-protocol-version');
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (!isSameOriginRequest(req)) {
+          res.writeHead(403, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'Cross-origin preflight blocked' }));
+          return;
+        }
         res.writeHead(204);
         res.end();
+        return;
+      }
+
+      // Block cross-origin browser mutations (`Origin` mismatch) on non-trap routes
+      const isExternalWebhookOrCluster =
+        pathname === '/api/deception/ingest' ||
+        pathname === '/api/deception/heartbeat' ||
+        pathname === '/api/sip/sms/webhook';
+      if (!isTrapRoute && !isExternalWebhookOrCluster && req.method !== 'GET' && req.method !== 'HEAD' && !isSameOriginRequest(req)) {
+        res.writeHead(403, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: false, error: 'Cross-origin request blocked' }));
+        return;
+      }
+
+      let isAuthed = false;
+      if (applianceMode) {
+        isAuthed = applianceAuth.verifyRequestCookie(req.headers.cookie || '');
+      } else if (!webAuthEnabled) {
+        isAuthed = true;
+      } else {
+        const authHdr = String(req.headers.authorization || '');
+        const bearerKey = /^Bearer\s+(.+)$/i.exec(authHdr)?.[1]?.trim() || '';
+        const headerKey = String(req.headers['x-baffle-key'] || '').trim();
+        const queryKey = (u.searchParams.get('key') || '').trim();
+        const candidateKey = bearerKey || headerKey || queryKey;
+
+        if (candidateKey) {
+          if (isWebIpThrottled(clientIp)) {
+            res.writeHead(429, { 'content-type': MIME['.json'] });
+            res.end(JSON.stringify({ ok: false, throttled: true, error: 'Too many failed Web GUI key attempts — wait 60s' }));
+            return;
+          }
+          if (timingSafeStringEqual(candidateKey, activeWebKey)) {
+            isAuthed = true;
+            webFailedAttempts.delete(clientIp);
+            if (queryKey) {
+              res.setHeader('set-cookie', issueWebSessionCookie());
+            }
+          } else {
+            recordWebAuthFailure(clientIp);
+          }
+        } else if (verifyWebSessionCookie(req.headers.cookie || '')) {
+          isAuthed = true;
+        }
+      }
+
+      // ── Web GUI Ephemeral Key Auth Endpoints (`/api/web/{status,auth,logout}`) ──
+      if (req.method === 'GET' && pathname === '/api/web/status') {
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            applianceMode,
+            authRequired: applianceMode || webAuthEnabled,
+            authenticated: isAuthed,
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/web/auth') {
+        if (applianceMode) {
+          res.writeHead(400, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'Use /api/appliance/login in appliance mode' }));
+          return;
+        }
+        if (!webAuthEnabled) {
+          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: true, authRequired: false }));
+          return;
+        }
+        if (isWebIpThrottled(clientIp)) {
+          res.writeHead(429, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, throttled: true, error: 'Too many failed Web GUI key attempts — wait 60s' }));
+          return;
+        }
+        const body = await readJsonBody(req);
+        const candidate = String(body.key || '').trim();
+        if (!candidate || !timingSafeStringEqual(candidate, activeWebKey)) {
+          recordWebAuthFailure(clientIp);
+          res.writeHead(401, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'Invalid Web GUI access key' }));
+          return;
+        }
+        webFailedAttempts.delete(clientIp);
+        res.writeHead(200, {
+          'content-type': MIME['.json'],
+          'set-cookie': issueWebSessionCookie(),
+        });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/web/logout') {
+        res.writeHead(200, {
+          'content-type': MIME['.json'],
+          'set-cookie': clearWebSessionCookie(),
+        });
+        res.end(JSON.stringify({ ok: true }));
         return;
       }
 
@@ -727,6 +1200,11 @@ export async function startMonitorServer({
       }
 
       if (req.method === 'POST' && pathname === '/api/appliance/claim') {
+        if (!applianceMode && webAuthEnabled && !isAuthed) {
+          res.writeHead(401, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, authRequired: true, error: 'Web GUI access key required' }));
+          return;
+        }
         if (applianceAuth.isClaimed() && !isAuthed) {
           res.writeHead(403, { 'content-type': MIME['.json'] });
           res.end(JSON.stringify({ ok: false, error: 'Appliance is already claimed — sign in with your passphrase' }));
@@ -896,10 +1374,18 @@ export async function startMonitorServer({
         return;
       }
 
-      // Enforce LAN authentication on all `/api/*` routes in `applianceMode`
-      if (applianceMode && pathname.startsWith('/api/') && !isAuthed) {
+      // Enforce authentication on all protected `/api/*` routes in both `applianceMode` and Web GUI key mode
+      if ((applianceMode || webAuthEnabled) && pathname.startsWith('/api/') && !isAuthed) {
         res.writeHead(401, { 'content-type': MIME['.json'] });
-        res.end(JSON.stringify({ ok: false, error: 'Authentication required' }));
+        res.end(
+          JSON.stringify({
+            ok: false,
+            authRequired: true,
+            error: applianceMode
+              ? 'Authentication required'
+              : 'Web GUI access key required — open the ?key=... URL printed by Baffle or POST /api/web/auth',
+          }),
+        );
         return;
       }
 
@@ -1604,9 +2090,408 @@ export async function startMonitorServer({
         return;
       }
 
+      // Unauthenticated favicon route so browser tabs always render the Baffle shield icon (even on auth gate)
+      if (req.method === 'GET' && (pathname === '/favicon.svg' || pathname === '/favicon.ico')) {
+        res.writeHead(200, {
+          'content-type': 'image/svg+xml',
+          'cache-control': 'public, max-age=86400',
+        });
+        res.end(BAFFLE_FAVICON_SVG);
+        return;
+      }
+
+      // ── Live Agent Web Workbench APIs (`/agent.html`) ──
+      if (req.method === 'GET' && pathname === '/api/agent/state') {
+        if (!session) {
+          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'No active Baffle session attached' }));
+          return;
+        }
+        const [{ analyzeSessionContext }, { byModel }, { suggestName }] = await Promise.all([
+          import('../session/perf_context.js'),
+          import('../ui/throughput.js'),
+          import('../context/artifacts.js'),
+        ]);
+        const hyd = (s) => (session.sanitizer ? session.sanitizer.hydrate(String(s ?? ''), { includeVault: false }) : String(s ?? ''));
+        const ctx = analyzeSessionContext(session);
+        const mSt = session.modalManager?.status?.() || {};
+
+        // Load persisted transcript entries (keeping `paste` entries strictly sentinel-redacted!)
+        const transcriptItems = [];
+        if (session.dir) {
+          const tf = path.join(session.dir, 'transcript.jsonl');
+          if (fs.existsSync(tf)) {
+            const rawLines = fs.readFileSync(tf, 'utf8').split(/\r?\n/).filter(Boolean).slice(-200);
+            for (const ln of rawLines) {
+              try {
+                const ev = JSON.parse(ln);
+                if (ev.type === 'paste') {
+                  const rawBody = String(ev.redactedText ?? ev.text ?? '').replace(/^\[paste\s*#\d+\]\r?\n?/i, '');
+                  const pNum = Number(ev.n) || 1;
+                  const pLines = Number(ev.lines) || (rawBody ? rawBody.split(/\r?\n/).length : 0);
+                  transcriptItems.push({
+                    role: 'paste',
+                    n: pNum,
+                    lines: pLines,
+                    sentinel: ev.sentinel || `[paste #${pNum}]`,
+                    text: rawBody,
+                    meta: `${pLines} lines · redacted`,
+                  });
+                } else if (ev.type === 'user' && ev.text) {
+                  transcriptItems.push({ role: 'user', text: hyd(ev.text), meta: 'prompt' });
+                } else if (ev.type === 'steered' && ev.text) {
+                  transcriptItems.push({ role: 'user', text: `[steer] ${hyd(ev.text)}`, meta: 'steer' });
+                } else if (ev.type === 'assistant' && ev.text) {
+                  const prose = stripBfOpsForDisplay(hyd(ev.text));
+                  if (prose) {
+                    transcriptItems.push({
+                      role: 'assistant',
+                      text: prose,
+                      meta: `${ev.tps || 0} tok/s · ttft ${ev.ttftMs || 0}ms`,
+                    });
+                  }
+                } else if (ev.type === 'operator-tx') {
+                  transcriptItems.push({
+                    role: 'tx',
+                    text: ev.ok
+                      ? `✓ tx: ${(ev.changes || []).length} file(s) changed\n${hyd(ev.output ?? '')}`
+                      : `✗ tx threw: ${hyd(ev.error || '')}`,
+                    meta: 'tx',
+                  });
+                } else if (ev.type === 'operator-shell') {
+                  transcriptItems.push({ role: 'user', text: `$ ${hyd(ev.cmd || '')}`, meta: 'shell' });
+                  transcriptItems.push({
+                    role: ev.exitCode === 0 ? 'shell' : 'error',
+                    text: hyd(ev.output || `(exit ${ev.exitCode})`),
+                    meta: `${ev.durationMs || 0}ms`,
+                  });
+                }
+              } catch {
+                /* skip malformed line */
+              }
+            }
+          }
+        }
+
+        const pastesList = [];
+        if (session.pastes?.items instanceof Map) {
+          for (const [id, p] of session.pastes.items.entries()) {
+            const red = session.sanitizer
+              ? session.sanitizer.scrub(String(p.redactedText ?? p.text ?? ''))
+              : String(p.redactedText ?? p.text ?? '');
+            pastesList.push({
+              n: id,
+              lines: p.lines || (red ? red.split(/\r?\n/).length : 0),
+              sentinel: `[paste #${id}]`,
+              committed: Boolean(p.committed),
+              text: red,
+            });
+          }
+        }
+
+        const sessionName = session.name || '';
+        const tabTitle = session.tabTitle || (sessionName ? `baffle-${sessionName}` : 'baffle');
+
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            sessionId: session.id,
+            sessionName,
+            tabTitle,
+            busy: Boolean(session.agent?.busy),
+            inThinking: Boolean(session.agent?.inThinkingPhase),
+            provider: session.router?.name || '',
+            model: session.router?.model || '',
+            vaultUnlocked: Boolean(session.vault?.unlocked),
+            obfuscateLevel: session.sanitizer?.level || 'pii',
+            symbolCount: session.sanitizer?.symbolCount || 0,
+            budgets: {
+              thinkBudget: mSt.thinkBudgetTokens ?? session.cfg?.thinkBudget ?? null,
+              maxTokens: mSt.maxTokensOverride ?? session.cfg?.maxTokens ?? 16384,
+            },
+            specSummary: mSt.lastHw || null,
+            context: {
+              ...ctx,
+              segments: (ctx.segments || []).map((s) => ({
+                ...s,
+                // Keep paste segments redacted in GUI context preview too!
+                preview: s.kind === 'paste' ? s.preview : hyd(s.preview),
+              })),
+            },
+            pastes: pastesList,
+            transcript: transcriptItems,
+            throughput: session.throughput
+              ? {
+                  snapshot: session.throughput.snapshot(),
+                  session: session.throughput.sessionSummary(),
+                  byModel: byModel(session.throughput.turns),
+                }
+              : null,
+            artifacts: (session.artifacts?.items || []).map((a) => ({
+              ...a,
+              text: hyd(a.text),
+              suggestedPath: suggestName(a),
+            })),
+            txStateKeys: session.agent?.txSnapshot ? session.agent.txSnapshot().stateKeys : [],
+            approvals: [...webApprovals.values()].map(({ id, op, hydratedPreview }) => ({
+              id,
+              op,
+              hydratedPreview,
+            })),
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/agent/paste') {
+        if (!session) {
+          res.writeHead(400, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'No active session' }));
+          return;
+        }
+        const body = await readJsonBody(req);
+        const rawText = String(body.text ?? '');
+        if (!session.pastes || typeof session.pastes.capture !== 'function') {
+          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: true, captured: false }));
+          return;
+        }
+        const cap = session.pastes.capture(rawText, { sanitizer: session.sanitizer });
+        if (!cap) {
+          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: true, captured: false }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            captured: true,
+            n: cap.n,
+            lines: cap.lines,
+            sentinel: cap.sentinel,
+            placeholder: cap.placeholder,
+            redactedText: cap.redactedText,
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/agent/name') {
+        if (!session) {
+          res.writeHead(400, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'No active session' }));
+          return;
+        }
+        const body = await readJsonBody(req);
+        const rawName = String(body.name ?? '').trim();
+        const updated =
+          typeof session.setName === 'function'
+            ? session.setName(rawName, { source: 'web' })
+            : {
+                name: rawName.replace(/^baffle-/i, '').trim(),
+                tabTitle: rawName ? `baffle-${rawName.replace(/^baffle-/i, '').trim()}` : 'baffle',
+              };
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, name: updated.name, tabTitle: updated.tabTitle }));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/agent/send') {
+        if (!session) {
+          res.writeHead(400, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'No active session' }));
+          return;
+        }
+        const body = await readJsonBody(req);
+        const text = String(body.text || '').trim();
+        if (!text) {
+          res.writeHead(400, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'Empty message' }));
+          return;
+        }
+        if (text.startsWith('/')) {
+          const { handleSlashCommand } = await import('../ui/commands.js');
+          const outLines = [];
+          await handleSlashCommand(text, {
+            session,
+            push: (m) => outLines.push(m.text),
+            exit: () => {},
+          });
+          const joined = outLines.join('\n');
+          session.webEvents?.emit('transcript', { role: 'system', text: `[web ${text}]\n${joined}` });
+          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              commandOutput: joined,
+              sessionName: session.name || '',
+              tabTitle: session.tabTitle || 'baffle',
+            }),
+          );
+          return;
+        }
+        if (session.agent.busy) {
+          const interrupt = text.startsWith('!');
+          const steerRaw = interrupt ? text.slice(1).trim() : text;
+          if (!steerRaw) {
+            const cut = session.agent.actNow();
+            res.writeHead(200, { 'content-type': MIME['.json'] });
+            res.end(JSON.stringify(cut));
+            return;
+          }
+          const consumedSteer =
+            session.pastes && typeof session.pastes.consume === 'function'
+              ? session.pastes.consume(steerRaw, { sanitizer: session.sanitizer })
+              : { text: steerRaw, pastes: [] };
+          const st = session.agent.steer(consumedSteer.text, {
+            interrupt,
+            pastes: consumedSteer.pastes,
+          });
+          const steerDisplay = `${st.preempted ? '[!steer]' : '[steer]'} ${st.text}`;
+          broadcast({ event: 'agent_user', text: steerDisplay, kind: 'steer' });
+          session.webEvents?.emit('transcript', { role: 'user', text: `[web] ${steerDisplay}` });
+          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: true, steered: true, ...st }));
+          return;
+        }
+        const consumedPrompt =
+          session.pastes && typeof session.pastes.consume === 'function'
+            ? session.pastes.consume(text, { sanitizer: session.sanitizer })
+            : { text, pastes: [] };
+        const cleanDisplay = session.sanitizer
+          ? session.sanitizer.hydrate(session.sanitizer.scrub(consumedPrompt.text), { includeVault: false })
+          : consumedPrompt.text;
+        broadcast({ event: 'agent_user', text: cleanDisplay, kind: 'prompt' });
+        session.webEvents?.emit('transcript', { role: 'user', text: `[web] ${cleanDisplay}` });
+        session.agent.run(consumedPrompt.text, { pastes: consumedPrompt.pastes }).catch((err) => {
+          broadcast({ event: 'agent_error', message: String(err?.message || err) });
+        });
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, started: true, text: cleanDisplay }));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/agent/cancel') {
+        session?.agent?.cancel?.();
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/agent/act-now') {
+        const body = await readJsonBody(req);
+        const out = session?.agent ? session.agent.actNow(body.note || '') : { ok: false, reason: 'no session' };
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify(out));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/agent/budget') {
+        const body = await readJsonBody(req);
+        const { applyBaffleBudgetControl, parseOutBudget, parseThinkBudget } = await import('../ui/budgets.js');
+        const payload = { action: 'set_budgets' };
+        if (body.thinkBudget !== undefined) payload.thinkBudget = parseThinkBudget(body.thinkBudget);
+        if (body.maxTokens !== undefined) payload.maxTokens = parseOutBudget(body.maxTokens);
+        const ctrl = applyBaffleBudgetControl(session, payload);
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, ...ctrl }));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/agent/approve') {
+        const body = await readJsonBody(req);
+        const entry = webApprovals.get(String(body.id || ''));
+        if (!entry) {
+          res.writeHead(404, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'Approval already settled or not found' }));
+          return;
+        }
+        if (body.enableYolo && session?.cfg) session.cfg.yolo = true;
+        const editedOp =
+          body.editedCmd && entry.op?.op === 'shell' ? { ...entry.op, cmd: String(body.editedCmd) } : undefined;
+        entry.respond({
+          allow: Boolean(body.allow),
+          enabledYolo: Boolean(body.enableYolo),
+          ...(editedOp ? { editedOp } : {}),
+          reason: body.allow ? '' : 'denied via Agent Web GUI',
+        });
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/agent/context') {
+        const body = await readJsonBody(req);
+        const { dropContextSegment, pinContextSegment, runManualCompact } = await import('../session/perf_context.js');
+        let result = { ok: true };
+        if (body.action === 'pin') {
+          result = { ok: pinContextSegment(session, body.index, body.pinned !== false) };
+        } else if (body.action === 'drop') {
+          result = dropContextSegment(session, body.index);
+        } else if (body.action === 'compact') {
+          result = { ok: true, ...runManualCompact(session) };
+        } else if (body.action === 'drop-pastes') {
+          session?.pastes?.items?.clear?.();
+        }
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify(result));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/agent/artifacts/save') {
+        const body = await readJsonBody(req);
+        const saved = session.artifacts.save(Number(body.n), String(body.path || ''), session);
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, saved }));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/agent/tx') {
+        const body = await readJsonBody(req);
+        const out = session.agent.runOperatorTx(String(body.code || ''));
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, ...out }));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/agent/shell') {
+        if (!session || session.agent.busy) {
+          res.writeHead(409, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'Wait for active model turn to finish before running shell command' }));
+          return;
+        }
+        const body = await readJsonBody(req);
+        const r = await session.agent.runOperatorShell(String(body.cmd || ''));
+        const combined = [r.stdout?.trimEnd(), r.stderr?.trimEnd()].filter(Boolean).join('\n');
+        const hydrated = session.sanitizer ? session.sanitizer.hydrate(combined, { includeVault: false }) : combined;
+        session.webEvents?.emit('transcript', { role: 'user', kind: 'shell', text: body.cmd });
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: r.ok, exitCode: r.exitCode, durationMs: r.durationMs, output: hydrated }));
+        return;
+      }
+
       const pageFile = staticPages.get(pathname);
       if (req.method === 'GET' && pageFile && fs.existsSync(pageFile)) {
+        if (webAuthEnabled && !isAuthed) {
+          res.writeHead(401, {
+            'content-type': 'text/html; charset=utf-8',
+            'cache-control': 'no-store',
+          });
+          res.end(renderWebAuthGateHtml({ targetPath: pathname }));
+          return;
+        }
         const ext = path.extname(pageFile);
+        if (webAuthEnabled && ext === '.html') {
+          const htmlRaw = fs.readFileSync(pageFile, 'utf8');
+          res.writeHead(200, {
+            'content-type': 'text/html; charset=utf-8',
+            'cache-control': 'no-store',
+          });
+          res.end(injectHtmlKeyScrubber(htmlRaw));
+          return;
+        }
         res.writeHead(200, {
           'content-type': MIME[ext] || 'text/html; charset=utf-8',
           'cache-control': 'no-cache',
@@ -1633,16 +2518,68 @@ export async function startMonitorServer({
   const displayHost = host === '0.0.0.0' ? '127.0.0.1' : host;
   const url = `http://${displayHost}:${actualPort}`;
 
+  const withKey = (targetPath = '/agent.html') => {
+    const normPath = targetPath.startsWith('/') ? targetPath : `/${targetPath}`;
+    return activeWebKey ? `${url}${normPath}?key=${encodeURIComponent(activeWebKey)}` : `${url}${normPath}`;
+  };
+
+  const rotateWebKey = (customKey) => {
+    if (!webAuthEnabled) return null;
+    activeWebKey =
+      typeof customKey === 'string' && customKey.trim()
+        ? customKey.trim()
+        : `bfw_${crypto.randomBytes(32).toString('base64url')}`;
+    webCookieSecret = crypto.randomBytes(32);
+    webFailedAttempts.clear();
+    for (const c of sseClients) {
+      try {
+        c.end();
+      } catch {
+        /* ignore */
+      }
+    }
+    sseClients.clear();
+    return activeWebKey;
+  };
+
   return {
     host,
     port: actualPort,
     url,
+    webAuthEnabled,
+    get webKey() {
+      return activeWebKey;
+    },
+    get authHeaders() {
+      return activeWebKey ? { authorization: `Bearer ${activeWebKey}` } : {};
+    },
+    withKey,
+    rotateWebKey,
+    agentUrl: `${url}/agent.html`,
     appUrl: `${url}/app.html`,
     serveUrl: `${url}/serve.html`,
     labUrl: `${url}/lab.html`,
     forgeUrl: `${url}/forge.html`,
     sipUrl: `${url}/sip.html`,
     templateUrl: `${url}/template.html`,
+    get agentAuthUrl() {
+      return withKey('/agent.html');
+    },
+    get serveAuthUrl() {
+      return withKey('/serve.html');
+    },
+    get labAuthUrl() {
+      return withKey('/lab.html');
+    },
+    get forgeAuthUrl() {
+      return withKey('/forge.html');
+    },
+    get sipAuthUrl() {
+      return withKey('/sip.html');
+    },
+    get templateAuthUrl() {
+      return withKey('/template.html');
+    },
     applianceAuth,
     approvalQueue,
     ddnsUpdater,
@@ -1654,6 +2591,8 @@ export async function startMonitorServer({
     close: async () => {
       if (pollTimer) clearInterval(pollTimer);
       ddnsUpdater.stop();
+      unsubAgent?.();
+      unsubSessionName?.();
       unsubModal?.();
       unsubForge?.();
       unsubSwitchboard?.();

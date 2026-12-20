@@ -17,6 +17,7 @@ import { getModelSpec, resolveHfModelId } from '../baffle/model_specs.js';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..');
 const DEEPSEEK_JINJA_PATH = path.join(REPO_ROOT, 'baffle_modal', 'templates', 'baffle_deepseek_v41.jinja');
+const NEMOCHONK_JINJA_PATH = path.join(REPO_ROOT, 'baffle_modal', 'templates', 'baffle_nemochonk_v15.jinja');
 const MODEL_SPECS_PY_PATH = path.join(REPO_ROOT, 'baffle_modal', 'model_specs.py');
 
 let cachedSovereignChatml = null;
@@ -30,6 +31,10 @@ function loadSovereignChatmlSource() {
 
 export function loadBaffleDeepseekV41Jinja() {
   return fs.readFileSync(DEEPSEEK_JINJA_PATH, 'utf8');
+}
+
+export function loadBaffleNemochonkV15Jinja() {
+  return fs.readFileSync(NEMOCHONK_JINJA_PATH, 'utf8');
 }
 
 export const CHAT_TEMPLATE_CATALOG = {
@@ -98,6 +103,48 @@ export const CHAT_TEMPLATE_CATALOG = {
       { key: 'enable_tx', type: 'boolean', default: true, desc: 'Enable Copy-on-Write V8 `tx` Code Mode' },
       { key: 'enable_engineer', type: 'boolean', default: true, desc: 'Enable concluding `Next Steps` CLI runargs block' },
       { key: 'enable_thinking', type: 'boolean', default: true, desc: '`true` prefills `<think>\\n`; `false` prefills `<think>\\n\\n</think>\\n`' },
+    ],
+  },
+  'baffle-nemochonk-v15': {
+    id: 'baffle-nemochonk-v15',
+    label: 'Baffle Tekken-v15 NemoChonk (`baffle_nemochonk_v15.jinja`)',
+    family: 'nemochonk_moe',
+    defaultModel: 'mistralai/NemoChonk-Flash-422B-A24B-Preview',
+    fileName: 'baffle_nemochonk_v15.jinja',
+    specialTokens: [
+      '<s>',
+      '</s>',
+      '[SYSTEM_PROMPT]',
+      '[/SYSTEM_PROMPT]',
+      '[INST]',
+      '[/INST]',
+      '[MODEL_SETTINGS]',
+      '[/MODEL_SETTINGS]',
+      '[THINK]',
+      '[/THINK]',
+    ],
+    highlights: [
+      {
+        title: 'Control-Token-Exact Tekken v15 Lexing (`IDs 1..37`)',
+        why: 'Compiles `[SYSTEM_PROMPT]`, `[INST]`, `[MODEL_SETTINGS]`, and `[THINK]` directly to pretrained Tekken v15 control IDs via `--tokenizer-mode baffle_mistral` with zero BPE fragmentation.',
+      },
+      {
+        title: 'Observation-Aware `[THINK]...[/THINK]` Episode Retention + Tail `<turn_mode />`',
+        why: 'Keeps active-episode reasoning alive across `bf_results` steps while sharing 99%+ prefix KV blocks across 32-128 parallel Boost leaves.',
+      },
+      {
+        title: 'Native `low | high | max` Effort + `:nocot` `[THINK][/THINK]` Fast Scout',
+        why: 'Stamps `[MODEL_SETTINGS]{"reasoning_effort": "..."}[/MODEL_SETTINGS]` at the generation tail and pre-closes `[THINK][/THINK]` when `enable_thinking=false`.',
+      },
+    ],
+    switches: [
+      { key: 'enable_ops', type: 'boolean', default: true, desc: 'Enable fenced `bf_ops` + `--baffle:NAME--` payloads' },
+      { key: 'enable_tx', type: 'boolean', default: true, desc: 'Enable Copy-on-Write V8 `tx` sandbox' },
+      { key: 'enable_engineer', type: 'boolean', default: false, desc: 'Enable concluding `Next Steps` CLI runargs block' },
+      { key: 'enable_thinking', type: 'boolean', default: true, desc: '`true` opens `[THINK]`; `false` pre-closes `[THINK][/THINK]` (`:nocot`)' },
+      { key: 'reasoning_effort', type: 'enum', default: 'high', options: ['low', 'high', 'max'], desc: 'NemoChonk Tekken v15 effort (`low` | `high` | `max`)' },
+      { key: 'tail_turn_mode', type: 'boolean', default: true, desc: 'Append `<turn_mode ... />` inside final `[INST]` block' },
+      { key: 'agentic_mode', type: 'enum', default: 'boost', options: ['', 'solo', 'boost', 'shard'], desc: 'Stamp `agentic="..."` on `<harness_mode>`' },
     ],
   },
 };
@@ -260,6 +307,9 @@ export function resolveTemplateIdForModel(modelOrTemplateId = 'deepseek-v4.1-fla
   if (CHAT_TEMPLATE_CATALOG[raw]) return raw;
   const hf = resolveHfModelId(raw).toLowerCase();
   const spec = getModelSpec(hf);
+  if (hf.includes('nemochonk') || hf.includes('mistral-5') || spec?.family === 'nemochonk_moe') {
+    return 'baffle-nemochonk-v15';
+  }
   if (hf.includes('deepseek') || hf.includes('kimi') || spec?.family === 'deepseek_frontier') {
     return 'baffle-deepseek-v41';
   }
@@ -269,14 +319,140 @@ export function resolveTemplateIdForModel(modelOrTemplateId = 'deepseek-v4.1-fla
 export function getTemplateEntry(modelOrTemplateId = 'baffle-deepseek-v41') {
   const tid = resolveTemplateIdForModel(modelOrTemplateId);
   const meta = CHAT_TEMPLATE_CATALOG[tid];
-  const source = tid === 'baffle-deepseek-v41' ? loadBaffleDeepseekV41Jinja() : loadSovereignChatmlSource();
+  const source =
+    tid === 'baffle-deepseek-v41'
+      ? loadBaffleDeepseekV41Jinja()
+      : tid === 'baffle-nemochonk-v15'
+        ? loadBaffleNemochonkV15Jinja()
+        : loadSovereignChatmlSource();
   return { ...meta, source };
 }
 
+function normalizeNemochonkEffortJs(raw) {
+  if (raw === undefined || raw === null || raw === '') return { effort: 'high', zeroCot: false };
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    if (raw <= 0) return { effort: 'low', zeroCot: true };
+    if (raw <= 30) return { effort: 'low', zeroCot: false };
+    if (raw >= 76) return { effort: 'max', zeroCot: false };
+    return { effort: 'high', zeroCot: false };
+  }
+  const s = String(raw).trim().toLowerCase();
+  if (s === 'none' || s === '0' || s === 'off') return { effort: 'low', zeroCot: true };
+  if (s === 'minimal' || s === 'low') return { effort: 'low', zeroCot: false };
+  if (s === 'max' || s === 'xhigh') return { effort: 'max', zeroCot: false };
+  if (/^\d+$/.test(s)) return normalizeNemochonkEffortJs(Number(s));
+  return { effort: 'high', zeroCot: false };
+}
+
+function renderNemochonkV15Preview({ messages = [], kwargs = {}, addGenerationPrompt = true }) {
+  const hasSys = messages.length > 0 && messages[0]?.role === 'system';
+  const rawSys = hasSys ? String(messages[0]?.content || '') : '';
+  const hdr = synthesizeHarnessHeader(rawSys, kwargs);
+  const { effort: ncEffort, zeroCot } = normalizeNemochonkEffortJs(kwargs.reasoning_effort);
+  const effThink = kwargs.enable_thinking !== undefined ? Boolean(kwargs.enable_thinking) : !zeroCot;
+  const effTail = kwargs.tail_turn_mode !== false;
+  const dropCot = kwargs.drop_thinking !== false;
+
+  let lastHumanIdx = -1;
+  let lastUserIdx = -1;
+  messages.forEach((m, idx) => {
+    if (m.role === 'user') {
+      lastUserIdx = idx;
+      const txt = typeof m.content === 'string' ? m.content : '';
+      if (!isBaffleObsText(txt)) lastHumanIdx = idx;
+    }
+  });
+
+  const segments = [];
+  const pushSeg = (text, kind, train = false, note = '') => {
+    if (text) segments.push({ text, kind, train, note });
+  };
+
+  pushSeg('<s>', 'special', false, 'Tekken v15 BOS (id=1)');
+  if (hasSys || hdr.synthesizedTag) {
+    pushSeg('[SYSTEM_PROMPT]', 'special', false, 'Tekken v15 System Open (id=17)');
+    pushSeg(hdr.text, 'system', false, 'Prefix-invariant system header');
+    pushSeg('[/SYSTEM_PROMPT]', 'special', false, 'Tekken v15 System Close (id=18)');
+  }
+
+  const turnRole = String(kwargs.turn_role || '').trim();
+  const turnLens = String(kwargs.turn_lens || '').trim();
+  const showTail = effTail && (Boolean(turnRole) || Boolean(turnLens) || ['boost', 'shard'].includes(hdr.effAg));
+
+  messages.forEach((m, idx) => {
+    if (idx === 0 && hasSys) return;
+    const body = typeof m.content === 'string' ? m.content : '';
+    if (m.role === 'user') {
+      const isObs = isBaffleObsText(body);
+      pushSeg('[INST]', 'special', false, 'Tekken v15 User Open (id=3)');
+      pushSeg(body, isObs ? 'observation' : 'user', false);
+      if (showTail && idx === lastUserIdx) {
+        const r = turnRole || 'candidate';
+        const lAttr = turnLens ? ` lens="${turnLens}"` : '';
+        pushSeg(
+          `\n<turn_mode effort="${ncEffort}" think="${effThink ? 'on' : 'off'}" role="${r}"${lAttr} />`,
+          'tail-mode',
+          false,
+          'Tail leaf diversification',
+        );
+      }
+      pushSeg('[/INST]', 'special', false, 'Tekken v15 User Close (id=4)');
+    } else if (m.role === 'assistant') {
+      const keepCot = !dropCot || idx > lastHumanIdx;
+      const supervised = !m.wo_eos;
+      const histEffort = ['low', 'high', 'max'].includes(m.reasoning_effort) ? m.reasoning_effort : 'high';
+      pushSeg('[MODEL_SETTINGS]', 'special', false, 'Tekken v15 ModelSettings Open (id=36)');
+      pushSeg(`{"reasoning_effort": "${histEffort}"}`, 'effort-sys', false);
+      pushSeg('[/MODEL_SETTINGS]', 'special', false, 'Tekken v15 ModelSettings Close (id=37)');
+      if (keepCot && m.reasoning_content) {
+        pushSeg('[THINK]', 'special', supervised, 'Tekken v15 Think Open (id=34)');
+        pushSeg(m.reasoning_content, 'cot', supervised);
+        pushSeg('[/THINK]', 'special', supervised, 'Tekken v15 Think Close (id=35)');
+      }
+      if (body) pushSeg(body, 'assistant', supervised);
+      if (!m.wo_eos) pushSeg('</s>', 'special', true, 'Tekken v15 EOS (id=2)');
+    }
+  });
+
+  if (addGenerationPrompt) {
+    pushSeg('[MODEL_SETTINGS]', 'special', false, 'Tekken v15 ModelSettings Open (id=36)');
+    pushSeg(`{"reasoning_effort": "${ncEffort}"}`, 'effort-sys', false);
+    pushSeg('[/MODEL_SETTINGS]', 'special', false, 'Tekken v15 ModelSettings Close (id=37)');
+    if (kwargs.prefill_thinking) {
+      pushSeg('[THINK]', 'special', false);
+      pushSeg(kwargs.prefill_thinking, 'cot', false);
+      pushSeg('[/THINK]', 'special', false);
+    } else if (!effThink) {
+      pushSeg('[THINK]', 'special', false);
+      pushSeg('[/THINK]', 'special', false, ':nocot pre-closed think');
+    } else {
+      pushSeg('[THINK]', 'special', false, 'Opens [THINK] CoT');
+    }
+    if (kwargs.prefill_assistant) pushSeg(kwargs.prefill_assistant, 'assistant', false);
+  }
+
+  const rendered = segments.map((s) => s.text).join('');
+  const estTokens = Math.max(1, Math.ceil(rendered.length / 3.6));
+  const totalBlocks = Math.max(1, Math.ceil(estTokens / 16));
+  return {
+    templateId: 'baffle-nemochonk-v15',
+    rendered,
+    segments,
+    stats: {
+      chars: rendered.length,
+      estTokens,
+      pagedBlocks16: totalBlocks,
+      sharedPrefixBlocks: Math.max(0, totalBlocks - 2),
+      sharedPrefixPct: 98.5,
+      lastHumanUserIdx: lastHumanIdx,
+      tailTurnModeActive: showTail,
+    },
+  };
+}
+
 /**
- * Pure-JS mirror of `baffle_deepseek_v41.jinja` & `sovereign_chatml.jinja` returning both the
- * exact rendered string AND structured semantic segments (for Hugging Face-style token/block/loss
- * inspection in CLI and `/template.html` without requiring a Python subprocess in the browser!).
+ * Pure-JS mirror of `baffle_deepseek_v41.jinja`, `baffle_nemochonk_v15.jinja`, & `sovereign_chatml.jinja`
+ * returning both the exact rendered string AND structured semantic segments.
  */
 export function renderChatTemplatePreview({
   templateId = 'baffle-deepseek-v41',
@@ -286,6 +462,9 @@ export function renderChatTemplatePreview({
   stock1214Comparison = false,
 } = {}) {
   const tid = resolveTemplateIdForModel(templateId);
+  if (tid === 'baffle-nemochonk-v15') {
+    return renderNemochonkV15Preview({ messages, kwargs, addGenerationPrompt });
+  }
   if (tid === 'sovereign-chatml') {
     return renderSovereignChatmlPreview({ messages, kwargs, addGenerationPrompt });
   }

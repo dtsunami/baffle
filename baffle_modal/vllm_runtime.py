@@ -34,8 +34,12 @@ from baffle_modal.model_specs import (
     normalize_harness_template_kwargs,
     resolve_baffle_chat_template_for_family,
 )
+from baffle_modal.nemochonk_template import (
+    install_nemochonk_sitecustomize_hook,
+    normalize_nemochonk_reasoning_effort,
+)
 
-WorkerVariant = Literal["ergo", "nightly", "stable"]
+WorkerVariant = Literal["ergo", "nemochonk", "nightly", "stable"]
 VllmServeMode = Literal["interactive", "batch"]
 
 DEFAULT_BAD_WORDS: tuple[str, ...] = (
@@ -59,6 +63,8 @@ ALWAYS_REASONING_BATCH_MAX_TOKENS_FLOOR = 24576
 
 def select_worker_variant(family_spec: ModelFamilySpec) -> WorkerVariant:
     """Select the Modal container image variant required to boot `family_spec`."""
+    if getattr(family_spec, "use_nemochonk_image", False):
+        return "nemochonk"
     if getattr(family_spec, "use_ergo_image", False):
         return "ergo"
     if family_spec.use_nightly_vllm:
@@ -72,21 +78,24 @@ def is_inkling_repo(model_repo: str) -> bool:
 
 
 def compute_host_memory_mib(model_repo: str, tp_size: int, *, for_training: bool = False) -> int:
-    """Size Modal container cgroup RAM so multi-GPU / 65B+ / 763B checkpoints never trigger cgroup page-cache reclaim thrash.
+    """Size Modal container cgroup RAM so multi-GPU / 65B+ / 422B / 763B checkpoints never trigger cgroup page-cache reclaim thrash.
 
     vLLM's `weight_utils.py` reads physical host `/proc/meminfo` (~1015 GiB) and assumes the checkpoint fits
     in page cache; if the container's cgroup limit is 96 GiB (`98304` MiB) on a 120.7 GiB model (`Ripple-65B`),
     prefetching into page cache thrashes cgroup reclaim against the 9P Volume mount.
-    For sharded 763B `DeepSeek-V4.1` LoRA training (`for_training=True`), allocate `512 GiB` (`524288` MiB) so
-    frozen `189 GiB` `Engram` tables + 8-bit AdamW states + HF shard staging coexist comfortably in host DDR5.
+    For sharded 763B `DeepSeek-V4.1` or 422B `NemoChonk-Flash` LoRA training (`for_training=True`), allocate `512 GiB` (`524288` MiB).
     """
     low = model_repo.lower()
-    if for_training and (tp_size >= 4 or any(k in low for k in ("deepseek-v4", "ergo", "kimi-k3"))):
+    is_nemochonk_flash = ("nemochonk" in low or "mistral-5" in low) and not ("nano" in low or "95b" in low)
+    is_nemochonk_nano = ("nemochonk" in low or "mistral-5" in low) and ("nano" in low or "95b" in low)
+    if for_training and (tp_size >= 4 or is_nemochonk_flash or any(k in low for k in ("deepseek-v4", "ergo", "kimi-k3"))):
         return 524288  # 512 GiB
-    if tp_size >= 4 or any(k in low for k in ("deepseek-v4", "ergo", "kimi-k3")):
+    if tp_size >= 4 or is_nemochonk_flash or any(k in low for k in ("deepseek-v4", "ergo", "kimi-k3")):
         return 393216  # 384 GiB
     if tp_size >= 2 or any(k in low for k in ("ripple", "ricursive", "65b", "70b")):
         return 262144  # 256 GiB
+    if is_nemochonk_nano:
+        return 131072  # 128 GiB for ~58 GiB consolidated MXFP4 shards + NVMe page cache
     return 98304  # 96 GiB
 
 
@@ -532,6 +541,7 @@ def resolve_cached_model_dir(
             print(f"{log_prefix} GPU mounted Volume -> HF_HUB_OFFLINE=1 ({local_model_dir})", flush=True)
 
     if not cached_offline and download_if_missing:
+        os.environ.setdefault("HF_XET_CACHE", "/tmp/hf_xet_cache")
         from huggingface_hub import snapshot_download
 
         local_model_dir = snapshot_download(
@@ -750,7 +760,33 @@ def prepare_vllm_env(
     if needs_nightly_jit_nvcc:
         vllm_env.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
 
-    if variant == "ergo":
+    if variant == "nemochonk":
+        # Force Python frontend (`VLLM_USE_RUST_FRONTEND=0`) and auto-register `tokenizer_mode="baffle_mistral"` +
+        # `renderer_mode="baffle_mistral"` via `sitecustomize.py` so `baffle_nemochonk_v15.jinja` compiles to exact Tekken v15 IDs!
+        vllm_env["BAFFLE_ENABLE_NEMOCHONK_RENDERER"] = "1"
+        vllm_env["VLLM_USE_RUST_FRONTEND"] = "0"
+        vllm_env.setdefault("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
+        try:
+            hook_dir = install_nemochonk_sitecustomize_hook()
+            repo_parent = str(Path(__file__).resolve().parents[1])
+            prev_py = vllm_env.get("PYTHONPATH", "")
+            py_parts = [str(hook_dir), repo_parent, *([prev_py] if prev_py else [])]
+            vllm_env["PYTHONPATH"] = ":".join(dict.fromkeys(p for p in py_parts if p))
+        except OSError:
+            pass
+        if setup_cuda_fn is not None and not nvcc_path.is_file():
+            cuda_home, lib_dirs, bin_dirs = setup_cuda_fn()
+            if lib_dirs:
+                prev_ld = vllm_env.get("LD_LIBRARY_PATH", "")
+                dedup_libs = list(dict.fromkeys([str(cuda_home / "lib64"), *lib_dirs]))
+                vllm_env["LD_LIBRARY_PATH"] = ":".join([*dedup_libs, *([prev_ld] if prev_ld else [])])
+            if bin_dirs:
+                prev_path = vllm_env.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+                dedup_bins = list(dict.fromkeys([str(cuda_home / "bin"), *bin_dirs]))
+                vllm_env["PATH"] = ":".join([*dedup_bins, prev_path])
+                vllm_env["CUDA_HOME"] = str(cuda_home)
+                vllm_env["CUDA_PATH"] = str(cuda_home)
+    elif variant == "ergo":
         # Official Ergo recipe (`recipes.vllm.ai/Amazon-FMR/Ergo.md`): enables fast `tokenizer.json`
         # Rust frontend (eliminating slow `tokenizer.model` warning) and structured `<ctrl1>...<ctrl2>` parsing.
         vllm_env.setdefault("VLLM_USE_RUST_FRONTEND", "1")
@@ -1126,17 +1162,20 @@ def build_vllm_serve_cmd(
     lora_name: str = "",
     enable_dspark: bool = False,
     draft_model_dir: str | None = None,
+    disable_speculative: bool = False,
     loop_passes: int = 0,
     fp8_kv: bool = False,
     concurrency: int = 32,
     total_cluster_vram_gib: int = 0,
     max_num_seqs_override: int = 0,
+    max_logprobs: int = 0,
     enable_protocol_logits: bool = False,
     chatml_template_path: Path = Path("/tmp/sovereign_chatml.jinja"),
     write_template_file: bool = True,
 ) -> list[str]:
     """Build the canonical `vllm serve` command for both `interactive` and `batch` modes."""
     is_inkling = is_inkling_repo(model_repo)
+    is_nemochonk = family_spec.family == "nemochonk_moe"
 
     if mode == "batch":
         eff_gpu_util = "0.93"
@@ -1145,14 +1184,32 @@ def build_vllm_serve_cmd(
         eff_gpu_util = "0.96" if ctx_len >= 524288 else "0.92"
         if max_num_seqs_override > 0:
             eff_max_seqs = str(int(max_num_seqs_override))
-        elif ctx_len >= 524288 or is_inkling or ctx_len >= 262144:
+        elif ctx_len >= 524288 or is_inkling or (ctx_len >= 262144 and not is_nemochonk and total_cluster_vram_gib < 400):
             eff_max_seqs = "8"
         elif total_cluster_vram_gib >= 400 and cpu_offload_gb == 0:
-            # `4xB200` (712 GiB HBM3e, 5.78M KV slots on DeepSeek-V4.1 MLA) & `4xB300` (1,070 GiB):
-            # unlock `B=128` concurrent sequences for Multi-Trunk KV-Forest boosting (`ds1214_agent.md` §3.1)!
+            # `4xB200` (712 GiB HBM3e, 5.78M KV slots on DeepSeek-V4.1 MLA / NemoChonk fp8_ds_mla) & `4xB300`:
+            # unlock `B=128` concurrent sequences for Multi-Trunk KV-Forest boosting & UltraTerminal rollouts!
             eff_max_seqs = "128"
+        elif is_nemochonk:
+            # NemoChonk uses compact `fp8_ds_mla` KV cache (1 KV head) -> generous concurrency even on 1xB200!
+            eff_max_seqs = "32"
         else:
             eff_max_seqs = "16"
+
+    load_strategy_flags = (
+        []
+        if is_nemochonk
+        else [
+            "--safetensors-load-strategy",
+            "prefetch",
+            "--safetensors-prefetch-num-threads",
+            str(
+                max(4, 16 // max(1, tp_size))
+                if tp_size > 1 and str(local_model_dir).startswith(("/cache/", "/__modal/volumes/"))
+                else 16
+            ),
+        ]
+    )
 
     cmd: list[str] = [
         "vllm",
@@ -1175,20 +1232,31 @@ def build_vllm_serve_cmd(
         ),
         "--max-num-seqs",
         eff_max_seqs,
-        "--safetensors-load-strategy",
-        "prefetch",
-        "--safetensors-prefetch-num-threads",
-        str(
-            max(4, 16 // max(1, tp_size))
-            if tp_size > 1 and str(local_model_dir).startswith(("/cache/", "/__modal/volumes/"))
-            else 16
-        ),
-        "--disable-flashinfer-autotune",
+        *load_strategy_flags,
+        # `vllm >= 0.35` (`Mistral5-NemoChonk-Preview`) removed `--disable-flashinfer-autotune` and `--disable-log-requests`
+        # (`enable_log_requests` is already `False` by default in `AsyncEngineArgs`!).
+        *([] if is_nemochonk else ["--disable-flashinfer-autotune"]),
         "--enable-prefix-caching",
-        "--disable-log-requests",
+        *([] if is_nemochonk else ["--disable-log-requests"]),
         "--disable-uvicorn-access-log",
         *(["--kv-cache-dtype", "fp8"] if fp8_kv else []),
     ]
+
+    if is_nemochonk:
+        # NemoChonk ships consolidated safetensors + `params.json` + `tekken.json` (v15) with NO HF `config.json`.
+        # `baffle_mistral` compiles `baffle_nemochonk_v15.jinja` directly into exact Tekken v15 control token IDs!
+        raw_mistral_tok = os.environ.get("BAFFLE_RAW_MISTRAL_TOKENIZER", "").strip().lower() in ("1", "true", "yes")
+        cmd += [
+            "--tokenizer-mode",
+            "mistral" if raw_mistral_tok else "baffle_mistral",
+            "--config-format",
+            "mistral",
+            *(
+                ["--load-format", "runai_streamer", "--model-loader-extra-config", json.dumps({"distributed": True})]
+                if tp_size > 1
+                else ["--load-format", "mistral"]
+            ),
+        ]
 
     if cpu_offload_gb > 0:
         cmd += [
@@ -1225,7 +1293,7 @@ def build_vllm_serve_cmd(
 
     lora_attached = False
     lora_supplied_template = False
-    if not serving_merged and lora_name:
+    if not serving_merged and lora_name and not is_nemochonk:
         lora_dir = Path(f"/cache/loras/{lora_name}")
         if lora_dir.is_dir():
             lora_attached = True
@@ -1268,13 +1336,15 @@ def build_vllm_serve_cmd(
         family_spec.inject_sovereign_chatml or getattr(family_spec, "use_sovereign_template_on_lora", False)
     )
     uses_deepseek_v41_tpl = family_spec.family == "deepseek_frontier"
-    desired_serve_tpl = resolve_baffle_chat_template_for_family(family_spec)
+    # NemoChonk renders `baffle_nemochonk_v15.jinja` directly inside `BaffleMistralTokenizer` (`--tokenizer-mode baffle_mistral`)
+    # because Mistral's renderer rejects `--chat-template` on the CLI!
+    desired_serve_tpl = None if is_nemochonk else resolve_baffle_chat_template_for_family(family_spec)
     eff_tpl_path = (
         Path("/tmp/baffle_deepseek_v41.jinja")
         if (uses_deepseek_v41_tpl and chatml_template_path == Path("/tmp/sovereign_chatml.jinja"))
         else chatml_template_path
     )
-    if serving_merged and (Path(local_model_dir) / "chat_template.jinja").is_file():
+    if serving_merged and desired_serve_tpl and (Path(local_model_dir) / "chat_template.jinja").is_file():
         merged_tpl_p = Path(local_model_dir) / "chat_template.jinja"
         # Refresh NVMe-staged Baffle templates (`<harness_mode `) with latest `desired_serve_tpl`
         # so already-merged Volume checkpoints immediately gain `prefill_thinking` & `last_human_user` upgrades!
@@ -1298,7 +1368,7 @@ def build_vllm_serve_cmd(
         cmd += ["--chat-template", str(eff_tpl_path)]
 
     if family_spec.disable_multimodal_images and not is_inkling:
-        cmd += ["--limit-mm-per-prompt", '{"image":0,"video":0}']
+        cmd += ["--limit-mm-per-prompt", '{"image":0}' if is_nemochonk else '{"image":0,"video":0}']
 
     if is_inkling:
         if mode == "interactive":
@@ -1338,28 +1408,32 @@ def build_vllm_serve_cmd(
         if ctx_len > base_pos:
             cmd += ["--hf-overrides", json.dumps({"max_position_embeddings": ctx_len})]
 
+    # Speculative decoding:
+    #   - External auxiliary drafter (`DFlash2` on Ripple-65B-Preview): passes `"model": draft_model_dir`
+    #   - Built-in checkpoint MTP (`mtp` k=3 on NemoChonk 95B & 422B): ships inside the consolidated safetensors (no external `draft_model_dir`)!
     if (
         mode == "interactive"
-        and draft_model_dir
+        and not disable_speculative
         and getattr(family_spec, "speculative_method", None)
         and int(getattr(family_spec, "speculative_num_tokens", 0) or 0) > 0
+        and (draft_model_dir or (is_nemochonk and not family_spec.speculative_draft_repo))
     ):
-        cmd += [
-            "--speculative-config",
-            json.dumps(
-                {
-                    "method": family_spec.speculative_method,
-                    "model": draft_model_dir,
-                    "num_speculative_tokens": int(family_spec.speculative_num_tokens),
-                }
-            ),
-        ]
+        spec_cfg: dict[str, Any] = {
+            "method": family_spec.speculative_method,
+            "num_speculative_tokens": int(family_spec.speculative_num_tokens),
+        }
+        if draft_model_dir:
+            spec_cfg["model"] = draft_model_dir
+        cmd += ["--speculative-config", json.dumps(spec_cfg)]
 
     if chosen_reasoning_parser:
         cmd += ["--reasoning-parser", chosen_reasoning_parser]
 
     if getattr(family_spec, "unified_tool_call_parser", None):
         cmd += ["--enable-auto-tool-choice", "--tool-call-parser", str(family_spec.unified_tool_call_parser)]
+
+    if max_logprobs and int(max_logprobs) > 0:
+        cmd += ["--max-logprobs", str(int(max_logprobs))]
 
     if enable_protocol_logits:
         cmd += ["--logits-processors", "baffle_modal.protocol_logits:BaffleVllmLogitsProcessor"]
@@ -1496,10 +1570,12 @@ def build_vllm_chat_payload(
     max_tokens: int | None = None,
     temperature: float | None = None,
     top_p: float | None = None,
+    min_p: float | None = None,
     top_k: int | None = None,
     presence_penalty: float | None = None,
     seed: int | None = None,
     bad_words: list[str] | None = None,
+    allow_native_tools: bool = False,
     stop_token_ids: list[int] | tuple[int, ...] | None = None,
     reasoning_effort: str = "low",
     chat_template_kwargs: dict[str, Any] | None = None,
@@ -1508,6 +1584,7 @@ def build_vllm_chat_payload(
     mode: VllmServeMode = "interactive",
     explicit_max_tokens: bool = True,
     ctx_len: int = 65536,
+    logprobs_top_k: int = 0,
 ) -> dict[str, Any]:
     """Construct `/v1/chat/completions` JSON body with unified bad-words, atomic EOS token IDs, sampling, CoT + harness kwargs, and token floors.
 
@@ -1516,20 +1593,35 @@ def build_vllm_chat_payload(
     or `"<|im_end|>"` inside `<think>` reasoning or code blocks halts generation mid-thought with 0 visible text!
     Always pass integer `stop_token_ids` resolved from atomic special tokens via `resolve_chatml_stop_token_ids()`.
     """
+    is_nemochonk = family_spec.family == "nemochonk_moe"
+    raw_mistral_tok = is_nemochonk and os.environ.get("BAFFLE_RAW_MISTRAL_TOKENIZER", "").strip().lower() in ("1", "true", "yes")
     uses_sovereign_jinja = bool(
         family_spec.inject_sovereign_chatml or getattr(family_spec, "use_sovereign_template_on_lora", False)
     )
     norm_harness_kw = normalize_harness_template_kwargs(chat_template_kwargs)
-    eff_messages = messages if uses_sovereign_jinja else apply_harness_mode_to_messages(messages, norm_harness_kw)
+    # `baffle_nemochonk_v15.jinja` synthesizes `<harness_mode ... />` natively inside `[SYSTEM_PROMPT]`
+    eff_messages = (
+        messages
+        if (uses_sovereign_jinja or (is_nemochonk and not raw_mistral_tok))
+        else apply_harness_mode_to_messages(messages, norm_harness_kw)
+    )
 
     chat_tpl_kw: dict[str, Any] = {}
+    top_level_reasoning_effort: str | None = None
     raw_re = (
         chat_template_kwargs.get("reasoning_effort")
         if isinstance(chat_template_kwargs, dict) and chat_template_kwargs.get("reasoning_effort") is not None
         else reasoning_effort
     )
     eff_re = str(raw_re if raw_re is not None else "").strip().lower()
-    if family_spec.supports_reasoning_effort_kwarg:
+    if is_nemochonk:
+        nc_eff, nc_zero_cot = normalize_nemochonk_reasoning_effort(raw_re)
+        top_level_reasoning_effort = nc_eff
+        if not raw_mistral_tok:
+            chat_tpl_kw["reasoning_effort"] = nc_eff
+            if nc_zero_cot and "enable_thinking" not in norm_harness_kw:
+                chat_tpl_kw["enable_thinking"] = False
+    elif family_spec.supports_reasoning_effort_kwarg:
         if isinstance(raw_re, int) and not isinstance(raw_re, bool) and 0 <= raw_re <= 100:
             chat_tpl_kw["reasoning_effort"] = raw_re
         elif eff_re.isdigit() and 0 <= int(eff_re) <= 100:
@@ -1545,6 +1637,22 @@ def build_vllm_chat_payload(
     continue_final_msg = False
     if uses_sovereign_jinja and norm_harness_kw:
         chat_tpl_kw.update(norm_harness_kw)
+    elif is_nemochonk and not raw_mistral_tok:
+        for _nc_k in (
+            "enable_thinking",
+            "drop_thinking",
+            "tail_turn_mode",
+            "turn_role",
+            "turn_lens",
+            "agentic_mode",
+            "enable_ops",
+            "enable_tx",
+            "enable_engineer",
+            "prefill_thinking",
+            "prefill_assistant",
+        ):
+            if _nc_k in norm_harness_kw:
+                chat_tpl_kw[_nc_k] = norm_harness_kw[_nc_k]
     else:
         if family_spec.supports_enable_thinking_kwarg and "enable_thinking" in norm_harness_kw:
             chat_tpl_kw["enable_thinking"] = norm_harness_kw["enable_thinking"]
@@ -1574,6 +1682,9 @@ def build_vllm_chat_payload(
             continue_final_msg = True
             chat_tpl_kw.pop("enable_thinking", None)
 
+    if raw_mistral_tok:
+        chat_tpl_kw = {}
+
     if max_tokens is None:
         eff_max_tokens = family_spec.default_max_tokens
     elif mode == "batch":
@@ -1590,16 +1701,34 @@ def build_vllm_chat_payload(
     eff_top_p = top_p if top_p is not None else family_spec.default_top_p
     if eff_top_p is None and mode == "batch":
         eff_top_p = 0.95
+    eff_min_p = min_p if min_p is not None else getattr(family_spec, "default_min_p", None)
     eff_top_k = top_k if top_k is not None else family_spec.default_top_k
     eff_pp = presence_penalty if presence_penalty is not None else family_spec.default_presence_penalty
+
+    eff_allow_native_tools = bool(
+        allow_native_tools
+        or (isinstance(chat_template_kwargs, dict) and chat_template_kwargs.get("allow_native_tools"))
+        or (isinstance(chat_template_kwargs, dict) and chat_template_kwargs.get("allow_dsml"))
+    )
+    if bad_words is not None:
+        eff_bad_words: list[str] = list(bad_words)
+    elif eff_allow_native_tools:
+        # Uninhibited policy mode (`--allow-native-tools` / `--allow-dsml`): keep `<da_ops>` / `<bf_ops>` XML
+        # pseudo-tags masked while lifting vendor tool tokens (`<｜DSML｜`, `<tool_call>`, `[TOOL_CALLS]`, etc.)
+        # so native RL tool calls stream through and transpile losslessly via `transpileNativeToolCallsToBfOps`!
+        eff_bad_words = ["<da_ops>", "</da_ops>", "<bf_ops>", "</bf_ops>"]
+    else:
+        eff_bad_words = [*DEFAULT_BAD_WORDS, *family_spec.extra_bad_words]
 
     payload: dict[str, Any] = {
         "model": model,
         "messages": eff_messages,
         "temperature": eff_temp,
         "max_tokens": eff_max_tokens,
-        "bad_words": bad_words if bad_words is not None else [*DEFAULT_BAD_WORDS, *family_spec.extra_bad_words],
+        "bad_words": eff_bad_words,
     }
+    if top_level_reasoning_effort is not None:
+        payload["reasoning_effort"] = top_level_reasoning_effort
     if stop_token_ids:
         payload["stop_token_ids"] = [int(tid) for tid in stop_token_ids]
     if stream:
@@ -1607,6 +1736,8 @@ def build_vllm_chat_payload(
         payload["stream_options"] = {"include_usage": True}
     if eff_top_p is not None:
         payload["top_p"] = eff_top_p
+    if eff_min_p is not None:
+        payload["min_p"] = eff_min_p
     if eff_top_k is not None:
         payload["top_k"] = eff_top_k
     if eff_pp is not None:
@@ -1618,6 +1749,12 @@ def build_vllm_chat_payload(
         payload["add_generation_prompt"] = False
     if chat_tpl_kw:
         payload["chat_template_kwargs"] = chat_tpl_kw
+    if logprobs_top_k and int(logprobs_top_k) > 0:
+        payload["logprobs"] = True
+        payload["top_logprobs"] = int(logprobs_top_k)
+        # Emit integer `"token_id:<id>"` tokens instead of decoded text strings so sidecars
+        # never depend on lossy string re-tokenization (`logprobs_sidecar.py`).
+        payload["return_tokens_as_token_ids"] = True
     if guided_protocol:
         payload["guided_regex"] = (
             r"(?s)[^\x00]*?(?:```(?:bf_ops|da_ops)\n\{\"ops\":\s*\[.+?\]\}(?:\n--(?:baffle|davai):[A-Za-z0-9_-]+--\n.+?\n--(?:baffle|davai):end--)*\n```[^\x00]*)?"
