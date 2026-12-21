@@ -11,6 +11,8 @@
 #
 #   3. Regenerate / snapshot effective CLI args + defaults into a new YAML file:
 #        node ./bin/baffle.js forge ut-bench --pool frontier --tag v3 --dump-yaml ./ut-frontier.yaml
+#    # 4. Launch the frontier sweep from YAML (resumes Nano's cached v2-baked-harness tasks automatically):
+#    node .\bin\baffle.js forge ut-bench --config .\eval_sweep\ultraterminal\ut-frontier.yaml
 # ============================================================================
 
 # ── 1. Experiment Identity & Benchmark Suite ────────────────────────────────
@@ -34,8 +36,9 @@ manifest: ""
 # Named model pool used when `models` below is empty (`[]`):
 #   - nemochonk : NemoChonk-Nano-95B (1xb200) + NemoChonk-Flash-422B (4xb200)
 #   - muse      : Muse-Glimmer-1.5-30B BF16 (1xb200 + DFlash-2 k=15)
-#   - tier1     : Muse-Glimmer-1.5-30B, Inkling-2-Mini, AREX-2, Qwen3.6-35B-A3B, NemoChonk-Nano-95B (1xb200), Ripple-65B-Preview (1xb300)
-#   - frontier  : Muse-Glimmer-1.5-30B (1xb200), NemoChonk-Nano-95B (1xb200), NemoChonk-Flash-422B (4xb200), DeepSeek-V4.1-Flash-1214 (4xb200), Ripple-65B-Preview (1xb300), Ergo (4xb200)
+#   - qwen4     : Qwen4-35B-A3B BF16 (1xb200 + NVFP4 KV + 3-tok MTP)
+#   - tier1     : Muse-Glimmer-1.5-30B, Qwen4-35B-A3B, Inkling-2-Mini, AREX-2, Qwen3.6-35B-A3B, NemoChonk-Nano-95B (1xb200), Ripple-65B-Preview (1xb300)
+#   - frontier  : Muse-Glimmer-1.5-30B (1xb200), Qwen4-35B-A3B (1xb200), NemoChonk-Nano-95B (1xb200), NemoChonk-Flash-422B (4xb200), DeepSeek-V4.1-Flash-1214 (4xb200), Ripple-65B-Preview (1xb300), Ergo (4xb200)
 pool: frontier
 
 # Explicit model list (`<alias_or_hf_repo>@<gpu_preset>`).
@@ -43,6 +46,7 @@ pool: frontier
 models: []
 # Active targets resolved from pool 'frontier':
 #   - meta-models/Muse-Glimmer-1.5-30B@1xb200
+#   - Qwen/Qwen4-35B-A3B@1xb200
 #   - mistralai/NemoChonk-Nano-95B-A7B-Preview@1xb200
 #   - mistralai/NemoChonk-Flash-422B-A24B-Preview@4xb200
 #   - deepseek-ai/DeepSeek-V4.1-Flash-1214@4xb200

@@ -57,6 +57,7 @@ export const UT_GPU_HOURLY_USD = {
 export const UT_BENCH_POOLS = {
   tier1: [
     { model: 'meta-models/Muse-Glimmer-1.5-30B', gpu: '1xb200' },
+    { model: 'Qwen/Qwen4-35B-A3B', gpu: '1xb200' },
     { model: 'thinkingmachines/Inkling-2-Mini', gpu: '1xb200' },
     { model: 'BAAI/AREX-2', gpu: '1xb200' },
     { model: 'Qwen/Qwen3.6-35B-A3B', gpu: '1xb200' },
@@ -65,6 +66,7 @@ export const UT_BENCH_POOLS = {
   ],
   frontier: [
     { model: 'meta-models/Muse-Glimmer-1.5-30B', gpu: '1xb200' },
+    { model: 'Qwen/Qwen4-35B-A3B', gpu: '1xb200' },
     { model: 'mistralai/NemoChonk-Nano-95B-A7B-Preview', gpu: '1xb200' },
     { model: 'mistralai/NemoChonk-Flash-422B-A24B-Preview', gpu: '4xb200' },
     { model: 'deepseek-ai/DeepSeek-V4.1-Flash-1214', gpu: '4xb200' },
@@ -77,6 +79,9 @@ export const UT_BENCH_POOLS = {
   ],
   muse: [
     { model: 'meta-models/Muse-Glimmer-1.5-30B', gpu: '1xb200' },
+  ],
+  qwen4: [
+    { model: 'Qwen/Qwen4-35B-A3B', gpu: '1xb200' },
   ],
 };
 
@@ -296,8 +301,9 @@ export function serializeUtBenchConfigYaml(cfg, { cwd = process.cwd() } = {}) {
     '# Named model pool used when `models` below is empty (`[]`):',
     '#   - nemochonk : NemoChonk-Nano-95B (1xb200) + NemoChonk-Flash-422B (4xb200)',
     '#   - muse      : Muse-Glimmer-1.5-30B BF16 (1xb200 + DFlash-2 k=15)',
-    '#   - tier1     : Muse-Glimmer-1.5-30B, Inkling-2-Mini, AREX-2, Qwen3.6-35B-A3B, NemoChonk-Nano-95B (1xb200), Ripple-65B-Preview (1xb300)',
-    '#   - frontier  : Muse-Glimmer-1.5-30B (1xb200), NemoChonk-Nano-95B (1xb200), NemoChonk-Flash-422B (4xb200), DeepSeek-V4.1-Flash-1214 (4xb200), Ripple-65B-Preview (1xb300), Ergo (4xb200)',
+    '#   - qwen4     : Qwen4-35B-A3B BF16 (1xb200 + NVFP4 KV + 3-tok MTP)',
+    '#   - tier1     : Muse-Glimmer-1.5-30B, Qwen4-35B-A3B, Inkling-2-Mini, AREX-2, Qwen3.6-35B-A3B, NemoChonk-Nano-95B (1xb200), Ripple-65B-Preview (1xb300)',
+    '#   - frontier  : Muse-Glimmer-1.5-30B (1xb200), Qwen4-35B-A3B (1xb200), NemoChonk-Nano-95B (1xb200), NemoChonk-Flash-422B (4xb200), DeepSeek-V4.1-Flash-1214 (4xb200), Ripple-65B-Preview (1xb300), Ergo (4xb200)',
     `pool: ${formatYamlScalar(cfg.pool || 'nemochonk')}`,
     '',
     '# Explicit model list (`<alias_or_hf_repo>@<gpu_preset>`).',
@@ -1653,7 +1659,15 @@ export class UtBenchController extends EventEmitter {
     };
 
     const runTag = normalizeUtExperimentTag(this.cfg.tag || '');
+    const leaderboardName = runTag ? `leaderboard_${this.cfg.suite}_${runTag}.json` : `leaderboard_${this.cfg.suite}.json`;
+    const leaderboardPath = path.join(this.cfg.outDir, leaderboardName);
     const allSummaries = [];
+    const spawnFailures = [];
+    const persistLeaderboard = () => {
+      if (allSummaries.length > 0) {
+        fs.writeFileSync(leaderboardPath, JSON.stringify(allSummaries, null, 2) + '\n', 'utf8');
+      }
+    };
     try {
       this.emit('log', `[ut-bench] Pre-staging ${rows.length} UltraTerminal task bundle(s) onto Modal Volume ($0 GPU)…`);
       await harbor.request('stage_batch', { rows });
@@ -1668,6 +1682,7 @@ export class UtBenchController extends EventEmitter {
         const runDir = path.join(this.cfg.outDir, 'runs', runFolder);
         fs.mkdirSync(runDir, { recursive: true });
         const resultsJsonl = path.join(runDir, 'results.jsonl');
+        const prevSummaryPath = path.join(runDir, 'summary.json');
 
         const completedByTask = new Map();
         if (!this.cfg.fresh && fs.existsSync(resultsJsonl)) {
@@ -1698,14 +1713,28 @@ export class UtBenchController extends EventEmitter {
 
         const pendingRows = rows.filter((r) => !completedByTask.has(r.task_id));
         if (pendingRows.length === 0) {
+          let prevSpinupSec = null;
+          let prevWallSec = 0;
+          if (!this.cfg.fresh && fs.existsSync(prevSummaryPath)) {
+            try {
+              const prevSum = JSON.parse(fs.readFileSync(prevSummaryPath, 'utf8'));
+              if (typeof prevSum.spinupSec === 'number') prevSpinupSec = prevSum.spinupSec;
+              if (typeof prevSum.gpuWallSec === 'number') prevWallSec = prevSum.gpuWallSec;
+            } catch {
+              /* ignore */
+            }
+          }
           const cachedSummary = summarizeUtModelRun({
             model: target.model,
             gpu: target.gpu,
             lora: target.lora,
             tag: runTag,
+            spinupSec: prevSpinupSec,
+            gpuWallSec: prevWallSec,
             taskResults: cachedRows,
           });
           allSummaries.push(cachedSummary);
+          persistLeaderboard();
           this.emit('target-done', cachedSummary);
           continue;
         }
@@ -1720,6 +1749,7 @@ export class UtBenchController extends EventEmitter {
 
         const tGpu0 = performance.now();
         let spinupSec = null;
+        let targetFailedErr = null;
         try {
           this.emit('log', `[ut-bench] Spawning ${target.model} on ${target.gpu}${runTag ? ` [tag=${runTag}]` : ''}…`);
           const st = await mgr.spawn({
@@ -1768,9 +1798,19 @@ export class UtBenchController extends EventEmitter {
             () => workerLoop(),
           );
           await Promise.all(workers);
+        } catch (err) {
+          targetFailedErr = err;
+          spawnFailures.push({ model: target.model, gpu: target.gpu, error: err?.message || String(err) });
+          this.emit('log', `[ut-bench] ✗ ${target.model} (${target.gpu}) failed: ${err?.message || err}`);
+          if (this.cfg.targets.length === 1) throw err;
         } finally {
           this.activeMgr = null;
           await mgr.kill().catch(() => {});
+        }
+
+        const evaluatedRows = rows.map((r) => completedByTask.get(r.task_id)).filter(Boolean);
+        if (targetFailedErr && evaluatedRows.length === 0) {
+          continue;
         }
 
         const gpuWallSec = (performance.now() - tGpu0) / 1000;
@@ -1781,23 +1821,22 @@ export class UtBenchController extends EventEmitter {
           tag: runTag,
           spinupSec,
           gpuWallSec,
-          taskResults: rows.map((r) => completedByTask.get(r.task_id)).filter(Boolean),
+          taskResults: evaluatedRows,
         });
-        fs.writeFileSync(path.join(runDir, 'summary.json'), JSON.stringify(summary, null, 2) + '\n', 'utf8');
+        fs.writeFileSync(prevSummaryPath, JSON.stringify(summary, null, 2) + '\n', 'utf8');
         allSummaries.push(summary);
+        persistLeaderboard();
         this.emit('target-done', summary);
       }
     } finally {
+      persistLeaderboard();
       this.activeHarbor = null;
       await harbor.close();
     }
 
-    const leaderboardName = runTag ? `leaderboard_${this.cfg.suite}_${runTag}.json` : `leaderboard_${this.cfg.suite}.json`;
-    fs.writeFileSync(
-      path.join(this.cfg.outDir, leaderboardName),
-      JSON.stringify(allSummaries, null, 2) + '\n',
-      'utf8',
-    );
+    if (allSummaries.length === 0 && spawnFailures.length > 0) {
+      throw new Error(spawnFailures[0].error);
+    }
     return allSummaries;
   }
 }

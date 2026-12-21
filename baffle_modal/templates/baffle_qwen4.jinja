@@ -1,0 +1,308 @@
+{#- Baffle Custom Agentic Chat Template for `Qwen/Qwen4-35B-A3B` (`baffle_qwen4.jinja`).
+    Co-optimized across vLLM (`vllm/vllm-openai:qwen4` + `--tokenizer-mode baffle_qwen4` + `--reasoning-parser qwen4`
+    + `--kv-cache-dtype nvfp4` + 3-token MTP) <-> Segment-Exact `tiktoken` Encoder <-> Baffle (`bf_ops` + CoW `tx`):
+
+    1. Control-Token-Exact Segment Encoding (`Qwen4ChatEncoder` Parity):
+       Compiled by `baffle_modal/qwen4_template.py` into exact `EncodeSegment` boundaries so structural scaffolding
+       (`<|im_start|>`, `<|im_end|>`, `<think>`, `</think>`, `<tool_call>`, `</tool_call>`) resolves to single
+       control token IDs (`248045`, `248046`, `248068`, `248069`, `248058`, `248059`) via `allow_special=True`,
+       while all message data & reasoning text tokenizes with `allow_special=False` (`disallowed_special=()`),
+       matching `encoding_qwen4.py` token-for-token with zero special-token injection surface!
+
+    2. KV-Prefix-Invariant System Effort Header & Tail `<turn_mode />`:
+       Emits Qwen4's native leading `<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n` block.
+       Under `tail_turn_mode` / Multi-Trunk KV-Forest `boost`, pins the leading system block to `high` and stamps
+       per-leaf `<turn_mode effort="xhigh|high|low|off" think="on|off" role="..." lens="..." />` at the tail of
+       the final user message so 16-128 parallel Boost leaves share 99.9% of PagedAttention KV blocks!
+
+    3. Observation-Aware `preserve_thinking` Active-Episode CoT Retention:
+       Recognizes `bf_results` / `da_results` user messages as harness tool observations rather than new human tasks,
+       preserving active-episode `<think>{reasoning}</think>` across all 1..30 multi-turn agentic steps (matching
+       Qwen4's default `preserve_thinking=True` RL regime) while pruning completed prior human episodes when
+       `drop_thinking=true`.
+
+    4. Tight `<think>` Framing, Zero `<tools>` Schema Bloat, `:nocot` & `prefill_thinking` Splicing:
+       Matches Qwen4's tight `<|im_start|>assistant\n<think>{reasoning}</think>{content}<|im_end|>\n` framing
+       (no extra padding newline; `<think></think>` when `effort == 'off'`), suppresses ~800 tokens of XML
+       `<tools>` boilerplate when `eff_ops=true`, and supports `prefill_thinking` / `prefill_assistant` / `wo_eos`. -#}
+{%- set tools = tools | default(none) -%}
+{%- set add_generation_prompt = add_generation_prompt | default(false) -%}
+{%- set allow_native = (allow_native_tools if allow_native_tools is defined else false) -%}
+
+{#- ── A. Normalize `enable_thinking` + `reasoning_effort` -> `xhigh | high | low | off` ── -#}
+{%- set raw_re = reasoning_effort if (reasoning_effort is defined and reasoning_effort is not none and reasoning_effort != '') else 'high' -%}
+{%- set zero_cot_from_re = false -%}
+{%- if raw_re is boolean -%}
+    {%- set norm_re = 'high' if raw_re else 'off' -%}
+    {%- set zero_cot_from_re = (not raw_re) -%}
+{%- elif raw_re is integer -%}
+    {%- if raw_re <= 0 -%}
+        {%- set norm_re = 'off' -%}
+        {%- set zero_cot_from_re = true -%}
+    {%- elif raw_re <= 30 -%}
+        {%- set norm_re = 'low' -%}
+    {%- elif raw_re < 80 -%}
+        {%- set norm_re = 'high' -%}
+    {%- else -%}
+        {%- set norm_re = 'xhigh' -%}
+    {%- endif -%}
+{%- elif raw_re is string -%}
+    {%- set re_low = raw_re | lower | trim -%}
+    {%- if re_low in ['off', 'none', '0', 'false'] -%}
+        {%- set norm_re = 'off' -%}
+        {%- set zero_cot_from_re = true -%}
+    {%- elif re_low in ['minimal', 'low'] -%}
+        {%- set norm_re = 'low' -%}
+    {%- elif re_low in ['medium', 'high'] -%}
+        {%- set norm_re = 'high' -%}
+    {%- elif re_low in ['xhigh', 'max'] -%}
+        {%- set norm_re = 'xhigh' -%}
+    {%- elif re_low.isdigit() -%}
+        {%- set re_int = re_low | int -%}
+        {%- if re_int <= 0 -%}
+            {%- set norm_re = 'off' -%}
+            {%- set zero_cot_from_re = true -%}
+        {%- elif re_int <= 30 -%}
+            {%- set norm_re = 'low' -%}
+        {%- elif re_int < 80 -%}
+            {%- set norm_re = 'high' -%}
+        {%- else -%}
+            {%- set norm_re = 'xhigh' -%}
+        {%- endif -%}
+    {%- else -%}
+        {%- set norm_re = 'high' -%}
+    {%- endif -%}
+{%- else -%}
+    {%- set norm_re = 'high' -%}
+{%- endif -%}
+
+{%- if enable_thinking is defined and enable_thinking is not none -%}
+    {%- set eff_think = true if enable_thinking else false -%}
+{%- else -%}
+    {%- set eff_think = false if zero_cot_from_re else true -%}
+{%- endif -%}
+{%- set q4_effort = 'off' if not eff_think else ('high' if norm_re == 'off' else norm_re) -%}
+
+{#- ── B. Content & Native XML Tool Macros ── -#}
+{%- macro render_content(content) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content is iterable and content is not mapping -%}
+        {%- for item in content -%}
+            {%- if item is string -%}
+                {{- item -}}
+            {%- elif item is mapping -%}
+                {%- set ptype = item.get('type', '') -%}
+                {%- if ptype in ['text', 'input_text', 'output_text'] -%}
+                    {{- item.get('text', '') | default('', true) -}}
+                {%- elif ptype in ['image', 'image_url', 'input_image'] -%}
+                    {{- '<|vision_start|><|image_pad|><|vision_end|>' -}}
+                {%- elif ptype in ['video', 'video_url', 'input_video'] -%}
+                    {{- '<|vision_start|><|video_pad|><|vision_end|>' -}}
+                {%- elif ptype in ['audio', 'audio_url', 'input_audio'] -%}
+                    {{- '<|audio_start|><|audio_pad|><|audio_end|>' -}}
+                {%- endif -%}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- elif content is not none -%}
+        {{- content | tojson -}}
+    {%- endif -%}
+{%- endmacro -%}
+
+{%- macro render_reasoning(reasoning) -%}
+    {%- if reasoning is string -%}
+        {{- reasoning -}}
+    {%- elif reasoning is iterable and reasoning is not mapping -%}
+        {%- for item in reasoning -%}
+            {%- if item is string -%}
+                {{- item -}}
+            {%- elif item is mapping and item.get('type') in [none, 'text'] -%}
+                {{- item.get('text', '') | default('', true) -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- elif reasoning is not none -%}
+        {{- reasoning | string -}}
+    {%- endif -%}
+{%- endmacro -%}
+
+{%- macro render_tools(tool_list) -%}
+    {{- '# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n' -}}
+    {%- for tool in tool_list -%}
+        {%- if tool is mapping and tool.get('type') == 'function' and 'function' in tool -%}
+            {{- tool | tojson -}}
+        {%- elif tool is mapping and 'function' in tool -%}
+            {{- ({'type': 'function', 'function': tool['function']}) | tojson -}}
+        {%- else -%}
+            {{- ({'type': 'function', 'function': tool}) | tojson -}}
+        {%- endif -%}
+        {{- '\n' -}}
+    {%- endfor -%}
+    {{- '</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>' -}}
+{%- endmacro -%}
+
+{%- macro render_tool_calls(tool_calls) -%}
+    {%- for tc in tool_calls -%}
+        {%- if tc is mapping and tc.get('function') is mapping -%}
+            {%- set fn_name = tc['function'].get('name', '') -%}
+            {%- set fn_args = tc['function'].get('arguments') -%}
+        {%- elif tc is mapping -%}
+            {%- set fn_name = tc.get('name', '') -%}
+            {%- set fn_args = tc.get('arguments') -%}
+        {%- else -%}
+            {%- set fn_name = '' -%}
+            {%- set fn_args = none -%}
+        {%- endif -%}
+        {{- '<tool_call>\n<function=' ~ fn_name ~ '>\n' -}}
+        {%- if fn_args is mapping -%}
+            {%- for arg_k, arg_v in fn_args | items -%}
+                {{- '<parameter=' ~ arg_k ~ '>\n' ~ (arg_v if arg_v is string else (arg_v | tojson)) ~ '\n</parameter>\n' -}}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- '</function>\n</tool_call>' -}}
+    {%- endfor -%}
+{%- endmacro -%}
+
+{#- ── C. Resolve Baffle `<harness_mode>` & Tail `<turn_mode>` Switches ── -#}
+{%- set has_leading_sys = (messages | length > 0) and (messages[0].get('role') in ['system', 'developer']) -%}
+{%- set raw_sys_0 = render_content(messages[0].get('content')) if has_leading_sys else '' -%}
+
+{%- if enable_ops is defined and enable_ops is not none -%}
+    {%- set eff_ops = true if enable_ops else false -%}
+{%- elif enable_da_ops is defined and enable_da_ops is not none -%}
+    {%- set eff_ops = true if enable_da_ops else false -%}
+{%- elif enable_bf_ops is defined and enable_bf_ops is not none -%}
+    {%- set eff_ops = true if enable_bf_ops else false -%}
+{%- elif ops_mode is defined and ops_mode is not none -%}
+    {%- set eff_ops = false if ops_mode in ['none', 'off', 'false', ''] else true -%}
+{%- else -%}
+    {%- set eff_ops = ('# The bf_ops protocol' in raw_sys_0 or '# The da_ops protocol' in raw_sys_0 or '```bf_ops' in raw_sys_0 or '```da_ops' in raw_sys_0) -%}
+{%- endif -%}
+
+{%- if enable_tx is defined and enable_tx is not none -%}
+    {%- set eff_tx = true if enable_tx else false -%}
+{%- elif code_mode is defined and code_mode is not none -%}
+    {%- set eff_tx = true if code_mode else false -%}
+{%- else -%}
+    {%- set eff_tx = ('Code Mode (`tx` op' in raw_sys_0) -%}
+{%- endif -%}
+
+{%- if enable_engineer is defined and enable_engineer is not none -%}
+    {%- set eff_eng = true if enable_engineer else false -%}
+{%- elif engineer_mode is defined and engineer_mode is not none -%}
+    {%- set eff_eng = true if engineer_mode else false -%}
+{%- elif enable_next_steps is defined and enable_next_steps is not none -%}
+    {%- set eff_eng = true if enable_next_steps else false -%}
+{%- else -%}
+    {%- set eff_eng = ('Engineer mode:' in raw_sys_0 or 'Next Steps' in raw_sys_0) -%}
+{%- endif -%}
+
+{%- set eff_ag = (agentic_mode if (agentic_mode is defined and agentic_mode) else '') -%}
+{%- set eff_role = (turn_role if (turn_role is defined and turn_role) else '') -%}
+{%- set eff_lens = (turn_lens if (turn_lens is defined and turn_lens) else '') -%}
+{%- set use_tail_mode = (tail_turn_mode is defined and tail_turn_mode) or (eff_role != '') or (eff_lens != '') or (eff_ag in ['boost', 'shard']) -%}
+{%- set any_kw = (enable_ops is defined) or (enable_da_ops is defined) or (enable_bf_ops is defined) or (ops_mode is defined) or (enable_tx is defined) or (code_mode is defined) or (enable_engineer is defined) or (engineer_mode is defined) or (enable_next_steps is defined) or (eff_ag != '') -%}
+{%- set emit_harness_tag = any_kw or eff_ops or eff_tx or eff_eng -%}
+{%- set emit_native_tools = (tools is not none and (tools | length > 0)) and (allow_native or not eff_ops) -%}
+
+{#- Observation-aware CoT retention (`drop_thinking` + Qwen4 `preserve_thinking`):
+    - `bf_results` / `da_results` user turns are tool observations, NOT new human prompts, so active-episode
+      `<think>...</think>` survives across all 1..30 multi-turn steps while completed prior human episodes prune cleanly.
+    - Explicit `preserve_thinking=false` additionally prunes intermediate tool steps before `last_user_idx`. -#}
+{%- set eff_drop_cot = (drop_thinking if drop_thinking is defined else true) -%}
+{%- set explicit_no_preserve = (preserve_thinking is defined and preserve_thinking is false) -%}
+{%- set ep = namespace(last_human_idx=-1, last_user_idx=-1) -%}
+{%- for m in messages -%}
+    {%- if m.get('role') == 'user' -%}
+        {%- set ep.last_user_idx = loop.index0 -%}
+        {%- set utxt = render_content(m.get('content')) | trim -%}
+        {%- if ('```bf_results' not in utxt) and ('```da_results' not in utxt) and (not utxt.startswith('Results of your bf_ops batch')) and (not utxt.startswith('Results of your da_ops batch')) -%}
+            {%- set ep.last_human_idx = loop.index0 -%}
+        {%- endif -%}
+    {%- endif -%}
+{%- endfor -%}
+
+{#- ── D. Leading Qwen4 Effort System Block + Baffle `<harness_mode>` System Block ── -#}
+{%- set header_effort = 'high' if use_tail_mode else q4_effort -%}
+{{- '<|im_start|>system\nReasoning effort is set to ' ~ header_effort ~ '.' -}}
+{%- if emit_native_tools and not has_leading_sys and not emit_harness_tag -%}
+    {{- '\n\n' ~ render_tools(tools) -}}
+{%- endif -%}
+{{- '<|im_end|>\n' -}}
+
+{%- if has_leading_sys or emit_harness_tag -%}
+    {{- '<|im_start|>system\n' -}}
+    {%- if emit_harness_tag and '<harness_mode ' not in raw_sys_0 -%}
+        {{- '<harness_mode ops="' ~ ('enabled' if eff_ops else 'disabled') ~ '" tx="' ~ ('enabled' if eff_tx else 'disabled') ~ '" engineer="' ~ ('enabled' if eff_eng else 'disabled') ~ '"' ~ (' agentic="' ~ eff_ag ~ '"' if eff_ag else '') ~ ' />' -}}
+        {%- if eff_ops and '# The bf_ops protocol' not in raw_sys_0 and '# The da_ops protocol' not in raw_sys_0 and '```bf_ops' not in raw_sys_0 and '```da_ops' not in raw_sys_0 -%}
+            {{- '\nExpress actions as at most ONE ```bf_ops (or ```da_ops alias) fenced block `{"ops": [...]}`. Reference multi-line strings as `"@NAME"` with `--baffle:NAME--` ... `--baffle:end--` (or `--davai:NAME--` ... `--davai:end--`) payload blocks, and preserve `@vault:*` and `@sym:*` sentinels verbatim.' -}}
+        {%- endif -%}
+        {%- if eff_tx and 'Code Mode (`tx` op' not in raw_sys_0 -%}
+            {{- '\n## Code Mode (`tx` op — enabled)\nFor multi-file queries, bulk exploration, or cross-file refactors, emit `{"op": "tx", "description": "...", "code": "@1"}` inside ```bf_ops (or ```da_ops). `code` runs synchronously in a sealed Copy-on-Write JS sandbox (`read`, `exists`, `list`, `glob`, `grep`, `write`, `replace`, `remove`, `move`, `fileset`, `state`, `preview`, `log` — no `await`, `require`, `import`, or `process`) and must return a compact summary rather than raw full files.' -}}
+        {%- endif -%}
+        {%- if eff_eng and 'Engineer mode:' not in raw_sys_0 -%}
+            {{- '\nEngineer mode: be concise and direct. When concluding an engineering edit, CLI/config change, build, or operational workflow, end with a `Next Steps` fenced shell block showing exact copy-pasteable operator runargs and key flag options.' -}}
+        {%- endif -%}
+        {%- if raw_sys_0 -%}{{- '\n\n' ~ raw_sys_0 -}}{%- endif -%}
+    {%- else -%}
+        {{- raw_sys_0 -}}
+    {%- endif -%}
+    {%- if emit_native_tools -%}
+        {{- '\n\n' ~ render_tools(tools) -}}
+    {%- endif -%}
+    {{- '<|im_end|>\n' -}}
+{%- endif -%}
+
+{#- ── E. Conversation Turns ── -#}
+{%- for message in messages -%}
+    {%- set idx = loop.index0 -%}
+    {%- set mrole = message.get('role') -%}
+    {%- set role = 'system' if mrole == 'developer' else mrole -%}
+    {%- if idx == 0 and has_leading_sys -%}
+    {%- elif role == 'system' -%}
+        {{- '<|im_start|>system\n' ~ render_content(message.get('content')) ~ '<|im_end|>\n' -}}
+    {%- elif role == 'user' -%}
+        {%- set ubody = render_content(message.get('content')) -%}
+        {%- if use_tail_mode and idx == ep.last_user_idx -%}
+            {%- set ubody = ubody ~ '\n<turn_mode effort="' ~ q4_effort ~ '" think="' ~ ('off' if q4_effort == 'off' else 'on') ~ '" role="' ~ (eff_role if eff_role else 'candidate') ~ '"' ~ (' lens="' ~ eff_lens ~ '"' if eff_lens else '') ~ ' />' -%}
+        {%- endif -%}
+        {{- '<|im_start|>user\n' ~ ubody ~ '<|im_end|>\n' -}}
+    {%- elif role == 'assistant' -%}
+        {%- if explicit_no_preserve and idx < ep.last_user_idx -%}
+            {%- set keep_cot = false -%}
+        {%- else -%}
+            {%- set keep_cot = (not eff_drop_cot) or (idx > ep.last_human_idx) -%}
+        {%- endif -%}
+        {%- if keep_cot and message.get('reasoning_content') -%}
+            {%- set reasoning = render_reasoning(message.get('reasoning_content')) | trim -%}
+        {%- elif keep_cot and message.get('reasoning') -%}
+            {%- set reasoning = render_reasoning(message.get('reasoning')) | trim -%}
+        {%- else -%}
+            {%- set reasoning = '' -%}
+        {%- endif -%}
+        {%- set body = render_content(message.get('content')) | trim -%}
+        {{- '<|im_start|>assistant\n<think>' ~ reasoning ~ '</think>' ~ body -}}
+        {%- if message.get('tool_calls') -%}
+            {{- render_tool_calls(message.get('tool_calls')) -}}
+        {%- endif -%}
+        {%- if not message.get('wo_eos', false) -%}
+            {{- '<|im_end|>\n' -}}
+        {%- endif -%}
+    {%- elif role == 'tool' -%}
+        {{- '<|im_start|>tool\n' ~ render_content(message.get('content')) ~ '\n<|im_end|>\n' -}}
+    {%- endif -%}
+{%- endfor -%}
+
+{#- ── F. Generation Prompt (Tight `<think>` / `<think></think>` / `prefill_thinking`) ── -#}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n' -}}
+    {%- if prefill_thinking is defined and prefill_thinking -%}
+        {{- '<think>' ~ prefill_thinking ~ '</think>' -}}
+    {%- elif q4_effort == 'off' -%}
+        {{- '<think></think>' -}}
+    {%- else -%}
+        {{- '<think>' -}}
+    {%- endif -%}
+    {%- if prefill_assistant is defined and prefill_assistant -%}
+        {{- prefill_assistant -}}
+    {%- endif -%}
+{%- endif -%}

@@ -40,8 +40,12 @@ from baffle_modal.nemochonk_template import (
     install_nemochonk_sitecustomize_hook,
     normalize_nemochonk_reasoning_effort,
 )
+from baffle_modal.qwen4_template import (
+    install_qwen4_sitecustomize_hook,
+    normalize_qwen4_reasoning_effort,
+)
 
-WorkerVariant = Literal["ergo", "nemochonk", "nightly", "stable"]
+WorkerVariant = Literal["ergo", "nemochonk", "qwen4", "nightly", "stable"]
 VllmServeMode = Literal["interactive", "batch"]
 
 DEFAULT_BAD_WORDS: tuple[str, ...] = (
@@ -65,6 +69,8 @@ ALWAYS_REASONING_BATCH_MAX_TOKENS_FLOOR = 24576
 
 def select_worker_variant(family_spec: ModelFamilySpec) -> WorkerVariant:
     """Select the Modal container image variant required to boot `family_spec`."""
+    if getattr(family_spec, "use_qwen4_image", False):
+        return "qwen4"
     if getattr(family_spec, "use_nemochonk_image", False):
         return "nemochonk"
     if getattr(family_spec, "use_ergo_image", False):
@@ -91,12 +97,15 @@ def compute_host_memory_mib(model_repo: str, tp_size: int, *, for_training: bool
     is_nemochonk_flash = ("nemochonk" in low or "mistral-5" in low) and not ("nano" in low or "95b" in low)
     is_nemochonk_nano = ("nemochonk" in low or "mistral-5" in low) and ("nano" in low or "95b" in low)
     is_muse_glimmer = "muse-glimmer" in low or "muse_glimmer" in low or "glimmer-1.5" in low
+    is_qwen4 = "qwen4" in low or "qwen3.8-flash" in low
     if for_training and (tp_size >= 4 or is_nemochonk_flash or any(k in low for k in ("deepseek-v4", "ergo", "kimi-k3"))):
         return 524288  # 512 GiB
     if tp_size >= 4 or is_nemochonk_flash or any(k in low for k in ("deepseek-v4", "ergo", "kimi-k3")):
         return 393216  # 384 GiB
     if tp_size >= 2 or any(k in low for k in ("ripple", "ricursive", "65b", "70b")):
         return 262144  # 256 GiB
+    if is_qwen4:
+        return 196608  # 192 GiB for 41 GB host-offloaded 20B PLE N-gram table + 106 GiB BF16 NVMe page cache
     if is_nemochonk_nano or is_muse_glimmer:
         return 131072  # 128 GiB for ~58-65 GiB single-GPU BF16/MXFP4 shards + DFlash2 drafter + NVMe page cache
     return 98304  # 96 GiB
@@ -789,6 +798,26 @@ def prepare_vllm_env(
                 vllm_env["PATH"] = ":".join([*dedup_bins, prev_path])
                 vllm_env["CUDA_HOME"] = str(cuda_home)
                 vllm_env["CUDA_PATH"] = str(cuda_home)
+    elif variant == "qwen4":
+        # Auto-register `tokenizer_mode="baffle_qwen4"` + `renderer_mode="baffle_qwen4"` via `sitecustomize.py`
+        # on the Python frontend (`VLLM_USE_RUST_FRONTEND=0`) so `baffle_qwen4.jinja` compiles directly into
+        # segment-exact `Qwen4ChatEncoder` `tiktoken` IDs (opt-out via `BAFFLE_RAW_QWEN4_TOKENIZER=1`).
+        raw_qwen4_tok = os.environ.get("BAFFLE_RAW_QWEN4_TOKENIZER", "").strip().lower() in ("1", "true", "yes")
+        if raw_qwen4_tok:
+            vllm_env.setdefault("VLLM_USE_RUST_FRONTEND", "1")
+        else:
+            vllm_env["BAFFLE_ENABLE_QWEN4_RENDERER"] = "1"
+            vllm_env["VLLM_USE_RUST_FRONTEND"] = "0"
+            try:
+                hook_dir = install_qwen4_sitecustomize_hook()
+                repo_parent = str(Path(__file__).resolve().parents[1])
+                prev_py = vllm_env.get("PYTHONPATH", "")
+                py_parts = [str(hook_dir), repo_parent, *([prev_py] if prev_py else [])]
+                vllm_env["PYTHONPATH"] = ":".join(dict.fromkeys(p for p in py_parts if p))
+            except OSError:
+                pass
+        # First start on Blackwell/Hopper can JIT-compile FlashInfer kernels beyond the default 600s ready timeout
+        vllm_env.setdefault("VLLM_ENGINE_READY_TIMEOUT_S", "3600")
     elif variant == "ergo":
         # Official Ergo recipe (`recipes.vllm.ai/Amazon-FMR/Ergo.md`): enables fast `tokenizer.json`
         # Rust frontend (eliminating slow `tokenizer.model` warning) and structured `<ctrl1>...<ctrl2>` parsing.
@@ -925,6 +954,293 @@ def resolve_chatml_stop_token_ids(
         if eid >= 0 and eid not in ordered:
             ordered.append(eid)
     return ordered
+
+
+_MUSE_BOUNDARY_TOKENS: tuple[str, ...] = ("<|eom|>", "<|eot|>", "<|end_of_text|>", "<|start|>")
+_MUSE_SELF_HOLDBACK_TOKENS: tuple[str, ...] = (*_MUSE_BOUNDARY_TOKENS, "<|message|>")
+_MUSE_BARE_SWITCH_RE = re.compile(r"to=([^\s<]+)<\|message\|>")
+_MUSE_TAIL_TO_PREFIX_RE = re.compile(r"(?:^|\s)(?:t|to|to=[^\s<]*)$")
+
+
+def muse_prompt_preopens_user_channel(
+    chat_template_kwargs: dict[str, Any] | None = None,
+    reasoning_effort: Any = None,
+) -> bool:
+    """Return True when `baffle_muse_glimmer.jinja` pre-opens `<|start|>assistant to=user<|message|>`
+    in the prompt (`prefill_thinking`, `prefill_assistant`, `enable_thinking=False`, or `reasoning_effort='none'`).
+    """
+    kw = chat_template_kwargs if isinstance(chat_template_kwargs, dict) else {}
+    if kw.get("prefill_thinking") or kw.get("prefill_assistant"):
+        return True
+    if kw.get("enable_thinking") is False:
+        return True
+    eff_re = kw.get("reasoning_effort") if kw.get("reasoning_effort") is not None else reasoning_effort
+    if eff_re is not None:
+        _, zero_cot = normalize_muse_glimmer_reasoning_effort(eff_re)
+        if zero_cot and kw.get("enable_thinking") is not True:
+            return True
+    return False
+
+
+def _partial_marker_holdback(text: str, markers: tuple[str, ...]) -> int:
+    hold = 0
+    for marker in markers:
+        max_k = min(len(text), len(marker) - 1)
+        for k in range(max_k, 0, -1):
+            if text.endswith(marker[:k]):
+                if k > hold:
+                    hold = k
+                break
+    return hold
+
+
+def _could_be_muse_header_prefix(s: str) -> bool:
+    """Return True if `s` could still be an in-flight Muse header prefix before `<|message|>`."""
+    cur = s.lstrip()
+    if not cur:
+        return True
+    if len(cur) > 96 or "\n" in cur:
+        return False
+    for tok in ("<|eom|>", "<|eot|>", "<|end_of_text|>"):
+        if tok.startswith(cur):
+            return True
+    if "<|start|>".startswith(cur):
+        return True
+    if cur.startswith("<|start|>"):
+        cur = cur[len("<|start|>") :].lstrip()
+        if not cur:
+            return True
+    if "assistant".startswith(cur):
+        return True
+    if cur.startswith("assistant"):
+        rest = cur[len("assistant") :]
+        if not rest or rest[0].isspace() or rest.startswith("<"):
+            cur = rest.lstrip()
+            if not cur:
+                return True
+    if "to=".startswith(cur):
+        return True
+    if cur.startswith("to="):
+        m_rec = re.match(r"^to=[^\s<]*", cur)
+        cur = cur[m_rec.end() :].lstrip() if m_rec else ""
+        if not cur:
+            return True
+    return "<|message|>".startswith(cur)
+
+
+def _format_rescued_muse_tool_channel(recipient: str, raw_body: str) -> str:
+    body = (raw_body or "").strip()
+    if not body:
+        return ""
+    if "```bf_ops" in body or "```da_ops" in body or "<tool_call>" in body or "<atem:invoke" in body:
+        return body
+    clean_rec = recipient.strip()
+    short_rec = clean_rec.split(".")[-1].lower()
+    if "<atem:parameter" in body:
+        return f'<atem:function_calls>\n<atem:invoke name="{clean_rec}">\n{body}\n</atem:invoke>\n</atem:function_calls>'
+    if short_rec in ("bf_ops", "da_ops") and body.startswith(("{", "[")):
+        return f"```bf_ops\n{body}\n```"
+    if body.startswith("{"):
+        try:
+            parsed = json.loads(body)
+            if isinstance(parsed, dict):
+                return f"<tool_call>{json.dumps({'name': clean_rec, 'arguments': parsed}, ensure_ascii=False)}</tool_call>"
+        except ValueError:
+            pass
+    if short_rec in ("bash", "sh", "shell", "terminal", "exec_command", "run_command", "execute_bash"):
+        return f"<tool_call>{json.dumps({'name': 'bash', 'arguments': {'cmd': body}}, ensure_ascii=False)}</tool_call>"
+    if short_rec in ("python", "python3", "code_execution", "execute_code", "execute_python", "run_python"):
+        return f"<tool_call>{json.dumps({'name': 'python', 'arguments': {'code': body}}, ensure_ascii=False)}</tool_call>"
+    return body
+
+
+class MuseChannelStreamSplitter:
+    """Lossless in-band streaming splitter for Meta `Muse-Glimmer-1.5` (`skip_special_tokens=False`).
+
+    Replaces vLLM's `--reasoning-parser muse` so Baffle:
+      1. Avoids vLLM's `[vllm.py:2335]` `reasoning_token_ids` auto-init warning.
+      2. Preserves 100% of tokens on `:nocot`, `[EMPTY_THINKING_TURN]`, and `prefill_thinking` turns
+         where `<|start|>assistant to=user<|message|>` is pre-opened in the prompt (`initial_recipient='user'`).
+      3. Rescues non-`user` tool recipient channels (`to=bash<|message|>...`, `to=code_execution<|message|>...`,
+         or `bad_words`-clipped `<atem:parameter>` blocks) into `<tool_call>` / `<atem:function_calls>` envelopes
+         that `extractBfOps` transpiles directly into `bf_ops`!
+    """
+
+    def __init__(self, *, initial_recipient: str | None = None) -> None:
+        self.recipient: str | None = initial_recipient
+        self._check_redundant_initial_hdr: bool = initial_recipient == "user"
+        self.saw_native_reasoning: bool = False
+        self.buf: str = ""
+        self._last_visible_ended_nl: bool = True
+        self._needs_visible_sep: bool = False
+
+    def _emit_visible(self, out: list[tuple[str, str]], text: str) -> None:
+        if not text:
+            return
+        if self._needs_visible_sep:
+            self._needs_visible_sep = False
+            if not self._last_visible_ended_nl and not text.startswith("\n"):
+                text = "\n\n" + text
+        self._last_visible_ended_nl = text.endswith("\n")
+        out.append(("text", text))
+
+    def _find_earliest_boundary(self, *, allow_bare_switch: bool) -> tuple[int, int, bool]:
+        best_idx = -1
+        best_len = 0
+        best_keep = False
+        for tok in _MUSE_BOUNDARY_TOKENS:
+            pos = self.buf.find(tok)
+            if pos != -1 and (best_idx == -1 or pos < best_idx):
+                best_idx = pos
+                best_len = len(tok)
+                best_keep = False
+        if allow_bare_switch:
+            m_sw = _MUSE_BARE_SWITCH_RE.search(self.buf)
+            if m_sw is not None and (best_idx == -1 or m_sw.start() < best_idx):
+                best_idx = m_sw.start()
+                best_len = 0
+                best_keep = True
+        return best_idx, best_len, best_keep
+
+    def push(self, chunk: str) -> list[tuple[str, str]]:
+        if not chunk:
+            return []
+        self.buf += chunk
+        out: list[tuple[str, str]] = []
+
+        while self.buf:
+            if self.recipient is None:
+                # Strip any leading turn/message close tokens between channels
+                stripped_any = False
+                for lead_tok in ("<|eom|>", "<|eot|>", "<|end_of_text|>"):
+                    if self.buf.startswith(lead_tok):
+                        self.buf = self.buf[len(lead_tok) :]
+                        stripped_any = True
+                        break
+                if stripped_any:
+                    continue
+
+                msg_idx = self.buf.find("<|message|>")
+                if msg_idx != -1:
+                    hdr = self.buf[:msg_idx]
+                    self.buf = self.buf[msg_idx + len("<|message|>") :]
+                    m_rec = re.search(r"to=([^\s<]+)", hdr)
+                    self.recipient = m_rec.group(1).strip() if m_rec else "self"
+                    continue
+
+                if _could_be_muse_header_prefix(self.buf):
+                    break
+
+                # Fallback if model emitted unframed visible text directly without `<|message|>`
+                self.recipient = "user"
+                continue
+
+            # Optional one-time guard when `to=user<|message|>` was pre-opened in the prompt:
+            # if the model redundantly re-emits `to=user<|message|>` at byte 0, strip it cleanly.
+            if self._check_redundant_initial_hdr:
+                ls = self.buf.lstrip()
+                if not ls:
+                    break
+                cand_hdr = "to=user<|message|>"
+                if cand_hdr.startswith(ls):
+                    if len(ls) < len(cand_hdr):
+                        break
+                    self.buf = ls[len(cand_hdr) :]
+                    self._check_redundant_initial_hdr = False
+                    continue
+                self._check_redundant_initial_hdr = False
+
+            is_self = self.recipient == "self"
+            is_visible_stream = self.recipient in ("user", "commentary")
+            is_dev = self.recipient == "developer"
+
+            b_idx, b_len, keep_boundary = self._find_earliest_boundary(allow_bare_switch=is_self)
+            if b_idx != -1:
+                seg = self.buf[:b_idx]
+                self.buf = self.buf[b_idx:] if keep_boundary else self.buf[b_idx + b_len :]
+                if is_self:
+                    if seg:
+                        out.append(("thinking", seg))
+                elif is_visible_stream:
+                    if seg:
+                        self._emit_visible(out, seg)
+                    if not self._last_visible_ended_nl:
+                        self._needs_visible_sep = True
+                elif not is_dev:
+                    rescued = _format_rescued_muse_tool_channel(self.recipient, seg)
+                    if rescued:
+                        self._emit_visible(out, rescued)
+                        if not self._last_visible_ended_nl:
+                            self._needs_visible_sep = True
+                self.recipient = None
+                continue
+
+            # No complete closing boundary yet:
+            if not (is_self or is_visible_stream or is_dev):
+                # Buffer non-standard `to=<tool>` body until `<|eom|>` / `<|eot|>` / `flush()`
+                break
+
+            hold_markers = _MUSE_SELF_HOLDBACK_TOKENS if is_self else _MUSE_BOUNDARY_TOKENS
+            hold = _partial_marker_holdback(self.buf, hold_markers)
+            safe_end = len(self.buf) - hold
+            if is_self and safe_end > 0:
+                m_tail = _MUSE_TAIL_TO_PREFIX_RE.search(self.buf[:safe_end])
+                if m_tail is not None:
+                    safe_end = m_tail.start()
+            if safe_end <= 0:
+                break
+            emit_seg = self.buf[:safe_end]
+            self.buf = self.buf[safe_end:]
+            if is_self:
+                out.append(("thinking", emit_seg))
+            elif is_visible_stream:
+                self._emit_visible(out, emit_seg)
+            # `developer` channel is intentionally dropped
+            break
+
+        return out
+
+    def flush(self) -> list[tuple[str, str]]:
+        if not self.buf:
+            return []
+        rem = self.buf
+        self.buf = ""
+        for trail_tok in ("<|eot|>", "<|eom|>", "<|end_of_text|>"):
+            if rem.endswith(trail_tok):
+                rem = rem[: -len(trail_tok)]
+        if not rem:
+            return []
+        out: list[tuple[str, str]] = []
+        if self.recipient is None:
+            if not _could_be_muse_header_prefix(rem):
+                self._emit_visible(out, rem)
+        elif self.recipient == "self":
+            out.append(("thinking", rem))
+        elif self.recipient in ("user", "commentary"):
+            self._emit_visible(out, rem)
+        elif self.recipient != "developer":
+            rescued = _format_rescued_muse_tool_channel(self.recipient, rem)
+            if rescued:
+                self._emit_visible(out, rescued)
+        self.recipient = None
+        return out
+
+
+def split_muse_channel_completion(
+    raw_text: str,
+    *,
+    initial_recipient: str | None = None,
+) -> tuple[str, str]:
+    """Batch helper splitting a non-streaming Muse completion (`skip_special_tokens=False`) into `(thinking, content)`."""
+    sp = MuseChannelStreamSplitter(initial_recipient=initial_recipient)
+    think_parts: list[str] = []
+    text_parts: list[str] = []
+    for kind, delta in [*sp.push(raw_text or ""), *sp.flush()]:
+        if kind == "thinking":
+            think_parts.append(delta)
+        elif kind == "text":
+            text_parts.append(delta)
+    return "".join(think_parts).strip(), "".join(text_parts).strip()
 
 
 def resolve_reasoning_parser(family_spec: ModelFamilySpec) -> str | None:
@@ -1182,6 +1498,8 @@ def build_vllm_serve_cmd(
     """Build the canonical `vllm serve` command for both `interactive` and `batch` modes."""
     is_inkling = is_inkling_repo(model_repo)
     is_nemochonk = family_spec.family == "nemochonk_moe"
+    is_qwen4 = family_spec.family == "qwen4_moe"
+    is_vllm_035_plus = is_nemochonk or is_qwen4
 
     if mode == "batch":
         eff_gpu_util = "0.93"
@@ -1190,14 +1508,17 @@ def build_vllm_serve_cmd(
         eff_gpu_util = "0.96" if ctx_len >= 524288 else "0.92"
         if max_num_seqs_override > 0:
             eff_max_seqs = str(int(max_num_seqs_override))
-        elif ctx_len >= 524288 or is_inkling or (ctx_len >= 262144 and not is_nemochonk and total_cluster_vram_gib < 400):
+        elif ctx_len >= 524288 or is_inkling or (
+            ctx_len >= 262144 and not (is_nemochonk or is_qwen4) and total_cluster_vram_gib < 400
+        ):
             eff_max_seqs = "8"
         elif total_cluster_vram_gib >= 400 and cpu_offload_gb == 0:
             # `4xB200` (712 GiB HBM3e, 5.78M KV slots on DeepSeek-V4.1 MLA / NemoChonk fp8_ds_mla) & `4xB300`:
             # unlock `B=128` concurrent sequences for Multi-Trunk KV-Forest boosting & UltraTerminal rollouts!
             eff_max_seqs = "128"
-        elif is_nemochonk:
-            # NemoChonk uses compact `fp8_ds_mla` KV cache (1 KV head) -> generous concurrency even on 1xB200!
+        elif is_nemochonk or is_qwen4:
+            # NemoChonk (`fp8_ds_mla`, 1 KV head) & Qwen4 (`3:1` GDN + QSA 2-KV-head `nvfp4` cache, 3.6x smaller than BF16)
+            # hold 32+ concurrent 256k sequences natively on a single `1xB200`!
             eff_max_seqs = "32"
         else:
             eff_max_seqs = "16"
@@ -1239,13 +1560,13 @@ def build_vllm_serve_cmd(
         "--max-num-seqs",
         eff_max_seqs,
         *load_strategy_flags,
-        # `vllm >= 0.35` (`Mistral5-NemoChonk-Preview`) removed `--disable-flashinfer-autotune` and `--disable-log-requests`
-        # (`enable_log_requests` is already `False` by default in `AsyncEngineArgs`!).
-        *([] if is_nemochonk else ["--disable-flashinfer-autotune"]),
+        # `vllm >= 0.35` (`Mistral5-NemoChonk-Preview` & `vllm-openai:qwen4`) removed `--disable-flashinfer-autotune`
+        # and `--disable-log-requests` (`enable_flashinfer_autotune` & `enable_log_requests` default to `False`).
+        *([] if is_vllm_035_plus else ["--disable-flashinfer-autotune"]),
         "--enable-prefix-caching",
-        *([] if is_nemochonk else ["--disable-log-requests"]),
+        *([] if is_vllm_035_plus else ["--disable-log-requests"]),
         "--disable-uvicorn-access-log",
-        *(["--kv-cache-dtype", "fp8"] if fp8_kv else []),
+        *(["--kv-cache-dtype", "fp8"] if (fp8_kv and not is_qwen4) else []),
     ]
 
     if is_nemochonk:
@@ -1262,6 +1583,20 @@ def build_vllm_serve_cmd(
                 if tp_size > 1
                 else ["--load-format", "mistral"]
             ),
+        ]
+    elif is_qwen4:
+        # Qwen4 ships `tiktoken.model` + segment-based `Qwen4ChatEncoder` (`encoding_qwen4.py`).
+        # `baffle_qwen4` compiles `baffle_qwen4.jinja` directly into exact segment `tiktoken` IDs while enabling
+        # Qwen4's QAT-trained `nvfp4` KV cache, `fp8` QSA indexer cache, and `--language-model-only` (skipping ViT)!
+        raw_qwen4_tok = os.environ.get("BAFFLE_RAW_QWEN4_TOKENIZER", "").strip().lower() in ("1", "true", "yes")
+        cmd += [
+            "--tokenizer-mode",
+            "qwen4" if raw_qwen4_tok else "baffle_qwen4",
+            "--kv-cache-dtype",
+            "fp8" if fp8_kv else "nvfp4",
+            "--attention-config.indexer_kv_dtype",
+            "fp8",
+            "--language-model-only",
         ]
 
     if cpu_offload_gb > 0:
@@ -1285,10 +1620,11 @@ def build_vllm_serve_cmd(
     if getattr(family_spec, "requires_expert_parallel", False) and tp_size > 1:
         cmd += ["--enable-expert-parallel"]
 
-    # Ergo, DeepSeek-V4.1, and Ripple/AREX checkpoints ship `generation_config.json` with `temperature: 1.0`,
+    # Ergo, Qwen4, DeepSeek-V4.1, and Ripple/AREX checkpoints ship `generation_config.json` with `temperature: 1.0`,
     # which overrides vLLM defaults unless `--generation-config vllm` is passed.
     if (
         getattr(family_spec, "use_ergo_image", False)
+        or getattr(family_spec, "use_qwen4_image", False)
         or getattr(family_spec, "use_nightly_vllm", False)
         or family_spec.family == "deepseek_frontier"
     ):
@@ -1322,7 +1658,7 @@ def build_vllm_serve_cmd(
                 else lora_dir
             )
             cmd += ["--enable-lora", "--max-lora-rank", str(lora_rank), "--lora-modules", f"{lora_name}={eff_lora_dir}"]
-            if (lora_dir / "chat_template.jinja").is_file():
+            if not is_qwen4 and (lora_dir / "chat_template.jinja").is_file():
                 lora_tpl_p = lora_dir / "chat_template.jinja"
                 use_upgraded_sovereign = False
                 if write_template_file and (
@@ -1338,11 +1674,19 @@ def build_vllm_serve_cmd(
                 lora_supplied_template = True
                 cmd += ["--chat-template", str(chatml_template_path if use_upgraded_sovereign else lora_tpl_p)]
 
+    is_ergo = family_spec.family == "ergo_moe"
     uses_deepseek_v41_tpl = family_spec.family == "deepseek_frontier"
-    # NemoChonk renders `baffle_nemochonk_v15.jinja` directly inside `BaffleMistralTokenizer` (`--tokenizer-mode baffle_mistral`)
-    # because Mistral's renderer rejects `--chat-template` on the CLI; EVERY other family receives its co-optimized
-    # custom Baffle Jinja template via `--chat-template`!
-    desired_serve_tpl = None if is_nemochonk else resolve_baffle_chat_template_for_family(family_spec)
+    # Three families omit `--chat-template` on the `vllm serve` CLI:
+    #   1. NemoChonk renders `baffle_nemochonk_v15.jinja` directly inside `BaffleMistralTokenizer` (`--tokenizer-mode baffle_mistral`).
+    #   2. Qwen4 renders `baffle_qwen4.jinja` directly inside `BaffleQwen4Tokenizer` (`--tokenizer-mode baffle_qwen4`) so segment
+    #      scaffolding (`allow_special=True`) and message data (`allow_special=False`) match `Qwen4ChatEncoder` token-for-token!
+    #   3. Ergo (`VLLM_USE_RUST_FRONTEND=1`) uses `vllm-rs`'s compiled `ErgoChatRenderer` (`<ctrl0>..<ctrl4>`, `<ctrl100>` IDs
+    #      with `sanitize_control_tokens`), which hard-fails startup if `--chat-template` or `--tokenizer-mode hf` is passed;
+    #      `build_vllm_chat_payload` projects `<harness_mode />`, active-episode CoT scoping, and tail `<turn_mode />` onto `messages`!
+    # Every other family receives its co-optimized custom Baffle Jinja template via `--chat-template`.
+    desired_serve_tpl = (
+        None if (is_nemochonk or is_ergo or is_qwen4) else resolve_baffle_chat_template_for_family(family_spec)
+    )
     family_tpl_fname = BAFFLE_CHAT_TEMPLATE_FILENAME_BY_FAMILY.get(family_spec.family, "baffle_sovereign_chatml.jinja")
     eff_tpl_path = (
         Path(f"/tmp/{family_tpl_fname}")
@@ -1373,7 +1717,7 @@ def build_vllm_serve_cmd(
                 pass
         cmd += ["--chat-template", str(eff_tpl_path)]
 
-    if family_spec.disable_multimodal_images and not is_inkling:
+    if family_spec.disable_multimodal_images and not is_inkling and not is_qwen4:
         cmd += ["--limit-mm-per-prompt", '{"image":0}' if is_nemochonk else '{"image":0,"video":0}']
 
     if is_inkling:
@@ -1415,19 +1759,22 @@ def build_vllm_serve_cmd(
             cmd += ["--hf-overrides", json.dumps({"max_position_embeddings": ctx_len})]
 
     # Speculative decoding:
-    #   - External auxiliary drafter (`DFlash2` on Ripple-65B-Preview): passes `"model": draft_model_dir`
-    #   - Built-in checkpoint MTP (`mtp` k=3 on NemoChonk 95B & 422B): ships inside the consolidated safetensors (no external `draft_model_dir`)!
+    #   - External auxiliary drafter (`DFlash2` on Ripple-65B-Preview / Muse-Glimmer-1.5-30B): passes `"model": draft_model_dir`
+    #   - Built-in checkpoint MTP (`mtp` k=3 on NemoChonk 95B/422B & Qwen4-35B-A3B): ships inside the main safetensors!
     if (
         mode == "interactive"
         and not disable_speculative
+        and not lora_attached
         and getattr(family_spec, "speculative_method", None)
         and int(getattr(family_spec, "speculative_num_tokens", 0) or 0) > 0
-        and (draft_model_dir or (is_nemochonk and not family_spec.speculative_draft_repo))
+        and (draft_model_dir or ((is_nemochonk or is_qwen4) and not family_spec.speculative_draft_repo))
     ):
         spec_cfg: dict[str, Any] = {
             "method": family_spec.speculative_method,
             "num_speculative_tokens": int(family_spec.speculative_num_tokens),
         }
+        if is_qwen4 and family_spec.speculative_method == "mtp":
+            spec_cfg["index_share_for_mtp_iteration"] = True
         if draft_model_dir:
             spec_cfg["model"] = draft_model_dir
         cmd += ["--speculative-config", json.dumps(spec_cfg)]
@@ -1470,6 +1817,7 @@ def summarize_vllm_fatal_tail(err_tail: str) -> str:
             for k in (
                 "error",
                 "exception",
+                "caused by:",
                 "oom",
                 "memory",
                 "kv_cache",
@@ -1482,11 +1830,16 @@ def summarize_vllm_fatal_tail(err_tail: str) -> str:
         ):
             if ln not in matched:
                 matched.append(ln)
-            # Include indented Pydantic v2 field detail line right after `ValidationError:` if not already matched
-            if "validationerror" in low and idx + 1 < len(tail):
-                nxt = tail[idx + 1]
-                if nxt.strip() and nxt not in matched:
-                    matched.append(nxt.strip())
+            # Include indented Pydantic v2 field detail or Rust `anyhow` cause lines right after `ValidationError:` / `Caused by:`
+            if ("validationerror" in low or "caused by:" in low) and idx + 1 < len(tail):
+                for look_idx in range(idx + 1, min(idx + 4, len(tail))):
+                    nxt = tail[look_idx].strip()
+                    if not nxt:
+                        continue
+                    if nxt not in matched:
+                        matched.append(nxt)
+                    if "validationerror" in low:
+                        break
     if matched:
         return " | ".join(matched)
     return lines[-1] if lines else "unknown error"
@@ -1601,20 +1954,67 @@ def build_vllm_chat_payload(
     """
     is_nemochonk = family_spec.family == "nemochonk_moe"
     is_muse_glimmer = family_spec.family == "muse_glimmer"
+    is_qwen4 = family_spec.family == "qwen4_moe"
+    is_ergo = family_spec.family == "ergo_moe"
     raw_mistral_tok = is_nemochonk and os.environ.get("BAFFLE_RAW_MISTRAL_TOKENIZER", "").strip().lower() in ("1", "true", "yes")
+    raw_qwen4_tok = is_qwen4 and os.environ.get("BAFFLE_RAW_QWEN4_TOKENIZER", "").strip().lower() in ("1", "true", "yes")
     uses_sovereign_jinja = bool(
         family_spec.inject_sovereign_chatml or getattr(family_spec, "use_sovereign_template_on_lora", False)
     )
     norm_harness_kw = normalize_harness_template_kwargs(chat_template_kwargs)
-    # `baffle_nemochonk_v15.jinja` and `baffle_muse_glimmer.jinja` synthesize `<harness_mode ... />` natively inside system
+    # `baffle_nemochonk_v15.jinja`, `baffle_muse_glimmer.jinja`, and `baffle_qwen4.jinja` synthesize `<harness_mode ... />` natively inside system
     eff_messages = (
         messages
-        if (uses_sovereign_jinja or is_muse_glimmer or (is_nemochonk and not raw_mistral_tok))
+        if (
+            uses_sovereign_jinja
+            or is_muse_glimmer
+            or (is_nemochonk and not raw_mistral_tok)
+            or (is_qwen4 and not raw_qwen4_tok)
+        )
         else apply_harness_mode_to_messages(messages, norm_harness_kw)
     )
+    if is_ergo and eff_messages:
+        # Project `baffle_ergo.jinja`'s observation-aware CoT scoping + tail `<turn_mode />` directly onto `eff_messages`
+        # for `vllm-rs`'s compiled `ErgoChatRenderer` (which forbids `--chat-template` on the CLI).
+        drop_cot = norm_harness_kw.get("drop_thinking", True) is not False
+        last_human_idx = -1
+        last_user_idx = -1
+        for _mi, _m in enumerate(eff_messages):
+            if isinstance(_m, dict) and _m.get("role") == "user":
+                last_user_idx = _mi
+                _utxt = str(_m.get("content") or "").strip()
+                if (
+                    "```bf_results" not in _utxt
+                    and "```da_results" not in _utxt
+                    and not _utxt.startswith("Results of your bf_ops batch")
+                    and not _utxt.startswith("Results of your da_ops batch")
+                ):
+                    last_human_idx = _mi
+        _eff_ag = str(norm_harness_kw.get("agentic_mode") or "")
+        _eff_role = str(norm_harness_kw.get("turn_role") or "")
+        _eff_lens = str(norm_harness_kw.get("turn_lens") or "")
+        _use_tail = bool(
+            norm_harness_kw.get("tail_turn_mode") or _eff_role or _eff_lens or _eff_ag in ("boost", "shard")
+        )
+        projected_ergo_msgs: list[dict[str, Any]] = []
+        for _mi, _m in enumerate(eff_messages):
+            if not isinstance(_m, dict):
+                projected_ergo_msgs.append(_m)
+                continue
+            _mc = dict(_m)
+            if _mc.get("role") == "assistant" and drop_cot and _mi <= last_human_idx:
+                _mc.pop("reasoning_content", None)
+                _mc.pop("reasoning", None)
+            elif _mc.get("role") == "user" and _use_tail and _mi == last_user_idx:
+                _r_attr = _eff_role or "candidate"
+                _l_attr = f' lens="{_eff_lens}"' if _eff_lens else ""
+                _mc["content"] = f'{_mc.get("content") or ""}\n<turn_mode role="{_r_attr}"{_l_attr} />'
+            projected_ergo_msgs.append(_mc)
+        eff_messages = projected_ergo_msgs
 
     chat_tpl_kw: dict[str, Any] = {}
     top_level_reasoning_effort: str | None = None
+    q4_zero_cot = False
     fallback_re = getattr(family_spec, "default_reasoning_effort", None) or "low"
     raw_re = (
         chat_template_kwargs.get("reasoning_effort")
@@ -1635,6 +2035,24 @@ def build_vllm_chat_payload(
         chat_tpl_kw["reasoning_effort"] = mg_eff
         if mg_zero_cot and "enable_thinking" not in norm_harness_kw:
             chat_tpl_kw["enable_thinking"] = False
+    elif is_qwen4:
+        q4_eff, q4_zero_cot = normalize_qwen4_reasoning_effort(
+            raw_re,
+            enable_thinking=norm_harness_kw.get("enable_thinking"),
+            default_effort=fallback_re,
+        )
+        # vLLM's top-level `ReasoningEffort` Literal accepts `"none"` (mapped to `"off"` by `Qwen4Renderer`),
+        # while `chat_template_kwargs` takes Qwen4's native `"xhigh" | "high" | "low" | "off"` + `preserve_thinking`.
+        top_level_reasoning_effort = "none" if q4_eff == "off" else q4_eff
+        chat_tpl_kw["reasoning_effort"] = q4_eff
+        chat_tpl_kw["preserve_thinking"] = (
+            bool(norm_harness_kw["preserve_thinking"]) if "preserve_thinking" in norm_harness_kw else True
+        )
+        if q4_zero_cot:
+            chat_tpl_kw["enable_thinking"] = False
+        elif norm_harness_kw.get("prefill_thinking") and not raw_qwen4_tok:
+            # Align `Qwen4Parser` state machine to `CONTENT` when `<think>...</think>` is already closed in prompt!
+            chat_tpl_kw["thinking"] = False
     elif family_spec.supports_reasoning_effort_kwarg:
         if isinstance(raw_re, int) and not isinstance(raw_re, bool) and 0 <= raw_re <= 100:
             chat_tpl_kw["reasoning_effort"] = raw_re
@@ -1651,10 +2069,11 @@ def build_vllm_chat_payload(
     continue_final_msg = False
     if uses_sovereign_jinja and norm_harness_kw:
         chat_tpl_kw.update(norm_harness_kw)
-    elif (is_nemochonk and not raw_mistral_tok) or is_muse_glimmer:
+    elif (is_nemochonk and not raw_mistral_tok) or is_muse_glimmer or (is_qwen4 and not raw_qwen4_tok):
         for _nc_k in (
             "enable_thinking",
             "drop_thinking",
+            "preserve_thinking",
             "tail_turn_mode",
             "turn_role",
             "turn_lens",
@@ -1667,6 +2086,21 @@ def build_vllm_chat_payload(
         ):
             if _nc_k in norm_harness_kw:
                 chat_tpl_kw[_nc_k] = norm_harness_kw[_nc_k]
+    elif is_ergo:
+        # `vllm-rs`'s compiled `ErgoChatRenderer` takes structured `messages` (already projected above)
+        # rather than Jinja `chat_template_kwargs`; use `continue_final_message` for mid-turn prefills.
+        pf_think = norm_harness_kw.get("prefill_thinking") or ""
+        pf_asst = norm_harness_kw.get("prefill_assistant") or ""
+        if pf_think or pf_asst:
+            eff_messages = [
+                *eff_messages,
+                {
+                    "role": "assistant",
+                    "reasoning_content": pf_think,
+                    "content": pf_asst,
+                },
+            ]
+            continue_final_msg = True
     else:
         if family_spec.supports_enable_thinking_kwarg and "enable_thinking" in norm_harness_kw:
             chat_tpl_kw["enable_thinking"] = norm_harness_kw["enable_thinking"]
@@ -1693,9 +2127,9 @@ def build_vllm_chat_payload(
                 ]
                 continue_final_msg = True
                 chat_tpl_kw.pop("enable_thinking", None)
-            elif family_spec.family in ("ergo_moe", "inkling2", "inkling2_varloop", "gemma"):
-                # Custom Baffle Jinja templates for Ergo, Inkling-2, and Gemma-4 render native channel
-                # prefills (`<ctrl1>...<ctrl2>`, `<|content_thinking|>...`, `<|channel>thought...`) via kwargs!
+            elif family_spec.family in ("inkling2", "inkling2_varloop", "gemma"):
+                # Custom Baffle Jinja templates for Inkling-2 and Gemma-4 render native channel
+                # prefills (`<|content_thinking|>...`, `<|channel>thought...`) via kwargs!
                 if pf_think:
                     chat_tpl_kw["prefill_thinking"] = pf_think
                 if pf_asst:
@@ -1707,8 +2141,12 @@ def build_vllm_chat_payload(
                 continue_final_msg = True
                 chat_tpl_kw.pop("enable_thinking", None)
 
-    if raw_mistral_tok:
+    if raw_mistral_tok or is_ergo:
         chat_tpl_kw = {}
+    elif raw_qwen4_tok:
+        chat_tpl_kw = {
+            k: v for k, v in chat_tpl_kw.items() if k in ("enable_thinking", "reasoning_effort", "preserve_thinking")
+        }
 
     if max_tokens is None:
         eff_max_tokens = family_spec.default_max_tokens
@@ -1722,13 +2160,21 @@ def build_vllm_chat_payload(
     else:
         eff_max_tokens = int(max_tokens)
 
-    eff_temp = family_spec.default_temperature if temperature is None else temperature
-    eff_top_p = top_p if top_p is not None else family_spec.default_top_p
+    # Qwen4 model card recommends distinct sampling regimes for Thinking vs Non-Thinking (`effort == "off"`):
+    #   - Thinking Mode     : `temperature=1.0, top_p=0.95, top_k=20, presence_penalty=0.0`
+    #   - Non-Thinking Mode : `temperature=0.7, top_p=0.80, top_k=20, presence_penalty=1.5`
+    if is_qwen4 and q4_zero_cot:
+        eff_temp = 0.7 if temperature is None else temperature
+        eff_top_p = 0.80 if top_p is None else top_p
+        eff_pp = 1.5 if presence_penalty is None else presence_penalty
+    else:
+        eff_temp = family_spec.default_temperature if temperature is None else temperature
+        eff_top_p = top_p if top_p is not None else family_spec.default_top_p
+        eff_pp = presence_penalty if presence_penalty is not None else family_spec.default_presence_penalty
     if eff_top_p is None and mode == "batch":
         eff_top_p = 0.95
     eff_min_p = min_p if min_p is not None else getattr(family_spec, "default_min_p", None)
     eff_top_k = top_k if top_k is not None else family_spec.default_top_k
-    eff_pp = presence_penalty if presence_penalty is not None else family_spec.default_presence_penalty
 
     eff_allow_native_tools = bool(
         allow_native_tools
@@ -1752,6 +2198,11 @@ def build_vllm_chat_payload(
         "max_tokens": eff_max_tokens,
         "bad_words": eff_bad_words,
     }
+    if is_muse_glimmer:
+        # Preserve `<|start|>`, `<|message|>`, `<|eom|>`, and `<|eot|>` in decoded chunks so
+        # `MuseChannelStreamSplitter` splits `to=self` vs `to=user` / `to=commentary` / `to=<tool>`
+        # losslessly (including `:nocot` / `prefill_thinking` turns where `to=user<|message|>` is pre-opened!).
+        payload["skip_special_tokens"] = False
     if top_level_reasoning_effort is not None:
         payload["reasoning_effort"] = top_level_reasoning_effort
     if stop_token_ids:

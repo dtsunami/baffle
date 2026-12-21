@@ -39,6 +39,7 @@ from baffle_modal.ephemeral_vllm import (
     hf_vol,
     image as vllm_stable_image,
     nemochonk_image,
+    qwen4_image,
     resolve_gpu_preset,
     vllm_nightly_image,
 )
@@ -54,15 +55,17 @@ from baffle_modal.vllm_runtime import (
     boot_vllm_and_wait_healthy,
     build_vllm_chat_payload,
     build_vllm_serve_cmd,
-    compute_host_memory_mib,
     clamp_max_tokens_from_400,
     compute_effective_ctx_and_offload,
+    compute_host_memory_mib,
+    muse_prompt_preopens_user_channel,
     prepare_vllm_env,
     probe_gpu_cluster,
     resolve_cached_model_dir,
     resolve_chatml_stop_token_ids,
     resolve_reasoning_parser,
     select_worker_variant,
+    split_muse_channel_completion,
     summarize_vllm_fatal_tail,
 )
 
@@ -928,7 +931,18 @@ def _run_batch_vllm_impl(
                                     usage = data.get("usage") or {}
                                     total_out_toks += int(usage.get("completion_tokens") or 0)
                                     text_out = msg.get("content") or ""
+                                    think_out = msg.get("reasoning_content") or msg.get("reasoning") or ""
                                     fin_reason = ch.get("finish_reason") or "stop"
+                                    if family_spec.family == "muse_glimmer" and not think_out and text_out:
+                                        think_out, text_out = split_muse_channel_completion(
+                                            text_out,
+                                            initial_recipient="user"
+                                            if muse_prompt_preopens_user_channel(
+                                                active_payload.get("chat_template_kwargs"),
+                                                active_payload.get("reasoning_effort"),
+                                            )
+                                            else None,
+                                        )
                                     # If a unified parser intercepted an unrequested vendor tool call (`<ctrl3>`),
                                     # surface it explicitly so `scoreDistillCandidate` flags `native-tool-bleed`!
                                     if not text_out.strip() and msg.get("tool_calls"):
@@ -936,7 +950,7 @@ def _run_batch_vllm_impl(
                                     cand_obj: dict[str, Any] = {
                                         "model": model_label,
                                         "text": text_out,
-                                        "thinking": msg.get("reasoning_content") or msg.get("reasoning") or "",
+                                        "thinking": think_out,
                                         "finishReason": fin_reason,
                                     }
                                     if want_lp:
@@ -1185,6 +1199,42 @@ def run_vllm_batch_teacher_nemochonk(
     )
 
 
+@app.function(
+    image=qwen4_image,
+    gpu="B200",
+    memory=196608,
+    ephemeral_disk=524288,
+    volumes={"/cache": hf_vol},
+    timeout=43200,
+)
+def run_vllm_batch_teacher_qwen4(
+    model_repo: str,
+    tp_size: int,
+    prompts_gz: bytes,
+    samples_per_teacher: int = 1,
+    concurrency: int = 32,
+    max_tokens: int = 24576,
+    explicit_max_tokens: bool = False,
+    use_reply_cache: bool = True,
+    request_timeout_s: float = 0.0,
+    lora_name: str = "",
+    logprobs_top_k: int = 0,
+) -> bytes:
+    return _run_batch_vllm_impl(
+        model_repo,
+        tp_size,
+        prompts_gz,
+        samples_per_teacher,
+        concurrency,
+        max_tokens,
+        explicit_max_tokens,
+        use_reply_cache,
+        request_timeout_s,
+        lora_name=lora_name,
+        logprobs_top_k=logprobs_top_k,
+    )
+
+
 @app.local_entrypoint()
 def main(
     fetch_seeds_only: bool = False,
@@ -1278,7 +1328,9 @@ def main(
             modal_gpu, tp_size = resolve_gpu_preset(t.get("gpu") or "1xb200")
             f_spec = get_model_family_spec(m_repo)
             variant = select_worker_variant(f_spec)
-            if variant == "nemochonk":
+            if variant == "qwen4":
+                base_fn = run_vllm_batch_teacher_qwen4
+            elif variant == "nemochonk":
                 base_fn = run_vllm_batch_teacher_nemochonk
             elif variant == "ergo":
                 base_fn = run_vllm_batch_teacher_ergo

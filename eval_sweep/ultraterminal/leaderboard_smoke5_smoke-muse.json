@@ -1,0 +1,132 @@
+[
+  {
+    "model": "meta-models/Muse-Glimmer-1.5-30B",
+    "gpu": "1xb200",
+    "lora": null,
+    "tag": "smoke-muse",
+    "spinupSec": 83.5,
+    "totalTasks": 5,
+    "validTasks": 5,
+    "voidTasks": 0,
+    "voidRatePct": 0,
+    "det75Count": 5,
+    "det75Solved": 3,
+    "det75PassAt1": 60,
+    "dataworld25Score": null,
+    "overallScore": 60,
+    "medianTurns": 11,
+    "meanOutTokens": 10991,
+    "txRatePct": 40,
+    "gpuWallSec": 470,
+    "gpuCostUsd": 0.98,
+    "byStratum": {
+      "smoldataenvs": {
+        "count": 1,
+        "solved": 1,
+        "rewardSum": 1
+      },
+      "traj2envs_rl": {
+        "count": 1,
+        "solved": 1,
+        "rewardSum": 1
+      },
+      "mimo_cyber": {
+        "count": 1,
+        "solved": 0,
+        "rewardSum": 0
+      },
+      "seta_env": {
+        "count": 1,
+        "solved": 1,
+        "rewardSum": 1
+      },
+      "frontier_synth": {
+        "count": 1,
+        "solved": 0,
+        "rewardSum": 0
+      }
+    },
+    "tasks": [
+      {
+        "taskId": "0000_641_641256_qa_1",
+        "tag": "smoke-muse",
+        "stratum": "smoldataenvs",
+        "status": "ok",
+        "voidReason": null,
+        "reward": 1,
+        "passed": true,
+        "turns": 4,
+        "inTokens": 25624,
+        "outTokens": 1183,
+        "thinkChars": 2662,
+        "usedTx": false,
+        "nativeTranspiledTurns": 0,
+        "elapsedMs": 35612
+      },
+      {
+        "taskId": "0b708fe1-5869-45f0-a499-build",
+        "tag": "smoke-muse",
+        "stratum": "traj2envs_rl",
+        "status": "ok",
+        "voidReason": null,
+        "reward": 1,
+        "passed": true,
+        "turns": 11,
+        "inTokens": 152494,
+        "outTokens": 17739,
+        "thinkChars": 31512,
+        "usedTx": false,
+        "nativeTranspiledTurns": 0,
+        "elapsedMs": 241159
+      },
+      {
+        "taskId": "arvo_10055",
+        "tag": "smoke-muse",
+        "stratum": "mimo_cyber",
+        "status": "ok",
+        "voidReason": null,
+        "reward": 0,
+        "passed": false,
+        "turns": 30,
+        "inTokens": 891151,
+        "outTokens": 6779,
+        "thinkChars": 15607,
+        "usedTx": false,
+        "nativeTranspiledTurns": 0,
+        "elapsedMs": 138280
+      },
+      {
+        "taskId": "ask_ubuntu__1001__d1",
+        "tag": "smoke-muse",
+        "stratum": "seta_env",
+        "status": "ok",
+        "voidReason": null,
+        "reward": 1,
+        "passed": true,
+        "turns": 6,
+        "inTokens": 23665,
+        "outTokens": 1474,
+        "thinkChars": 2411,
+        "usedTx": true,
+        "nativeTranspiledTurns": 0,
+        "elapsedMs": 34486
+      },
+      {
+        "taskId": "build-cache-cas",
+        "tag": "smoke-muse",
+        "stratum": "frontier_synth",
+        "status": "ok",
+        "voidReason": null,
+        "reward": 0,
+        "passed": false,
+        "turns": 17,
+        "inTokens": 442183,
+        "outTokens": 27781,
+        "thinkChars": 60870,
+        "usedTx": true,
+        "nativeTranspiledTurns": 0,
+        "elapsedMs": 375127
+      }
+    ]
+  }
+]

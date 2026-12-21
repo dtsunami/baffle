@@ -20,6 +20,7 @@ const TEMPLATES_DIR = path.join(REPO_ROOT, 'baffle_modal', 'templates');
 const DEEPSEEK_JINJA_PATH = path.join(TEMPLATES_DIR, 'baffle_deepseek_v41.jinja');
 const NEMOCHONK_JINJA_PATH = path.join(TEMPLATES_DIR, 'baffle_nemochonk_v15.jinja');
 const MUSE_GLIMMER_JINJA_PATH = path.join(TEMPLATES_DIR, 'baffle_muse_glimmer.jinja');
+const QWEN4_JINJA_PATH = path.join(TEMPLATES_DIR, 'baffle_qwen4.jinja');
 const SOVEREIGN_CHATML_JINJA_PATH = path.join(TEMPLATES_DIR, 'baffle_sovereign_chatml.jinja');
 const ERGO_JINJA_PATH = path.join(TEMPLATES_DIR, 'baffle_ergo.jinja');
 const INKLING2_JINJA_PATH = path.join(TEMPLATES_DIR, 'baffle_inkling2.jinja');
@@ -39,6 +40,10 @@ export function loadBaffleNemochonkV15Jinja() {
 
 export function loadBaffleMuseGlimmerJinja() {
   return fs.readFileSync(MUSE_GLIMMER_JINJA_PATH, 'utf8');
+}
+
+export function loadBaffleQwen4Jinja() {
+  return fs.readFileSync(QWEN4_JINJA_PATH, 'utf8');
 }
 
 export function loadBaffleErgoJinja() {
@@ -179,8 +184,8 @@ export const CHAT_TEMPLATE_CATALOG = {
     ],
     highlights: [
       {
-        title: 'Channel-Scoped `to=self` Reasoning + `to=user` `bf_ops` (`--reasoning-parser muse`)',
-        why: 'Pairs directly with vLLM\'s `MuseEngineReasoningParser` (`skip_special_tokens=false`), routing `to=self<|message|>...<|eom|>` to `thinking` and `to=user<|message|>...<|eot|>` to `text` with zero `<atem:function_calls>` bloat.',
+        title: 'Channel-Scoped `to=self` Reasoning + `to=user` `bf_ops` (`MuseChannelStreamSplitter`)',
+        why: 'Pairs directly with `skip_special_tokens=false` and Baffle\'s in-band `MuseChannelStreamSplitter`, routing `to=self<|message|>...<|eom|>` to `thinking` and `to=user<|message|>...<|eot|>` (including `:nocot` pre-opened turns and rescued `to=<tool>` blocks) to `text` with zero token loss.',
       },
       {
         title: 'KV-Prefix-Invariant System Strength + Tail `<turn_mode />`',
@@ -256,6 +261,38 @@ export const CHAT_TEMPLATE_CATALOG = {
       { key: 'enable_ops', type: 'boolean', default: true, desc: 'Enable fenced `bf_ops` + `--baffle:NAME--` payloads' },
       { key: 'enable_tx', type: 'boolean', default: true, desc: 'Enable Copy-on-Write V8 `tx` sandbox' },
       { key: 'enable_thinking', type: 'boolean', default: true, desc: 'Enable `<|think|>` / `<|channel>thought` reasoning' },
+    ],
+  },
+  'baffle-qwen4': {
+    id: 'baffle-qwen4',
+    label: 'Baffle Qwen4-35B-A3B (`baffle_qwen4.jinja`)',
+    family: 'qwen4_moe',
+    defaultModel: 'Qwen/Qwen4-35B-A3B',
+    fileName: 'baffle_qwen4.jinja',
+    specialTokens: ['<|im_start|>', '<|im_end|>', '<think>', '</think>', '<tool_call>', '</tool_call>', '<|endoftext|>'],
+    highlights: [
+      {
+        title: 'Segment-Exact `Qwen4ChatEncoder` `tiktoken` Compilation (`--tokenizer-mode baffle_qwen4`)',
+        why: 'Encodes protocol scaffolding (`248045..248069`) with `allow_special=True` and user/assistant data with `allow_special=False` (`disallowed_special=()`), matching `encoding_qwen4.py` token-for-token with zero special-token injection.',
+      },
+      {
+        title: 'KV-Prefix-Invariant Effort Header + Tail `<turn_mode />`',
+        why: 'Emits Qwen4\'s native `Reasoning effort is set to {effort}.` system block (pinned to `high` under Boost) and forks per-leaf `xhigh|high|low|off` effort only at the final user turn.',
+      },
+      {
+        title: 'Observation-Aware `preserve_thinking` CoT Retention & Tight `<think>` Framing',
+        why: 'Preserves active-episode `<think>{reasoning}</think>` across `bf_results` steps while pruning completed prior human episodes and opening tight `<|im_start|>assistant\\\\n<think>` (or `<think></think>` on `off`).',
+      },
+    ],
+    switches: [
+      { key: 'enable_ops', type: 'boolean', default: true, desc: 'Enable fenced `bf_ops` + `--baffle:NAME--` payloads' },
+      { key: 'enable_tx', type: 'boolean', default: true, desc: 'Enable Copy-on-Write V8 `tx` sandbox' },
+      { key: 'enable_engineer', type: 'boolean', default: false, desc: 'Enable concluding `Next Steps` CLI runargs block' },
+      { key: 'enable_thinking', type: 'boolean', default: true, desc: '`true` opens `<think>`; `false` (`off`) pre-closes `<think></think>`' },
+      { key: 'reasoning_effort', type: 'enum', default: 'high', options: ['xhigh', 'high', 'low', 'off'], desc: 'Qwen4 native effort (`xhigh` | `high` | `low` | `off`)' },
+      { key: 'preserve_thinking', type: 'boolean', default: true, desc: 'Preserve multi-turn reasoning within active episode' },
+      { key: 'tail_turn_mode', type: 'boolean', default: true, desc: 'Append `<turn_mode ... />` at end of final user turn' },
+      { key: 'agentic_mode', type: 'enum', default: 'boost', options: ['', 'solo', 'boost', 'shard'], desc: 'Stamp `agentic="..."` on `<harness_mode>`' },
     ],
   },
 };
@@ -421,6 +458,9 @@ export function resolveTemplateIdForModel(modelOrTemplateId = 'deepseek-v4.1-fla
   if (hf.includes('muse-glimmer') || hf.includes('glimmer-1.5') || spec?.family === 'muse_glimmer') {
     return 'baffle-muse-glimmer';
   }
+  if (hf.includes('qwen4') || hf.includes('qwen3.8-flash') || spec?.family === 'qwen4_moe') {
+    return 'baffle-qwen4';
+  }
   if (hf.includes('nemochonk') || hf.includes('mistral-5') || spec?.family === 'nemochonk_moe') {
     return 'baffle-nemochonk-v15';
   }
@@ -449,13 +489,15 @@ export function getTemplateEntry(modelOrTemplateId = 'baffle-deepseek-v41') {
         ? loadBaffleNemochonkV15Jinja()
         : tid === 'baffle-muse-glimmer'
           ? loadBaffleMuseGlimmerJinja()
-          : tid === 'baffle-ergo'
-            ? loadBaffleErgoJinja()
-            : tid === 'baffle-inkling2'
-              ? loadBaffleInkling2Jinja()
-              : tid === 'baffle-gemma4'
-                ? loadBaffleGemma4Jinja()
-                : loadSovereignChatmlSource();
+          : tid === 'baffle-qwen4'
+            ? loadBaffleQwen4Jinja()
+            : tid === 'baffle-ergo'
+              ? loadBaffleErgoJinja()
+              : tid === 'baffle-inkling2'
+                ? loadBaffleInkling2Jinja()
+                : tid === 'baffle-gemma4'
+                  ? loadBaffleGemma4Jinja()
+                  : loadSovereignChatmlSource();
   return { ...meta, source };
 }
 
@@ -618,12 +660,17 @@ function renderMuseGlimmerPreview({ messages = [], kwargs = {}, addGenerationPro
 
   pushSeg('<|begin_of_text|>', 'special', false, 'Muse BOS (id=200000)');
   pushSeg('<|start|>system<|message|>', 'special', false, 'System header');
+  const allowNative = Boolean(kwargs.allow_native_tools || kwargs.allow_atem);
+  const recipientsBlock =
+    hdr.effOps && !allowNative
+      ? 'Use the appropriate recipient for each message:\n\n- "self": private reasoning and planning.\n- "user": ALL ```bf_ops (or ```da_ops) fenced action blocks (including `read`, `write`, `replace`, `shell`, and `tx`) as well as final prose responses. Because no native ATEM tool functions are registered, NEVER emit `to=<tool_name>` or `<atem:function_calls>` channels — always emit your ```bf_ops block directly inside `to=user<|message|>...<|eot|>`.\n\n# Valid recipients: "self", "user".'
+      : 'Use the appropriate recipient for each message:\n\n- "self": private reasoning and planning.\n- "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- "user": messages that end the assistant turn, such as a completed response or clarification question that waits for the user\'s reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: "self", "commentary", "user".';
   const sysParts = [
     'You are an open source large language model trained by Meta Superintelligence Labs',
     'Knowledge cutoff: 2026-02-28.',
     hdr.text,
     `Reasoning strength: ${useTail ? 512 : effThink ? strength : 0}.`,
-    'Use the appropriate recipient for each message:\n\n- "self": private reasoning and tool planning.\n- "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- "user": messages that end the assistant turn, such as a completed response or clarification question that waits for the user\'s reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: "self", "commentary", "user".',
+    recipientsBlock,
   ].filter(Boolean);
   pushSeg(sysParts.join('\n\n'), 'system', false);
   pushSeg('<|eot|>', 'special', false, 'End of turn (id=200008)');
@@ -689,6 +736,132 @@ function renderMuseGlimmerPreview({ messages = [], kwargs = {}, addGenerationPro
   };
 }
 
+function normalizeQwen4EffortJs(raw, enableThinking) {
+  let norm = 'high';
+  let zeroCot = false;
+  if (typeof raw === 'boolean') {
+    norm = raw ? 'high' : 'off';
+    zeroCot = !raw;
+  } else if (typeof raw === 'number' && Number.isFinite(raw)) {
+    if (raw <= 0) {
+      norm = 'off';
+      zeroCot = true;
+    } else if (raw <= 30) norm = 'low';
+    else if (raw < 80) norm = 'high';
+    else norm = 'xhigh';
+  } else if (raw !== undefined && raw !== null && raw !== '') {
+    const s = String(raw).trim().toLowerCase();
+    if (['off', 'none', '0', 'false'].includes(s)) {
+      norm = 'off';
+      zeroCot = true;
+    } else if (['minimal', 'low'].includes(s)) norm = 'low';
+    else if (['medium', 'high'].includes(s)) norm = 'high';
+    else if (['xhigh', 'max'].includes(s)) norm = 'xhigh';
+    else if (/^\d+$/.test(s)) return normalizeQwen4EffortJs(Number(s), enableThinking);
+  }
+  const effThink = enableThinking !== undefined && enableThinking !== null ? Boolean(enableThinking) : !zeroCot;
+  const q4Effort = !effThink ? 'off' : norm === 'off' ? 'high' : norm;
+  return { effort: q4Effort, effThink: q4Effort !== 'off' };
+}
+
+function renderQwen4Preview({ messages = [], kwargs = {}, addGenerationPrompt = true }) {
+  const hasSys = messages.length > 0 && ['system', 'developer'].includes(messages[0]?.role);
+  const rawSys = hasSys ? String(messages[0]?.content || '') : '';
+  const hdr = synthesizeHarnessHeader(rawSys, kwargs);
+  const { effort: q4Effort, effThink } = normalizeQwen4EffortJs(kwargs.reasoning_effort, kwargs.enable_thinking);
+  const turnRole = String(kwargs.turn_role || '').trim();
+  const turnLens = String(kwargs.turn_lens || '').trim();
+  const useTail =
+    Boolean(kwargs.tail_turn_mode) || Boolean(turnRole) || Boolean(turnLens) || ['boost', 'shard'].includes(hdr.effAg);
+  const dropCot = kwargs.drop_thinking !== false;
+  const explicitNoPreserve = kwargs.preserve_thinking === false;
+
+  let lastHumanIdx = -1;
+  let lastUserIdx = -1;
+  messages.forEach((m, idx) => {
+    if (m.role === 'user') {
+      lastUserIdx = idx;
+      if (!isBaffleObsText(m.content)) lastHumanIdx = idx;
+    }
+  });
+
+  const segments = [];
+  const pushSeg = (text, kind, train = false, note = '') => {
+    if (text) segments.push({ text, kind, train, note });
+  };
+
+  const headerEffort = useTail ? 'high' : q4Effort;
+  pushSeg('<|im_start|>system\n', 'special', false);
+  pushSeg(`Reasoning effort is set to ${headerEffort}.`, 'effort-sys', false);
+  pushSeg('<|im_end|>\n', 'special', false);
+
+  if (hasSys || hdr.synthesizedTag) {
+    pushSeg('<|im_start|>system\n', 'special', false);
+    pushSeg(hdr.text, 'system', false);
+    pushSeg('<|im_end|>\n', 'special', false);
+  }
+
+  messages.forEach((m, idx) => {
+    if (idx === 0 && hasSys) return;
+    const role = m.role === 'developer' ? 'system' : m.role;
+    const raw = typeof m.content === 'string' ? m.content : '';
+    if (role === 'user') {
+      pushSeg('<|im_start|>user\n', 'special', false);
+      pushSeg(raw, isBaffleObsText(raw) ? 'observation' : 'user', false);
+      if (useTail && idx === lastUserIdx) {
+        const r = turnRole || 'candidate';
+        const lAttr = turnLens ? ` lens="${turnLens}"` : '';
+        pushSeg(`\n<turn_mode effort="${q4Effort}" think="${effThink ? 'on' : 'off'}" role="${r}"${lAttr} />`, 'tail-mode', false);
+      }
+      pushSeg('<|im_end|>\n', 'special', false);
+    } else if (role === 'assistant') {
+      const keepCot = explicitNoPreserve && idx < lastUserIdx ? false : !dropCot || idx > lastHumanIdx;
+      const rc = keepCot && (m.reasoning_content || m.reasoning) ? String(m.reasoning_content || m.reasoning).trim() : '';
+      pushSeg('<|im_start|>assistant\n<think>', 'special', false);
+      if (rc) pushSeg(rc, 'cot', !m.wo_eos);
+      pushSeg('</think>', 'special', !m.wo_eos);
+      pushSeg(raw.trim(), 'assistant', !m.wo_eos);
+      if (!m.wo_eos) pushSeg('<|im_end|>\n', 'special', true);
+    } else if (role === 'system') {
+      pushSeg('<|im_start|>system\n', 'special', false);
+      pushSeg(raw, 'system', false);
+      pushSeg('<|im_end|>\n', 'special', false);
+    }
+  });
+
+  if (addGenerationPrompt) {
+    pushSeg('<|im_start|>assistant\n', 'special', false);
+    if (kwargs.prefill_thinking) {
+      pushSeg('<think>', 'special', false);
+      pushSeg(String(kwargs.prefill_thinking), 'cot', false);
+      pushSeg('</think>', 'special', false);
+    } else if (!effThink) {
+      pushSeg('<think></think>', 'special', false);
+    } else {
+      pushSeg('<think>', 'special', false);
+    }
+    if (kwargs.prefill_assistant) pushSeg(String(kwargs.prefill_assistant), 'assistant', false);
+  }
+
+  const rendered = segments.map((s) => s.text).join('');
+  const estTokens = Math.max(1, Math.ceil(rendered.length / 3.6));
+  const totalBlocks = Math.max(1, Math.ceil(estTokens / 16));
+  return {
+    templateId: 'baffle-qwen4',
+    rendered,
+    segments,
+    stats: {
+      chars: rendered.length,
+      estTokens,
+      pagedBlocks16: totalBlocks,
+      sharedPrefixBlocks: Math.max(0, totalBlocks - 2),
+      sharedPrefixPct: 99.0,
+      lastHumanUserIdx: lastHumanIdx,
+      tailTurnModeActive: useTail,
+    },
+  };
+}
+
 export function renderChatTemplatePreview({
   templateId = 'baffle-deepseek-v41',
   messages = [],
@@ -699,6 +872,9 @@ export function renderChatTemplatePreview({
   const tid = resolveTemplateIdForModel(templateId);
   if (tid === 'baffle-muse-glimmer') {
     return renderMuseGlimmerPreview({ messages, kwargs, addGenerationPrompt });
+  }
+  if (tid === 'baffle-qwen4') {
+    return renderQwen4Preview({ messages, kwargs, addGenerationPrompt });
   }
   if (tid === 'baffle-nemochonk-v15') {
     return renderNemochonkV15Preview({ messages, kwargs, addGenerationPrompt });

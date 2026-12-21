@@ -1,11 +1,12 @@
 {#- Baffle Custom Agentic Chat Template for Meta `Muse-Glimmer-1.5-30B` (`baffle_muse_glimmer.jinja`).
-    Co-optimized across vLLM (`--reasoning-parser muse` + `DFlash2` k=15) <-> Jinja <-> Baffle (`bf_ops` + CoW `tx`):
+    Co-optimized across vLLM (`skip_special_tokens=False` + `MuseChannelStreamSplitter` + `DFlash2` k=15) <-> Jinja <-> Baffle (`bf_ops` + CoW `tx`):
 
     1. Exact Native Special-Token & Recipient Channel Alignment:
        Preserves `<|begin_of_text|>`, `<|start|>system<|message|>...<|eot|>`, `<|start|>user<|message|>...<|eot|>`,
        `esc()` (`<|` -> `< |`, `<image>` / `<video>` defanging), `Reasoning strength: {8|32|256|512}.`, and
-       `# Valid recipients: "self", "commentary", "user".` so vLLM's `MuseEngineReasoningParser` routes
-       `to=self<|message|>...<|eom|>` into `reasoning_content` and `to=user<|message|>...<|eot|>` into `content`.
+       `# Valid recipients: "self", "commentary", "user".` so `MuseChannelStreamSplitter` routes
+       `to=self<|message|>...<|eom|>` into `reasoning_content` and `to=user<|message|>...<|eot|>` into `content`
+       (including `:nocot` / `prefill_thinking` turns where `to=user<|message|>` is pre-opened in the prompt!).
 
     2. KV-Prefix-Invariant Harness Header & Tail `<turn_mode />`:
        Synthesizes `<harness_mode ops="..." tx="..." engineer="..." agentic="..." />` inside `<|start|>system<|message|>`.
@@ -133,12 +134,17 @@
     {%- endif -%}
 {%- endmacro -%}
 
-{%- macro render_valid_recipients() -%}
+{%- macro render_valid_recipients(ops_active, native_active) -%}
     {{- 'Use the appropriate recipient for each message:\n\n' -}}
-    {{- '- "self": private reasoning and tool planning.\n' -}}
-    {{- '- "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n' -}}
-    {{- '- "user": messages that end the assistant turn, such as a completed response or clarification question that waits for the user\'s reply; do not use for pre-tool updates or partial responses.\n' -}}
-    {{- '\n# Valid recipients: "self", "commentary", "user".' -}}
+    {{- '- "self": private reasoning and planning.\n' -}}
+    {%- if ops_active and not native_active -%}
+        {{- '- "user": ALL ```bf_ops (or ```da_ops) fenced action blocks (including `read`, `write`, `replace`, `shell`, and `tx`) as well as final prose responses. Because no native ATEM tool functions are registered, NEVER emit `to=<tool_name>` or `<atem:function_calls>` channels — always emit your ```bf_ops block directly inside `to=user<|message|>...<|eot|>`.\n' -}}
+        {{- '\n# Valid recipients: "self", "user".' -}}
+    {%- else -%}
+        {{- '- "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n' -}}
+        {{- '- "user": messages that end the assistant turn, such as a completed response or clarification question that waits for the user\'s reply; do not use for pre-tool updates or partial responses.\n' -}}
+        {{- '\n# Valid recipients: "self", "commentary", "user".' -}}
+    {%- endif -%}
 {%- endmacro -%}
 
 {#- ── C. Resolve Baffle `<harness_mode>` & Tail `<turn_mode>` Switches ── -#}
@@ -231,7 +237,7 @@
     {%- set header_strength = 512 if use_tail_mode else (0 if not eff_think else eff_strength) -%}
     {%- set sys.parts = sys.parts + ['Reasoning strength: ' ~ header_strength ~ '.'] -%}
 {%- endif -%}
-{%- set sys.parts = sys.parts + [render_valid_recipients() | trim] -%}
+{%- set sys.parts = sys.parts + [render_valid_recipients(eff_ops, allow_native) | trim] -%}
 {{- '<|start|>system<|message|>' ~ sys.parts | join('\n\n') ~ '<|eot|>' -}}
 
 {%- for message in ns.rest -%}

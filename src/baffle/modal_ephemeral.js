@@ -1673,7 +1673,10 @@ export class ModalEphemeralManager {
             turnCtrlState.activePassCtrl?.actNow(steerNote, reason);
           },
         };
-        if (startsInThink && cancelPrior) self.activeStreamCtrl = turnCtrl;
+        const canStreamThinking =
+          startsInThink ||
+          (Boolean(modelSpec.supportsEnableThinking) && explicitEnableThinking !== false && !disablesThinkViaEffort);
+        if (canStreamThinking && cancelPrior) self.activeStreamCtrl = turnCtrl;
 
         /**
          * Stream one E2EE pass. Supports live mid-`<think>` `actNow(steerNote)` interruption + dynamic
@@ -1718,7 +1721,9 @@ export class ModalEphemeralManager {
               passAc.abort();
             },
           };
-          if (passStartsInThink) turnCtrlState.activePassCtrl = ctrlHandle;
+          if (passStartsInThink || (canStreamThinking && passTplKwargs?.enable_thinking !== false)) {
+            turnCtrlState.activePassCtrl = ctrlHandle;
+          }
 
           const noteThinkDelta = (d) => {
             passThinkChars += d.length;
@@ -1969,7 +1974,7 @@ export class ModalEphemeralManager {
           passStartsInThink: startsInThink,
           passTplKwargs: effChatTplKwargs,
           passReasonEffort: forceSkipThinking ? 'none' : effReasoning,
-          abortOnThinkCycle: startsInThink && Boolean(modelSpec.supportsEnableThinking),
+          abortOnThinkCycle: canStreamThinking && Boolean(modelSpec.supportsEnableThinking),
         });
         for (;;) {
           const step = await p1Gen.next();
@@ -1995,11 +2000,11 @@ export class ModalEphemeralManager {
           });
         }
 
-        // 1. If Pass 1 stopped inside `<think>` with 0 visible text (operator `actNow`, `thinkBudget` cap,
-        //    `<think>` cycle, OR premature interior `<|im_end|>` token), chain Pass 2 — preserving Pass 1's
-        //    `<think>` via `prefill_thinking` so the model acts immediately from its KV prefix cache!
+        // 1. If Pass 1 stopped inside `<think>` / `to=self` with 0 visible text (operator `actNow`, `thinkBudget` cap,
+        //    `<think>` cycle, OR premature `<|eot|>` / `<|im_end|>` / `max_tokens`), chain Pass 2 — preserving Pass 1's
+        //    CoT via `prefill_thinking` so the model acts immediately from its KV prefix cache!
         const shouldAutoContinueAfterThink =
-          (startsInThink || Boolean(curRes.forcedActNow)) &&
+          (canStreamThinking || Boolean(curRes.forcedActNow)) &&
           !signal?.aborted &&
           !curRes.repeatedOpsHit &&
           curRes.textChars === 0 &&

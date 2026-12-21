@@ -1,0 +1,130 @@
+{
+  "model": "Qwen/Qwen4-35B-A3B",
+  "gpu": "1xb200",
+  "lora": null,
+  "tag": "smoke-qwen4",
+  "spinupSec": 321.7,
+  "totalTasks": 5,
+  "validTasks": 5,
+  "voidTasks": 0,
+  "voidRatePct": 0,
+  "det75Count": 5,
+  "det75Solved": 3,
+  "det75PassAt1": 60,
+  "dataworld25Score": null,
+  "overallScore": 60,
+  "medianTurns": 11,
+  "meanOutTokens": 25654,
+  "txRatePct": 60,
+  "gpuWallSec": 1046,
+  "gpuCostUsd": 2.18,
+  "byStratum": {
+    "smoldataenvs": {
+      "count": 1,
+      "solved": 0,
+      "rewardSum": 0
+    },
+    "traj2envs_rl": {
+      "count": 1,
+      "solved": 1,
+      "rewardSum": 1
+    },
+    "mimo_cyber": {
+      "count": 1,
+      "solved": 1,
+      "rewardSum": 1
+    },
+    "seta_env": {
+      "count": 1,
+      "solved": 1,
+      "rewardSum": 1
+    },
+    "frontier_synth": {
+      "count": 1,
+      "solved": 0,
+      "rewardSum": 0
+    }
+  },
+  "tasks": [
+    {
+      "taskId": "0000_641_641256_qa_1",
+      "tag": "smoke-qwen4",
+      "stratum": "smoldataenvs",
+      "status": "ok",
+      "voidReason": null,
+      "reward": 0,
+      "passed": false,
+      "turns": 5,
+      "inTokens": 19728,
+      "outTokens": 2204,
+      "thinkChars": 3689,
+      "usedTx": true,
+      "nativeTranspiledTurns": 0,
+      "elapsedMs": 33836
+    },
+    {
+      "taskId": "0b708fe1-5869-45f0-a499-build",
+      "tag": "smoke-qwen4",
+      "stratum": "traj2envs_rl",
+      "status": "ok",
+      "voidReason": null,
+      "reward": 1,
+      "passed": true,
+      "turns": 11,
+      "inTokens": 348418,
+      "outTokens": 37558,
+      "thinkChars": 68949,
+      "usedTx": false,
+      "nativeTranspiledTurns": 0,
+      "elapsedMs": 116531
+    },
+    {
+      "taskId": "arvo_10055",
+      "tag": "smoke-qwen4",
+      "stratum": "mimo_cyber",
+      "status": "ok",
+      "voidReason": null,
+      "reward": 1,
+      "passed": true,
+      "turns": 13,
+      "inTokens": 237163,
+      "outTokens": 19568,
+      "thinkChars": 55473,
+      "usedTx": true,
+      "nativeTranspiledTurns": 0,
+      "elapsedMs": 112413
+    },
+    {
+      "taskId": "ask_ubuntu__1001__d1",
+      "tag": "smoke-qwen4",
+      "stratum": "seta_env",
+      "status": "ok",
+      "voidReason": null,
+      "reward": 1,
+      "passed": true,
+      "turns": 7,
+      "inTokens": 35331,
+      "outTokens": 5963,
+      "thinkChars": 9886,
+      "usedTx": true,
+      "nativeTranspiledTurns": 0,
+      "elapsedMs": 36864
+    },
+    {
+      "taskId": "build-cache-cas",
+      "tag": "smoke-qwen4",
+      "stratum": "frontier_synth",
+      "status": "ok",
+      "voidReason": null,
+      "reward": 0,
+      "passed": false,
+      "turns": 14,
+      "inTokens": 862259,
+      "outTokens": 62979,
+      "thinkChars": 142109,
+      "usedTx": false,
+      "nativeTranspiledTurns": 0,
+      "elapsedMs": 214376
+    }
+  ]
+}

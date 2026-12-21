@@ -625,8 +625,38 @@ function normalizeForeignToolOp(rawName, rawArgs) {
   if ((low === 'bf_ops' || low === 'da_ops') && Array.isArray(argsObj.ops)) {
     return argsObj.ops.filter((o) => o && typeof o === 'object');
   }
-  if (low === 'bash' || low === 'execute_bash' || low === 'run_command' || low === 'exec_command') {
+  if (
+    low === 'bash' ||
+    low === 'sh' ||
+    low === 'shell' ||
+    low === 'terminal' ||
+    low === 'execute_bash' ||
+    low === 'run_command' ||
+    low === 'exec_command'
+  ) {
     return [{ op: 'shell', cmd: argsObj.cmd ?? argsObj.command ?? '', ...(argsObj.cwd ? { cwd: argsObj.cwd } : {}) }];
+  }
+  if (
+    low === 'python' ||
+    low === 'python3' ||
+    low === 'code_execution' ||
+    low === 'execute_code' ||
+    low === 'execute_python' ||
+    low === 'run_python'
+  ) {
+    const pyCode = argsObj.code ?? argsObj.script;
+    if (typeof pyCode === 'string' && pyCode.trim()) {
+      return [
+        {
+          op: 'shell',
+          cmd: `python3 - <<'__BAFFLE_PY__'\n${pyCode.replace(/\r?\n$/, '')}\n__BAFFLE_PY__`,
+          ...(argsObj.cwd ? { cwd: argsObj.cwd } : {}),
+        },
+      ];
+    }
+    if (typeof (argsObj.cmd ?? argsObj.command) === 'string') {
+      return [{ op: 'shell', cmd: argsObj.cmd ?? argsObj.command, ...(argsObj.cwd ? { cwd: argsObj.cwd } : {}) }];
+    }
   }
   if (low === 'read_file' || low === 'view_file') {
     return [{ op: 'read', path: argsObj.path ?? argsObj.file_path ?? '', ...(argsObj.lines ? { lines: argsObj.lines } : {}) }];
@@ -646,6 +676,19 @@ function normalizeForeignToolOp(rawName, rawArgs) {
   }
   if (low === 'list_dir' || low === 'list_directory' || low === 'ls') {
     return [{ op: 'list', path: argsObj.path ?? '.' }];
+  }
+  if (low === 'grep' || low === 'search_files' || low === 'ripgrep') {
+    return [
+      {
+        op: 'grep',
+        path: argsObj.path ?? '.',
+        pattern: argsObj.pattern ?? argsObj.query ?? '',
+        ...(argsObj.regex !== undefined ? { regex: Boolean(argsObj.regex) } : {}),
+      },
+    ];
+  }
+  if (low === 'glob' || low === 'find_files') {
+    return [{ op: 'glob', path: argsObj.path ?? '.', pattern: argsObj.pattern ?? '**/*' }];
   }
   return [{ op: cleanName, ...argsObj }];
 }
@@ -676,9 +719,51 @@ export function transpileNativeToolCallsToBfOps(rawText, { dialect = 'bf_ops' } 
   let remainingProse = src;
 
   if (/<tool_call>/i.test(remainingProse)) {
+    const qwenXmlFnRe = /<function=([^>\r\n]+)>([\s\S]*?)<\/function>/gi;
+    const qwenXmlParamRe = /<parameter=([^>\r\n]+)>\r?\n?([\s\S]*?)\r?\n?<\/parameter>/gi;
     remainingProse = remainingProse.replace(GENERIC_TOOL_CALL_TAG_RE, (full, inner) => {
+      const trimmedInner = inner.trim();
+      if (trimmedInner.includes('<function=')) {
+        let matchedXml = false;
+        qwenXmlFnRe.lastIndex = 0;
+        let fm;
+        while ((fm = qwenXmlFnRe.exec(trimmedInner)) !== null) {
+          const fnName = fm[1].trim();
+          const fnBody = fm[2];
+          const params = {};
+          qwenXmlParamRe.lastIndex = 0;
+          let pm;
+          while ((pm = qwenXmlParamRe.exec(fnBody)) !== null) {
+            const pKey = pm[1].trim();
+            const rawVal = pm[2];
+            const tVal = rawVal.trim();
+            if (tVal === 'true') params[pKey] = true;
+            else if (tVal === 'false') params[pKey] = false;
+            else if (tVal === 'null') params[pKey] = null;
+            else if (/^-?\d+(?:\.\d+)?$/.test(tVal)) params[pKey] = Number(tVal);
+            else if ((tVal.startsWith('[') && tVal.endsWith(']')) || (tVal.startsWith('{') && tVal.endsWith('}'))) {
+              try {
+                params[pKey] = JSON.parse(tVal);
+              } catch {
+                params[pKey] = rawVal;
+              }
+            } else {
+              params[pKey] = rawVal;
+            }
+          }
+          const mapped = normalizeForeignToolOp(fnName, params);
+          if (mapped && mapped.length) {
+            collectedOps.push(...mapped);
+            matchedXml = true;
+          }
+        }
+        if (matchedXml) {
+          sourceFormat = 'qwen4_xml_tool_call';
+          return '';
+        }
+      }
       try {
-        const parsed = JSON.parse(inner.trim());
+        const parsed = JSON.parse(trimmedInner);
         const items = Array.isArray(parsed) ? parsed : [parsed];
         let matchedAny = false;
         for (const it of items) {

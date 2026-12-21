@@ -39,6 +39,7 @@ from baffle_modal.model_specs import (
     resolve_model_repo,
 )
 from baffle_modal.vllm_runtime import (
+    MuseChannelStreamSplitter,
     align_draft_config_max_position_embeddings,
     boot_vllm_and_wait_healthy,
     build_vllm_chat_payload,
@@ -47,6 +48,7 @@ from baffle_modal.vllm_runtime import (
     compute_effective_ctx_and_offload,
     compute_host_memory_mib,
     is_inkling_repo,
+    muse_prompt_preopens_user_channel,
     prepare_vllm_env,
     probe_gpu_cluster,
     probe_vllm_protocol_logits_support,
@@ -328,7 +330,7 @@ def _run_ephemeral_worker_impl(
     # mismatched runtime. Cold-compile instead — slower first boot, but correct.
     src_tar = (
         None
-        if variant in ("ergo", "nemochonk")
+        if variant in ("ergo", "nemochonk", "qwen4")
         else (jit_tar if jit_tar.is_file() else (legacy_jit_tar if legacy_jit_tar.is_file() else None))
     )
     if src_tar:
@@ -388,7 +390,7 @@ def _run_ephemeral_worker_impl(
                 )
                 effective_max_len = d_max_pos
 
-    use_protocol_logits = bool(variant not in ("ergo", "nemochonk") and probe_vllm_protocol_logits_support())
+    use_protocol_logits = bool(variant not in ("ergo", "nemochonk", "qwen4") and probe_vllm_protocol_logits_support())
 
     def _build_vllm_cmd(
         ctx_len: int,
@@ -435,7 +437,7 @@ def _run_ephemeral_worker_impl(
     _tar_lock = threading.Lock()
 
     def _sync_jit_to_volume() -> None:
-        if variant in ("ergo", "nemochonk") or not _tar_lock.acquire(blocking=False):
+        if variant in ("ergo", "nemochonk", "qwen4") or not _tar_lock.acquire(blocking=False):
             return
         try:
             existing = [d for d in jit_dirs if Path(d).is_dir()]
@@ -467,7 +469,8 @@ def _run_ephemeral_worker_impl(
 
     has_builtin_mtp = bool(
         not spec_disabled
-        and family_spec.family == "nemochonk_moe"
+        and not serving_lora
+        and family_spec.family in ("nemochonk_moe", "qwen4_moe")
         and family_spec.speculative_method == "mtp"
         and family_spec.speculative_num_tokens > 0
     )
@@ -778,6 +781,58 @@ def run_ephemeral_worker_nemochonk(
     model_repo: str,
     tp_size: int = 4,
     max_model_len: int = 65536,
+    idle_kill_sec: int = 300,
+    hf_token: str = "",
+    lora_name: str = "",
+    loop_passes: int = 0,
+    disable_speculative: bool = False,
+) -> None:
+    _run_ephemeral_worker_impl(
+        model_repo, tp_size, max_model_len, idle_kill_sec, hf_token, lora_name, loop_passes, disable_speculative
+    )
+
+
+# `Qwen/Qwen4-35B-A3B` (`Qwen4MoeForConditionalGeneration`, 35B MoE w/ 3B active + 20B PLE N-gram table + 2B MTP)
+# requires `vLLM >= 0.36.0` (`vllm/vllm-openai:qwen4`, CUDA 13.2.1 + FlashInfer 0.7.7 + Humming/QuACK/TokenSpeed-MLA
+# + `tiktoken` + `transformers >= 5.26`). Like `ergo_image`, symlink `python3 -> /usr/local/bin/python` first so Modal's
+# container bootstrap and `pip` commands resolve cleanly.
+qwen4_image = (
+    modal.Image.from_registry(
+        "vllm/vllm-openai:qwen4",
+        add_python=None,
+    )
+    .entrypoint([])
+    .run_commands(
+        "ln -sf \"$(command -v python3)\" /usr/local/bin/python",
+        "python3 -m pip install --no-cache-dir "
+        "'pynacl>=1.5.0' 'fastapi>=0.115.0' 'uvicorn>=0.34.0' 'httpx>=0.28.0' "
+        "'tiktoken>=0.7.0' 'jinja2>=3.1.6' 'huggingface_hub[hf_transfer]>=0.34.0'",
+    )
+    .env(
+        {
+            "DO_NOT_TRACK": "1",
+            "VLLM_NO_USAGE_STATS": "1",
+            "HF_HUB_DISABLE_TELEMETRY": "1",
+            "HF_XET_HIGH_PERFORMANCE": "1",
+            "HF_HOME": "/cache/hf",
+        }
+    )
+    .add_local_python_source("baffle_modal")
+)
+
+
+@app.function(
+    image=qwen4_image,
+    gpu="B200",  # Overridden dynamically via `.with_options(gpu=...)` (`1xb200` / `1xb300` / `rtx-pro-6000`)!
+    max_containers=1,
+    ephemeral_disk=524288,
+    volumes={"/cache": hf_vol},
+    timeout=86400,
+)
+def run_ephemeral_worker_qwen4(
+    model_repo: str,
+    tp_size: int = 1,
+    max_model_len: int = 262144,
     idle_kill_sec: int = 300,
     hf_token: str = "",
     lora_name: str = "",
@@ -1376,6 +1431,18 @@ def create_e2ee_fastapi_app(
             vllm_finish_reason: str | None = None
             streamed_tool_calls: dict[int, dict[str, str]] = {}
             saw_visible_content = False
+            muse_splitter = (
+                MuseChannelStreamSplitter(
+                    initial_recipient="user"
+                    if muse_prompt_preopens_user_channel(
+                        vllm_payload.get("chat_template_kwargs"),
+                        vllm_payload.get("reasoning_effort"),
+                    )
+                    else None
+                )
+                if family_spec.family == "muse_glimmer"
+                else None
+            )
             try:
                 async with httpx.AsyncClient(timeout=None) as client:
                     active_payload = dict(vllm_payload)
@@ -1414,6 +1481,16 @@ def create_e2ee_fastapi_app(
                                     continue
                                 data_str = raw_line[6:].strip()
                                 if data_str == "[DONE]":
+                                    if muse_splitter is not None:
+                                        for kind, tail_d in muse_splitter.flush():
+                                            if not tail_d:
+                                                continue
+                                            if kind == "text" and tail_d.strip():
+                                                saw_visible_content = True
+                                            await q.put(
+                                                seal_stream_event({"t": kind, "delta": tail_d, "itlMs": 0.0}, reply_key, seq)
+                                            )
+                                            seq += 1
                                     # Graceful rescue when a unified parser (`mistral`, `ergo`, etc.) intercepted a native
                                     # `delta.tool_calls` chunk instead of streaming into `content`: emit a `<tool_call>` JSON
                                     # envelope so `transpileNativeToolCallsToBfOps()` translates it losslessly into `bf_ops`!
@@ -1490,6 +1567,8 @@ def create_e2ee_fastapi_app(
                                 else:
                                     itl_ms = 0.0
                                 if reasoning:
+                                    if muse_splitter is not None:
+                                        muse_splitter.saw_native_reasoning = True
                                     await q.put(
                                         seal_stream_event(
                                             {"t": "thinking", "delta": reasoning, "itlMs": itl_ms},
@@ -1499,16 +1578,31 @@ def create_e2ee_fastapi_app(
                                     )
                                     seq += 1
                                 if content:
-                                    if content.strip():
-                                        saw_visible_content = True
-                                    await q.put(
-                                        seal_stream_event(
-                                            {"t": "text", "delta": content, "itlMs": itl_ms},
-                                            reply_key,
-                                            seq,
+                                    if muse_splitter is not None and not muse_splitter.saw_native_reasoning:
+                                        for kind, part_d in muse_splitter.push(content):
+                                            if not part_d:
+                                                continue
+                                            if kind == "text" and part_d.strip():
+                                                saw_visible_content = True
+                                            await q.put(
+                                                seal_stream_event(
+                                                    {"t": kind, "delta": part_d, "itlMs": itl_ms},
+                                                    reply_key,
+                                                    seq,
+                                                )
+                                            )
+                                            seq += 1
+                                    else:
+                                        if content.strip():
+                                            saw_visible_content = True
+                                        await q.put(
+                                            seal_stream_event(
+                                                {"t": "text", "delta": content, "itlMs": itl_ms},
+                                                reply_key,
+                                                seq,
+                                            )
                                         )
-                                    )
-                                    seq += 1
+                                        seq += 1
                             break
             except asyncio.CancelledError:
                 raise
@@ -1656,6 +1750,18 @@ def create_e2ee_fastapi_app(
             in_toks = 0
             out_toks = 0
             finish_reason: str | None = None
+            leaf_muse_splitter = (
+                MuseChannelStreamSplitter(
+                    initial_recipient="user"
+                    if muse_prompt_preopens_user_channel(
+                        leaf_payload.get("chat_template_kwargs"),
+                        leaf_payload.get("reasoning_effort"),
+                    )
+                    else None
+                )
+                if family_spec.family == "muse_glimmer"
+                else None
+            )
             try:
                 active_pl = dict(leaf_payload)
                 for _att in range(2):
@@ -1692,6 +1798,20 @@ def create_e2ee_fastapi_app(
                                 continue
                             data_str = raw_line[6:].strip()
                             if data_str == "[DONE]":
+                                if leaf_muse_splitter is not None:
+                                    for kind, tail_d in leaf_muse_splitter.flush():
+                                        if not tail_d:
+                                            continue
+                                        await _emit(
+                                            {
+                                                "t": "leaf_thinking" if kind == "thinking" else "leaf_text",
+                                                "cid": cid,
+                                                "trunkId": trunk_id,
+                                                "streamId": leaf_sid,
+                                                "delta": tail_d,
+                                                "itlMs": 0.0,
+                                            }
+                                        )
                                 stop_r = "max_tokens" if finish_reason == "length" else "end_turn"
                                 await _emit(
                                     {
@@ -1728,6 +1848,8 @@ def create_e2ee_fastapi_app(
                             else:
                                 itl_ms = 0.0
                             if reasoning:
+                                if leaf_muse_splitter is not None:
+                                    leaf_muse_splitter.saw_native_reasoning = True
                                 await _emit(
                                     {
                                         "t": "leaf_thinking",
@@ -1739,16 +1861,31 @@ def create_e2ee_fastapi_app(
                                     }
                                 )
                             if content:
-                                await _emit(
-                                    {
-                                        "t": "leaf_text",
-                                        "cid": cid,
-                                        "trunkId": trunk_id,
-                                        "streamId": leaf_sid,
-                                        "delta": content,
-                                        "itlMs": itl_ms,
-                                    }
-                                )
+                                if leaf_muse_splitter is not None and not leaf_muse_splitter.saw_native_reasoning:
+                                    for kind, part_d in leaf_muse_splitter.push(content):
+                                        if not part_d:
+                                            continue
+                                        await _emit(
+                                            {
+                                                "t": "leaf_thinking" if kind == "thinking" else "leaf_text",
+                                                "cid": cid,
+                                                "trunkId": trunk_id,
+                                                "streamId": leaf_sid,
+                                                "delta": part_d,
+                                                "itlMs": itl_ms,
+                                            }
+                                        )
+                                else:
+                                    await _emit(
+                                        {
+                                            "t": "leaf_text",
+                                            "cid": cid,
+                                            "trunkId": trunk_id,
+                                            "streamId": leaf_sid,
+                                            "delta": content,
+                                            "itlMs": itl_ms,
+                                        }
+                                    )
                         break
             except asyncio.CancelledError:
                 try:
@@ -2055,7 +2192,9 @@ def main(
 
     # Dispatch container image variant via `vllm_runtime.select_worker_variant` (shared w/ `forge_distill.py`)!
     variant = select_worker_variant(family_spec)
-    if variant == "nemochonk":
+    if variant == "qwen4":
+        base_fn = run_ephemeral_worker_qwen4
+    elif variant == "nemochonk":
         base_fn = run_ephemeral_worker_nemochonk
     elif variant == "ergo":
         base_fn = run_ephemeral_worker_ergo

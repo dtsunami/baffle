@@ -192,6 +192,8 @@ export const SOVEREIGN_TEACHER_POOLS = {
   nemochonk: [{ model: 'mistralai/NemoChonk-Flash-422B-A24B-Preview', gpu: '4xb200' }],
   // Meta Muse-Glimmer-1.5-30B BF16 single-GPU Blackwell teacher (74.1% DeepSWE v1.1, 65.0% AutomationBench)
   muse_glimmer: [{ model: 'meta-models/Muse-Glimmer-1.5-30B', gpu: '1xb200' }],
+  // Qwen4-35B-A3B BF16 single-GPU Blackwell teacher (3B active, 20B host N-gram, NVFP4 KV, 3-tok MTP)
+  qwen4: [{ model: 'Qwen/Qwen4-35B-A3B', gpu: '1xb200' }],
   // Dual-frontier Best-of-K + natural cDPO sweep pairing DeepSeek-V4.1-Flash-1214 and Ergo 1.1T on 4xB200
   frontier: [
     { model: 'deepseek-ai/DeepSeek-V4.1-Flash-1214', gpu: '4xb200' },

@@ -49,6 +49,17 @@ export const MODAL_MODEL_ALIASES = {
   'ergo-bf16': 'Amazon-FMR/Ergo-bf16',
   'qwen3.6-35b-a3b': 'Qwen/Qwen3.6-35B-A3B',
   'qwen3.6-35b': 'Qwen/Qwen3.6-35B-A3B',
+  'qwen4-35b-a3b': 'Qwen/Qwen4-35B-A3B',
+  'qwen4-35b-a3b-bf16': 'Qwen/Qwen4-35B-A3B',
+  'qwen4-35b': 'Qwen/Qwen4-35B-A3B',
+  'qwen4-35': 'Qwen/Qwen4-35B-A3B',
+  'qwen4': 'Qwen/Qwen4-35B-A3B',
+  'qwen4-35b-a3b-fp8': 'Qwen/Qwen4-35B-A3B-FP8',
+  'qwen4-35b-fp8': 'Qwen/Qwen4-35B-A3B-FP8',
+  'qwen4-35-fp8': 'Qwen/Qwen4-35B-A3B-FP8',
+  'qwen4-fp8': 'Qwen/Qwen4-35B-A3B-FP8',
+  'qwen4-35b-a3b-nvfp4': 'RedHatAI/Qwen4-35B-A3B-NVFP4',
+  'qwen4-nvfp4': 'RedHatAI/Qwen4-35B-A3B-NVFP4',
   'nemochonk-flash': 'mistralai/NemoChonk-Flash-422B-A24B-Preview',
   'nemochonk-422b': 'mistralai/NemoChonk-Flash-422B-A24B-Preview',
   'nemochonk': 'mistralai/NemoChonk-Flash-422B-A24B-Preview',
@@ -356,7 +367,35 @@ export const SOVEREIGN_MODEL_PROFILES = {
     strengths:
       '74.1% DeepSWE v1.1 · 65.0% AutomationBench · 34.9% Terminal-Bench 4.1 · 1.3% Siren AgentDojo attack pass@5 · 66.2K output tok/task efficiency',
     watchouts:
-      'Co-optimized with `baffle_muse_glimmer.jinja` + `--reasoning-parser muse` (`to=self` -> thinking, `to=user` -> content) and `temperature=1.0, top_p=0.95, top_k=64, reasoning_effort="xhigh"`.',
+      'Co-optimized with `baffle_muse_glimmer.jinja` + `skip_special_tokens=false` `MuseChannelStreamSplitter` (`to=self` -> thinking, `to=user` -> content) and `temperature=1.0, top_p=0.95, top_k=64, reasoning_effort="xhigh"`.',
+  },
+  'qwen4-35b-a3b': {
+    id: 'Qwen/Qwen4-35B-A3B',
+    family: 'qwen4_moe',
+    license: 'Apache-2.0',
+    architecture:
+      '40-Layer 3:1 Gated DeltaNet + Qwen Sparse Attention MoE (256 experts top-8 + 1 shared, 10M PLE N-gram table @ layer 2, 1-layer MTP, 1M ctx)',
+    totalParams: '35B MoE (+ 20B host-offloaded PLE N-gram embedding + 2B MTP)',
+    activeParams: '3B per token',
+    diskFootprint: '113.6 GB BF16 (72.7 GB GPU + 41 GB host N-gram) · 60.2 GB in Qwen4-35B-A3B-FP8 (39.7 GB GPU + 20.5 GB host)',
+    kvCache: 'Native QAT NVFP4 KV cache (3.6x smaller than BF16, 2 KV heads × 256d) + FP8 QSA indexer (budget 2048 tokens)',
+    contextWindow: '1,048,576 tokens natively',
+    recommendedGpu: '1xb200 / 1xb300 / 1xh200 (BF16 TP=1 + 3-tok MTP) or rtx-pro-6000 / 1xh100 (Qwen4-35B-A3B-FP8)',
+    defaultTrainGpu: 'B200',
+    defaultServeGpu: '1xb200',
+    defaultTemperature: 1.0,
+    defaultTopP: 0.95,
+    defaultTopK: 20,
+    defaultReasoningEffort: 'high',
+    defaultMaxTokens: 32768,
+    promptPrefillsThink: true,
+    supportsEnableThinking: true,
+    supportsReasoningEffort: true,
+    trustRemoteCode: true,
+    strengths:
+      'Single-GPU 3B-active 1M-context agentic MoE with native NVFP4 KV cache, 20B zero-VRAM host N-gram memory, and built-in 3-token MTP',
+    watchouts:
+      'Co-optimized with `baffle_qwen4.jinja` + `baffle_qwen4` segment-exact `tiktoken` renderer (`allow_special=True` scaffolding, `allow_special=False` data) on `vllm/vllm-openai:qwen4` (`temperature=1.0, top_p=0.95, top_k=20, reasoning_effort="high", preserve_thinking=true`).',
   },
 };
 
@@ -379,6 +418,9 @@ export function getModelSpec(modelId) {
       : SOVEREIGN_MODEL_PROFILES['ripple-65b-preview'];
   }
   if (low.includes('arex')) return SOVEREIGN_MODEL_PROFILES['arex-2'];
+  if (low.includes('qwen4') || low.includes('qwen3.8-flash')) {
+    return SOVEREIGN_MODEL_PROFILES['qwen4-35b-a3b'];
+  }
   if (low.includes('qwen3.8') || low.includes('qwen3.5') || low.includes('qwen3-next')) {
     return SOVEREIGN_MODEL_PROFILES['qwen3.8-27b'];
   }
@@ -420,6 +462,7 @@ export function defaultForgeAdapterName(modelId) {
     return resolved.includes('base') ? 'ripple65b_bf_ops_v1' : 'ripple65b_instruct_bf_ops_v1';
   }
   if (resolved.includes('arex-2') || resolved.includes('arex2')) return 'arex2_27b_bf_ops_v1';
+  if (resolved.includes('qwen4')) return 'qwen4_35b_bf_ops_v1';
   if (resolved.includes('qwen3.8-27b')) return 'qwen38_27b_bf_ops_v1';
   if (resolved.includes('nemochonk-nano') || resolved.includes('95b-a7b')) return 'nemochonk_nano_95b_bf_ops_v1';
   if (resolved.includes('nemochonk')) return 'nemochonk_flash_422b_bf_ops_v1';
@@ -522,6 +565,14 @@ export function defaultMaxModelLenForConfig(modelId, gpuPreset) {
     if (g.includes('6000') || g.includes('h100')) return 131072;
     return 65536;
   }
+  if (resolved.includes('qwen4') || resolved.includes('qwen3.8-flash')) {
+    // Qwen4-35B-A3B KV physics: 30 × Gated DeltaNet fixed recurrent state + 10 × QSA (2 KV heads × 256d NVFP4 KV cache
+    // + FP8 indexer) + 41 GB host-offloaded PLE N-gram table -> 72.7 GB BF16 on GPU (~107 GiB free on 1xB200, ~215 GiB on 1xB300).
+    if (g.includes('b300')) return 1048576;
+    if (g.includes('b200') || g.includes('h200')) return 262144;
+    if (g.includes('6000') || g.includes('h100')) return 131072;
+    return 65536;
+  }
   if (resolved.includes('nemochonk') || resolved.includes('mistral-5')) {
     const isNano = resolved.includes('nano') || resolved.includes('95b');
     if (isNano) {
@@ -575,7 +626,14 @@ export function defaultContextWindowTokens(provider = '', modelId = '') {
   if (prov === 'anthropic' || m.includes('claude')) return 200_000;
   if (m.includes('grok-4')) return 256_000;
   if (prov === 'grok' || m.includes('grok')) return 131_072;
-  if (m.includes('deepseek-v4') || m.includes('kimi-k3') || m.includes('ergo') || m.includes('muse-glimmer') || m.includes('nemochonk')) {
+  if (
+    m.includes('deepseek-v4') ||
+    m.includes('kimi-k3') ||
+    m.includes('ergo') ||
+    m.includes('muse-glimmer') ||
+    m.includes('qwen4') ||
+    m.includes('nemochonk')
+  ) {
     return 1_000_000;
   }
   return FALLBACK_WINDOW_TOKENS;

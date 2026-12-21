@@ -43,6 +43,42 @@ _TRAILING_SENTINEL_PREFIX_RE = re.compile(r"(@(?:sym|vault):[A-Za-z0-9_./-]*)$")
 _SENTINEL_CONT_CHAR_RE = re.compile(r"^[A-Za-z0-9_./-]+")
 _PROMPT_SENTINEL_RE = re.compile(r"@(?:sym:[A-Za-z0-9_]+|vault:[A-Za-z0-9_]+(?:/[A-Za-z0-9_.-]*[A-Za-z0-9_])?)")
 _TURN_MODE_EFFORT_RE = re.compile(r'<turn_mode\b[^>]*\beffort="(\d+)"')
+_MUSE_CHANNEL_HDR_RE = re.compile(r"(?:<\|start\|>assistant\s*)?(?:to=([^\s<]+))?<\|message\|>")
+_MUSE_CHANNEL_END_RE = re.compile(r"<\|eom\|>|<\|eot\|>|<\|end_of_text\|>|<\|start\|>")
+
+
+def _inspect_muse_channels(text: str, *, starts_in_think: bool) -> tuple[bool, bool, str]:
+    """Return `(is_muse_text, in_think, visible_slice)` when Muse special tokens are present."""
+    has_muse_markers = "<|message|>" in text or "<|eom|>" in text or "<|start|>assistant" in text
+    if not has_muse_markers:
+        return False, False, text
+
+    headers = list(_MUSE_CHANNEL_HDR_RE.finditer(text))
+    if not headers:
+        # Still inside the initial `<|start|>assistant to=...` header before `<|message|>`
+        return True, True, ""
+
+    last_h = headers[-1]
+    rec = (last_h.group(1) or "self").strip()
+    after_h = text[last_h.end() :]
+    closed = _MUSE_CHANNEL_END_RE.search(after_h) is not None
+    if rec == "self":
+        return True, True, ""
+    if closed:
+        # Between `<|eom|>` and the next channel's `<|message|>` header
+        return True, True, ""
+    _ = starts_in_think
+    return True, False, after_h
+
+
+def _has_exited_initial_think(gen_text: str) -> bool:
+    if "</think>" in gen_text or "[/THINK]" in gen_text:
+        return True
+    if "<|message|>" in gen_text:
+        is_muse, muse_in_think, _ = _inspect_muse_channels(gen_text, starts_in_think=True)
+        if is_muse and not muse_in_think:
+            return True
+    return False
 
 
 def infer_prompt_protocol_config(
@@ -53,17 +89,23 @@ def infer_prompt_protocol_config(
 ) -> tuple[bool, int, tuple[str, ...]]:
     """Derive `(starts_in_think, think_budget, allowed_sentinels)` from a rendered prompt string.
 
-    Works across both `baffle_deepseek_v41.jinja` (`<｜Assistant｜><think>` vs `<｜Assistant｜></think>`)
-    and `SOVEREIGN_CHATML_TEMPLATE` (`<|im_start|>assistant\\n<think>\\n` vs `<think>\\n\\n</think>\\n`).
+    Works across `baffle_deepseek_v41.jinja` (`<｜Assistant｜><think>` vs `<｜Assistant｜></think>`),
+    `baffle_nemochonk_v15.jinja` (`[THINK]` vs `[THINK][/THINK]`), `SOVEREIGN_CHATML_TEMPLATE`,
+    and `baffle_muse_glimmer.jinja` (`<|start|>assistant` vs pre-opened `to=user<|message|>`).
     """
     if not prompt_text:
         return default_starts_in_think, default_think_budget, ()
 
     tail = prompt_text[-256:]
+    rstripped_tail = tail.rstrip()
     last_open = max(tail.rfind("<think>"), tail.rfind("[THINK]"))
     last_close = max(tail.rfind("</think>"), tail.rfind("[/THINK]"))
     if last_open != -1 or last_close != -1:
         starts_in_think = last_open > last_close
+    elif rstripped_tail.endswith("<|start|>assistant") or rstripped_tail.endswith("<|start|>assistant to=self<|message|>"):
+        starts_in_think = True
+    elif "<|start|>assistant to=user<|message|>" in tail and tail.rfind("<|start|>assistant to=user<|message|>") > tail.rfind("<|eom|>"):
+        starts_in_think = False
     else:
         starts_in_think = default_starts_in_think
 
@@ -103,26 +145,36 @@ def inspect_generation_prefix(
 ) -> ProtocolInspection:
     """Inspect a partial assistant generation and return exact FSM constraints for the next token."""
     s = generated_text or ""
-    last_close_pos = max(s.rfind("</think>"), s.rfind("[/THINK]"))
-    last_open_pos = max(s.rfind("<think>"), s.rfind("[THINK]"))
-    has_close_think = last_close_pos != -1
-    has_open_think = last_open_pos != -1
-    in_think = (starts_in_think and not has_close_think) or (
-        has_open_think and last_open_pos > last_close_pos
-    )
-
-    if in_think:
-        return ProtocolInspection(
-            in_think=True,
-            think_tokens=think_token_count,
-            at_line_start=(not s) or s.endswith("\n"),
+    is_muse, muse_in_think, muse_visible = _inspect_muse_channels(s, starts_in_think=starts_in_think)
+    if is_muse:
+        if muse_in_think:
+            return ProtocolInspection(
+                in_think=True,
+                think_tokens=think_token_count,
+                at_line_start=(not s) or s.endswith("\n"),
+            )
+        visible = muse_visible
+    else:
+        last_close_pos = max(s.rfind("</think>"), s.rfind("[/THINK]"))
+        last_open_pos = max(s.rfind("<think>"), s.rfind("[THINK]"))
+        has_close_think = last_close_pos != -1
+        has_open_think = last_open_pos != -1
+        in_think = (starts_in_think and not has_close_think) or (
+            has_open_think and last_open_pos > last_close_pos
         )
 
-    if has_close_think:
-        close_tag_len = 8 if s.find("</think>", last_close_pos) == last_close_pos else 8
-        visible = s[last_close_pos + close_tag_len :]
-    else:
-        visible = s
+        if in_think:
+            return ProtocolInspection(
+                in_think=True,
+                think_tokens=think_token_count,
+                at_line_start=(not s) or s.endswith("\n"),
+            )
+
+        if has_close_think:
+            close_tag_len = 8 if s.find("</think>", last_close_pos) == last_close_pos else 8
+            visible = s[last_close_pos + close_tag_len :]
+        else:
+            visible = s
     fence_matches = list(_OPEN_OPS_FENCE_RE.finditer(visible))
     if not fence_matches:
         sent_m = _TRAILING_SENTINEL_PREFIX_RE.search(visible)
@@ -224,7 +276,9 @@ class BaffleProtocolLogitsProcessor:
 
         explicit_close = [int(t) for t in think_close_token_ids]
         if not explicit_close:
-            explicit_close = [tid for tid, piece in self._pieces.items() if piece in ("</think>", "[/THINK]")]
+            explicit_close = [
+                tid for tid, piece in self._pieces.items() if piece in ("</think>", "[/THINK]", "<|eom|>")
+            ]
         self.think_close_token_ids = tuple(explicit_close)
 
         self._escaped_nl_token_ids: list[int] = []
@@ -468,7 +522,7 @@ class BaffleVllmLogitsProcessor(_VllmV1LogitsProcessorBase):  # type: ignore[mis
                 allowed_sentinels=sents,
                 decoded_count=len(output_ids),
                 gen_text=init_gen,
-                closed_think_seen=("</think>" in init_gen) or (not starts_thk),
+                closed_think_seen=_has_exited_initial_think(init_gen) or (not starts_thk),
             )
 
         for mv in getattr(batch_update, "moved", ()):
@@ -501,12 +555,14 @@ class BaffleVllmLogitsProcessor(_VllmV1LogitsProcessorBase):  # type: ignore[mis
                 delta_txt = "".join(pieces.get(int(t), "") for t in out_ids[st.decoded_count : cur_len])
                 st.gen_text += delta_txt
                 st.decoded_count = cur_len
-                if not st.closed_think_seen and "</think>" in delta_txt:
-                    st.closed_think_seen = "</think>" in st.gen_text
+                if not st.closed_think_seen and any(
+                    m in delta_txt for m in ("</think>", "[/THINK]", "<|message|>")
+                ):
+                    st.closed_think_seen = _has_exited_initial_think(st.gen_text)
             elif cur_len < st.decoded_count:
                 st.gen_text = self._fsm._decode_past(out_ids)
                 st.decoded_count = cur_len
-                st.closed_think_seen = ("</think>" in st.gen_text) or (not st.starts_in_think)
+                st.closed_think_seen = _has_exited_initial_think(st.gen_text) or (not st.starts_in_think)
 
             # Fast path while inside `<think>` below `think_budget`: 0 regex scans & 0 tensor writes!
             if not st.closed_think_seen and (st.think_budget <= 0 or cur_len <= st.think_budget):
