@@ -16,17 +16,17 @@ import { getModelSpec, resolveHfModelId } from '../baffle/model_specs.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..');
-const DEEPSEEK_JINJA_PATH = path.join(REPO_ROOT, 'baffle_modal', 'templates', 'baffle_deepseek_v41.jinja');
-const NEMOCHONK_JINJA_PATH = path.join(REPO_ROOT, 'baffle_modal', 'templates', 'baffle_nemochonk_v15.jinja');
-const MODEL_SPECS_PY_PATH = path.join(REPO_ROOT, 'baffle_modal', 'model_specs.py');
+const TEMPLATES_DIR = path.join(REPO_ROOT, 'baffle_modal', 'templates');
+const DEEPSEEK_JINJA_PATH = path.join(TEMPLATES_DIR, 'baffle_deepseek_v41.jinja');
+const NEMOCHONK_JINJA_PATH = path.join(TEMPLATES_DIR, 'baffle_nemochonk_v15.jinja');
+const MUSE_GLIMMER_JINJA_PATH = path.join(TEMPLATES_DIR, 'baffle_muse_glimmer.jinja');
+const SOVEREIGN_CHATML_JINJA_PATH = path.join(TEMPLATES_DIR, 'baffle_sovereign_chatml.jinja');
+const ERGO_JINJA_PATH = path.join(TEMPLATES_DIR, 'baffle_ergo.jinja');
+const INKLING2_JINJA_PATH = path.join(TEMPLATES_DIR, 'baffle_inkling2.jinja');
+const GEMMA4_JINJA_PATH = path.join(TEMPLATES_DIR, 'baffle_gemma4.jinja');
 
-let cachedSovereignChatml = null;
 function loadSovereignChatmlSource() {
-  if (cachedSovereignChatml) return cachedSovereignChatml;
-  const pySrc = fs.readFileSync(MODEL_SPECS_PY_PATH, 'utf8');
-  const m = pySrc.match(/SOVEREIGN_CHATML_TEMPLATE\s*=\s*"""([\s\S]*?)"""/);
-  cachedSovereignChatml = m ? m[1].replace(/\\n/g, '\n') : '';
-  return cachedSovereignChatml;
+  return fs.readFileSync(SOVEREIGN_CHATML_JINJA_PATH, 'utf8');
 }
 
 export function loadBaffleDeepseekV41Jinja() {
@@ -35,6 +35,22 @@ export function loadBaffleDeepseekV41Jinja() {
 
 export function loadBaffleNemochonkV15Jinja() {
   return fs.readFileSync(NEMOCHONK_JINJA_PATH, 'utf8');
+}
+
+export function loadBaffleMuseGlimmerJinja() {
+  return fs.readFileSync(MUSE_GLIMMER_JINJA_PATH, 'utf8');
+}
+
+export function loadBaffleErgoJinja() {
+  return fs.readFileSync(ERGO_JINJA_PATH, 'utf8');
+}
+
+export function loadBaffleInkling2Jinja() {
+  return fs.readFileSync(INKLING2_JINJA_PATH, 'utf8');
+}
+
+export function loadBaffleGemma4Jinja() {
+  return fs.readFileSync(GEMMA4_JINJA_PATH, 'utf8');
 }
 
 export const CHAT_TEMPLATE_CATALOG = {
@@ -145,6 +161,101 @@ export const CHAT_TEMPLATE_CATALOG = {
       { key: 'reasoning_effort', type: 'enum', default: 'high', options: ['low', 'high', 'max'], desc: 'NemoChonk Tekken v15 effort (`low` | `high` | `max`)' },
       { key: 'tail_turn_mode', type: 'boolean', default: true, desc: 'Append `<turn_mode ... />` inside final `[INST]` block' },
       { key: 'agentic_mode', type: 'enum', default: 'boost', options: ['', 'solo', 'boost', 'shard'], desc: 'Stamp `agentic="..."` on `<harness_mode>`' },
+    ],
+  },
+  'baffle-muse-glimmer': {
+    id: 'baffle-muse-glimmer',
+    label: 'Baffle Muse-Glimmer-1.5 (`baffle_muse_glimmer.jinja`)',
+    family: 'muse_glimmer',
+    defaultModel: 'meta-models/Muse-Glimmer-1.5-30B',
+    fileName: 'baffle_muse_glimmer.jinja',
+    specialTokens: [
+      '<|begin_of_text|>',
+      '<|start|>',
+      '<|message|>',
+      '<|eom|>',
+      '<|eot|>',
+      '<|end_of_text|>',
+    ],
+    highlights: [
+      {
+        title: 'Channel-Scoped `to=self` Reasoning + `to=user` `bf_ops` (`--reasoning-parser muse`)',
+        why: 'Pairs directly with vLLM\'s `MuseEngineReasoningParser` (`skip_special_tokens=false`), routing `to=self<|message|>...<|eom|>` to `thinking` and `to=user<|message|>...<|eot|>` to `text` with zero `<atem:function_calls>` bloat.',
+      },
+      {
+        title: 'KV-Prefix-Invariant System Strength + Tail `<turn_mode />`',
+        why: 'Pins system `Reasoning strength: 512.` under Boost while moving per-leaf `low(8)..xhigh(512)` strength and tactical lens to the final user turn.',
+      },
+      {
+        title: 'Observation-Aware `to=self` Episode CoT Retention & `:nocot` Pre-Close',
+        why: 'Retains active-episode `to=self` blocks across `bf_results` observations and pre-closes `to=self<|message|><|eom|><|start|>assistant to=user<|message|>` when `enable_thinking=false`.',
+      },
+    ],
+    switches: [
+      { key: 'enable_ops', type: 'boolean', default: true, desc: 'Enable fenced `bf_ops` + `--baffle:NAME--` payloads' },
+      { key: 'enable_tx', type: 'boolean', default: true, desc: 'Enable Copy-on-Write V8 `tx` sandbox' },
+      { key: 'enable_engineer', type: 'boolean', default: false, desc: 'Enable concluding `Next Steps` CLI runargs block' },
+      { key: 'enable_thinking', type: 'boolean', default: true, desc: '`true` opens `<|start|>assistant`; `false` pre-closes `to=self` and opens `to=user`' },
+      { key: 'reasoning_effort', type: 'enum', default: 'xhigh', options: ['low', 'medium', 'high', 'xhigh'], desc: 'Muse reasoning strength (`low=8`, `medium=32`, `high=256`, `xhigh=512`)' },
+      { key: 'tail_turn_mode', type: 'boolean', default: true, desc: 'Append `<turn_mode ... />` at end of final user turn' },
+      { key: 'agentic_mode', type: 'enum', default: 'boost', options: ['', 'solo', 'boost', 'shard'], desc: 'Stamp `agentic="..."` on `<harness_mode>`' },
+    ],
+  },
+  'baffle-ergo': {
+    id: 'baffle-ergo',
+    label: 'Baffle Amazon Ergo (`baffle_ergo.jinja`)',
+    family: 'ergo_moe',
+    defaultModel: 'Amazon-FMR/Ergo',
+    fileName: 'baffle_ergo.jinja',
+    specialTokens: ['<ctrl0>', '<ctrl1>', '<ctrl2>', '<ctrl100>'],
+    highlights: [
+      {
+        title: 'Native `Label<ctrl0>...<ctrl100>` + `<ctrl1>...<ctrl2>` CoT Framing',
+        why: 'Co-optimized with vLLM\'s unified `--reasoning-parser ergo --tool-call-parser ergo` while injecting `<harness_mode />`, active-episode CoT retention, and tail `<turn_mode />`.',
+      },
+    ],
+    switches: [
+      { key: 'enable_ops', type: 'boolean', default: true, desc: 'Enable fenced `bf_ops` + `--baffle:NAME--` payloads' },
+      { key: 'enable_tx', type: 'boolean', default: true, desc: 'Enable Copy-on-Write V8 `tx` sandbox' },
+      { key: 'enable_engineer', type: 'boolean', default: false, desc: 'Enable concluding `Next Steps` CLI runargs block' },
+    ],
+  },
+  'baffle-inkling2': {
+    id: 'baffle-inkling2',
+    label: 'Baffle Inkling-2 (`baffle_inkling2.jinja`)',
+    family: 'inkling2',
+    defaultModel: 'thinkingmachines/Inkling-2-Mini',
+    fileName: 'baffle_inkling2.jinja',
+    specialTokens: ['<|message_system|>', '<|message_user|>', '<|message_model|>', '<|content_thinking|>', '<|content_text|>', '<|end_message|>', '<|content_model_end_sampling|>'],
+    highlights: [
+      {
+        title: 'Tail-Positioned `Thinking effort level` + `<|content_thinking|>` Episode Scoping',
+        why: 'Moves `Thinking effort level: 0..0.99` to the generation tail under Boost for 100% KV prefix sharing and strips `tool_declare<|content_xml|>` bloat.',
+      },
+    ],
+    switches: [
+      { key: 'enable_ops', type: 'boolean', default: true, desc: 'Enable fenced `bf_ops` + `--baffle:NAME--` payloads' },
+      { key: 'enable_tx', type: 'boolean', default: true, desc: 'Enable Copy-on-Write V8 `tx` sandbox' },
+      { key: 'reasoning_effort', type: 'enum', default: 'high', options: ['none', 'low', 'medium', 'high', 'xhigh'], desc: 'Inkling-2 effort (`0..0.99`)' },
+    ],
+  },
+  'baffle-gemma4': {
+    id: 'baffle-gemma4',
+    label: 'Baffle Gemma-4 (`baffle_gemma4.jinja`)',
+    family: 'gemma',
+    defaultModel: 'google/gemma-4-31b-it',
+    fileName: 'baffle_gemma4.jinja',
+    specialTokens: ['<|turn>', '<turn|>', '<|think|>', '<|channel>', '<channel|>'],
+    highlights: [
+      {
+        title: 'Gemma-4 `<|channel>thought...<channel|>` + `<harness_mode />` Co-Design',
+        why: 'Pairs with `--reasoning-parser gemma4` while eliminating `<|tool>...<tool|>` schema bloat and retaining active-episode thoughts across `bf_results`.',
+      },
+    ],
+    switches: [
+      { key: 'enable_ops', type: 'boolean', default: true, desc: 'Enable fenced `bf_ops` + `--baffle:NAME--` payloads' },
+      { key: 'enable_tx', type: 'boolean', default: true, desc: 'Enable Copy-on-Write V8 `tx` sandbox' },
+      { key: 'enable_thinking', type: 'boolean', default: true, desc: 'Enable `<|think|>` / `<|channel>thought` reasoning' },
     ],
   },
 };
@@ -307,11 +418,23 @@ export function resolveTemplateIdForModel(modelOrTemplateId = 'deepseek-v4.1-fla
   if (CHAT_TEMPLATE_CATALOG[raw]) return raw;
   const hf = resolveHfModelId(raw).toLowerCase();
   const spec = getModelSpec(hf);
+  if (hf.includes('muse-glimmer') || hf.includes('glimmer-1.5') || spec?.family === 'muse_glimmer') {
+    return 'baffle-muse-glimmer';
+  }
   if (hf.includes('nemochonk') || hf.includes('mistral-5') || spec?.family === 'nemochonk_moe') {
     return 'baffle-nemochonk-v15';
   }
   if (hf.includes('deepseek') || hf.includes('kimi') || spec?.family === 'deepseek_frontier') {
     return 'baffle-deepseek-v41';
+  }
+  if (hf.includes('ergo') || spec?.family === 'ergo_moe') {
+    return 'baffle-ergo';
+  }
+  if (hf.includes('inkling') || hf.includes('varloop') || spec?.family === 'inkling2' || spec?.family === 'inkling2_varloop') {
+    return 'baffle-inkling2';
+  }
+  if (hf.includes('gemma') || spec?.family === 'gemma') {
+    return 'baffle-gemma4';
   }
   return 'sovereign-chatml';
 }
@@ -324,7 +447,15 @@ export function getTemplateEntry(modelOrTemplateId = 'baffle-deepseek-v41') {
       ? loadBaffleDeepseekV41Jinja()
       : tid === 'baffle-nemochonk-v15'
         ? loadBaffleNemochonkV15Jinja()
-        : loadSovereignChatmlSource();
+        : tid === 'baffle-muse-glimmer'
+          ? loadBaffleMuseGlimmerJinja()
+          : tid === 'baffle-ergo'
+            ? loadBaffleErgoJinja()
+            : tid === 'baffle-inkling2'
+              ? loadBaffleInkling2Jinja()
+              : tid === 'baffle-gemma4'
+                ? loadBaffleGemma4Jinja()
+                : loadSovereignChatmlSource();
   return { ...meta, source };
 }
 
@@ -454,6 +585,110 @@ function renderNemochonkV15Preview({ messages = [], kwargs = {}, addGenerationPr
  * Pure-JS mirror of `baffle_deepseek_v41.jinja`, `baffle_nemochonk_v15.jinja`, & `sovereign_chatml.jinja`
  * returning both the exact rendered string AND structured semantic segments.
  */
+function renderMuseGlimmerPreview({ messages = [], kwargs = {}, addGenerationPrompt = true }) {
+  const hasSys = messages.length > 0 && ['system', 'developer'].includes(messages[0]?.role);
+  const rawSys = hasSys ? String(messages[0]?.content || '') : '';
+  const hdr = synthesizeHarnessHeader(rawSys, kwargs);
+  const rest = hasSys ? messages.slice(1) : messages;
+  const strengthMap = { low: 8, medium: 32, high: 256, xhigh: 512, max: 512 };
+  const rawRe = String(kwargs.reasoning_effort ?? 'xhigh').trim().toLowerCase();
+  const zeroCot = rawRe === 'none' || rawRe === '0' || kwargs.enable_thinking === false;
+  const normRe = rawRe in strengthMap ? (rawRe === 'max' ? 'xhigh' : rawRe) : 'xhigh';
+  const strength = strengthMap[normRe] || 512;
+  const effThink = kwargs.enable_thinking !== undefined ? Boolean(kwargs.enable_thinking) : !zeroCot;
+  const turnRole = String(kwargs.turn_role || '').trim();
+  const turnLens = String(kwargs.turn_lens || '').trim();
+  const useTail = Boolean(kwargs.tail_turn_mode) || Boolean(turnRole) || Boolean(turnLens) || ['boost', 'shard'].includes(hdr.effAg);
+  const dropCot = kwargs.drop_thinking !== false;
+
+  let lastHumanIdx = -1;
+  let lastUserIdx = -1;
+  rest.forEach((m, idx) => {
+    if (m.role === 'user') {
+      lastUserIdx = idx;
+      const txt = typeof m.content === 'string' ? m.content : '';
+      if (!isBaffleObsText(txt)) lastHumanIdx = idx;
+    }
+  });
+
+  const segments = [];
+  const pushSeg = (text, kind, train = false, note = '') => {
+    if (text) segments.push({ text, kind, train, note });
+  };
+
+  pushSeg('<|begin_of_text|>', 'special', false, 'Muse BOS (id=200000)');
+  pushSeg('<|start|>system<|message|>', 'special', false, 'System header');
+  const sysParts = [
+    'You are an open source large language model trained by Meta Superintelligence Labs',
+    'Knowledge cutoff: 2026-02-28.',
+    hdr.text,
+    `Reasoning strength: ${useTail ? 512 : effThink ? strength : 0}.`,
+    'Use the appropriate recipient for each message:\n\n- "self": private reasoning and tool planning.\n- "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- "user": messages that end the assistant turn, such as a completed response or clarification question that waits for the user\'s reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: "self", "commentary", "user".',
+  ].filter(Boolean);
+  pushSeg(sysParts.join('\n\n'), 'system', false);
+  pushSeg('<|eot|>', 'special', false, 'End of turn (id=200008)');
+
+  rest.forEach((m, idx) => {
+    const body = typeof m.content === 'string' ? m.content : '';
+    if (m.role === 'user') {
+      pushSeg('<|start|>user<|message|>', 'special', false);
+      pushSeg(body, isBaffleObsText(body) ? 'observation' : 'user', false);
+      if (useTail && idx === lastUserIdx) {
+        const lAttr = turnLens ? ` lens="${turnLens}"` : '';
+        pushSeg(
+          `\n<turn_mode strength="${effThink ? strength : 0}" effort="${normRe}" think="${effThink ? 'on' : 'off'}" role="${turnRole || 'candidate'}"${lAttr} />`,
+          'tail-mode',
+          false,
+        );
+      }
+      pushSeg('<|eot|>', 'special', false);
+    } else if (m.role === 'assistant') {
+      const keepCot = !dropCot || idx > lastHumanIdx;
+      const supervised = !m.wo_eos;
+      if (keepCot && m.reasoning_content) {
+        pushSeg('<|start|>assistant to=self<|message|>', 'special', supervised);
+        pushSeg(m.reasoning_content, 'cot', supervised);
+        pushSeg('<|eom|>', 'special', supervised);
+      }
+      pushSeg('<|start|>assistant to=user<|message|>', 'special', supervised);
+      pushSeg(body, 'assistant', supervised);
+      if (!m.wo_eos) pushSeg('<|eot|>', 'special', true);
+    }
+  });
+
+  if (addGenerationPrompt) {
+    if (kwargs.prefill_thinking) {
+      pushSeg('<|start|>assistant to=self<|message|>', 'special', false);
+      pushSeg(kwargs.prefill_thinking, 'cot', false);
+      pushSeg('<|eom|><|start|>assistant to=user<|message|>', 'special', false);
+      if (kwargs.prefill_assistant) pushSeg(kwargs.prefill_assistant, 'assistant', false);
+    } else if (!effThink) {
+      pushSeg('<|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>', 'special', false, ':nocot pre-closed to=self');
+      if (kwargs.prefill_assistant) pushSeg(kwargs.prefill_assistant, 'assistant', false);
+    } else {
+      pushSeg('<|start|>assistant', 'special', false, 'Opens Muse channel generation');
+    }
+  }
+
+  const rendered = segments.map((s) => s.text).join('');
+  const estTokens = Math.max(1, Math.ceil(rendered.length / 3.6));
+  const totalBlocks = Math.max(1, Math.ceil(estTokens / 16));
+  return {
+    templateId: 'baffle-muse-glimmer',
+    rendered,
+    segments,
+    stats: {
+      chars: rendered.length,
+      estTokens,
+      pagedBlocks16: totalBlocks,
+      sharedPrefixBlocks: Math.max(0, totalBlocks - 2),
+      sharedPrefixPct: 99.0,
+      lastHumanUserIdx: lastHumanIdx,
+      tailTurnModeActive: useTail,
+    },
+  };
+}
+
 export function renderChatTemplatePreview({
   templateId = 'baffle-deepseek-v41',
   messages = [],
@@ -462,10 +697,13 @@ export function renderChatTemplatePreview({
   stock1214Comparison = false,
 } = {}) {
   const tid = resolveTemplateIdForModel(templateId);
+  if (tid === 'baffle-muse-glimmer') {
+    return renderMuseGlimmerPreview({ messages, kwargs, addGenerationPrompt });
+  }
   if (tid === 'baffle-nemochonk-v15') {
     return renderNemochonkV15Preview({ messages, kwargs, addGenerationPrompt });
   }
-  if (tid === 'sovereign-chatml') {
+  if (tid === 'sovereign-chatml' || tid === 'baffle-ergo' || tid === 'baffle-inkling2' || tid === 'baffle-gemma4') {
     return renderSovereignChatmlPreview({ messages, kwargs, addGenerationPrompt });
   }
   return renderDeepseekV41Preview({ messages, kwargs, addGenerationPrompt, stock1214Comparison });

@@ -7,6 +7,13 @@ import path from 'node:path';
 import { Sandbox, BfIgnore, isInside } from '../src/harness/sandbox.js';
 import { classifyOp, validateDialDestination, DEFAULT_MANDATE } from '../src/harness/policy.js';
 import { planBfBatch, normalizeBfBatch } from '../src/harness/planner.js';
+import {
+  executeBfBatch,
+  formatBfResults,
+  collapseCarriageReturns,
+  truncateMiddle,
+  buildEditSnippet,
+} from '../src/harness/executor.js';
 import { Journal } from '../src/harness/journal.js';
 import { SentinelSanitizer } from '../src/baffle/sanitizer.js';
 import { isolatedHome } from './helpers/tmp.js';
@@ -213,6 +220,77 @@ describe('journal: snapshot and atomic write', () => {
       const logged = fs.readFileSync(path.join(iso.work, 'journal.jsonl'), 'utf8');
       expect(logged).toContain('out/b.txt');
       expect(logged).not.toContain('payload');
+    } finally {
+      iso.dispose();
+    }
+  });
+});
+
+describe('oppi-inspired harness ergonomics: aliases, CR collapse, middle truncation, and replace diff snippets', () => {
+  it('normalizes cross-harness op and field aliases in normalizeBfBatch', () => {
+    const norm = normalizeBfBatch([
+      { op: 'read_file', file_path: 'src/a.js', offset: 10, limit: 20 },
+      { op: 'write_file', filePath: 'src/b.js', content: 'export const x = 1;\n', overwrite: true },
+      {
+        op: 'edit',
+        file_path: 'src/a.js',
+        edits: [{ oldText: 'foo', newText: 'bar', replaceAll: true }],
+      },
+      { op: 'bash', script: 'echo ok', workdir: 'src' },
+    ]);
+    expect(norm.errors).toEqual([]);
+    expect(norm.ops).toEqual([
+      { op: 'read', path: 'src/a.js', lines: [10, 29] },
+      { op: 'write', path: 'src/b.js', text: 'export const x = 1;\n', overwrite: true },
+      { op: 'replace', path: 'src/a.js', edits: [{ old: 'foo', new: 'bar', all: true }] },
+      { op: 'shell', cmd: 'echo ok', cwd: 'src' },
+    ]);
+  });
+
+  it('collapses CR progress bars and middle-truncates keeping 1/3 head + 2/3 tail', () => {
+    expect(collapseCarriageReturns('\r10%\r50%\r100%\ndone')).toBe('100%\ndone');
+    const long = [
+      'HEAD_MARKER: compiler error 1',
+      ...Array.from({ length: 300 }, (_, i) => `filler line ${i}`),
+      'TAIL_MARKER: test summary failed',
+    ].join('\n');
+    const t = truncateMiddle(long, 500, '/tmp/full.log');
+    expect(t.truncated).toBe(true);
+    expect(t.text).toContain('HEAD_MARKER: compiler error 1');
+    expect(t.text).toContain('TAIL_MARKER: test summary failed');
+    expect(t.text).toContain('/tmp/full.log');
+  });
+
+  it('emits a line-numbered context diff snippet for replace and readable shell output in formatBfResults', async () => {
+    const iso = isolatedHome();
+    try {
+      const target = path.join(iso.work, 'calc.js');
+      fs.writeFileSync(target, 'function add(a, b) {\n  return a - b;\n}\n');
+      const sb = new Sandbox({ cwd: iso.work });
+      const journal = new Journal({ dir: path.join(iso.home, 'sess') });
+      const sanitizer = new SentinelSanitizer({ level: 'pii' });
+
+      const { ops } = normalizeBfBatch([
+        { op: 'edit', file_path: 'calc.js', old_string: '  return a - b;', new_string: '  return a + b;' },
+      ]);
+      const outcome = await executeBfBatch(ops, {
+        sandbox: sb,
+        journal,
+        sanitizer,
+        cfg: {},
+        approve: async () => ({ allow: true }),
+      });
+
+      expect(outcome.status).toBe('ok');
+      expect(outcome.results[0].result.snippet).toContain('- 2 |   return a - b;');
+      expect(outcome.results[0].result.snippet).toContain('+ 2 |   return a + b;');
+
+      const formatted = formatBfResults(outcome);
+      expect(formatted).toContain('[0] replace: calc.js replaced (1x, +0 lines)');
+      expect(formatted).toContain('- 2 |   return a - b;');
+      expect(formatted).toContain('+ 2 |   return a + b;');
+
+      expect(buildEditSnippet('a\nb\n', 'a\nb\n')).toBe('');
     } finally {
       iso.dispose();
     }

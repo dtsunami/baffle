@@ -595,6 +595,13 @@ const GENERIC_TOOL_CALL_TAG_RE = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi;
 const MISTRAL_V15_CALL_RE =
   /\[TOOL_CALLS\]\s*([A-Za-z0-9_.:-]+)(?:\s*\[CALL_ID\]\s*[A-Za-z0-9_-]+)?\s*\[ARGS\]\s*(\{[\s\S]*?\})(?=\s*(?:\[TOOL_CALLS\]|$))/g;
 const MISTRAL_JSON_CALLS_RE = /\[TOOL_CALLS\]\s*(\[\s*\{[\s\S]*?\}\s*\])/g;
+// Meta Muse-Glimmer / Muse-Spark ATEM XML tool calls:
+//   `<atem:function_calls>\n<atem:invoke name="fn">\n<atem:parameter name="k">v</atem:parameter>\n</atem:invoke>\n</atem:function_calls>`
+const ATEM_CALLS_BLOCK_RE = /<atem:function_calls>\s*([\s\S]*?)\s*<\/atem:function_calls>/gi;
+const ATEM_INVOKE_RE = /<atem:invoke\s+name="([^"]+)">([\s\S]*?)<\/atem:invoke>/gi;
+const ATEM_PARAM_RE = /<atem:parameter\s+name="([^"]+)">([\s\S]*?)<\/atem:parameter>/gi;
+// Amazon Ergo native `<ctrl3>{"name":"...","arguments":{...}}<ctrl4>` tool calls:
+const ERGO_CTRL3_CALL_RE = /<ctrl3>\s*(\{[\s\S]*?\})\s*<ctrl4>/gi;
 
 function normalizeForeignToolOp(rawName, rawArgs) {
   const cleanName = String(rawName || '')
@@ -732,6 +739,75 @@ export function transpileNativeToolCallsToBfOps(rawText, { dialect = 'bf_ops' } 
         return full;
       });
     }
+  }
+
+  if (/<atem:(?:function_calls|invoke)\b/i.test(remainingProse)) {
+    const parseAtemInvokes = (blob) => {
+      let matched = false;
+      ATEM_INVOKE_RE.lastIndex = 0;
+      let im;
+      while ((im = ATEM_INVOKE_RE.exec(blob)) !== null) {
+        const fnName = im[1].trim();
+        const invokeBody = im[2];
+        const params = {};
+        ATEM_PARAM_RE.lastIndex = 0;
+        let pm;
+        while ((pm = ATEM_PARAM_RE.exec(invokeBody)) !== null) {
+          const pName = pm[1].trim();
+          const rawVal = pm[2];
+          const trimmed = rawVal.trim();
+          if (trimmed === 'true') params[pName] = true;
+          else if (trimmed === 'false') params[pName] = false;
+          else if (trimmed === 'null') params[pName] = null;
+          else if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) params[pName] = Number(trimmed);
+          else if ((trimmed.startsWith('[') && trimmed.endsWith(']')) || (trimmed.startsWith('{') && trimmed.endsWith('}'))) {
+            try {
+              params[pName] = JSON.parse(trimmed);
+            } catch {
+              params[pName] = rawVal;
+            }
+          } else {
+            params[pName] = rawVal;
+          }
+        }
+        const mapped = normalizeForeignToolOp(fnName, params);
+        if (mapped && mapped.length) {
+          collectedOps.push(...mapped);
+          matched = true;
+        }
+      }
+      return matched;
+    };
+
+    if (/<atem:function_calls>/i.test(remainingProse)) {
+      remainingProse = remainingProse.replace(ATEM_CALLS_BLOCK_RE, (full, inner) => {
+        if (parseAtemInvokes(inner)) {
+          sourceFormat = 'muse_atem';
+          return '';
+        }
+        return full;
+      });
+    } else if (parseAtemInvokes(remainingProse)) {
+      sourceFormat = 'muse_atem';
+      remainingProse = remainingProse.replace(ATEM_INVOKE_RE, '');
+    }
+  }
+
+  if (remainingProse.includes('<ctrl3>')) {
+    remainingProse = remainingProse.replace(ERGO_CTRL3_CALL_RE, (full, jsonObj) => {
+      try {
+        const parsed = JSON.parse(jsonObj);
+        const mapped = parsed?.name ? normalizeForeignToolOp(parsed.name, parsed.arguments ?? {}) : null;
+        if (mapped && mapped.length) {
+          collectedOps.push(...mapped);
+          sourceFormat = 'ergo_ctrl3';
+          return '';
+        }
+      } catch {
+        /* ignore */
+      }
+      return full;
+    });
   }
 
   if (!collectedOps.length) {

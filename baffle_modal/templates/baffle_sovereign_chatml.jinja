@@ -1,0 +1,122 @@
+{#- Baffle Sovereign ChatML 4-Switch Agentic Template (`baffle_sovereign_chatml.jinja`).
+    Used across `Ripple-65B-Preview`, `BAAI/AREX-2`, `Qwen3.8-27B`, `Qwen3.6-35B-A3B`, and `Qwen3-*`:
+      1. 4-Way `<harness_mode ops="..." tx="..." engineer="..." agentic="..." />` header with zero `<tool_call>` schema bloat.
+      2. Observation-aware `last_human_idx` CoT retention: keeps active-episode `<think>...</think>` across `bf_results` /
+         `da_results` steps when `drop_thinking=false` (or `clear_thinking=false`), while pruning completed prior human episodes.
+      3. KV-prefix-invariant tail `<turn_mode ... />` right before `<|im_start|>assistant\n` for Multi-Trunk KV-Forest Boost.
+      4. Asymmetric `prefill_thinking` + `prefill_assistant` + `:nocot` `<think>\n\n</think>\n` prefill support. -#}
+{%- set has_sys = (messages | length > 0) and (messages[0]['role'] == 'system') -%}
+{%- set raw_sys = messages[0]['content'] if (has_sys and messages[0]['content'] is string) else '' -%}
+{%- if enable_ops is defined and enable_ops is not none -%}
+    {%- set eff_ops = true if enable_ops else false -%}
+{%- elif enable_da_ops is defined and enable_da_ops is not none -%}
+    {%- set eff_ops = true if enable_da_ops else false -%}
+{%- elif enable_bf_ops is defined and enable_bf_ops is not none -%}
+    {%- set eff_ops = true if enable_bf_ops else false -%}
+{%- elif ops_mode is defined and ops_mode is not none -%}
+    {%- set eff_ops = false if ops_mode in ['none', 'off', 'false', ''] else true -%}
+{%- elif '# The da_ops protocol' in raw_sys or '# The bf_ops protocol' in raw_sys or '```da_ops' in raw_sys or '```bf_ops' in raw_sys -%}
+    {%- set eff_ops = true -%}
+{%- else -%}
+    {%- set eff_ops = false -%}
+{%- endif -%}
+{%- if enable_tx is defined and enable_tx is not none -%}
+    {%- set eff_tx = true if enable_tx else false -%}
+{%- elif code_mode is defined and code_mode is not none -%}
+    {%- set eff_tx = true if code_mode else false -%}
+{%- elif 'Code Mode (`tx` op' in raw_sys -%}
+    {%- set eff_tx = true -%}
+{%- else -%}
+    {%- set eff_tx = false -%}
+{%- endif -%}
+{%- if enable_engineer is defined and enable_engineer is not none -%}
+    {%- set eff_eng = true if enable_engineer else false -%}
+{%- elif engineer_mode is defined and engineer_mode is not none -%}
+    {%- set eff_eng = true if engineer_mode else false -%}
+{%- elif enable_next_steps is defined and enable_next_steps is not none -%}
+    {%- set eff_eng = true if enable_next_steps else false -%}
+{%- else -%}
+    {%- set eff_eng = true if ('Engineer mode:' in raw_sys or 'Next Steps' in raw_sys) else false -%}
+{%- endif -%}
+{%- set eff_ag = (agentic_mode if (agentic_mode is defined and agentic_mode) else '') -%}
+{%- set eff_role = (turn_role if (turn_role is defined and turn_role) else '') -%}
+{%- set eff_lens = (turn_lens if (turn_lens is defined and turn_lens) else '') -%}
+{%- set use_tail_mode = (tail_turn_mode is defined and tail_turn_mode) or (eff_role != '') or (eff_lens != '') or (eff_ag in ['boost', 'shard']) -%}
+{%- set any_kwarg_set = (enable_ops is defined) or (enable_da_ops is defined) or (enable_bf_ops is defined) or (ops_mode is defined) or (enable_tx is defined) or (code_mode is defined) or (enable_engineer is defined) or (engineer_mode is defined) or (enable_next_steps is defined) or (eff_ag != '') -%}
+{%- set emit_mode_tag = any_kwarg_set or eff_ops or eff_tx or eff_eng -%}
+
+{%- set raw_re = (reasoning_effort if (reasoning_effort is defined and reasoning_effort is not none) else '') -%}
+{%- if enable_thinking is defined and enable_thinking is not none -%}
+    {%- set eff_think = true if enable_thinking else false -%}
+{%- elif raw_re in ['none', '0', 0] -%}
+    {%- set eff_think = false -%}
+{%- else -%}
+    {%- set eff_think = true -%}
+{%- endif -%}
+
+{%- set ep = namespace(last_human_idx=-1, last_user_idx=-1) -%}
+{%- for m in messages -%}
+    {%- if m['role'] == 'user' -%}
+        {%- set ep.last_user_idx = loop.index0 -%}
+        {%- set mtxt = (m['content'] or '') if m['content'] is string else '' -%}
+        {%- if ('```bf_results' not in mtxt) and ('```da_results' not in mtxt) and (not mtxt.startswith('Results of your bf_ops batch')) and (not mtxt.startswith('Results of your da_ops batch')) -%}
+            {%- set ep.last_human_idx = loop.index0 -%}
+        {%- endif -%}
+    {%- endif -%}
+{%- endfor -%}
+
+{%- set keep_active_cot = (drop_thinking is defined and not drop_thinking) or (clear_thinking is defined and not clear_thinking) -%}
+
+{%- if has_sys or emit_mode_tag -%}
+    {{- '<|im_start|>system\n' -}}
+    {%- if emit_mode_tag and '<harness_mode ' not in raw_sys -%}
+        {{- '<harness_mode ops="' ~ ('enabled' if eff_ops else 'disabled') ~ '" tx="' ~ ('enabled' if eff_tx else 'disabled') ~ '" engineer="' ~ ('enabled' if eff_eng else 'disabled') ~ '"' ~ (' agentic="' ~ eff_ag ~ '"' if eff_ag else '') ~ ' />' -}}
+        {%- if eff_ops and '# The da_ops protocol' not in raw_sys and '# The bf_ops protocol' not in raw_sys and '```da_ops' not in raw_sys and '```bf_ops' not in raw_sys -%}
+            {{- '\nExpress actions as at most ONE ```da_ops (or ```bf_ops alias) fenced block `{"ops": [...]}`. Reference multi-line strings as `"@NAME"` with `--davai:NAME--` ... `--davai:end--` (or `--baffle:NAME--` ... `--baffle:end--`) payload blocks, and preserve `@vault:*` and `@sym:*` sentinels verbatim.' -}}
+        {%- endif -%}
+        {%- if eff_tx and 'Code Mode (`tx` op' not in raw_sys -%}
+            {{- '\n## Code Mode (`tx` op — enabled)\nFor multi-file queries, bulk exploration, or cross-file refactors, emit `{"op": "tx", "description": "...", "code": "@1"}` inside ```da_ops (or ```bf_ops). `code` runs synchronously in a sealed Copy-on-Write JS sandbox (`read`, `exists`, `list`, `glob`, `grep`, `write`, `replace`, `remove`, `move`, `fileset`, `state`, `preview`, `log` — no `await`, `require`, `import`, or `process`) and must return a compact summary rather than raw full files.' -}}
+        {%- endif -%}
+        {%- if eff_eng and 'Engineer mode:' not in raw_sys -%}
+            {{- '\nEngineer mode: be concise and direct. When concluding an engineering edit, CLI/config change, build, or operational workflow, end with a `Next Steps` fenced shell block showing exact copy-pasteable operator runargs and key flag options.' -}}
+        {%- endif -%}
+        {%- if raw_sys -%}
+            {{- '\n\n' ~ raw_sys -}}
+        {%- endif -%}
+    {%- else -%}
+        {{- raw_sys -}}
+    {%- endif -%}
+    {{- '<|im_end|>\n' -}}
+{%- endif -%}
+
+{%- for message in messages -%}
+    {%- set idx = loop.index0 -%}
+    {%- set content = (message.content or '') if message.content is string else '' -%}
+    {%- if message.role == 'assistant' and message.get('reasoning_content') and keep_active_cot and (idx > ep.last_human_idx) and not content.lstrip().startswith('<think>') -%}
+        {%- set content = '<think>\n' ~ message.reasoning_content ~ '\n</think>\n' ~ content -%}
+    {%- endif -%}
+    {%- if message.role == 'user' -%}
+        {%- if use_tail_mode and idx == ep.last_user_idx -%}
+            {%- set content = content ~ '\n<turn_mode think="' ~ ('on' if eff_think else 'off') ~ '"' ~ (' effort="' ~ raw_re ~ '"' if raw_re != '' else '') ~ ' role="' ~ (eff_role if eff_role else 'candidate') ~ '"' ~ (' lens="' ~ eff_lens ~ '"' if eff_lens else '') ~ ' />' -%}
+        {%- endif -%}
+        {{- '<|im_start|>user\n' ~ content ~ '<|im_end|>\n' -}}
+    {%- elif (message.role == 'system' and not loop.first) or (message.role == 'assistant') -%}
+        {{- '<|im_start|>' ~ message.role ~ '\n' ~ content ~ ('' if message.get('wo_eos', false) else '<|im_end|>\n') -}}
+    {%- endif -%}
+{%- endfor -%}
+
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n' -}}
+    {%- if prefill_thinking is defined and prefill_thinking -%}
+        {{- '<think>\n' ~ prefill_thinking ~ '\n</think>\n' -}}
+    {%- elif (enable_thinking is defined and enable_thinking is not none) or (raw_re != '') -%}
+        {%- if eff_think -%}
+            {{- '<think>\n' -}}
+        {%- else -%}
+            {{- '<think>\n\n</think>\n' -}}
+        {%- endif -%}
+    {%- endif -%}
+    {%- if prefill_assistant is defined and prefill_assistant -%}
+        {{- prefill_assistant -}}
+    {%- endif -%}
+{%- endif -%}

@@ -14,6 +14,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import picomatch from 'picomatch';
 import { Journal, renameOver } from './journal.js';
+import { isInside } from './sandbox.js';
 import { planBfBatch, simulateReplaceContent } from './planner.js';
 import { opBfTx, verifyWrittenBuffer } from './tx.js';
 import { runShardMapReduceOp } from './shard.js';
@@ -28,7 +29,171 @@ import { exportSyncBundle, createFountainQrStream } from '../channels/modem/acou
 
 const MAX_READ_BYTES = 200_000;
 const MAX_SHELL_BYTES = 100_000;
+const MAX_RAW_SHELL_BYTES = 8 * 1024 * 1024;
+const MAX_DIFF_SNIPPET_CHARS = 3_000;
 const WIN = process.platform === 'win32';
+let shellSpillSeq = 0;
+
+const countLines = (s) => (s === '' ? 0 : s.split('\n').length - (s.endsWith('\n') ? 1 : 0));
+
+/** Collapse carriage-return (`\r`) progress-bar frames on each line while preserving `\n`. */
+export function collapseCarriageReturns(text) {
+  if (!text || !text.includes('\r')) return text;
+  return text
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => {
+      if (!line.includes('\r')) return line;
+      const parts = line.split('\r');
+      for (let i = parts.length - 1; i >= 0; i--) {
+        if (parts[i] !== '') return parts[i];
+      }
+      return '';
+    })
+    .join('\n');
+}
+
+/**
+ * Cut `text` to about `limit` chars, keeping 1/3 head and 2/3 tail on line boundaries
+ * so both initial compiler/header errors and final tracebacks survive.
+ */
+export function truncateMiddle(text, limit, fullPath = '') {
+  if (!text || text.length <= limit) return { text: text || '', truncated: false };
+  const headBudget = Math.floor(limit / 3);
+  const tailBudget = limit - headBudget;
+  let headEnd = text.lastIndexOf('\n', headBudget);
+  if (headEnd < headBudget / 2) headEnd = headBudget;
+  else headEnd += 1;
+  let tailStart = text.indexOf('\n', text.length - tailBudget);
+  if (tailStart === -1 || tailStart - (text.length - tailBudget) > tailBudget / 2) {
+    tailStart = text.length - tailBudget;
+  } else {
+    tailStart += 1;
+  }
+  const head = text.slice(0, headEnd);
+  const tail = text.slice(tailStart);
+  const totalLines = countLines(text);
+  const firstOmitted = countLines(head) + (head.endsWith('\n') || head === '' ? 1 : 0);
+  const lastOmitted =
+    totalLines - countLines(tail) + (tail.startsWith('\n') ? 0 : text[tailStart - 1] === '\n' ? 0 : 1);
+  const omittedChars = tailStart - headEnd;
+  const where = fullPath
+    ? ` Full output (${totalLines} lines): ${fullPath} — inspect with read lines: [START, END] or grep.`
+    : '';
+  const marker =
+    `${head.endsWith('\n') ? '' : '\n'}` +
+    `[... ${omittedChars} chars omitted (lines ${firstOmitted}-${Math.max(firstOmitted, lastOmitted)} of ${totalLines}).${where} ...]\n`;
+  return { text: head + marker + tail, truncated: true };
+}
+
+/**
+ * Build a compact line-numbered context diff (`-` old, `+` new, ` ` 2 surrounding lines)
+ * between `original` and `updated` so the model sees post-edit context without re-reading.
+ */
+export function buildEditSnippet(original, updated, maxChars = MAX_DIFF_SNIPPET_CHARS) {
+  if (original === updated) return '';
+  const oldLines = original.replace(/\r\n/g, '\n').split('\n');
+  const newLines = updated.replace(/\r\n/g, '\n').split('\n');
+
+  let prefix = 0;
+  const minLen = Math.min(oldLines.length, newLines.length);
+  while (prefix < minLen && oldLines[prefix] === newLines[prefix]) prefix++;
+
+  let oldEnd = oldLines.length - 1;
+  let newEnd = newLines.length - 1;
+  while (oldEnd >= prefix && newEnd >= prefix && oldLines[oldEnd] === newLines[newEnd]) {
+    oldEnd--;
+    newEnd--;
+  }
+
+  const CONTEXT = 2;
+  const padWidth = String(Math.max(oldLines.length, newLines.length)).length;
+  const fmtNum = (n) => String(n).padStart(padWidth, ' ');
+
+  const chunks = [];
+  let oi = prefix;
+  let ni = prefix;
+
+  while (oi <= oldEnd || ni <= newEnd) {
+    while (oi <= oldEnd && ni <= newEnd && oldLines[oi] === newLines[ni]) {
+      oi++;
+      ni++;
+    }
+    if (oi > oldEnd && ni > newEnd) break;
+
+    const hunkOldStart = oi;
+    const hunkNewStart = ni;
+
+    let synced = false;
+    while (oi <= oldEnd || ni <= newEnd) {
+      if (
+        oi <= oldEnd &&
+        ni <= newEnd &&
+        oldLines[oi] === newLines[ni] &&
+        (oi + 1 > oldEnd || ni + 1 > newEnd || oldLines[oi + 1] === newLines[ni + 1]) &&
+        (oi + 2 > oldEnd || ni + 2 > newEnd || oldLines[oi + 2] === newLines[ni + 2]) &&
+        (oi > hunkOldStart || ni > hunkNewStart)
+      ) {
+        synced = true;
+        break;
+      }
+      let foundAnchor = false;
+      const maxLook = 24;
+      for (let d = 1; d <= maxLook && !foundAnchor; d++) {
+        if (
+          ni + d <= newEnd &&
+          oi <= oldEnd &&
+          oldLines[oi] === newLines[ni + d] &&
+          (oi + 1 > oldEnd || ni + d + 1 > newEnd || oldLines[oi + 1] === newLines[ni + d + 1])
+        ) {
+          ni += d;
+          foundAnchor = true;
+          synced = true;
+        } else if (
+          oi + d <= oldEnd &&
+          ni <= newEnd &&
+          oldLines[oi + d] === newLines[ni] &&
+          (oi + d + 1 > oldEnd || ni + 1 > newEnd || oldLines[oi + d + 1] === newLines[ni + 1])
+        ) {
+          oi += d;
+          foundAnchor = true;
+          synced = true;
+        }
+      }
+      if (synced) break;
+      if (oi <= oldEnd) oi++;
+      if (ni <= newEnd) ni++;
+    }
+
+    const hunkOldEnd = synced ? oi - 1 : oldEnd;
+    const hunkNewEnd = synced ? ni - 1 : newEnd;
+
+    const lines = [];
+    const ctxBeforeStart = Math.max(0, hunkNewStart - CONTEXT);
+    for (let c = ctxBeforeStart; c < hunkNewStart; c++) {
+      lines.push(`  ${fmtNum(c + 1)} | ${newLines[c]}`);
+    }
+    for (let o = hunkOldStart; o <= hunkOldEnd; o++) {
+      lines.push(`- ${fmtNum(o + 1)} | ${oldLines[o]}`);
+    }
+    for (let n = hunkNewStart; n <= hunkNewEnd; n++) {
+      lines.push(`+ ${fmtNum(n + 1)} | ${newLines[n]}`);
+    }
+    const ctxAfterEnd = Math.min(newLines.length - 1, hunkNewEnd + CONTEXT);
+    for (let c = hunkNewEnd + 1; c <= ctxAfterEnd; c++) {
+      lines.push(`  ${fmtNum(c + 1)} | ${newLines[c]}`);
+    }
+    chunks.push(lines.join('\n'));
+
+    if (!synced) break;
+  }
+
+  const joined = chunks.join('\n  ...\n');
+  if (joined.length <= maxChars) return joined;
+  const cut = joined.lastIndexOf('\n', maxChars);
+  const head = cut > maxChars / 2 ? joined.slice(0, cut) : joined.slice(0, maxChars);
+  return `${head}\n[... diff snippet capped at ${maxChars} chars; read the file if you need more context]`;
+}
 
 export async function executeBfBatch(ops, ctx) {
   const plan = planBfBatch(ops, ctx);
@@ -164,7 +329,7 @@ async function applySingleOp(op, ctx) {
           path: ctx.sandbox.rel(abs),
           lines: [from, to],
           totalLines: all.length,
-          content: slice.length > MAX_READ_BYTES ? slice.slice(0, MAX_READ_BYTES) + '\n…[truncated]' : slice,
+          content: truncateMiddle(slice, MAX_READ_BYTES).text,
         },
       };
     }
@@ -275,13 +440,17 @@ async function applySingleOp(op, ctx) {
       const pre = ctx.journal.snapshot(abs);
       const entry = ctx.journal.record({ op: 'replace', path: abs, pre, existed: true });
       Journal.atomicWrite(abs, buf);
+      const hunks = Array.isArray(op.edits) ? op.edits.length : 1;
+      const snippet = buildEditSnippet(orig, updated);
       return {
         entry,
         result: {
           path: rel,
           action: 'replaced',
           occurrences,
+          ...(hunks > 1 ? { hunks } : {}),
           delta: updated.split('\n').length - orig.split('\n').length,
+          ...(snippet ? { snippet } : {}),
         },
       };
     }
@@ -322,11 +491,28 @@ async function applySingleOp(op, ctx) {
           }
         }
       }
-      const res =
+      const spillDir = ctx.sessionDir || ctx.journal?.dir || '';
+      const canSpill =
+        Boolean(spillDir) && Boolean(ctx.sandbox?.readRoots?.some((r) => isInside(r, spillDir)));
+      const rawRes =
         typeof ctx.shellExecOverride === 'function'
           ? await ctx.shellExecOverride(op.cmd, { cwd, rawCwd: op.cwd || '', timeoutMs: ctx.shellTimeout || 120_000, signal: ctx.signal })
-          : await execShellCommand(op.cmd, cwd, ctx.shellTimeout || 120_000, ctx.signal);
-      return { result: res };
+          : await execShellCommand(op.cmd, cwd, ctx.shellTimeout || 120_000, ctx.signal, {
+              spillDir: canSpill ? path.join(spillDir, 'shell-output') : '',
+              sanitizer: ctx.sanitizer,
+            });
+      if (typeof ctx.shellExecOverride === 'function' && rawRes) {
+        const cleanOut = collapseCarriageReturns(rawRes.stdout || '');
+        const cleanErr = collapseCarriageReturns(rawRes.stderr || '');
+        return {
+          result: {
+            ...rawRes,
+            stdout: truncateMiddle(cleanOut, MAX_SHELL_BYTES).text,
+            stderr: truncateMiddle(cleanErr, MAX_SHELL_BYTES).text,
+          },
+        };
+      }
+      return { result: rawRes };
     }
 
     // --- Voice Switchboard ---
@@ -546,7 +732,7 @@ async function applySingleOp(op, ctx) {
   }
 }
 
-export function execShellCommand(cmd, cwd, timeoutMs, signal) {
+export function execShellCommand(cmd, cwd, timeoutMs, signal, opts = {}) {
   return new Promise((resolve) => {
     const t0 = Date.now();
     const child = WIN
@@ -563,14 +749,77 @@ export function execShellCommand(cmd, cwd, timeoutMs, signal) {
 
     let stdout = '';
     let stderr = '';
+    let truncated = false;
     let settled = false;
+    let graceTimer = null;
+
+    const capRaw = (buf, chunk) => {
+      if (buf.length >= MAX_RAW_SHELL_BYTES) {
+        truncated = true;
+        return buf;
+      }
+      const next = buf + chunk;
+      if (next.length > MAX_RAW_SHELL_BYTES) {
+        truncated = true;
+        return next.slice(0, MAX_RAW_SHELL_BYTES);
+      }
+      return next;
+    };
 
     child.stdout.on('data', (d) => {
-      if (stdout.length < MAX_SHELL_BYTES) stdout += d.toString();
+      stdout = capRaw(stdout, d.toString());
     });
     child.stderr.on('data', (d) => {
-      if (stderr.length < MAX_SHELL_BYTES) stderr += d.toString();
+      stderr = capRaw(stderr, d.toString());
     });
+
+    const spillIfConfigured = (label, fullText) => {
+      if (!opts.spillDir) return '';
+      try {
+        fs.mkdirSync(opts.spillDir, { recursive: true });
+        const file = path.join(opts.spillDir, `run-${process.pid}-${++shellSpillSeq}-${label}.log`);
+        // Never persist raw secrets/PII into a spill file on disk.
+        const safeText = opts.sanitizer ? opts.sanitizer.scrub(fullText) : fullText;
+        fs.writeFileSync(file, safeText, 'utf8');
+        return file;
+      } catch {
+        return '';
+      }
+    };
+
+    const finish = (exitCode) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(graceTimer);
+      signal?.removeEventListener('abort', onAbort);
+      const cleanOut = collapseCarriageReturns(stdout);
+      const cleanErr = collapseCarriageReturns(stderr);
+      let fullOutputPath;
+      let shapedOut = cleanOut;
+      let shapedErr = cleanErr;
+      if (cleanOut.length > MAX_SHELL_BYTES) {
+        truncated = true;
+        const spill = spillIfConfigured('stdout', cleanOut);
+        if (spill) fullOutputPath = spill;
+        shapedOut = truncateMiddle(cleanOut, MAX_SHELL_BYTES, spill).text;
+      }
+      if (cleanErr.length > MAX_SHELL_BYTES) {
+        truncated = true;
+        const spill = spillIfConfigured('stderr', cleanErr);
+        if (spill && !fullOutputPath) fullOutputPath = spill;
+        shapedErr = truncateMiddle(cleanErr, MAX_SHELL_BYTES, spill).text;
+      }
+      resolve({
+        cmd,
+        exitCode,
+        durationMs: Date.now() - t0,
+        stdout: shapedOut,
+        stderr: shapedErr,
+        ...(truncated ? { outputTruncated: true } : {}),
+        ...(fullOutputPath ? { fullOutputPath } : {}),
+      });
+    };
 
     const killChild = () => {
       if (WIN && child.pid) {
@@ -582,32 +831,36 @@ export function execShellCommand(cmd, cwd, timeoutMs, signal) {
           child.kill('SIGKILL');
         }
       }
+      if (!graceTimer && !settled) {
+        graceTimer = setTimeout(() => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          child.unref?.();
+          finish(child.exitCode);
+        }, 1500);
+      }
     };
 
     const timer = setTimeout(killChild, timeoutMs);
     const onAbort = () => killChild();
     signal?.addEventListener('abort', onAbort, { once: true });
 
-    child.on('close', (exitCode) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-      resolve({
-        cmd,
-        exitCode,
-        durationMs: Date.now() - t0,
-        stdout: stdout.slice(0, MAX_SHELL_BYTES),
-        stderr: stderr.slice(0, MAX_SHELL_BYTES),
-      });
-    });
+    child.on('close', finish);
 
     child.on('error', (err) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(graceTimer);
       signal?.removeEventListener('abort', onAbort);
-      resolve({ cmd, exitCode: -1, durationMs: Date.now() - t0, error: err.message, stdout, stderr });
+      resolve({
+        cmd,
+        exitCode: -1,
+        durationMs: Date.now() - t0,
+        error: err.message,
+        stdout: collapseCarriageReturns(stdout),
+        stderr: collapseCarriageReturns(stderr),
+      });
     });
   });
 }
@@ -624,6 +877,20 @@ export function formatBfResults(outcome) {
       lines.push(`[${r.index}] ${r.op} FAILED: ${r.error}`);
     } else if (r.op === 'read') {
       lines.push(`[${r.index}] read: ${r.result.path} lines ${r.result.lines[0]}-${r.result.lines[1]} of ${r.result.totalLines}\n${r.result.content}`);
+    } else if (r.op === 'replace') {
+      const x = r.result || {};
+      const hunksNote = x.hunks > 1 ? ` across ${x.hunks} hunks` : '';
+      const delta = Number(x.delta) || 0;
+      const head = `[${r.index}] replace: ${x.path} ${x.action || 'replaced'} (${x.occurrences ?? 1}x${hunksNote}, ${delta >= 0 ? '+' : ''}${delta} lines)`;
+      lines.push(x.snippet ? `${head}\n${x.snippet}` : head);
+    } else if (r.op === 'shell') {
+      const x = r.result || {};
+      const body = [x.stdout, x.stderr && `stderr:\n${x.stderr}`].filter(Boolean).join('\n');
+      lines.push(
+        `[${r.index}] shell: $ ${x.cmd} (exit ${x.exitCode}, ${x.durationMs ?? 0}ms)` +
+          (x.error ? ` [error: ${x.error}]` : '') +
+          (body ? `\n${body}` : '\n(no output)'),
+      );
     } else if (r.op === 'tx') {
       const changes = Array.isArray(r.result?.changes) ? r.result.changes : [];
       const head =

@@ -432,3 +432,20 @@ Baffle Forge Model Benchmark — Instantiation & Decode Throughput
 └────────────────────────────────────────────────────────────────────────────┘
 
 
+
+   cd G:\dfstar\baffle
+
+   # 1. Re-run NemoChonk-Nano-95B under a new --tag to compare directly against your 28.4% untagged baseline
+   #    (writes to eval_sweep\ultraterminal\runs\det75_v2-baked-harness_nemochonk-nano-95b-a7b-preview\
+   #     and leaderboard_det75_v2-baked-harness.json without touching your untagged baseline!)
+   node .\bin\baffle.js forge ut-bench -m nemochonk-nano@1xb200 --suite det75 --concurrency 16 --tag v2-baked-harness
+
+   # 2. Run the full 5-model open-weight frontier sweep under the same experiment tag
+   #    (automatically reuses Nano's completed v2-baked-harness results and continues with Flash-422B, DS-1214, Ripple-65B, Ergo!)
+   node .\bin\baffle.js forge ut-bench --pool frontier --suite det75 --concurrency 16 --tag v2-baked-harness
+
+   # 3. Quick 5-task smoke check with a tag if you want a 3-minute sanity check first:
+   # node .\bin\baffle.js forge ut-bench -m nemochonk-nano@1xb200 --suite smoke5 --concurrency 5 --tag smoke-v2
+
+   # 4. Confirm 0 lingering Modal containers after runs
+   node .\bin\baffle.js model list

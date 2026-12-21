@@ -1550,7 +1550,11 @@ export class ModalEphemeralManager {
         }
         const modelSpec = getModelSpec(self.model);
         const effReasoning =
-          reasoningEffort || self.reasoningEffort || process.env.BAFFLE_REASONING_EFFORT || 'low';
+          reasoningEffort ||
+          self.reasoningEffort ||
+          process.env.BAFFLE_REASONING_EFFORT ||
+          modelSpec.defaultReasoningEffort ||
+          'low';
         const effReLow = String(effReasoning || '').trim().toLowerCase();
         const forceSkipThinking = self.thinkBudgetTokens === 0;
         const rawCallerKwargs =
@@ -1995,7 +1999,7 @@ export class ModalEphemeralManager {
         //    `<think>` cycle, OR premature interior `<|im_end|>` token), chain Pass 2 — preserving Pass 1's
         //    `<think>` via `prefill_thinking` so the model acts immediately from its KV prefix cache!
         const shouldAutoContinueAfterThink =
-          startsInThink &&
+          (startsInThink || Boolean(curRes.forcedActNow)) &&
           !signal?.aborted &&
           !curRes.repeatedOpsHit &&
           curRes.textChars === 0 &&

@@ -1358,7 +1358,7 @@ def create_e2ee_fastapi_app(
             bad_words=inner.get("bad_words"),
             allow_native_tools=bool(inner.get("allowNativeTools") or inner.get("allow_native_tools")),
             stop_token_ids=stop_token_ids,
-            reasoning_effort=inner.get("reasoning_effort", "low"),
+            reasoning_effort=inner.get("reasoning_effort"),
             chat_template_kwargs=inner.get("chat_template_kwargs"),
             stream=True,
             guided_protocol=bool(inner.get("guidedProtocol")),

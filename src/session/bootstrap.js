@@ -121,6 +121,7 @@ export function loadBaffleConfig({ cwd = process.cwd(), overrides = {} } = {}) {
     chaffCount: Number(merged.BAFFLE_CHAFF || 0),
     yolo: /^(1|true|on|yes)$/i.test(merged.BAFFLE_YOLO || ''),
     codeMode: /^(1|true|on|yes)$/i.test(merged.BAFFLE_CODE_MODE || ''),
+    mouse: /^(1|true|on|yes)$/i.test(merged.BAFFLE_MOUSE || merged.BAFFLE_WHEEL_ALWAYS || ''),
     agenticMode: ['solo', 'boost', 'shard'].includes(String(merged.BAFFLE_AGENTIC_MODE || '').trim().toLowerCase())
       ? String(merged.BAFFLE_AGENTIC_MODE).trim().toLowerCase()
       : 'solo',
@@ -219,7 +220,30 @@ export function findBaffleSession(home, prefixOrTrue) {
   if (prefixOrTrue === true || !prefixOrTrue) {
     return all.find((s) => !isEphemeralTestSession(s)) || all[0];
   }
-  return all.find((s) => s.id.startsWith(String(prefixOrTrue))) || null;
+  const q = String(prefixOrTrue).trim();
+  const exactId = all.find((s) => s.id === q);
+  if (exactId) return exactId;
+
+  const normName = q.replace(/^(?:baffle|davai)-/i, '').trim().toLowerCase();
+  if (normName) {
+    const exactNamed = all.find(
+      (s) =>
+        (typeof s.name === 'string' && s.name.toLowerCase() === normName) ||
+        (typeof s.tabTitle === 'string' && s.tabTitle.toLowerCase() === q.toLowerCase()),
+    );
+    if (exactNamed) return exactNamed;
+  }
+
+  const byIdPrefix = all.find((s) => s.id.startsWith(q));
+  if (byIdPrefix) return byIdPrefix;
+
+  if (normName) {
+    const byNamePrefix = all.find(
+      (s) => typeof s.name === 'string' && s.name.toLowerCase().startsWith(normName),
+    );
+    if (byNamePrefix) return byNamePrefix;
+  }
+  return null;
 }
 
 /**

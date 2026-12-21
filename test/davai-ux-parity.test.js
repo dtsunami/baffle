@@ -468,6 +468,21 @@ describe('Davai UX parity upgrades for Baffle TUI & Agent Web GUI', () => {
       const metaOnDisk = JSON.parse(fs.readFileSync(path.join(sess.dir, 'meta.json'), 'utf8'));
       assert.equal(metaOnDisk.name, 'gui-ops');
       assert.equal(metaOnDisk.tabTitle, 'baffle-gui-ops');
+
+      // 5. `findBaffleSession` resolves by session name (`gui-ops` or `baffle-gui-ops`) and `/api/agent/nudge` works when idle
+      const { findBaffleSession } = await import('../src/session/bootstrap.js');
+      assert.equal(findBaffleSession(tmpHome, 'gui-ops')?.id, sess.id);
+      assert.equal(findBaffleSession(tmpHome, 'baffle-gui-ops')?.id, sess.id);
+
+      const nudgeRes = await (
+        await fetch(`${srv.url}/api/agent/nudge`, {
+          method: 'POST',
+          headers: hdrs,
+          body: JSON.stringify({ note: 'Continue verification.' }),
+        })
+      ).json();
+      assert.equal(nudgeRes.ok, true);
+      assert.equal(nudgeRes.nudged, true);
     } finally {
       await srv?.close();
       await sess?.teardown('test');

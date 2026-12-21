@@ -11,6 +11,17 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from baffle_modal.baffle_templates import (
+    BAFFLE_ERGO_TEMPLATE,
+    BAFFLE_GEMMA4_TEMPLATE,
+    BAFFLE_INKLING2_TEMPLATE,
+    BAFFLE_MUSE_GLIMMER_TEMPLATE,
+    BAFFLE_SOVEREIGN_CHATML_TEMPLATE,
+    ERGO_BAD_WORDS,
+    GEMMA4_BAD_WORDS,
+    MUSE_GLIMMER_BAD_WORDS,
+    normalize_muse_glimmer_reasoning_effort,
+)
 from baffle_modal.deepseek_v41_template import BAFFLE_DEEPSEEK_V41_TEMPLATE
 from baffle_modal.nemochonk_template import BAFFLE_NEMOCHONK_V15_TEMPLATE, NEMOCHONK_BAD_WORDS
 
@@ -153,6 +164,7 @@ class ModelFamilySpec:
     default_min_p: float | None = None
     default_top_k: int | None = None
     default_presence_penalty: float | None = None
+    default_reasoning_effort: str | None = None
     supports_enable_thinking_kwarg: bool = False
     default_max_tokens: int = 16384
     supports_dspark: bool = False
@@ -222,6 +234,17 @@ MODEL_ALIASES: dict[str, str] = {
     "nemochonk-95b": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
     "mistral-5-nano": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
     "mistral5-nano": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "muse-glimmer-1.5-30b": "meta-models/Muse-Glimmer-1.5-30B",
+    "muse-glimmer-1.5-30b-bf16": "meta-models/Muse-Glimmer-1.5-30B",
+    "muse-glimmer-1.5": "meta-models/Muse-Glimmer-1.5-30B",
+    "muse-glimmer-30b": "meta-models/Muse-Glimmer-1.5-30B",
+    "muse-glimmer": "meta-models/Muse-Glimmer-1.5-30B",
+    "glimmer-1.5-30b": "meta-models/Muse-Glimmer-1.5-30B",
+    "glimmer-1.5": "meta-models/Muse-Glimmer-1.5-30B",
+    "muse-glimmer-1.5-30b-nvfp4": "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+    "muse-glimmer-nvfp4": "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+    "muse-spark": "meta-models/Muse-Spark-Open-816B-A42B",
+    "muse-spark-nvfp4": "meta-models/Muse-Spark-Open-816B-A42B-NVFP4",
 }
 
 
@@ -481,6 +504,7 @@ FAMILY_SPECS: dict[str, ModelFamilySpec] = {
         default_ctx_140g=65536,
         default_ctx_75g=32768,
         default_ctx_small=32768,
+        extra_bad_words=ERGO_BAD_WORDS,
     ),
     "deepseek_frontier": ModelFamilySpec(
         family="deepseek_frontier",
@@ -550,6 +574,49 @@ FAMILY_SPECS: dict[str, ModelFamilySpec] = {
         default_ctx_small=65536,
         extra_bad_words=NEMOCHONK_BAD_WORDS,
     ),
+    # Meta Superintelligence Labs `Muse-Glimmer-1.5-30B` (BF16 `59.55 GB` + NVFP4 `17.4 GB`, 1M+ ctx):
+    #   - 29.6B Dense Causal Transformer (52 layers: 39 SWA-2048 RoPE theta=500k + 13 Global NoPE, 32Q/2KV GQA 16:1 -> 13 KiB/tok global KV!).
+    #   - Paired with `meta-models/Muse-Glimmer-1.5-30B-assistant` (`DFlash2DraftModel`, 5.5 GB BF16, k=15 parallel drafting).
+    #   - Co-optimized with `baffle_muse_glimmer.jinja` + `--reasoning-parser muse` (`to=self<|message|>...<|eom|>` -> `reasoning_content`,
+    #     `to=user<|message|>...<|eot|>` -> `content`) and Meta's recommended `temperature=1.0, top_p=0.95, top_k=64, reasoning_effort="xhigh"`.
+    "muse_glimmer": ModelFamilySpec(
+        family="muse_glimmer",
+        default_load_in_4bit=False,
+        min_vram_gib_for_16bit_lora=90.0,
+        use_unsloth_auto_lora_modules=True,
+        lora_target_modules=(
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+            "gate_proj",
+            "up_proj",
+            "down_proj",
+        ),
+        instruction_part="<|start|>user<|message|>",
+        response_part="<|start|>assistant",
+        fallback_instruction_parts=("<|start|>user",),
+        fallback_response_parts=("<|start|>assistant to=",),
+        supports_reasoning_effort_kwarg=True,
+        use_nightly_vllm=True,
+        omit_gpu_memory_utilization=True,
+        direct_reasoning_parser="muse",
+        reasoning_parser_candidates=("muse", "muse_glimmer"),
+        default_temperature=1.0,
+        default_top_p=0.95,
+        default_top_k=64,
+        default_reasoning_effort="xhigh",
+        supports_enable_thinking_kwarg=True,
+        default_max_tokens=32768,
+        speculative_draft_repo="meta-models/Muse-Glimmer-1.5-30B-assistant",
+        speculative_method="dflash",
+        speculative_num_tokens=15,
+        disable_multimodal_images=True,
+        default_ctx_140g=262144,
+        default_ctx_75g=131072,
+        default_ctx_small=65536,
+        extra_bad_words=MUSE_GLIMMER_BAD_WORDS,
+    ),
 }
 
 
@@ -565,6 +632,8 @@ def get_model_family_spec(model_repo: str) -> ModelFamilySpec:
         return FAMILY_SPECS["inkling2_varloop"]
     if "inkling" in low:
         return FAMILY_SPECS["inkling2"]
+    if "muse-glimmer" in low or "muse_glimmer" in low or "glimmer-1.5" in low:
+        return FAMILY_SPECS["muse_glimmer"]
     if "ripple" in low or "ricursive" in low:
         return FAMILY_SPECS["ripple_dense"] if "base" in low else FAMILY_SPECS["ripple_instruct"]
     if "arex" in low or "qwen3.8" in low or "qwen3.5" in low or "qwen3-next" in low:
@@ -592,12 +661,15 @@ def detect_response_delimiters(rendered_sample: str, spec: ModelFamilySpec) -> t
         candidates.append((spec.instruction_part, spec.response_part))
     for u_tag, a_tag in zip(spec.fallback_instruction_parts, spec.fallback_response_parts):
         candidates.append((u_tag, a_tag))
-    # Universal fallbacks across ChatML, Inkling, Llama-3, Gemma, DeepSeek
+    # Universal fallbacks across ChatML, Muse-Glimmer, Inkling, Ergo, Llama-3, Gemma, DeepSeek, NemoChonk
     candidates.extend(
         [
             ("<|im_start|>user\n", "<|im_start|>assistant\n"),
             ("<|im_start|>user", "<|im_start|>assistant"),
+            ("<|start|>user<|message|>", "<|start|>assistant"),
             ("<|message_user|>", "<|message_model|>"),
+            ("User<ctrl0>", "Assistant<ctrl0>"),
+            ("<|turn>user\n", "<|turn>model\n"),
             ("<|start_header_id|>user<|end_header_id|>\n\n", "<|start_header_id|>assistant<|end_header_id|>\n\n"),
             ("<start_of_turn>user\n", "<start_of_turn>model\n"),
             ("<｜User｜>", "<｜Assistant｜>"),
@@ -634,17 +706,45 @@ HARNESS_TEMPLATE_KWARG_KEYS = (
 )
 
 
+BAFFLE_CHAT_TEMPLATE_FILENAME_BY_FAMILY: dict[str, str] = {
+    "deepseek_frontier": "baffle_deepseek_v41.jinja",
+    "nemochonk_moe": "baffle_nemochonk_v15.jinja",
+    "muse_glimmer": "baffle_muse_glimmer.jinja",
+    "ergo_moe": "baffle_ergo.jinja",
+    "inkling2": "baffle_inkling2.jinja",
+    "inkling2_varloop": "baffle_inkling2.jinja",
+    "gemma": "baffle_gemma4.jinja",
+    "ripple_dense": "baffle_sovereign_chatml.jinja",
+    "ripple_instruct": "baffle_sovereign_chatml.jinja",
+    "qwen3_hybrid_27b": "baffle_sovereign_chatml.jinja",
+    "qwen_dense": "baffle_sovereign_chatml.jinja",
+}
+
+
 def resolve_baffle_chat_template_for_family(family_spec: ModelFamilySpec) -> str | None:
-    """Return the canonical Baffle Jinja2 chat template string for `family_spec` (or `None` when
-    the checkpoint's upstream `tokenizer_config.json` template should remain untouched, e.g. `Ergo`).
+    """Return the canonical custom Baffle Jinja2 chat template string for EVERY supported `family_spec`
+    so `vLLM <-> Chat Template <-> Baffle Harness` co-optimization applies across the entire fleet!
     """
-    if family_spec.inject_sovereign_chatml or getattr(family_spec, "use_sovereign_template_on_lora", False):
-        return SOVEREIGN_CHATML_TEMPLATE
-    if family_spec.family == "deepseek_frontier":
+    fam = family_spec.family
+    if fam == "deepseek_frontier":
         return BAFFLE_DEEPSEEK_V41_TEMPLATE
-    if family_spec.family == "nemochonk_moe":
+    if fam == "nemochonk_moe":
         return BAFFLE_NEMOCHONK_V15_TEMPLATE
-    return None
+    if fam == "muse_glimmer":
+        return BAFFLE_MUSE_GLIMMER_TEMPLATE
+    if fam == "ergo_moe":
+        return BAFFLE_ERGO_TEMPLATE
+    if fam in ("inkling2", "inkling2_varloop"):
+        return BAFFLE_INKLING2_TEMPLATE
+    if fam == "gemma":
+        return BAFFLE_GEMMA4_TEMPLATE
+    if (
+        fam in ("ripple_dense", "ripple_instruct", "qwen3_hybrid_27b", "qwen_dense")
+        or family_spec.inject_sovereign_chatml
+        or getattr(family_spec, "use_sovereign_template_on_lora", False)
+    ):
+        return BAFFLE_SOVEREIGN_CHATML_TEMPLATE
+    return BAFFLE_SOVEREIGN_CHATML_TEMPLATE
 
 
 def normalize_harness_template_kwargs(raw_kwargs: dict[str, Any] | None = None) -> dict[str, Any]:

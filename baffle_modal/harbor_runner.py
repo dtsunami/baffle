@@ -200,12 +200,27 @@ def parse_dockerfile_directives(dockerfile_text: str) -> dict[str, Any]:
         m_env = re.match(r"^ENV\s+(.+)$", ln, re.IGNORECASE)
         if m_env:
             rest = m_env.group(1).strip()
+            default_sys_env = {
+                "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "HOME": "/root",
+            }
+
+            def _expand_df_env(raw_val: str) -> str:
+                # Expand `$PATH` / `${PATH}` in Dockerfile `ENV` directives so passing `env=...` to
+                # `modal.Sandbox.create("sleep", "infinity")` never overwrites `PATH` with literal `"$PATH"`!
+                lookup = {**default_sys_env, **env_map}
+                return re.sub(
+                    r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+                    lambda m: lookup.get(m.group(1) or m.group(2) or "", ""),
+                    raw_val,
+                )
+
             for kv in re.findall(r'([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"|\'[^\']*\'|\S+)', rest):
-                env_map[kv[0]] = kv[1].strip('"').strip("'")
+                env_map[kv[0]] = _expand_df_env(kv[1].strip('"').strip("'"))
             if "=" not in rest:
                 parts = rest.split(None, 1)
                 if len(parts) == 2:
-                    env_map[parts[0]] = parts[1].strip('"').strip("'")
+                    env_map[parts[0]] = _expand_df_env(parts[1].strip('"').strip("'"))
             continue
 
         m_ep = re.match(r"^ENTRYPOINT\s+(.+)$", ln, re.IGNORECASE)
@@ -385,7 +400,7 @@ def stage_ultraterminal_task_bundle(row: dict[str, Any], hf_token: str = "") -> 
     tid = str(row["task_id"]).strip()
     safe_tid = re.sub(r"[^A-Za-z0-9_.-]+", "_", tid)
     stage_root = Path(f"/ut_cache/tasks/{safe_tid}")
-    ready_file = stage_root / ".baffle_staged_v4.json"
+    ready_file = stage_root / ".baffle_staged_v5.json"
     if ready_file.is_file():
         try:
             return json.loads(ready_file.read_text(encoding="utf-8"))
@@ -602,7 +617,7 @@ def save_task_built_image_id(safe_tid: str, image_id: str) -> None:
     stage_root = Path(f"/ut_cache/tasks/{safe_tid}")
     if stage_root.is_dir() and image_id:
         (stage_root / ".baffle_built_image_v1.txt").write_text(image_id.strip() + "\n", encoding="utf-8")
-        ready_p = stage_root / ".baffle_staged_v4.json"
+        ready_p = stage_root / ".baffle_staged_v5.json"
         if ready_p.is_file():
             try:
                 m = json.loads(ready_p.read_text(encoding="utf-8"))
@@ -1086,11 +1101,12 @@ class LiveHarborTaskSession:
 def load_clean_phase1_and_verifier_archives(safe_tid: str, include_oracle_solution: bool = False) -> dict[str, Any]:
     _configure_ephemeral_hf_env()
     stage_root = Path(f"/ut_cache/tasks/{safe_tid}")
-    ready_file = stage_root / ".baffle_staged_v4.json"
+    ready_file = stage_root / ".baffle_staged_v5.json"
     if not ready_file.is_file():
         _reload_ut_vol_safe()
-    if not ready_file.is_file() and (stage_root / ".baffle_staged_v3.json").is_file():
-        ready_file = stage_root / ".baffle_staged_v3.json"
+    for fallback_name in (".baffle_staged_v4.json", ".baffle_staged_v3.json"):
+        if not ready_file.is_file() and (stage_root / fallback_name).is_file():
+            ready_file = stage_root / fallback_name
     meta = json.loads(ready_file.read_text(encoding="utf-8"))
     cached_img_file = stage_root / ".baffle_built_image_v1.txt"
     if cached_img_file.is_file() and not meta.get("built_image_id"):

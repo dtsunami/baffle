@@ -673,6 +673,28 @@ export function App({ session, initialInput, modalAutoSpawn }) {
       activePane,
   );
 
+  // Opt-in terminal SGR mouse capture (`BAFFLE_MOUSE=1` while busy, or `BAFFLE_WHEEL_ALWAYS=1`
+  // continuously) so native console/VS Code scrollback is untouched by default while modifier+wheel
+  // budget stepping works whenever opted in (matching `davai/src/ui/App.jsx`).
+  const wheelAlways = Boolean(
+    process.env.BAFFLE_WHEEL_ALWAYS && !/^(?:0|false|off)$/i.test(process.env.BAFFLE_WHEEL_ALWAYS),
+  );
+  const mouseEnv = process.env.BAFFLE_MOUSE;
+  const mouseEnabled =
+    wheelAlways ||
+    (mouseEnv !== undefined
+      ? !/^(?:0|false|off)$/i.test(mouseEnv.trim()) && Boolean(mouseEnv.trim())
+      : Boolean(session.cfg?.mouse));
+  useEffect(() => {
+    if (!mouseEnabled || !stdout?.isTTY || typeof stdout.write !== 'function') return undefined;
+    const enableMouse = !modalOverlayActive && (busy || wheelAlways);
+    if (!enableMouse) return undefined;
+    stdout.write('\x1b[?1000h\x1b[?1006h');
+    return () => {
+      stdout.write('\x1b[?1000l\x1b[?1006l');
+    };
+  }, [busy, modalOverlayActive, mouseEnabled, stdout, wheelAlways]);
+
   useInput((ch, key) => {
     if (key.ctrl && ch === 'l' && !modalOverlayActive) {
       setShowModalLogs((v) => !v);
@@ -744,9 +766,15 @@ export function App({ session, initialInput, modalAutoSpawn }) {
         return;
       }
 
-      // Slash commands always take priority (even when `$sh` or `tx` mode is active).
-      if (text.startsWith('/')) {
-        await handleSlashCommand(text, {
+      const normalizedCmd = /^\.(?:yolo|help|exit|quit|clear|name|rename|title|status|web|copy|save|act|nudge|compact|tps|sessions|doctor|audit)(?:\s|$)/i.test(
+        text,
+      )
+        ? `/${text.slice(1)}`
+        : text;
+
+      // Slash (and dot-alias) commands always take priority (even when `$sh` or `tx` mode is active).
+      if (normalizedCmd.startsWith('/')) {
+        await handleSlashCommand(normalizedCmd, {
           session,
           push,
           pushModalLog,

@@ -2388,6 +2388,40 @@ export async function startMonitorServer({
         return;
       }
 
+      if (req.method === 'POST' && pathname === '/api/agent/nudge') {
+        if (!session?.agent) {
+          res.writeHead(400, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'No active session' }));
+          return;
+        }
+        const body = await readJsonBody(req);
+        const note = String(body.note || '').trim();
+        const preempt = Boolean(body.preempt);
+        if (session.agent.busy) {
+          const out =
+            typeof session.agent.nudge === 'function'
+              ? session.agent.nudge(note, { preempt })
+              : session.agent.actNow(note);
+          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify(out));
+          return;
+        }
+        const prompt =
+          note ||
+          'Continue from where you left off: emit the next bf_ops batch to make progress, or state plainly that the work is complete.';
+        const cleanDisplay = session.sanitizer
+          ? session.sanitizer.hydrate(session.sanitizer.scrub(prompt), { includeVault: false })
+          : prompt;
+        broadcast({ event: 'agent_user', text: cleanDisplay, kind: 'nudge' });
+        session.webEvents?.emit('transcript', { role: 'user', text: `[web nudge] ${cleanDisplay}` });
+        session.agent.run(prompt).catch((err) => {
+          broadcast({ event: 'agent_error', message: String(err?.message || err) });
+        });
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, mode: 'continue-idle', nudged: true }));
+        return;
+      }
+
       if (req.method === 'POST' && pathname === '/api/agent/budget') {
         const body = await readJsonBody(req);
         const { applyBaffleBudgetControl, parseOutBudget, parseThinkBudget } = await import('../ui/budgets.js');

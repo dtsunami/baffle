@@ -1,0 +1,145 @@
+{#- Baffle Custom Agentic Chat Template for `thinkingmachines/Inkling-2-Mini` (`baffle_inkling2.jinja`).
+    Co-optimized with vLLM (`--reasoning-parser inkling` + `DSpark` k=7) & Baffle (`bf_ops` + CoW `tx`). -#}
+{%- set effort_map = {'none': 0.0, '0': 0.0, 'minimal': 0.1, 'low': 0.2, 'medium': 0.7, 'high': 0.9, 'xhigh': 0.99, 'max': 0.99} -%}
+{%- set role_token = {'user': '<|message_user|>', 'assistant': '<|message_model|>', 'system': '<|message_system|>', 'tool': '<|message_tool|>'} -%}
+{%- set drop_thinking = drop_thinking if drop_thinking is defined else true -%}
+
+{%- set raw_eff = reasoning_effort if (reasoning_effort is defined and reasoning_effort is not none and reasoning_effort != '') else 0.9 -%}
+{%- if enable_thinking is defined and enable_thinking is false -%}
+    {%- set eff_num = 0.0 -%}
+{%- elif raw_eff is string -%}
+    {%- set k = raw_eff | trim | lower -%}
+    {%- if k in effort_map -%}{%- set eff_num = effort_map[k] -%}
+    {%- elif k.isdigit() -%}{%- set eff_num = ((k | int) / 100.0) if (k | int) > 1 else (k | float) -%}
+    {%- else -%}{%- set eff_num = 0.9 -%}{%- endif -%}
+{%- elif raw_eff is integer and raw_eff > 1 -%}
+    {%- set eff_num = (raw_eff / 100.0) if raw_eff < 100 else 0.99 -%}
+{%- else -%}
+    {%- set eff_num = raw_eff | float -%}
+{%- endif -%}
+{%- if eff_num < 0.0 -%}{%- set eff_num = 0.0 -%}{%- elif eff_num > 0.99 -%}{%- set eff_num = 0.99 -%}{%- endif -%}
+
+{%- macro emit_thinking_effort(val) -%}
+    {{- '<|message_system|><|content_text|>Thinking effort level: ' -}}
+    {%- if val == 0.0 -%}0{%- else -%}{{ val }}{%- endif -%}
+    {{- '<|end_message|>' -}}
+{%- endmacro -%}
+
+{%- macro plain_text(c) -%}
+    {%- if c is string -%}{{- c -}}
+    {%- elif c is iterable and c is not mapping -%}
+        {%- for p in c -%}
+            {%- if p is string -%}{{- p -}}
+            {%- elif p is mapping and p.get('text') is string -%}{{- p.get('text') -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+
+{%- set has_leading_sys = (messages | length > 0) and (messages[0]['role'] == 'system') -%}
+{%- set raw_sys_0 = plain_text(messages[0]['content']) if has_leading_sys else '' -%}
+
+{%- if enable_ops is defined and enable_ops is not none -%}{%- set eff_ops = true if enable_ops else false -%}
+{%- elif enable_da_ops is defined and enable_da_ops is not none -%}{%- set eff_ops = true if enable_da_ops else false -%}
+{%- elif enable_bf_ops is defined and enable_bf_ops is not none -%}{%- set eff_ops = true if enable_bf_ops else false -%}
+{%- elif ops_mode is defined and ops_mode is not none -%}{%- set eff_ops = false if ops_mode in ['none', 'off', 'false', ''] else true -%}
+{%- else -%}{%- set eff_ops = ('# The bf_ops protocol' in raw_sys_0 or '# The da_ops protocol' in raw_sys_0 or '```bf_ops' in raw_sys_0 or '```da_ops' in raw_sys_0) -%}{%- endif -%}
+
+{%- if enable_tx is defined and enable_tx is not none -%}{%- set eff_tx = true if enable_tx else false -%}
+{%- elif code_mode is defined and code_mode is not none -%}{%- set eff_tx = true if code_mode else false -%}
+{%- else -%}{%- set eff_tx = ('Code Mode (`tx` op' in raw_sys_0) -%}{%- endif -%}
+
+{%- if enable_engineer is defined and enable_engineer is not none -%}{%- set eff_eng = true if enable_engineer else false -%}
+{%- elif engineer_mode is defined and engineer_mode is not none -%}{%- set eff_eng = true if engineer_mode else false -%}
+{%- elif enable_next_steps is defined and enable_next_steps is not none -%}{%- set eff_eng = true if enable_next_steps else false -%}
+{%- else -%}{%- set eff_eng = ('Engineer mode:' in raw_sys_0 or 'Next Steps' in raw_sys_0) -%}{%- endif -%}
+
+{%- set eff_ag = (agentic_mode if (agentic_mode is defined and agentic_mode) else '') -%}
+{%- set eff_role = (turn_role if (turn_role is defined and turn_role) else '') -%}
+{%- set eff_lens = (turn_lens if (turn_lens is defined and turn_lens) else '') -%}
+{%- set use_tail_mode = (tail_turn_mode is defined and tail_turn_mode) or (eff_role != '') or (eff_lens != '') or (eff_ag in ['boost', 'shard']) -%}
+{%- set any_kw = (enable_ops is defined) or (enable_tx is defined) or (code_mode is defined) or (enable_engineer is defined) or (eff_ag != '') -%}
+{%- set emit_harness_tag = any_kw or eff_ops or eff_tx or eff_eng -%}
+
+{%- set ep = namespace(last_human_idx=-1, last_user_idx=-1) -%}
+{%- for m in messages -%}
+    {%- if m['role'] == 'user' -%}
+        {%- set ep.last_user_idx = loop.index0 -%}
+        {%- set utxt = plain_text(m.get('content')) | trim -%}
+        {%- if ('```bf_results' not in utxt) and ('```da_results' not in utxt) and (not utxt.startswith('Results of your bf_ops batch')) and (not utxt.startswith('Results of your da_ops batch')) -%}
+            {%- set ep.last_human_idx = loop.index0 -%}
+        {%- endif -%}
+    {%- endif -%}
+{%- endfor -%}
+
+{%- if not has_leading_sys and emit_harness_tag -%}
+    {{- '<|message_system|><|content_text|><harness_mode ops="' ~ ('enabled' if eff_ops else 'disabled') ~ '" tx="' ~ ('enabled' if eff_tx else 'disabled') ~ '" engineer="' ~ ('enabled' if eff_eng else 'disabled') ~ '"' ~ (' agentic="' ~ eff_ag ~ '"' if eff_ag else '') ~ ' />' -}}
+    {%- if eff_ops -%}{{- '\nExpress actions as at most ONE ```bf_ops (or ```da_ops alias) fenced block `{"ops": [...]}`. Reference multi-line strings as `"@NAME"` with `--baffle:NAME--` ... `--baffle:end--` payload blocks, and preserve `@vault:*` and `@sym:*` sentinels verbatim.' -}}{%- endif -%}
+    {%- if eff_tx -%}{{- '\n## Code Mode (`tx` op — enabled)\nFor multi-file queries, bulk exploration, or cross-file refactors, emit `{"op": "tx", "description": "...", "code": "@1"}` inside ```bf_ops.' -}}{%- endif -%}
+    {%- if eff_eng -%}{{- '\nEngineer mode: be concise and direct. End operational/CLI edits with a grounded `Next Steps` shell block.' -}}{%- endif -%}
+    {{- '<|end_message|>' -}}
+{%- endif -%}
+
+{%- set state = namespace(effort_emitted=false) -%}
+{%- for message in messages -%}
+    {%- set idx = loop.index0 -%}
+    {%- if not use_tail_mode and not state.effort_emitted and message.role != 'system' -%}
+        {{- emit_thinking_effort(eff_num) -}}
+        {%- set state.effort_emitted = true -%}
+    {%- endif -%}
+    {%- set rtok = role_token[message.role] -%}
+    {%- if idx == 0 and has_leading_sys -%}
+        {{- '<|message_system|><|content_text|>' -}}
+        {%- if emit_harness_tag and '<harness_mode ' not in raw_sys_0 -%}
+            {{- '<harness_mode ops="' ~ ('enabled' if eff_ops else 'disabled') ~ '" tx="' ~ ('enabled' if eff_tx else 'disabled') ~ '" engineer="' ~ ('enabled' if eff_eng else 'disabled') ~ '"' ~ (' agentic="' ~ eff_ag ~ '"' if eff_ag else '') ~ ' />' -}}
+            {%- if eff_ops and '# The bf_ops protocol' not in raw_sys_0 and '# The da_ops protocol' not in raw_sys_0 and '```bf_ops' not in raw_sys_0 and '```da_ops' not in raw_sys_0 -%}
+                {{- '\nExpress actions as at most ONE ```bf_ops (or ```da_ops alias) fenced block `{"ops": [...]}`. Reference multi-line strings as `"@NAME"` with `--baffle:NAME--` ... `--baffle:end--` payload blocks, and preserve `@vault:*` and `@sym:*` sentinels verbatim.' -}}
+            {%- endif -%}
+            {%- if eff_tx and 'Code Mode (`tx` op' not in raw_sys_0 -%}
+                {{- '\n## Code Mode (`tx` op — enabled)\nFor multi-file queries, bulk exploration, or cross-file refactors, emit `{"op": "tx", "description": "...", "code": "@1"}` inside ```bf_ops.' -}}
+            {%- endif -%}
+            {%- if eff_eng and 'Engineer mode:' not in raw_sys_0 -%}
+                {{- '\nEngineer mode: be concise and direct. End operational/CLI edits with a grounded `Next Steps` shell block.' -}}
+            {%- endif -%}
+            {%- if raw_sys_0 -%}{{- '\n\n' ~ raw_sys_0 -}}{%- endif -%}
+        {%- else -%}
+            {{- raw_sys_0 -}}
+        {%- endif -%}
+        {{- '<|end_message|>' -}}
+    {%- elif message.role == 'assistant' -%}
+        {%- set keep_cot = (not drop_thinking) or (idx > ep.last_human_idx) -%}
+        {%- if keep_cot and message.get('reasoning_content') -%}
+            {{- rtok ~ '<|content_thinking|>' ~ message.reasoning_content ~ '<|end_message|>' -}}
+        {%- endif -%}
+        {%- set body = plain_text(message.get('content')) -%}
+        {%- if body or not (keep_cot and message.get('reasoning_content')) -%}
+            {{- rtok ~ '<|content_text|>' ~ body ~ '<|end_message|>' -}}
+        {%- endif -%}
+        {%- if not message.get('wo_eos', false) -%}
+            {{- '<|content_model_end_sampling|>' -}}
+        {%- endif -%}
+    {%- elif message.role == 'user' -%}
+        {%- set ubody = plain_text(message.get('content')) -%}
+        {%- if use_tail_mode and idx == ep.last_user_idx -%}
+            {%- set ubody = ubody ~ '\n<turn_mode effort="' ~ eff_num ~ '" role="' ~ (eff_role if eff_role else 'candidate') ~ '"' ~ (' lens="' ~ eff_lens ~ '"' if eff_lens else '') ~ ' />' -%}
+        {%- endif -%}
+        {{- rtok ~ '<|content_text|>' ~ ubody ~ '<|end_message|>' -}}
+    {%- else -%}
+        {{- rtok ~ '<|content_text|>' ~ plain_text(message.get('content')) ~ '<|end_message|>' -}}
+    {%- endif -%}
+{%- endfor -%}
+
+{%- if not state.effort_emitted -%}
+    {{- emit_thinking_effort(eff_num) -}}
+{%- endif -%}
+
+{%- if add_generation_prompt -%}
+    {%- if prefill_thinking is defined and prefill_thinking -%}
+        {{- '<|message_model|><|content_thinking|>' ~ prefill_thinking ~ '<|end_message|>' -}}
+        {%- if prefill_assistant is defined and prefill_assistant -%}
+            {{- '<|message_model|><|content_text|>' ~ prefill_assistant -}}
+        {%- endif -%}
+    {%- elif prefill_assistant is defined and prefill_assistant -%}
+        {{- '<|message_model|><|content_text|>' ~ prefill_assistant -}}
+    {%- endif -%}
+{%- endif -%}

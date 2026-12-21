@@ -10,7 +10,13 @@
 import { EventEmitter } from 'node:events';
 import { extractBfOps } from './parser.js';
 import { normalizeBfBatch } from './planner.js';
-import { executeBfBatch, formatBfResults, execShellCommand } from './executor.js';
+import {
+  executeBfBatch,
+  formatBfResults,
+  execShellCommand,
+  collapseCarriageReturns,
+  truncateMiddle,
+} from './executor.js';
 import { isRepoPublishCommand, scanForRawSecrets } from '../baffle/leak_guard.js';
 import { opBfTx, saveBaffleTxState } from './tx.js';
 import { runBoostedTurn } from './boost.js';
@@ -544,6 +550,39 @@ export class BaffleAgent extends EventEmitter {
   }
 
   /**
+   * Nudge the model to take the next concrete step or emit a `bf_ops` batch (works mid-turn
+   * by cutting `<think>` / queueing a step-boundary steer, or returns an idle continuation prompt).
+   */
+  nudge(note = '', opts = {}) {
+    const clean = String(note || '').trim();
+    const fallbackPrompt =
+      'Continue from where you left off: emit the next bf_ops batch to make progress, or state plainly that the work is complete.';
+    const effective = clean || fallbackPrompt;
+    if (!this.busy) {
+      return { ok: false, mode: 'idle', prompt: effective };
+    }
+    if (opts?.preempt || this.inThinkingPhase) {
+      const res = this.actNow(
+        clean ||
+          'Stop deliberating and take the next concrete step now: emit your bf_ops batch or concise answer.',
+      );
+      if (res.ok) {
+        return {
+          ...res,
+          mode: res.handledInStream ? 'kv-cut' : 'preempt-think',
+          nudged: true,
+        };
+      }
+    }
+    const st = this.steer(effective, { interrupt: Boolean(opts?.preempt) });
+    return {
+      ok: true,
+      mode: st.preempted ? 'preempt-stream' : 'queued-step',
+      nudged: true,
+    };
+  }
+
+  /**
    * Execute an operator shell command (`$ <cmd>` / `sh <cmd>`) inside `sandbox.writeRoot`,
    * enforcing anti-`xorl` staged secret checks, hydrating `@vault:*`/`@sym:*` in RAM for execution,
    * and appending sentinel-scrubbed output to the agent conversation context & audit chain!
@@ -572,8 +611,8 @@ export class BaffleAgent extends EventEmitter {
     const safeCmd = this.sanitizer ? this.sanitizer.scrub(trimmed) : trimmed;
     const safeOut = this.sanitizer ? this.sanitizer.scrub(res.stdout || '') : res.stdout || '';
     const safeErr = this.sanitizer ? this.sanitizer.scrub(res.stderr || '') : res.stderr || '';
-    const combined = [safeOut.trimEnd(), safeErr.trimEnd()].filter(Boolean).join('\n');
-    const clipped = combined.length > 16_000 ? `${combined.slice(0, 16_000)}\n…[truncated]` : combined;
+    const combined = collapseCarriageReturns([safeOut.trimEnd(), safeErr.trimEnd()].filter(Boolean).join('\n'));
+    const clipped = truncateMiddle(combined, 16_000).text;
 
     const ledgerMsg = [
       `The operator ran a shell command in ${this.sandbox.rel(targetCwd) || '.'}:`,

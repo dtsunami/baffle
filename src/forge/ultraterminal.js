@@ -56,6 +56,7 @@ export const UT_GPU_HOURLY_USD = {
 
 export const UT_BENCH_POOLS = {
   tier1: [
+    { model: 'meta-models/Muse-Glimmer-1.5-30B', gpu: '1xb200' },
     { model: 'thinkingmachines/Inkling-2-Mini', gpu: '1xb200' },
     { model: 'BAAI/AREX-2', gpu: '1xb200' },
     { model: 'Qwen/Qwen3.6-35B-A3B', gpu: '1xb200' },
@@ -63,6 +64,7 @@ export const UT_BENCH_POOLS = {
     { model: 'ricursiveAI/Ripple-65B-Preview', gpu: '1xb300' },
   ],
   frontier: [
+    { model: 'meta-models/Muse-Glimmer-1.5-30B', gpu: '1xb200' },
     { model: 'mistralai/NemoChonk-Nano-95B-A7B-Preview', gpu: '1xb200' },
     { model: 'mistralai/NemoChonk-Flash-422B-A24B-Preview', gpu: '4xb200' },
     { model: 'deepseek-ai/DeepSeek-V4.1-Flash-1214', gpu: '4xb200' },
@@ -72,6 +74,9 @@ export const UT_BENCH_POOLS = {
   nemochonk: [
     { model: 'mistralai/NemoChonk-Nano-95B-A7B-Preview', gpu: '1xb200' },
     { model: 'mistralai/NemoChonk-Flash-422B-A24B-Preview', gpu: '4xb200' },
+  ],
+  muse: [
+    { model: 'meta-models/Muse-Glimmer-1.5-30B', gpu: '1xb200' },
   ],
 };
 
@@ -107,8 +112,327 @@ export function buildUtTaskGrounding({ workdir = '/app', entries = [], extraDirs
     .join('\n');
 }
 
+function stripYamlInlineComment(raw = '') {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === '\\' && inDouble) {
+      i++;
+      continue;
+    }
+    if (ch === "'" && !inDouble) inSingle = !inSingle;
+    else if (ch === '"' && !inSingle) inDouble = !inDouble;
+    else if (ch === '#' && !inSingle && !inDouble && (i === 0 || /\s/.test(raw[i - 1]))) {
+      return raw.slice(0, i).trim();
+    }
+  }
+  return raw.trim();
+}
+
+function parseYamlScalarValue(raw = '') {
+  const s = stripYamlInlineComment(raw);
+  if (!s || s === 'null' || s === '~') return null;
+  if (s === 'true') return true;
+  if (s === 'false') return false;
+  if (s === '[]') return [];
+  if (s === '{}') return {};
+  if (s.startsWith('[') && s.endsWith(']')) {
+    const inner = s.slice(1, -1).trim();
+    if (!inner) return [];
+    return inner.split(',').map((part) => parseYamlScalarValue(part));
+  }
+  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+    try {
+      return JSON.parse(s);
+    } catch {
+      return s.slice(1, -1);
+    }
+  }
+  if (s.startsWith("'") && s.endsWith("'") && s.length >= 2) {
+    return s.slice(1, -1).replace(/''/g, "'");
+  }
+  if (/^-?\d+(?:\.\d+)?$/.test(s)) return Number(s);
+  return s;
+}
+
+/**
+ * Deterministic zero-dependency YAML parser for `ut-bench` config files.
+ * Supports top-level scalars, string lists (`- model@gpu`), object lists (`- model: ...`),
+ * inline arrays (`[a, b]`), comments, booleans, numbers, and `null`.
+ */
+export function parseUtBenchYaml(yamlText = '') {
+  const doc = {};
+  let currentKey = null;
+  let currentKeyIndent = -1;
+  let activeListObj = null;
+  let activeListIndent = -1;
+
+  for (const rawLine of String(yamlText || '').split(/\r?\n/)) {
+    const cleaned = stripYamlInlineComment(rawLine);
+    if (!cleaned) continue;
+    const indent = rawLine.search(/\S/);
+
+    if (indent <= currentKeyIndent && !cleaned.startsWith('-')) {
+      currentKey = null;
+      currentKeyIndent = -1;
+      activeListObj = null;
+      activeListIndent = -1;
+    }
+
+    if (cleaned.startsWith('-')) {
+      const itemRest = cleaned.slice(1).trim();
+      if (!currentKey) continue;
+      if (!Array.isArray(doc[currentKey])) doc[currentKey] = [];
+      activeListIndent = indent;
+
+      const colonIdx = itemRest.indexOf(':');
+      // Detect `- model: nemochonk-nano` object item vs `- nemochonk-nano@1xb200` string item
+      const looksLikeKeyVal =
+        colonIdx > 0 &&
+        /^[A-Za-z_][A-Za-z0-9_-]*$/.test(itemRest.slice(0, colonIdx).trim()) &&
+        !itemRest.startsWith('"') &&
+        !itemRest.startsWith("'");
+      if (looksLikeKeyVal) {
+        const k = itemRest.slice(0, colonIdx).trim();
+        const vRaw = itemRest.slice(colonIdx + 1).trim();
+        activeListObj = { [k]: parseYamlScalarValue(vRaw) };
+        doc[currentKey].push(activeListObj);
+      } else {
+        activeListObj = null;
+        if (itemRest) doc[currentKey].push(parseYamlScalarValue(itemRest));
+      }
+      continue;
+    }
+
+    const colonIdx = cleaned.indexOf(':');
+    if (colonIdx === -1) continue;
+    const key = cleaned.slice(0, colonIdx).trim();
+    const rest = cleaned.slice(colonIdx + 1).trim();
+
+    if (activeListObj && indent > activeListIndent) {
+      activeListObj[key] = parseYamlScalarValue(rest);
+      continue;
+    }
+
+    activeListObj = null;
+    if (rest === '') {
+      currentKey = key;
+      currentKeyIndent = indent;
+      if (!(key in doc)) doc[key] = [];
+    } else {
+      currentKey = null;
+      currentKeyIndent = -1;
+      doc[key] = parseYamlScalarValue(rest);
+    }
+  }
+
+  return doc;
+}
+
+function formatYamlScalar(val) {
+  if (val === null || val === undefined) return 'null';
+  if (typeof val === 'boolean' || typeof val === 'number') return String(val);
+  const s = String(val);
+  if (s === '') return '""';
+  if (/^[A-Za-z0-9_./:@-]+$/.test(s) && !/^(?:true|false|null|~|\d+(?:\.\d+)?)$/i.test(s)) {
+    return s;
+  }
+  return JSON.stringify(s);
+}
+
+/**
+ * Render a complete, commented YAML configuration file from a parsed `ut-bench` config object.
+ * Every field includes its resolved value (CLI runargs + defaults) and inline documentation.
+ */
+export function serializeUtBenchConfigYaml(cfg, { cwd = process.cwd() } = {}) {
+  const relOrAbs = (p) => {
+    if (!p) return '';
+    const rel = path.relative(cwd, p);
+    if (!rel) return '.';
+    return !rel.startsWith('..') && !path.isAbsolute(rel) ? rel.split(path.sep).join('/') : p.split(path.sep).join('/');
+  };
+
+  const explicitModels = Boolean(cfg.explicitModels);
+  const modelEntries = (cfg.targets || []).map((t) => {
+    const spec = `${t.model}@${t.gpu}`;
+    return spec;
+  });
+
+  const lines = [
+    '# ============================================================================',
+    '# Baffle Forge × UltraTerminal Benchmark Configuration (`ut-bench`)',
+    '# ============================================================================',
+    '# Usage:',
+    '#   1. Run benchmark from this YAML file:',
+    '#        node ./bin/baffle.js forge ut-bench --config ./ut-bench.yaml',
+    '#',
+    '#   2. Override ANY setting from the command line (CLI runargs ALWAYS take precedence!):',
+    '#        node ./bin/baffle.js forge ut-bench --config ./ut-bench.yaml --tag exp-v3 --concurrency 24',
+    '#        node ./bin/baffle.js forge ut-bench --config ./ut-bench.yaml -m nemochonk-nano@1xb200 --suite smoke5',
+    '#',
+    '#   3. Regenerate / snapshot effective CLI args + defaults into a new YAML file:',
+    '#        node ./bin/baffle.js forge ut-bench --pool frontier --tag v3 --dump-yaml ./ut-frontier.yaml',
+    '# ============================================================================',
+    '',
+    '# ── 1. Experiment Identity & Benchmark Suite ────────────────────────────────',
+    '# Experiment tag isolating run artifacts under `<out_dir>/runs/<suite>_<tag>_<model>/`',
+    '# and `<out_dir>/leaderboard_<suite>_<tag>.json` ("" = untagged default namespace).',
+    `tag: ${formatYamlScalar(cfg.tag || '')}`,
+    '',
+    '# Benchmark suite to evaluate:',
+    '#   - det75  : 75 deterministic offline tasks (30 SmolDataEnvs + 25 TermGrade + 20 SETA; $0 judge API)',
+    '#   - dev100 : Full 100-task held-out panel (det75 + 25 DataWorld-Bench rubric tasks)',
+    '#   - smoke5 : 5 stratified smoke tasks for fast end-to-end verification',
+    `suite: ${formatYamlScalar(cfg.suite || 'det75')}`,
+    '',
+    '# Directory storing exported UltraTerminal manifests, per-model run checkpoints, and leaderboards.',
+    `out_dir: ${formatYamlScalar(relOrAbs(cfg.outDir))}`,
+    '',
+    '# Optional custom JSONL manifest path ("" = auto-select `ut_det_75.jsonl` / `ut_dev_panel_100.jsonl` / `ut_smoke_5.jsonl` from `suite`).',
+    `manifest: ${formatYamlScalar(cfg.explicitManifest ? relOrAbs(cfg.manifestFile) : '')}`,
+    '',
+    '# ── 2. Target Open-Weight Models & Hardware Pool ────────────────────────────',
+    '# Named model pool used when `models` below is empty (`[]`):',
+    '#   - nemochonk : NemoChonk-Nano-95B (1xb200) + NemoChonk-Flash-422B (4xb200)',
+    '#   - muse      : Muse-Glimmer-1.5-30B BF16 (1xb200 + DFlash-2 k=15)',
+    '#   - tier1     : Muse-Glimmer-1.5-30B, Inkling-2-Mini, AREX-2, Qwen3.6-35B-A3B, NemoChonk-Nano-95B (1xb200), Ripple-65B-Preview (1xb300)',
+    '#   - frontier  : Muse-Glimmer-1.5-30B (1xb200), NemoChonk-Nano-95B (1xb200), NemoChonk-Flash-422B (4xb200), DeepSeek-V4.1-Flash-1214 (4xb200), Ripple-65B-Preview (1xb300), Ergo (4xb200)',
+    `pool: ${formatYamlScalar(cfg.pool || 'nemochonk')}`,
+    '',
+    '# Explicit model list (`<alias_or_hf_repo>@<gpu_preset>`).',
+    '# When non-empty, `models` overrides `pool`. CLI `-m / --models` or `--pool` overrides both!',
+  ];
+
+  if (explicitModels && modelEntries.length > 0) {
+    lines.push('models:');
+    for (const m of modelEntries) {
+      lines.push(`  - ${formatYamlScalar(m)}`);
+    }
+  } else {
+    lines.push('models: []');
+    if (modelEntries.length > 0) {
+      lines.push(`# Active targets resolved from pool '${cfg.pool || 'nemochonk'}':`);
+      for (const m of modelEntries) {
+        lines.push(`#   - ${m}`);
+      }
+    }
+  }
+
+  lines.push(
+    '',
+    '# Optional LoRA / merged checkpoint name on `baffle-hf-cache` (`null` = model default, `"none"` = force stock base weights).',
+    `lora: ${formatYamlScalar(cfg.lora === undefined ? null : cfg.lora)}`,
+    '',
+    '# ── 3. Baffle Harness, Sampling & Reasoning Controls ────────────────────────',
+    '# Concurrent air-gapped Harbor task sandboxes sharing the ephemeral vLLM GPU worker (`1..64`).',
+    `concurrency: ${cfg.concurrency}`,
+    '',
+    '# Maximum `bf_ops` + `tx` + `shell` turns per task (`1..60`; UltraTerminal best practice: `30`).',
+    `max_turns: ${cfg.maxTurns}`,
+    '',
+    '# Per-turn output token ceiling (`2048..65536`; UltraTerminal best practice: >= `24576` to prevent CoT truncation).',
+    `max_tokens: ${cfg.maxTokens}`,
+    '',
+    '# Sampling temperature override (`null` = use calibrated model profile default, e.g. `1.0` on NemoChonk w/ `min_p=0.005`, `0.2` on DS-1214).',
+    `temperature: ${formatYamlScalar(cfg.temperature)}`,
+    '',
+    '# Reasoning effort override (`null` = model default, or `low` | `high` | `max` | `none`).',
+    `reasoning_effort: ${formatYamlScalar(cfg.reasoningEffort)}`,
+    '',
+    '# Agentic execution mode: `solo` (single stream) or `boost` (Multi-Trunk KV-Forest parallel CoW verification).',
+    `agentic: ${formatYamlScalar(cfg.agentic || 'solo')}`,
+    `boost_trunks: ${cfg.boostTrunks}`,
+    `boost_leaves: ${cfg.boostLeaves}`,
+    '',
+    '# Native tool-call ablation (`false` = mask vendor tool tokens via `bad_words`; `true` = allow & transpile `[TOOL_CALLS]` / `<｜DSML｜>` -> `bf_ops`).',
+    `allow_native_tools: ${Boolean(cfg.allowNativeTools)}`,
+    '',
+    '# ── 4. Sandbox Runner, Checkpointing & Output Formatting ────────────────────',
+    '# Task sandbox backend: `modal-sandbox` (0 local Docker, `block_network=True` on Modal CPU) or `baremetal` (Linux `unshare -rn`).',
+    `runner: ${formatYamlScalar(cfg.runner || 'modal-sandbox')}`,
+    '',
+    '# Cap number of tasks evaluated from the suite (`0` = run full suite).',
+    `limit: ${cfg.limit || 0}`,
+    '',
+    '# Ignore cached `results.jsonl` checkpoints and re-evaluate all tasks from scratch (`false` = resume completed non-void tasks).',
+    `fresh: ${Boolean(cfg.fresh)}`,
+    '',
+    '# Run the $0-GPU UT-PC-3 Harbor sandbox calibration self-test (`No-Op=0.0`, `Oracle=1.0`, `AirGap=BLOCK`) instead of LLM benchmarking.',
+    `self_test: ${Boolean(cfg.selfTest)}`,
+    '',
+    '# Disable interactive Ink TUI dashboard (`true` = stream plain line logs to stderr).',
+    `plain: ${Boolean(cfg.noTui)}`,
+    '',
+    '# Emit machine-readable JSON leaderboard to stdout on completion.',
+    `json: ${Boolean(cfg.json)}`,
+    '',
+  );
+
+  return lines.join('\n');
+}
+
+export const UT_BENCH_HELP_TEXT = `
+baffle forge ut-bench — Air-Gapped UltraTerminal Multi-Model Benchmark Suite
+
+USAGE
+  baffle forge ut-bench [options]
+  baffle forge ut-bench --config ./ut-bench.yaml [cli-overrides...]
+  baffle forge ut-bench [options] --dump-yaml ./ut-bench.yaml
+
+CONFIG & EXPERIMENT OPTIONS
+  -f, --config, --yaml <file>   load YAML run configuration (any CLI flag overrides YAML values)
+      --dump-yaml <file>        write effective runargs + defaults + usage comments to YAML and exit (use "-" for stdout)
+  -t, --tag <label>             tag experiment (isolates runs/<suite>_<tag>_<model>/ & leaderboard_<suite>_<tag>.json)
+      --suite <name>            det75 (default, $0 judge) | dev100 | smoke5
+      --manifest <file>         override JSONL task manifest path
+  -o, --out-dir <dir>           output directory (default: ./eval_sweep/ultraterminal)
+
+MODEL & HARNESS OPTIONS
+  -m, --models <spec,...>       comma-separated <alias_or_repo>[@<gpu>] targets (overrides --pool)
+      --pool <name>             nemochonk (default) | tier1 | frontier
+      --lora <name>             attach LoRA / merged checkpoint on baffle-hf-cache (--base forces stock weights)
+  -c, --concurrency <n>         concurrent Harbor task sandboxes per GPU worker (default: 16)
+      --max-turns <n>           turn limit per task (default: 30)
+      --max-tokens <n>          per-turn output token cap (default: 24576)
+      --temp <float>            override model default sampling temperature
+      --effort <level>          override reasoning effort (low | high | max | none)
+      --agentic <mode>          solo (default) | boost (or --boost-n <2..128>)
+      --allow-native-tools      allow & transpile native [TOOL_CALLS] / <｜DSML｜> tool calls (--bad-words to disable)
+      --runner <backend>        modal-sandbox (default, block_network=True) | baremetal
+  -n, --limit <n>               evaluate first n tasks (0 = full suite)
+      --fresh                   re-run from scratch instead of resuming cached results.jsonl (--resume to keep cache)
+      --self-test               run $0-GPU UT-PC-3 Harbor air-gap & No-Op/Oracle calibration gate
+      --export-manifests        export UltraTerminal JSONL manifests and exit
+      --dry-run                 print resolved JSON config and exit
+      --plain, --no-tui         disable Ink TUI (--tui to force-enable)
+      --json                    print JSON summary to stdout
+  -h, --help                    show this help
+`;
+
 export function parseUtBenchArgs(argv = [], { cwd = process.cwd() } = {}) {
+  let configFile = '';
+  let dumpYamlFile = '';
+  let help = false;
+
+  // Pass 1: discover `--config` / `--yaml` / `-f`, `--dump-yaml`, and `--help`
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '-h' || a === '--help') {
+      help = true;
+    } else if (a === '--config' || a === '--yaml' || a === '-f') {
+      configFile = argv[++i] || '';
+    } else if (a.startsWith('--config=') || a.startsWith('--yaml=')) {
+      configFile = a.slice(a.indexOf('=') + 1);
+    } else if (a === '--dump-yaml') {
+      dumpYamlFile = argv[++i] || '';
+    } else if (a.startsWith('--dump-yaml=')) {
+      dumpYamlFile = a.slice(a.indexOf('=') + 1);
+    }
+  }
+
   let models = '';
+  let yamlTargetObjs = null;
   let pool = '';
   let suite = 'det75'; // 'det75' | 'dev100' | 'smoke5'
   let tag = '';
@@ -133,37 +457,224 @@ export function parseUtBenchArgs(argv = [], { cwd = process.cwd() } = {}) {
   let noTui = false;
   let fresh = false;
 
+  const applyBoostN = (rawBn) => {
+    const bn = Math.max(2, Math.min(128, Number(rawBn) || 16));
+    agentic = 'boost';
+    boostTrunks = bn > 64 ? 8 : Math.min(4, bn);
+    boostLeaves = Math.max(1, Math.ceil(bn / boostTrunks));
+  };
+
+  // Layer 1: Optional YAML configuration file (overrides built-in defaults; overridden by any CLI flag)
+  let resolvedConfigFile = '';
+  if (configFile) {
+    resolvedConfigFile = path.resolve(cwd, configFile);
+    if (!fs.existsSync(resolvedConfigFile)) {
+      throw new Error(`UT-Bench YAML config file not found: ${resolvedConfigFile}`);
+    }
+    const y = parseUtBenchYaml(fs.readFileSync(resolvedConfigFile, 'utf8'));
+    const pick = (...keys) => {
+      for (const k of keys) {
+        if (k in y && y[k] !== undefined) return y[k];
+      }
+      return undefined;
+    };
+
+    const yPool = pick('pool');
+    if (typeof yPool === 'string' && yPool.trim()) pool = yPool.trim().toLowerCase();
+
+    const yModels = pick('models', 'targets');
+    if (typeof yModels === 'string' && yModels.trim()) {
+      models = yModels.trim();
+    } else if (Array.isArray(yModels) && yModels.length > 0) {
+      if (yModels.every((item) => typeof item === 'string')) {
+        models = yModels.map((s) => s.trim()).filter(Boolean).join(',');
+      } else {
+        yamlTargetObjs = yModels
+          .map((item) => {
+            if (typeof item === 'string') {
+              const [mPart, gPart] = item.split('@');
+              return { alias: mPart, model: mPart, gpu: gPart || '', lora: undefined };
+            }
+            if (item && typeof item === 'object') {
+              const mId = String(item.model || item.id || item.alias || '').trim();
+              if (!mId) return null;
+              return {
+                alias: String(item.alias || mId),
+                model: mId,
+                gpu: item.gpu ? String(item.gpu).trim() : '',
+                lora: item.lora !== undefined ? item.lora : undefined,
+              };
+            }
+            return null;
+          })
+          .filter(Boolean);
+      }
+    }
+
+    const ySuite = pick('suite');
+    if (typeof ySuite === 'string' && ySuite.trim()) suite = ySuite.trim().toLowerCase();
+
+    const yTag = pick('tag', 'experiment', 'exp');
+    if (yTag !== undefined && yTag !== null) tag = normalizeUtExperimentTag(String(yTag));
+
+    const yOutDir = pick('out_dir', 'outDir');
+    if (typeof yOutDir === 'string' && yOutDir.trim()) outDir = path.resolve(cwd, yOutDir.trim());
+
+    const yManifest = pick('manifest', 'manifest_file', 'manifestFile');
+    if (typeof yManifest === 'string' && yManifest.trim()) manifestFile = path.resolve(cwd, yManifest.trim());
+
+    const yConc = pick('concurrency');
+    if (yConc !== undefined && yConc !== null && Number.isFinite(Number(yConc))) {
+      concurrency = Math.max(1, Math.min(64, Math.trunc(Number(yConc)) || 16));
+    }
+
+    const yTurns = pick('max_turns', 'maxTurns');
+    if (yTurns !== undefined && yTurns !== null && Number.isFinite(Number(yTurns))) {
+      maxTurns = Math.max(1, Math.min(60, Math.trunc(Number(yTurns)) || 30));
+    }
+
+    const yToks = pick('max_tokens', 'maxTokens');
+    if (yToks !== undefined && yToks !== null && Number.isFinite(Number(yToks))) {
+      maxTokens = Math.max(2048, Math.min(65536, Math.trunc(Number(yToks)) || 24576));
+    }
+
+    const yTemp = pick('temperature', 'temp');
+    if (yTemp === null || yTemp === '') temperature = null;
+    else if (yTemp !== undefined && Number.isFinite(Number(yTemp))) temperature = Number(yTemp);
+
+    const yEffort = pick('reasoning_effort', 'reasoningEffort', 'effort');
+    if (yEffort === null || yEffort === '') reasoningEffort = null;
+    else if (yEffort !== undefined) reasoningEffort = String(yEffort).trim();
+
+    const yAgentic = pick('agentic');
+    if (typeof yAgentic === 'string' && yAgentic.trim()) agentic = yAgentic.trim().toLowerCase();
+
+    const yBoostTrunks = pick('boost_trunks', 'boostTrunks');
+    if (yBoostTrunks !== undefined && yBoostTrunks !== null && Number.isFinite(Number(yBoostTrunks))) {
+      boostTrunks = Math.max(1, Math.min(16, Math.trunc(Number(yBoostTrunks)) || 4));
+    }
+
+    const yBoostLeaves = pick('boost_leaves', 'boostLeaves');
+    if (yBoostLeaves !== undefined && yBoostLeaves !== null && Number.isFinite(Number(yBoostLeaves))) {
+      boostLeaves = Math.max(1, Math.min(32, Math.trunc(Number(yBoostLeaves)) || 4));
+    }
+
+    const yBoostN = pick('boost_n', 'boostN');
+    if (yBoostN !== undefined && yBoostN !== null && Number.isFinite(Number(yBoostN))) {
+      applyBoostN(yBoostN);
+    }
+
+    const yRunner = pick('runner');
+    if (typeof yRunner === 'string' && yRunner.trim()) runner = yRunner.trim().toLowerCase();
+
+    const yAllowNative = pick('allow_native_tools', 'allowNativeTools', 'allow_dsml');
+    if (typeof yAllowNative === 'boolean') allowNativeTools = yAllowNative;
+
+    const yLora = pick('lora');
+    if (yLora === null) lora = undefined;
+    else if (yLora !== undefined && String(yLora).trim()) lora = String(yLora).trim();
+
+    const yLimit = pick('limit');
+    if (yLimit !== undefined && yLimit !== null && Number.isFinite(Number(yLimit))) {
+      limit = Math.max(0, Math.trunc(Number(yLimit)));
+    }
+
+    const ySelfTest = pick('self_test', 'selfTest');
+    if (typeof ySelfTest === 'boolean') selfTest = ySelfTest;
+
+    const yFresh = pick('fresh');
+    if (typeof yFresh === 'boolean') fresh = yFresh;
+
+    const yPlain = pick('plain', 'no_tui', 'noTui');
+    if (typeof yPlain === 'boolean') noTui = yPlain;
+
+    const yJson = pick('json');
+    if (typeof yJson === 'boolean') json = yJson;
+  }
+
+  // Layer 2: Command-line runargs (strictly override YAML & defaults!)
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    const next = () => argv[++i] || '';
-    if (a === '--models' || a === '-m') models = next();
-    else if (a === '--pool') pool = next().toLowerCase();
-    else if (a === '--suite') suite = next().toLowerCase();
-    else if (a === '--tag' || a === '-t' || a === '--exp' || a === '--experiment') tag = normalizeUtExperimentTag(next());
-    else if (a === '--manifest') manifestFile = path.resolve(next());
-    else if (a === '--out-dir' || a === '-o') outDir = path.resolve(next());
-    else if (a === '--concurrency' || a === '-c') concurrency = Math.max(1, Math.min(64, Number(next()) || 16));
-    else if (a === '--max-turns') maxTurns = Math.max(1, Math.min(60, Number(next()) || 30));
-    else if (a === '--max-tokens') maxTokens = Math.max(2048, Math.min(65536, Number(next()) || 24576));
-    else if (a === '--temp' || a === '--temperature') temperature = Number(next());
-    else if (a === '--effort' || a === '--reasoning-effort') reasoningEffort = next();
-    else if (a === '--agentic') agentic = next().toLowerCase() || 'solo';
-    else if (a === '--boost-n') {
-      const bn = Math.max(2, Math.min(128, Number(next()) || 16));
-      agentic = 'boost';
-      boostTrunks = bn > 64 ? 8 : Math.min(4, bn);
-      boostLeaves = Math.max(1, Math.ceil(bn / boostTrunks));
-    } else if (a === '--runner') runner = next().toLowerCase() || 'modal-sandbox';
-    else if (a === '--allow-native-tools' || a === '--allow-dsml') allowNativeTools = true;
-    else if (a === '--lora') lora = next();
-    else if (a === '--base') lora = 'none';
-    else if (a === '--limit' || a === '-n') limit = Math.max(1, Number(next()) || 0);
-    else if (a === '--self-test') selfTest = true;
-    else if (a === '--export-manifests') exportManifestsOnly = true;
-    else if (a === '--dry-run') dryRun = true;
-    else if (a === '--json') json = true;
-    else if (a === '--plain' || a === '--no-tui') noTui = true;
-    else if (a === '--fresh') fresh = true;
+    const next = () => argv[++i] ?? '';
+    if (a === '-h' || a === '--help') {
+      help = true;
+    } else if (a === '--config' || a === '--yaml' || a === '-f' || a === '--dump-yaml') {
+      i++; // consumed in Pass 1
+    } else if (a.startsWith('--config=') || a.startsWith('--yaml=') || a.startsWith('--dump-yaml=')) {
+      /* consumed in Pass 1 */
+    } else if (a === '--models' || a === '-m') {
+      models = next();
+      yamlTargetObjs = null;
+    } else if (a === '--pool') {
+      pool = next().toLowerCase();
+      // Explicit CLI `--pool` overrides `models` loaded from a YAML file unless CLI `-m` is also passed
+      models = '';
+      yamlTargetObjs = null;
+    } else if (a === '--suite') {
+      suite = next().toLowerCase();
+    } else if (a === '--tag' || a === '-t' || a === '--exp' || a === '--experiment') {
+      tag = normalizeUtExperimentTag(next());
+    } else if (a === '--no-tag') {
+      tag = '';
+    } else if (a === '--manifest') {
+      const mVal = next();
+      manifestFile = mVal ? path.resolve(cwd, mVal) : '';
+    } else if (a === '--out-dir' || a === '-o') {
+      outDir = path.resolve(cwd, next());
+    } else if (a === '--concurrency' || a === '-c') {
+      concurrency = Math.max(1, Math.min(64, Number(next()) || 16));
+    } else if (a === '--max-turns') {
+      maxTurns = Math.max(1, Math.min(60, Number(next()) || 30));
+    } else if (a === '--max-tokens') {
+      maxTokens = Math.max(2048, Math.min(65536, Number(next()) || 24576));
+    } else if (a === '--temp' || a === '--temperature') {
+      const rawT = next();
+      temperature = rawT === '' || rawT === 'null' || rawT === 'default' ? null : Number(rawT);
+    } else if (a === '--effort' || a === '--reasoning-effort') {
+      const rawE = next();
+      reasoningEffort = rawE === '' || rawE === 'null' || rawE === 'default' ? null : rawE;
+    } else if (a === '--agentic') {
+      agentic = next().toLowerCase() || 'solo';
+    } else if (a === '--boost-trunks') {
+      boostTrunks = Math.max(1, Math.min(16, Number(next()) || 4));
+    } else if (a === '--boost-leaves') {
+      boostLeaves = Math.max(1, Math.min(32, Number(next()) || 4));
+    } else if (a === '--boost-n') {
+      applyBoostN(next());
+    } else if (a === '--runner') {
+      runner = next().toLowerCase() || 'modal-sandbox';
+    } else if (a === '--allow-native-tools' || a === '--allow-dsml') {
+      allowNativeTools = true;
+    } else if (a === '--no-allow-native-tools' || a === '--bad-words') {
+      allowNativeTools = false;
+    } else if (a === '--lora') {
+      lora = next();
+    } else if (a === '--base') {
+      lora = 'none';
+    } else if (a === '--limit' || a === '-n') {
+      const rawLim = Number(next());
+      limit = Number.isFinite(rawLim) && rawLim >= 0 ? Math.trunc(rawLim) : 0;
+    } else if (a === '--self-test') {
+      selfTest = true;
+    } else if (a === '--no-self-test') {
+      selfTest = false;
+    } else if (a === '--export-manifests') {
+      exportManifestsOnly = true;
+    } else if (a === '--dry-run') {
+      dryRun = true;
+    } else if (a === '--json') {
+      json = true;
+    } else if (a === '--no-json') {
+      json = false;
+    } else if (a === '--plain' || a === '--no-tui') {
+      noTui = true;
+    } else if (a === '--tui') {
+      noTui = false;
+    } else if (a === '--fresh') {
+      fresh = true;
+    } else if (a === '--no-fresh' || a === '--resume') {
+      fresh = false;
+    }
   }
 
   if (!['det75', 'dev100', 'smoke5'].includes(suite)) {
@@ -173,8 +684,22 @@ export function parseUtBenchArgs(argv = [], { cwd = process.cwd() } = {}) {
     throw new Error(`Invalid --runner '${runner}' (expected modal-sandbox | baremetal)`);
   }
 
+  const effPool = pool || 'nemochonk';
   let targets = [];
-  if (models) {
+  let explicitModels = false;
+  if (yamlTargetObjs && yamlTargetObjs.length > 0) {
+    explicitModels = true;
+    targets = yamlTargetObjs.map((t) => {
+      const resolved = resolveHfModelId(t.model);
+      return {
+        alias: t.alias || resolved.split('/').pop(),
+        model: resolved,
+        gpu: t.gpu || defaultGpuForModel(resolved),
+        lora: lora !== undefined ? lora : t.lora !== undefined ? t.lora : null,
+      };
+    });
+  } else if (models) {
+    explicitModels = true;
     targets = models
       .split(',')
       .map((s) => s.trim())
@@ -190,9 +715,9 @@ export function parseUtBenchArgs(argv = [], { cwd = process.cwd() } = {}) {
         };
       });
   } else {
-    const chosenPool = UT_BENCH_POOLS[pool || 'nemochonk'];
+    const chosenPool = UT_BENCH_POOLS[effPool];
     if (!chosenPool) {
-      throw new Error(`Unknown --pool '${pool}'. Known: ${Object.keys(UT_BENCH_POOLS).join(', ')}`);
+      throw new Error(`Unknown --pool '${effPool}'. Known: ${Object.keys(UT_BENCH_POOLS).join(', ')}`);
     }
     targets = chosenPool.map((t) => ({
       alias: t.model.split('/').pop(),
@@ -208,13 +733,20 @@ export function parseUtBenchArgs(argv = [], { cwd = process.cwd() } = {}) {
       : suite === 'smoke5'
         ? 'ut_smoke_5.jsonl'
         : 'ut_det_75.jsonl';
+  const explicitManifest = Boolean(manifestFile);
   const resolvedManifest = manifestFile || path.join(outDir, defaultManifestName);
+  const resolvedDumpYaml =
+    dumpYamlFile === '-' ? '-' : dumpYamlFile ? path.resolve(cwd, dumpYamlFile) : '';
 
   return {
     targets,
+    pool: effPool,
+    explicitModels,
+    lora,
     suite,
     tag,
     manifestFile: resolvedManifest,
+    explicitManifest,
     outDir,
     concurrency,
     maxTurns,
@@ -233,6 +765,9 @@ export function parseUtBenchArgs(argv = [], { cwd = process.cwd() } = {}) {
     json,
     noTui,
     fresh,
+    configFile: resolvedConfigFile,
+    dumpYamlFile: resolvedDumpYaml,
+    help,
   };
 }
 
@@ -531,6 +1066,7 @@ export async function evaluateSingleUtTask({
     let nudges = 0;
     let emptyThinkingRetries = 0;
     let forceDisableThinkingNext = false;
+    let executedAnyOps = false;
     for (let step = 0; step < maxTurns; step++) {
       if (signal?.aborted) throw new Error('aborted');
       turns++;
@@ -677,9 +1213,16 @@ export async function evaluateSingleUtTask({
       }
 
       if (!extracted.ops || extracted.ops.length === 0) {
-        // Mirror `BaffleAgent` (`loop.js`): catch premature stalls ("Let me inspect...", unfenced ops, empty turn)
-        const stallReason = detectPrematureStall(extracted.prose || cleanText);
+        // Mirror `BaffleAgent` (`loop.js`) + terminal-task zero-action guard:
+        //   1. Catch premature stalls ("Let me inspect...", unfenced ops, empty turn).
+        //   2. On UltraTerminal tasks, a Turn-1 reply with 0 `bf_ops` (`!executedAnyOps`) has not inspected
+        //      or modified the sandbox at all (e.g. when a 75%-budget Pass-2 continuation wrote prose instead
+        //      of `bf_ops`) — nudge up to 2 times (disabling redundant re-thinking if CoT already ran long).
+        const stallReason =
+          detectPrematureStall(extracted.prose || cleanText) ||
+          (!executedAnyOps ? 'no bf_ops executed in sandbox yet' : null);
         if (stallReason && nudges++ < 2) {
+          if (turnThink.length >= 30_000) forceDisableThinkingNext = true;
           messages.push({
             role: 'user',
             content: [
@@ -687,7 +1230,7 @@ export async function evaluateSingleUtTask({
                 type: 'text',
                 text:
                   `[STALL_NUDGE] Your turn ended without a \`\`\`bf_ops block (${stallReason}). ` +
-                  `Emit ONE valid \`\`\`bf_ops block now to execute the step, or state your final conclusion plainly if all work is truly finished.`,
+                  `Emit ONE valid \`\`\`bf_ops block now to inspect/modify the container workspace, or state your final conclusion only if all required task outputs are already written.`,
               },
             ],
           });
@@ -708,6 +1251,7 @@ export async function evaluateSingleUtTask({
         });
         continue;
       }
+      executedAnyOps = true;
       if (norm.ops.some((o) => o.op === 'tx')) usedTx = true;
 
       const batchRes = await executeBfBatch(norm.ops, {

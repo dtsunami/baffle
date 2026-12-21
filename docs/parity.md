@@ -70,23 +70,23 @@ Full port of davai's `useLineEditor` hook + `tokenizeRawInput` + `applyEditorEve
 | `/config` | `src/ui/commands/vault_posture.js` | Sentinel-safe resolved configuration, mandate & SIP shield posture dump |
 | `/yolo [on\|off]` | `src/ui/commands/vault_posture.js` | Audited runtime auto-approve toggle for irreversible ops |
 | Code Mode `tx` REPL (`Ctrl+X` / `/tx`) | `src/ui/TxPane.js` + `src/harness/tx.js` | Sentinel-safe Copy-on-Write JS sandbox + interactive TUI REPL |
+| Named Sessions (`--name`, `/name`, `session.name` op, Web tab pill) | `src/session/bootstrap.js` + `agent.html` (synced with `davai`) | Live `baffle-<name>` / `davai-<name>` OSC tab title, `--resume <name>`, TUI StatusBar, Web header editor & LLM op |
+| `/web` sidecar lifecycle & `--open` / `--copy-url` / `--web-key` | `src/ui/commands/vault_posture.js` + `bin/baffle.js` (synced with `davai`) | Runtime `start` / `stop` / `copy` / `open` / `rotate` in both REPLs |
+| `/artifacts`, `/copy [n]`, `/save [n] [path]` | `src/ui/ArtifactPane.js` + `src/context/artifacts.js` (synced with `davai`) | Interactive artifact browser (`Ctrl+A`) + 1-command clipboard copy & jailed file save |
+| `/think`, `/budget`, `/act`, `/nudge` & `Alt+↑/↓` / `Alt+A` | `src/ui/budgets.js` + `src/harness/loop.js` (synced with `davai`) | Live `<think>` / output token ladders, KV-cached `actNow`, mid-turn & idle `/nudge`, opt-in SGR modifier+wheel |
+| `/breadcrumbs` Flight Recorder | `src/session/flight.js` | Sentinel-scrubbed phase transitions, stall heartbeats & event-loop-lag breadcrumbs |
+| `HighlightedInput`, `PerfHud`, `$sh` Shell Mode & `[a]` YOLO Approval | `src/ui/highlight.js`, `PerfHud.js`, `ApprovalPane.js` | Fish-style `$PATH` & sentinel highlighting, sparkline HUD, `$ <cmd>` / `Ctrl+G`, inline `[e]` edit & `[a]` YOLO |
 
-## Remaining Intentional Baffle Divergences
+## Remaining Intentional Divergences
 
-### Lower Value / Baffle-Specific Divergence
-| Feature | Davai Source | Notes |
+| Feature | Source | Notes |
 |---|---|---|
-| `/image`, `/video`, `/youtube` | `src/context/images.js`, `video.js` | Media attachments — baffle is ops-focused, less relevant |
-| `/artifacts` | `src/ui/commands.js` | Artifact pane — baffle has no artifact concept yet |
-| `/breadcrumbs` | `src/ui/commands.js` | Flight-recorder — baffle has audit chain instead |
-| `/events` | `src/ui/commands.js` | Harness event tracking |
-| `/prompts` | `src/agent/promptfork.js` | Prompt layer fork/diff — baffle has no prompt fork system |
-| Shell mode (Ctrl+S) | `src/ui/commands.js` | Direct shell execution — baffle routes shell strictly through the approval-gated `shell` op |
-| `HighlightedInput` syntax highlighting | `src/ui/highlight.jsx` | Visual polish; current inverse-cursor render is functional |
-| `PerfHud` component | `src/ui/PerfHud.jsx` | Dedicated throughput HUD |
+| `/image`, `/video`, `/youtube` | `davai/src/context/images.js`, `video.js` | Binary vision/video attachments stay in `davai`; `baffle` focuses on sentinel-redacted text, voice, modem & accessibility-tree web ops |
+| `/prompts` fork provenance | `davai/src/agent/promptfork.js` | `davai` supports `.prompts/` override manifests; `baffle` synthesizes security mandates & `SOVEREIGN_CHATML_TEMPLATE` switches dynamically |
+| `/vault`, `/2fa`, `/sip`, `/modem`, `/canary`, `/forge` | `baffle/src/` | Ephemeral Argon2id vault, SIP switchboard, spread-spectrum modem, Anti-ARTEX traps & Modal LoRA Forge live in `baffle` (with `baffle serve` bridging E2EE Modal GPUs directly into `davai`) |
 
 ## Design Notes
 
-- Baffle's editor render uses a simple inverse-cursor `Text` rather than davai's syntax-highlighted `HighlightedInput`. Functionally equivalent for a single-line-focused ops REPL; highlighting can be added later if desired.
-- Baffle ports Code Mode (`src/harness/tx.js` + `src/ui/TxPane.js` via `Ctrl+X` / `/tx` with sentinel-safe hydration), while intentionally NOT porting direct `Ctrl+S` shell mode so all shell execution stays routed through the approval-gated `shell` op.
-- History records the original prompt text (with paste placeholders), matching davai. On replay across sessions, stale paste placeholders are left visible (known limitation, same as davai).
+- Both `davai` and `baffle` share `HighlightedInput`, `useLineEditor` (including `key.meta` budget/actNow fallbacks and opt-in `DAVAI_MOUSE` / `BAFFLE_MOUSE` SGR wheel stepping), `TxPane` (`src/ui/TxPane.js`), `ArtifactPane`, `ThroughputPane`, `ContextPane`, named sessions (`davai-<name>` / `baffle-<name>`), and `/web` runtime controls.
+- `baffle serve --name <name>` forwards session naming directly into the combined single-terminal `davai` Ink REPL alongside `bridgeLink` E2EE GPU telemetry.
+- History records the original prompt text (with paste placeholders) in both tools.

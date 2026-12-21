@@ -25,7 +25,7 @@ import { evaluateBfTx, TOMBSTONE } from '../harness/tx.js';
 import { scanForRawSecrets } from '../baffle/leak_guard.js';
 
 export const VENDOR_TOOL_BLEED_RE =
-  /(?:<｜tool▁calls▁begin｜>|<｜tool▁call▁begin｜>|<｜DSML｜|<tool_call>|<\/tool_call>|<function_calls>|<tool_code>|<\|tool_call_start\|>|<\|content_invoke_tool_json\|>)/;
+  /(?:<｜tool▁calls▁begin｜>|<｜tool▁call▁begin｜>|<｜DSML｜|<tool_call>|<\/tool_call>|<function_calls>|<atem:function_calls>|<atem:invoke\b|<tool_code>|<\|tool_call_start\|>|<\|content_invoke_tool_json\|>|<ctrl3>)/;
 
 export const LEAKED_THINK_TAG_RE = /<\/?think>/i;
 

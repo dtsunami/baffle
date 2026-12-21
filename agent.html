@@ -455,6 +455,7 @@
         </select>
       </label>
       <button class="warn" id="btn-act-now" title="Cut active &lt;think&gt; stream in-place &amp; act immediately (Alt+A)">⚡ Act Now</button>
+      <button id="btn-nudge" title="Nudge model to act or continue (works mid-turn or when idle · Alt+N)">↻ Nudge</button>
       <div class="ctx-bar-wrap">
         <div class="ctx-bar"><div class="ctx-bar-fill" id="ctx-bar-fill" style="width:0%"></div></div>
         <span id="ctx-bar-label">0 / 200k</span>
@@ -577,6 +578,7 @@
     ['/think 2k', 'cap <think> phase at 2,048 tokens'],
     ['/think off', 'disable <think> phase (act on token 1)'],
     ['/act', 'cut active <think> stream & act immediately'],
+    ['/nudge', 'nudge the model to act or continue (mid-turn or idle)'],
     ['/compact', 'evict older op results outside protected tail'],
     ['/undo', 'roll back the last journaled file edit batch'],
     ['/modal status', 'inspect ephemeral E2EE Modal GPU worker'],
@@ -1131,6 +1133,9 @@
     } else if (e.altKey && (e.key === 'a' || e.key === 'A')) {
       e.preventDefault();
       $('btn-act-now').click();
+    } else if (e.altKey && (e.key === 'n' || e.key === 'N')) {
+      e.preventDefault();
+      $('btn-nudge').click();
     }
   });
 
@@ -1138,6 +1143,12 @@
   $('btn-act-now').onclick = async () => {
     const r = await api('/api/agent/act-now', {});
     $('hud-status').textContent = r.ok ? '⚡ Cut <think> stream — acting immediately!' : `(${r.reason || 'not currently in <think> phase'})`;
+  };
+  $('btn-nudge').onclick = async () => {
+    const note = comp.value.trim();
+    if (note && !note.startsWith('/')) comp.value = '';
+    const r = await api('/api/agent/nudge', note && !note.startsWith('/') ? { note } : {});
+    $('hud-status').textContent = r.ok ? `⚡ Nudged model (${r.mode || 'live'})` : `(${r.error || r.reason || 'nudge skipped'})`;
   };
   $('sel-think').onchange = () => api('/api/agent/budget', { thinkBudget: $('sel-think').value });
   $('sel-out').onchange = () => api('/api/agent/budget', { maxTokens: Number($('sel-out').value) });

@@ -37,6 +37,7 @@ export const SLASH_COMMANDS = [
   { cmd: '/think', desc: 'set live <think> token budget or toggle visibility', subs: ['off', '512', '1k', '2k', '4k', '8k', '16k', '32k', 'auto', 'show', 'hide'] },
   { cmd: '/budget', desc: 'set thinking & max output token budgets', subs: ['off', '512', '1k', '2k', '4k', '8k', '16k', '32k', 'auto'] },
   { cmd: '/act', desc: 'cut active <think> phase & act immediately from KV cache' },
+  { cmd: '/nudge', desc: 'nudge the model to act or continue (works mid-turn or when idle)' },
   { cmd: '/web', desc: 'Agent Web GUI URL, clipboard copy & ephemeral key rotation', subs: ['status', 'copy', 'open', 'rotate', 'start', 'stop'] },
   { cmd: '/sessions', desc: 'list recent sentinel-redacted sessions' },
   { cmd: '/stream', desc: 'read back Turn-N streamed <think> reasoning' },

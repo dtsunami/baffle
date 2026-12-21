@@ -58,6 +58,17 @@ export const MODAL_MODEL_ALIASES = {
   'nemochonk-95b': 'mistralai/NemoChonk-Nano-95B-A7B-Preview',
   'mistral-5-nano': 'mistralai/NemoChonk-Nano-95B-A7B-Preview',
   'mistral5-nano': 'mistralai/NemoChonk-Nano-95B-A7B-Preview',
+  'muse-glimmer-1.5-30b': 'meta-models/Muse-Glimmer-1.5-30B',
+  'muse-glimmer-1.5-30b-bf16': 'meta-models/Muse-Glimmer-1.5-30B',
+  'muse-glimmer-1.5': 'meta-models/Muse-Glimmer-1.5-30B',
+  'muse-glimmer-30b': 'meta-models/Muse-Glimmer-1.5-30B',
+  'muse-glimmer': 'meta-models/Muse-Glimmer-1.5-30B',
+  'glimmer-1.5-30b': 'meta-models/Muse-Glimmer-1.5-30B',
+  'glimmer-1.5': 'meta-models/Muse-Glimmer-1.5-30B',
+  'muse-glimmer-1.5-30b-nvfp4': 'meta-models/Muse-Glimmer-1.5-30B-NVFP4',
+  'muse-glimmer-nvfp4': 'meta-models/Muse-Glimmer-1.5-30B-NVFP4',
+  'muse-spark': 'meta-models/Muse-Spark-Open-816B-A42B',
+  'muse-spark-nvfp4': 'meta-models/Muse-Spark-Open-816B-A42B-NVFP4',
 };
 
 /**
@@ -319,6 +330,34 @@ export const SOVEREIGN_MODEL_PROFILES = {
     watchouts:
       'Pure Tensor Parallelism ONLY (`TP=2/4/8`, no `--enable-expert-parallel`); uses `baffle_nemochonk_v15.jinja` Tekken v15 control renderer with `temperature=1.0, top_p=1.0, min_p=0.005`.',
   },
+  'muse-glimmer-1.5-30b': {
+    id: 'meta-models/Muse-Glimmer-1.5-30B',
+    family: 'muse_glimmer',
+    speculativeDraftModel: 'meta-models/Muse-Glimmer-1.5-30B-assistant',
+    license: 'Apache-2.0 (Meta Superintelligence Labs)',
+    architecture: '52-Layer Dense Causal Transformer + ViT-G/14 Perception Encoder (39 × SWA-2048 RoPE + 13 Global NoPE, 32Q/2KV GQA 16:1, 1M+ ctx)',
+    totalParams: '29.6B (incl. 1.8B ViT-G/14)',
+    activeParams: '27.8B text per token',
+    diskFootprint: '59.6 GB BF16 + 5.5 GB DFlash-2 drafter (~17.4 GB + 1.9 GB in Muse-Glimmer-1.5-30B-NVFP4)',
+    kvCache: '39 × 2,048-tok SWA + 13 Global NoPE (2 KV heads × 128d BF16 = 13 KiB/tok global -> ~13 GiB @ 1M ctx!)',
+    contextWindow: '1M+ tokens',
+    recommendedGpu: '1xb200 (BF16 TP=1 + DFlash-2 k=15, 256k-1M ctx) or rtx-pro-6000 / 1xh200 (BF16) / 1xh100 (NVFP4)',
+    defaultTrainGpu: 'B200',
+    defaultServeGpu: '1xb200',
+    defaultTemperature: 1.0,
+    defaultTopP: 0.95,
+    defaultTopK: 64,
+    defaultReasoningEffort: 'xhigh',
+    defaultMaxTokens: 32768,
+    promptPrefillsThink: false,
+    supportsEnableThinking: true,
+    supportsReasoningEffort: true,
+    knowledgeCutoff: '2026-02-28',
+    strengths:
+      '74.1% DeepSWE v1.1 · 65.0% AutomationBench · 34.9% Terminal-Bench 4.1 · 1.3% Siren AgentDojo attack pass@5 · 66.2K output tok/task efficiency',
+    watchouts:
+      'Co-optimized with `baffle_muse_glimmer.jinja` + `--reasoning-parser muse` (`to=self` -> thinking, `to=user` -> content) and `temperature=1.0, top_p=0.95, top_k=64, reasoning_effort="xhigh"`.',
+  },
 };
 
 export function resolveHfModelId(raw = 'deepseek-v4.1-flash') {
@@ -345,6 +384,9 @@ export function getModelSpec(modelId) {
   }
   if (low.includes('deepseek-v4')) return SOVEREIGN_MODEL_PROFILES['deepseek-v4.1-flash'];
   if (low.includes('kimi-k3')) return SOVEREIGN_MODEL_PROFILES['kimi-k3.1-pro'];
+  if (low.includes('muse-glimmer') || low.includes('muse_glimmer') || low.includes('glimmer-1.5')) {
+    return SOVEREIGN_MODEL_PROFILES['muse-glimmer-1.5-30b'];
+  }
   if (low.includes('nemochonk') || low.includes('mistral-5') || low.includes('mistral5')) {
     return low.includes('nano') || low.includes('95b')
       ? SOVEREIGN_MODEL_PROFILES['nemochonk-nano']
@@ -358,7 +400,7 @@ export function getModelSpec(modelId) {
     defaultAdapter: null,
     defaultTrainGpu: 'RTX-PRO-6000',
     defaultServeGpu:
-      low.includes('27b') || low.includes('32b') || low.includes('31b') || low.includes('14b') || low.includes('8b')
+      low.includes('30b') || low.includes('27b') || low.includes('32b') || low.includes('31b') || low.includes('14b') || low.includes('8b')
         ? '1xb200'
         : '4xh100',
     defaultTemperature: 0.15,
@@ -373,6 +415,7 @@ export function getModelSpec(modelId) {
 export function defaultForgeAdapterName(modelId) {
   const resolved = resolveHfModelId(modelId).toLowerCase();
   if (resolved.includes('inkling')) return 'inkling2_26b_bf_ops_v1';
+  if (resolved.includes('muse-glimmer') || resolved.includes('glimmer-1.5')) return 'muse_glimmer_30b_bf_ops_v1';
   if (resolved.includes('ripple')) {
     return resolved.includes('base') ? 'ripple65b_bf_ops_v1' : 'ripple65b_instruct_bf_ops_v1';
   }
@@ -471,6 +514,14 @@ export function defaultMaxModelLenForConfig(modelId, gpuPreset) {
     if (g.includes('h100') || g.includes('80gb')) return 32768;
     return 32768;
   }
+  if (resolved.includes('muse-glimmer') || resolved.includes('glimmer-1.5')) {
+    // Muse-Glimmer-1.5-30B KV physics: 39 × SWA-2048 + 13 Global NoPE (2 KV heads × 128d BF16 = 13 KiB/tok!).
+    // 59.6 GB BF16 + 5.5 GB DFlash2 drafter leaves >100 GiB HBM3e on 1xB200 (262k-1M ctx) and >200 GiB on 1xB300 (1M ctx).
+    if (g.includes('b300')) return 1048576;
+    if (g.includes('b200') || g.includes('h200')) return 262144;
+    if (g.includes('6000') || g.includes('h100')) return 131072;
+    return 65536;
+  }
   if (resolved.includes('nemochonk') || resolved.includes('mistral-5')) {
     const isNano = resolved.includes('nano') || resolved.includes('95b');
     if (isNano) {
@@ -524,7 +575,9 @@ export function defaultContextWindowTokens(provider = '', modelId = '') {
   if (prov === 'anthropic' || m.includes('claude')) return 200_000;
   if (m.includes('grok-4')) return 256_000;
   if (prov === 'grok' || m.includes('grok')) return 131_072;
-  if (m.includes('deepseek-v4') || m.includes('kimi-k3') || m.includes('ergo')) return 1_000_000;
+  if (m.includes('deepseek-v4') || m.includes('kimi-k3') || m.includes('ergo') || m.includes('muse-glimmer') || m.includes('nemochonk')) {
+    return 1_000_000;
+  }
   return FALLBACK_WINDOW_TOKENS;
 }
 

@@ -715,6 +715,32 @@ export async function handleVaultAndPostureCommand(cmdLower, rest, argStr, deps)
       return true;
     }
 
+    case '/nudge': {
+      const note = argStr.trim();
+      if (session.agent?.busy) {
+        const res =
+          typeof session.agent.nudge === 'function'
+            ? session.agent.nudge(note)
+            : session.agent.actNow(note);
+        push({
+          role: 'system',
+          text: res?.ok
+            ? `⚡ Nudged model (${res.mode || 'live'})${note ? `: ${note}` : ''}`
+            : 'Could not nudge running turn.',
+        });
+        return true;
+      }
+      const prompt =
+        note ||
+        'Continue from where you left off: emit the next bf_ops batch to make progress, or state plainly that the work is complete.';
+      if (deps.onReplay) {
+        await deps.onReplay(prompt);
+      } else if (session.agent?.run) {
+        await session.agent.run(prompt);
+      }
+      return true;
+    }
+
     case '/sessions': {
       const limit = Math.max(1, Math.min(50, parseInt(rest[0], 10) || 15));
       const rows = listBaffleSessions(session.cfg.home).slice(0, limit);

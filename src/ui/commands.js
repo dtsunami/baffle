@@ -44,7 +44,7 @@ export const BAFFLE_HELP = `Baffle Slash Commands
   /sync <pickup|dropoff|fountain|pocket|dsss-tx|dsss-rx> air-gap iPhone Pocket & Fountain-QR sync
   /modem <devices|test|send <prof> <msg>> send encrypted AFSK/BPSK/QPSK/DSSS/CSS audio burst
   $ <cmd> | sh <cmd>               run shell command directly in sandbox (Ctrl+G toggles persistent $sh mode)
-  /think <off|1k..32k|auto> · /act live <think> token budget (Alt+↑/↓) & KV-cached act-now cut (Alt+A)
+  /think <off|1k..32k|auto> · /act · /nudge live <think> budget (Alt+↑/↓), act-now cut (Alt+A) & nudge
   /artifacts · /copy [n] · /save   inspect, clipboard-copy or save fenced code blocks (Ctrl+A opens pane)
   /context · /compact · /tps       interactive context manager (Ctrl+K), compact & tok/s chart (Ctrl+T)
   /name <session-name>             name session & terminal/browser tab as baffle-<session-name> (or /name clear)

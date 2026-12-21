@@ -573,6 +573,7 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
   let gpuSnapshot = undefined;
   let noTui = false;
   let resume = undefined;
+  let sessionName = undefined;
   let davaiCwd = process.cwd();
   let agenticMode = 'solo';
   let boostTrunks = 4;
@@ -609,6 +610,7 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
           `      --boost-leaves <m> diversified leaves per trunk (default: 4)\n` +
           `      --boost-synth      run role="synth" arbiter on multi-modal CoW cluster splits\n` +
           `      --yolo             auto-approve shell commands in linked davai session\n` +
+          `      --name <name>      name linked davai session & tab as davai-<name>\n` +
           `      --resume [id]      resume a prior davai session in the combined TUI\n` +
           `  -C, --cwd <dir>        working directory for the linked davai session (default: cwd)\n`,
       );
@@ -683,6 +685,12 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
       boostSynth = true;
     } else if (a === '--yolo') {
       yolo = true;
+    } else if (a === '--name') {
+      const nm = next();
+      if (!nm || nm.startsWith('--')) {
+        throw new UsageError('--name requires a session name');
+      }
+      sessionName = nm;
     } else if (a === '--resume') {
       resume = argv[i + 1] && !argv[i + 1].startsWith('-') ? next() : true;
     } else if (a === '-C' || a === '--cwd') {
@@ -852,6 +860,7 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
             const existingOverrides = {
               ...(codeMode ? { DAVAI_CODE_MODE: 'true' } : {}),
               ...(yolo ? { DAVAI_YOLO: 'true' } : {}),
+              ...(sessionName ? { DAVAI_SESSION_NAME: sessionName } : {}),
             };
             const overrides = await resolveBaffleOverrides({
               baffleArg: bridge.baseURL,
@@ -866,6 +875,7 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
             return await startTui({
               input: promptWords.join(' ').trim(),
               cwd: davaiCwd,
+              name: sessionName,
               overrides,
               resume,
               bridgeLink,
@@ -984,6 +994,7 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
       const existingOverrides = {
         ...(codeMode ? { DAVAI_CODE_MODE: 'true' } : {}),
         ...(yolo ? { DAVAI_YOLO: 'true' } : {}),
+        ...(sessionName ? { DAVAI_SESSION_NAME: sessionName } : {}),
       };
       const overrides = await resolveBaffleOverrides({
         baffleArg: bridge.baseURL,
@@ -997,6 +1008,7 @@ export async function runServeCli(argv = [], { stdout = process.stdout, stderr =
       return await startTui({
         input: promptWords.join(' ').trim(),
         cwd: davaiCwd,
+        name: sessionName,
         overrides,
         resume,
         bridgeLink,
@@ -2468,7 +2480,9 @@ async function main() {
     }
     if (sub === 'ut-bench' || sub === 'ultraterminal' || sub === 'ut') {
       const {
+        UT_BENCH_HELP_TEXT,
         parseUtBenchArgs,
+        serializeUtBenchConfigYaml,
         ensureUtManifestsExported,
         formatUtLeaderboard,
         formatUtSelfTestReport,
@@ -2477,6 +2491,26 @@ async function main() {
       const { shouldUseModalTui, withModalFlowTui } = await import('../src/ui/ModalFlowPane.js');
       const { reapAllTrackedModalResourcesSync } = await import('../src/baffle/modal_reaper.js');
       const cfg = parseUtBenchArgs(rawArgv.slice(2), { cwd: process.cwd() });
+      if (cfg.help) {
+        process.stdout.write(UT_BENCH_HELP_TEXT);
+        return 0;
+      }
+      if (cfg.dumpYamlFile) {
+        const yamlText = serializeUtBenchConfigYaml(cfg, { cwd: process.cwd() });
+        if (cfg.dumpYamlFile === '-') {
+          process.stdout.write(yamlText);
+        } else {
+          fs.mkdirSync(path.dirname(cfg.dumpYamlFile), { recursive: true });
+          fs.writeFileSync(cfg.dumpYamlFile, yamlText, 'utf8');
+          const relOut = path.relative(process.cwd(), cfg.dumpYamlFile) || cfg.dumpYamlFile;
+          process.stdout.write(
+            `✓ Wrote UltraTerminal YAML config -> ${cfg.dumpYamlFile}\n` +
+              `  Run it   : node ./bin/baffle.js forge ut-bench --config ${relOut}\n` +
+              `  Override : node ./bin/baffle.js forge ut-bench --config ${relOut} --tag <new-tag> [any CLI flags...]\n`,
+          );
+        }
+        return 0;
+      }
       if (cfg.exportManifestsOnly) {
         const sum = ensureUtManifestsExported(cfg.outDir);
         process.stdout.write(JSON.stringify(sum, null, 2) + '\n');
@@ -2696,8 +2730,9 @@ async function main() {
       return 0;
     }
     for (const s of rows) {
+      const tag = s.name ? `[${s.tabTitle || `baffle-${s.name}`}] ` : '';
       process.stdout.write(
-        `${s.id}  ${s.startedAt}  ${s.provider}/${s.model}  obf=${s.obfuscate}(${s.symbolCount ?? 0} @sym)  ${s.cwd}\n`,
+        `${s.id}  ${s.startedAt}  ${s.provider}/${s.model}  obf=${s.obfuscate}(${s.symbolCount ?? 0} @sym)  ${tag}${s.cwd}\n`,
       );
     }
     return 0;

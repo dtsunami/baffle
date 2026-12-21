@@ -27,7 +27,7 @@ const ZWSP = '\u200b';
  *   - Mistral / Mixtral                           : `[INST]`, `[/INST]`, `<<SYS>>`, `<</SYS>>`
  */
 const SPECIAL_TOKEN_RE =
-  /(<[|\uff5c][A-Za-z0-9_]{1,48}[|\uff5c]>|<\/?(?:start|end)_of_turn>|\[\/?(?:INST|SYSTEM_PROMPT|MODEL_SETTINGS|AVAILABLE_TOOLS|TOOL_RESULTS|THINK)\]|\[(?:TOOL_CALLS|ARGS|CALL_ID)\]|<<\/?SYS>>|<\/?s>)/gi;
+  /(<[|\uff5c][A-Za-z0-9_]{1,48}[|\uff5c]>|<\|(?:turn|channel|tool_call|tool_response|tool)>|<(?:turn|channel|tool_call|tool_response|tool)\|>|<ctrl\d{1,3}>|<\/?atem:(?:function_calls|invoke|parameter)\b|<\/?(?:start|end)_of_turn>|\[\/?(?:INST|SYSTEM_PROMPT|MODEL_SETTINGS|AVAILABLE_TOOLS|TOOL_RESULTS|THINK)\]|\[(?:TOOL_CALLS|ARGS|CALL_ID)\]|<<\/?SYS>>|<\/?s>)/gi;
 
 const ENVELOPE_TAG_RE = /(<\/?untrusted)_data\b/gi;
 

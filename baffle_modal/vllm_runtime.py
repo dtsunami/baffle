@@ -26,7 +26,9 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Literal
 
+from baffle_modal.baffle_templates import normalize_muse_glimmer_reasoning_effort
 from baffle_modal.model_specs import (
+    BAFFLE_CHAT_TEMPLATE_FILENAME_BY_FAMILY,
     BAFFLE_DEEPSEEK_V41_TEMPLATE,
     SOVEREIGN_CHATML_TEMPLATE,
     ModelFamilySpec,
@@ -88,14 +90,15 @@ def compute_host_memory_mib(model_repo: str, tp_size: int, *, for_training: bool
     low = model_repo.lower()
     is_nemochonk_flash = ("nemochonk" in low or "mistral-5" in low) and not ("nano" in low or "95b" in low)
     is_nemochonk_nano = ("nemochonk" in low or "mistral-5" in low) and ("nano" in low or "95b" in low)
+    is_muse_glimmer = "muse-glimmer" in low or "muse_glimmer" in low or "glimmer-1.5" in low
     if for_training and (tp_size >= 4 or is_nemochonk_flash or any(k in low for k in ("deepseek-v4", "ergo", "kimi-k3"))):
         return 524288  # 512 GiB
     if tp_size >= 4 or is_nemochonk_flash or any(k in low for k in ("deepseek-v4", "ergo", "kimi-k3")):
         return 393216  # 384 GiB
     if tp_size >= 2 or any(k in low for k in ("ripple", "ricursive", "65b", "70b")):
         return 262144  # 256 GiB
-    if is_nemochonk_nano:
-        return 131072  # 128 GiB for ~58 GiB consolidated MXFP4 shards + NVMe page cache
+    if is_nemochonk_nano or is_muse_glimmer:
+        return 131072  # 128 GiB for ~58-65 GiB single-GPU BF16/MXFP4 shards + DFlash2 drafter + NVMe page cache
     return 98304  # 96 GiB
 
 
@@ -832,6 +835,7 @@ def probe_gpu_cluster(tp_size: int) -> tuple[int, str, int]:
 
 
 CHATML_ATOMIC_STOP_TOKENS: tuple[str, ...] = ("<|im_end|>", "<|im_start|>", "<|endoftext|>")
+MUSE_ATOMIC_STOP_TOKENS: tuple[str, ...] = ("<|eot|>", "<|end_of_text|>")
 
 
 def resolve_chatml_stop_token_ids(
@@ -840,18 +844,20 @@ def resolve_chatml_stop_token_ids(
     *,
     lora_dir: str | Path | None = None,
 ) -> list[int]:
-    """Resolve atomic integer special-token IDs for ChatML turn boundaries (`<|im_end|>`, `<|im_start|>`, `<|endoftext|>`).
+    """Resolve atomic integer special-token IDs for turn boundaries (`<|im_end|>` / `<|eot|>` / `<|end_of_text|>`).
 
     Why integer `stop_token_ids` instead of string `stop=["<|im_end|>", ...]`:
       - vLLM's string `stop` list matches *detokenized output substrings*, so whenever a reasoning model
         like `Ripple-65B-Preview` spells literal `` `<|im_end|>` `` out of ordinary subword tokens inside
         `<think>...</think>` or a code block, vLLM halts generation mid-thought with 0 visible reply!
-      - Reading `added_tokens_decoder` (`tokenizer_config.json`), `added_tokens` (`tokenizer.json`), and
-        `eos_token_id` (`generation_config.json` / `config.json`) collects ONLY genuine atomic special-token
-        IDs (e.g. `[100265, 100264, 100257]`) with zero HuggingFace/CUDA import overhead.
+      - On `Muse-Glimmer-1.5`, `<|eom|>` (`200007`) closes intermediate `to=self` / `to=commentary` messages
+        within the same assistant turn, so ONLY `<|eot|>` (`200008`) and `<|end_of_text|>` (`200001`) are stop IDs.
     """
-    if not (family_spec.instruction_part or "").startswith("<|im_start|>"):
+    is_muse = family_spec.family == "muse_glimmer"
+    is_chatml = (family_spec.instruction_part or "").startswith("<|im_start|>")
+    if not (is_chatml or is_muse):
         return []
+    target_stop_tokens = MUSE_ATOMIC_STOP_TOKENS if is_muse else CHATML_ATOMIC_STOP_TOKENS
 
     search_dirs: list[Path] = []
     for cand in (lora_dir, local_model_dir):
@@ -874,13 +880,13 @@ def resolve_chatml_stop_token_ids(
                         if not isinstance(meta, dict) or meta.get("special") is False:
                             continue
                         content = meta.get("content")
-                        if content in CHATML_ATOMIC_STOP_TOKENS and content not in by_token:
+                        if content in target_stop_tokens and content not in by_token:
                             by_token[content] = int(raw_id)
             except (OSError, ValueError, TypeError):
                 pass
 
         tok_p = d / "tokenizer.json"
-        if len(by_token) < len(CHATML_ATOMIC_STOP_TOKENS) and tok_p.is_file():
+        if len(by_token) < len(target_stop_tokens) and tok_p.is_file():
             try:
                 tok_obj = json.loads(tok_p.read_text(encoding="utf-8"))
                 added = tok_obj.get("added_tokens")
@@ -890,7 +896,7 @@ def resolve_chatml_stop_token_ids(
                             continue
                         content = entry.get("content")
                         tid = entry.get("id")
-                        if content in CHATML_ATOMIC_STOP_TOKENS and isinstance(tid, int) and content not in by_token:
+                        if content in target_stop_tokens and isinstance(tid, int) and content not in by_token:
                             by_token[content] = tid
             except (OSError, ValueError, TypeError):
                 pass
@@ -911,7 +917,7 @@ def resolve_chatml_stop_token_ids(
                     pass
 
     ordered: list[int] = []
-    for tok_name in CHATML_ATOMIC_STOP_TOKENS:
+    for tok_name in target_stop_tokens:
         tid = by_token.get(tok_name)
         if tid is not None and tid >= 0 and tid not in ordered:
             ordered.append(tid)
@@ -1332,16 +1338,16 @@ def build_vllm_serve_cmd(
                 lora_supplied_template = True
                 cmd += ["--chat-template", str(chatml_template_path if use_upgraded_sovereign else lora_tpl_p)]
 
-    uses_sovereign_tpl = bool(
-        family_spec.inject_sovereign_chatml or getattr(family_spec, "use_sovereign_template_on_lora", False)
-    )
     uses_deepseek_v41_tpl = family_spec.family == "deepseek_frontier"
     # NemoChonk renders `baffle_nemochonk_v15.jinja` directly inside `BaffleMistralTokenizer` (`--tokenizer-mode baffle_mistral`)
-    # because Mistral's renderer rejects `--chat-template` on the CLI!
+    # because Mistral's renderer rejects `--chat-template` on the CLI; EVERY other family receives its co-optimized
+    # custom Baffle Jinja template via `--chat-template`!
     desired_serve_tpl = None if is_nemochonk else resolve_baffle_chat_template_for_family(family_spec)
+    family_tpl_fname = BAFFLE_CHAT_TEMPLATE_FILENAME_BY_FAMILY.get(family_spec.family, "baffle_sovereign_chatml.jinja")
     eff_tpl_path = (
-        Path("/tmp/baffle_deepseek_v41.jinja")
-        if (uses_deepseek_v41_tpl and chatml_template_path == Path("/tmp/sovereign_chatml.jinja"))
+        Path(f"/tmp/{family_tpl_fname}")
+        if chatml_template_path == Path("/tmp/sovereign_chatml.jinja")
+        and family_spec.family not in ("ripple_dense", "ripple_instruct")
         else chatml_template_path
     )
     if serving_merged and desired_serve_tpl and (Path(local_model_dir) / "chat_template.jinja").is_file():
@@ -1577,7 +1583,7 @@ def build_vllm_chat_payload(
     bad_words: list[str] | None = None,
     allow_native_tools: bool = False,
     stop_token_ids: list[int] | tuple[int, ...] | None = None,
-    reasoning_effort: str = "low",
+    reasoning_effort: str | None = None,
     chat_template_kwargs: dict[str, Any] | None = None,
     stream: bool = False,
     guided_protocol: bool = False,
@@ -1594,24 +1600,26 @@ def build_vllm_chat_payload(
     Always pass integer `stop_token_ids` resolved from atomic special tokens via `resolve_chatml_stop_token_ids()`.
     """
     is_nemochonk = family_spec.family == "nemochonk_moe"
+    is_muse_glimmer = family_spec.family == "muse_glimmer"
     raw_mistral_tok = is_nemochonk and os.environ.get("BAFFLE_RAW_MISTRAL_TOKENIZER", "").strip().lower() in ("1", "true", "yes")
     uses_sovereign_jinja = bool(
         family_spec.inject_sovereign_chatml or getattr(family_spec, "use_sovereign_template_on_lora", False)
     )
     norm_harness_kw = normalize_harness_template_kwargs(chat_template_kwargs)
-    # `baffle_nemochonk_v15.jinja` synthesizes `<harness_mode ... />` natively inside `[SYSTEM_PROMPT]`
+    # `baffle_nemochonk_v15.jinja` and `baffle_muse_glimmer.jinja` synthesize `<harness_mode ... />` natively inside system
     eff_messages = (
         messages
-        if (uses_sovereign_jinja or (is_nemochonk and not raw_mistral_tok))
+        if (uses_sovereign_jinja or is_muse_glimmer or (is_nemochonk and not raw_mistral_tok))
         else apply_harness_mode_to_messages(messages, norm_harness_kw)
     )
 
     chat_tpl_kw: dict[str, Any] = {}
     top_level_reasoning_effort: str | None = None
+    fallback_re = getattr(family_spec, "default_reasoning_effort", None) or "low"
     raw_re = (
         chat_template_kwargs.get("reasoning_effort")
         if isinstance(chat_template_kwargs, dict) and chat_template_kwargs.get("reasoning_effort") is not None
-        else reasoning_effort
+        else (reasoning_effort if reasoning_effort is not None else fallback_re)
     )
     eff_re = str(raw_re if raw_re is not None else "").strip().lower()
     if is_nemochonk:
@@ -1621,13 +1629,19 @@ def build_vllm_chat_payload(
             chat_tpl_kw["reasoning_effort"] = nc_eff
             if nc_zero_cot and "enable_thinking" not in norm_harness_kw:
                 chat_tpl_kw["enable_thinking"] = False
+    elif is_muse_glimmer:
+        mg_eff, mg_zero_cot = normalize_muse_glimmer_reasoning_effort(raw_re)
+        top_level_reasoning_effort = mg_eff
+        chat_tpl_kw["reasoning_effort"] = mg_eff
+        if mg_zero_cot and "enable_thinking" not in norm_harness_kw:
+            chat_tpl_kw["enable_thinking"] = False
     elif family_spec.supports_reasoning_effort_kwarg:
         if isinstance(raw_re, int) and not isinstance(raw_re, bool) and 0 <= raw_re <= 100:
             chat_tpl_kw["reasoning_effort"] = raw_re
         elif eff_re.isdigit() and 0 <= int(eff_re) <= 100:
             chat_tpl_kw["reasoning_effort"] = int(eff_re)
         else:
-            chat_tpl_kw["reasoning_effort"] = eff_re or "low"
+            chat_tpl_kw["reasoning_effort"] = eff_re or fallback_re
     elif family_spec.supports_enable_thinking_kwarg:
         if eff_re in ("minimal", "none"):
             chat_tpl_kw["enable_thinking"] = False
@@ -1637,7 +1651,7 @@ def build_vllm_chat_payload(
     continue_final_msg = False
     if uses_sovereign_jinja and norm_harness_kw:
         chat_tpl_kw.update(norm_harness_kw)
-    elif is_nemochonk and not raw_mistral_tok:
+    elif (is_nemochonk and not raw_mistral_tok) or is_muse_glimmer:
         for _nc_k in (
             "enable_thinking",
             "drop_thinking",
@@ -1656,10 +1670,11 @@ def build_vllm_chat_payload(
     else:
         if family_spec.supports_enable_thinking_kwarg and "enable_thinking" in norm_harness_kw:
             chat_tpl_kw["enable_thinking"] = norm_harness_kw["enable_thinking"]
-        if family_spec.family == "deepseek_frontier":
-            for _ds_k in ("drop_thinking", "tail_turn_mode", "turn_role", "turn_lens", "agentic_mode", "allow_dsml"):
-                if _ds_k in norm_harness_kw:
-                    chat_tpl_kw[_ds_k] = norm_harness_kw[_ds_k]
+        for _ag_k in ("drop_thinking", "tail_turn_mode", "turn_role", "turn_lens", "agentic_mode"):
+            if _ag_k in norm_harness_kw:
+                chat_tpl_kw[_ag_k] = norm_harness_kw[_ag_k]
+        if family_spec.family == "deepseek_frontier" and "allow_dsml" in norm_harness_kw:
+            chat_tpl_kw["allow_dsml"] = norm_harness_kw["allow_dsml"]
         pf_think = norm_harness_kw.get("prefill_thinking") or ""
         pf_asst = norm_harness_kw.get("prefill_assistant") or ""
         if pf_think or pf_asst:
@@ -1676,11 +1691,21 @@ def build_vllm_chat_payload(
                         "wo_eos": True,
                     },
                 ]
+                continue_final_msg = True
+                chat_tpl_kw.pop("enable_thinking", None)
+            elif family_spec.family in ("ergo_moe", "inkling2", "inkling2_varloop", "gemma"):
+                # Custom Baffle Jinja templates for Ergo, Inkling-2, and Gemma-4 render native channel
+                # prefills (`<ctrl1>...<ctrl2>`, `<|content_thinking|>...`, `<|channel>thought...`) via kwargs!
+                if pf_think:
+                    chat_tpl_kw["prefill_thinking"] = pf_think
+                if pf_asst:
+                    chat_tpl_kw["prefill_assistant"] = pf_asst
+                chat_tpl_kw.pop("enable_thinking", None)
             else:
                 asst_prefix = (f"<think>\n{pf_think}\n</think>\n" if pf_think else "") + pf_asst
                 eff_messages = [*eff_messages, {"role": "assistant", "content": asst_prefix}]
-            continue_final_msg = True
-            chat_tpl_kw.pop("enable_thinking", None)
+                continue_final_msg = True
+                chat_tpl_kw.pop("enable_thinking", None)
 
     if raw_mistral_tok:
         chat_tpl_kw = {}

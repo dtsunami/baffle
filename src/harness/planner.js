@@ -87,12 +87,70 @@ export const BF_OPS_SPEC = {
   'session.name': { required: ['name'], optional: [] },
 };
 
+const OP_ALIASES = {
+  bash: 'shell',
+  execute_bash: 'shell',
+  run_command: 'shell',
+  exec_command: 'shell',
+  read_file: 'read',
+  view_file: 'read',
+  write_file: 'write',
+  create_file: 'write',
+  edit: 'replace',
+  edit_file: 'replace',
+  str_replace: 'replace',
+  replace_in_file: 'replace',
+  list_dir: 'list',
+  list_directory: 'list',
+  ls: 'list',
+};
+
 const FIELD_ALIASES = {
   text: 'pattern',
+  query: 'pattern',
   command: 'cmd',
+  script: 'cmd',
   src: 'from',
+  source: 'from',
+  dest: 'to',
   destination: 'to',
   title: 'name',
+  file_path: 'path',
+  filePath: 'path',
+  filename: 'path',
+  file: 'path',
+  absolute_path: 'path',
+  directory: 'path',
+  dir: 'path',
+  content: 'text',
+  contents: 'text',
+  data: 'text',
+  old_string: 'old',
+  old_str: 'old',
+  oldText: 'old',
+  old_text: 'old',
+  new_string: 'new',
+  new_str: 'new',
+  newText: 'new',
+  new_text: 'new',
+  replace_all: 'all',
+  replaceAll: 'all',
+  limit: 'max',
+  max_results: 'max',
+  workdir: 'cwd',
+};
+
+const HUNK_ALIASES = {
+  old_string: 'old',
+  old_str: 'old',
+  oldText: 'old',
+  old_text: 'old',
+  new_string: 'new',
+  new_str: 'new',
+  newText: 'new',
+  new_text: 'new',
+  replace_all: 'all',
+  replaceAll: 'all',
 };
 
 export function normalizeBfBatch(rawOps) {
@@ -104,22 +162,65 @@ export function normalizeBfBatch(rawOps) {
       errors.push({ index: i, op: 'unknown', message: 'each op must be a JSON object' });
       return;
     }
-    const opName = raw.op;
+    const rawOpName = typeof raw.op === 'string' ? raw.op.trim() : raw.op;
+    const opName =
+      typeof rawOpName === 'string' && !BF_OPS_SPEC[rawOpName] && OP_ALIASES[rawOpName.toLowerCase()]
+        ? OP_ALIASES[rawOpName.toLowerCase()]
+        : rawOpName;
     if (!opName || !BF_OPS_SPEC[opName]) {
       errors.push({
         index: i,
-        op: String(opName || 'missing'),
-        message: `unknown op "${opName}". Allowed: ${Object.keys(BF_OPS_SPEC).join(', ')}`,
+        op: String(rawOpName || 'missing'),
+        message: `unknown op "${rawOpName}". Allowed: ${Object.keys(BF_OPS_SPEC).join(', ')}`,
       });
       return;
     }
 
     const spec = BF_OPS_SPEC[opName];
     const allowed = new Set([...spec.required, ...spec.optional]);
+    const expectedSignature = [
+      ...spec.required.map((f) => `${f} (required)`),
+      ...spec.optional.map((f) => `${f} (optional)`),
+    ].join(', ');
     const norm = { op: opName };
+    const rest = { ...raw };
+    delete rest.op;
 
-    for (const [k, v] of Object.entries(raw)) {
-      if (k === 'op') continue;
+    if (
+      opName === 'read' &&
+      rest.lines === undefined &&
+      (rest.offset !== undefined ||
+        rest.start_line !== undefined ||
+        rest.end_line !== undefined ||
+        rest.limit !== undefined ||
+        rest.max_lines !== undefined)
+    ) {
+      const startRaw = rest.offset ?? rest.start_line ?? 1;
+      const start = typeof startRaw === 'string' && /^\d+$/.test(startRaw) ? Number(startRaw) : startRaw;
+      const endRaw = rest.end_line;
+      const limRaw = rest.limit ?? rest.max_lines;
+      const lim = typeof limRaw === 'string' && /^\d+$/.test(limRaw) ? Number(limRaw) : limRaw;
+      const end =
+        endRaw !== undefined
+          ? typeof endRaw === 'string' && /^\d+$/.test(endRaw)
+            ? Number(endRaw)
+            : endRaw
+          : Number.isInteger(start) && Number.isInteger(lim) && lim > 0
+            ? start + lim - 1
+            : Number.isInteger(start)
+              ? start + 1999
+              : undefined;
+      if (start !== undefined && end !== undefined) {
+        rest.lines = [start, end];
+        delete rest.offset;
+        delete rest.start_line;
+        delete rest.end_line;
+        delete rest.limit;
+        delete rest.max_lines;
+      }
+    }
+
+    for (const [k, v] of Object.entries(rest)) {
       const key = allowed.has(k)
         ? k
         : FIELD_ALIASES[k] && allowed.has(FIELD_ALIASES[k])
@@ -129,16 +230,35 @@ export function normalizeBfBatch(rawOps) {
         errors.push({
           index: i,
           op: opName,
-          message: `op "${opName}" has unknown field "${k}". Allowed: ${[...allowed].join(', ')}`,
+          message: `op "${opName}" has unknown field "${k}". ${opName} takes: ${expectedSignature} (Allowed: ${[...allowed].join(', ')})`,
         });
         return;
       }
+      if (key !== k && rest[key] !== undefined) continue;
       norm[key] = v;
+    }
+
+    if (opName === 'replace' && Array.isArray(norm.edits)) {
+      norm.edits = norm.edits.map((h) => {
+        if (!h || typeof h !== 'object' || Array.isArray(h)) return h;
+        const nh = {};
+        for (const [hk, hv] of Object.entries(h)) {
+          const target =
+            !['old', 'new', 'all', 'regex'].includes(hk) && HUNK_ALIASES[hk] ? HUNK_ALIASES[hk] : hk;
+          if (target !== hk && h[target] !== undefined) continue;
+          nh[target] = hv;
+        }
+        return nh;
+      });
     }
 
     for (const req of spec.required) {
       if (norm[req] === undefined || norm[req] === null || norm[req] === '') {
-        errors.push({ index: i, op: opName, message: `op "${opName}" requires "${req}"` });
+        errors.push({
+          index: i,
+          op: opName,
+          message: `op "${opName}" requires "${req}". ${opName} takes: ${expectedSignature}`,
+        });
         return;
       }
     }

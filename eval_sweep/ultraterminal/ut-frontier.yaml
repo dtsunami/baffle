@@ -1,0 +1,96 @@
+# ============================================================================
+# Baffle Forge × UltraTerminal Benchmark Configuration (`ut-bench`)
+# ============================================================================
+# Usage:
+#   1. Run benchmark from this YAML file:
+#        node ./bin/baffle.js forge ut-bench --config ./ut-bench.yaml
+#
+#   2. Override ANY setting from the command line (CLI runargs ALWAYS take precedence!):
+#        node ./bin/baffle.js forge ut-bench --config ./ut-bench.yaml --tag exp-v3 --concurrency 24
+#        node ./bin/baffle.js forge ut-bench --config ./ut-bench.yaml -m nemochonk-nano@1xb200 --suite smoke5
+#
+#   3. Regenerate / snapshot effective CLI args + defaults into a new YAML file:
+#        node ./bin/baffle.js forge ut-bench --pool frontier --tag v3 --dump-yaml ./ut-frontier.yaml
+# ============================================================================
+
+# ── 1. Experiment Identity & Benchmark Suite ────────────────────────────────
+# Experiment tag isolating run artifacts under `<out_dir>/runs/<suite>_<tag>_<model>/`
+# and `<out_dir>/leaderboard_<suite>_<tag>.json` ("" = untagged default namespace).
+tag: v2-baked-harness
+
+# Benchmark suite to evaluate:
+#   - det75  : 75 deterministic offline tasks (30 SmolDataEnvs + 25 TermGrade + 20 SETA; $0 judge API)
+#   - dev100 : Full 100-task held-out panel (det75 + 25 DataWorld-Bench rubric tasks)
+#   - smoke5 : 5 stratified smoke tasks for fast end-to-end verification
+suite: det75
+
+# Directory storing exported UltraTerminal manifests, per-model run checkpoints, and leaderboards.
+out_dir: eval_sweep/ultraterminal
+
+# Optional custom JSONL manifest path ("" = auto-select `ut_det_75.jsonl` / `ut_dev_panel_100.jsonl` / `ut_smoke_5.jsonl` from `suite`).
+manifest: ""
+
+# ── 2. Target Open-Weight Models & Hardware Pool ────────────────────────────
+# Named model pool used when `models` below is empty (`[]`):
+#   - nemochonk : NemoChonk-Nano-95B (1xb200) + NemoChonk-Flash-422B (4xb200)
+#   - muse      : Muse-Glimmer-1.5-30B BF16 (1xb200 + DFlash-2 k=15)
+#   - tier1     : Muse-Glimmer-1.5-30B, Inkling-2-Mini, AREX-2, Qwen3.6-35B-A3B, NemoChonk-Nano-95B (1xb200), Ripple-65B-Preview (1xb300)
+#   - frontier  : Muse-Glimmer-1.5-30B (1xb200), NemoChonk-Nano-95B (1xb200), NemoChonk-Flash-422B (4xb200), DeepSeek-V4.1-Flash-1214 (4xb200), Ripple-65B-Preview (1xb300), Ergo (4xb200)
+pool: frontier
+
+# Explicit model list (`<alias_or_hf_repo>@<gpu_preset>`).
+# When non-empty, `models` overrides `pool`. CLI `-m / --models` or `--pool` overrides both!
+models: []
+# Active targets resolved from pool 'frontier':
+#   - meta-models/Muse-Glimmer-1.5-30B@1xb200
+#   - mistralai/NemoChonk-Nano-95B-A7B-Preview@1xb200
+#   - mistralai/NemoChonk-Flash-422B-A24B-Preview@4xb200
+#   - deepseek-ai/DeepSeek-V4.1-Flash-1214@4xb200
+#   - ricursiveAI/Ripple-65B-Preview@1xb300
+#   - Amazon-FMR/Ergo@4xb200
+
+# Optional LoRA / merged checkpoint name on `baffle-hf-cache` (`null` = model default, `"none"` = force stock base weights).
+lora: null
+
+# ── 3. Baffle Harness, Sampling & Reasoning Controls ────────────────────────
+# Concurrent air-gapped Harbor task sandboxes sharing the ephemeral vLLM GPU worker (`1..64`).
+concurrency: 16
+
+# Maximum `bf_ops` + `tx` + `shell` turns per task (`1..60`; UltraTerminal best practice: `30`).
+max_turns: 30
+
+# Per-turn output token ceiling (`2048..65536`; UltraTerminal best practice: >= `24576` to prevent CoT truncation).
+max_tokens: 24576
+
+# Sampling temperature override (`null` = use calibrated model profile default, e.g. `1.0` on NemoChonk w/ `min_p=0.005`, `0.2` on DS-1214).
+temperature: null
+
+# Reasoning effort override (`null` = model default, or `low` | `high` | `max` | `none`).
+reasoning_effort: null
+
+# Agentic execution mode: `solo` (single stream) or `boost` (Multi-Trunk KV-Forest parallel CoW verification).
+agentic: solo
+boost_trunks: 4
+boost_leaves: 4
+
+# Native tool-call ablation (`false` = mask vendor tool tokens via `bad_words`; `true` = allow & transpile `[TOOL_CALLS]` / `<｜DSML｜>` -> `bf_ops`).
+allow_native_tools: false
+
+# ── 4. Sandbox Runner, Checkpointing & Output Formatting ────────────────────
+# Task sandbox backend: `modal-sandbox` (0 local Docker, `block_network=True` on Modal CPU) or `baremetal` (Linux `unshare -rn`).
+runner: modal-sandbox
+
+# Cap number of tasks evaluated from the suite (`0` = run full suite).
+limit: 0
+
+# Ignore cached `results.jsonl` checkpoints and re-evaluate all tasks from scratch (`false` = resume completed non-void tasks).
+fresh: false
+
+# Run the $0-GPU UT-PC-3 Harbor sandbox calibration self-test (`No-Op=0.0`, `Oracle=1.0`, `AirGap=BLOCK`) instead of LLM benchmarking.
+self_test: false
+
+# Disable interactive Ink TUI dashboard (`true` = stream plain line logs to stderr).
+plain: false
+
+# Emit machine-readable JSON leaderboard to stdout on completion.
+json: false

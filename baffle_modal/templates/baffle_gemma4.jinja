@@ -1,0 +1,90 @@
+{#- Baffle Custom Agentic Chat Template for `google/gemma-4-31b-it` (`baffle_gemma4.jinja`).
+    Co-optimized with vLLM (`--reasoning-parser gemma4`) & Baffle (`bf_ops` + CoW `tx`). -#}
+{%- set enable_thinking = enable_thinking if (enable_thinking is defined and enable_thinking is not none) else true -%}
+{%- set drop_thinking = drop_thinking if drop_thinking is defined else true -%}
+{{- bos_token if (bos_token is defined and bos_token) else '' -}}
+{%- macro plain_text(c) -%}
+    {%- if c is string -%}{{- c -}}
+    {%- elif c is iterable and c is not mapping -%}
+        {%- for p in c -%}
+            {%- if p is string -%}{{- p -}}
+            {%- elif p is mapping and p.get('text') is string -%}{{- p.get('text') -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+{%- set has_leading_sys = (messages | length > 0) and (messages[0]['role'] in ['system', 'developer']) -%}
+{%- set raw_sys_0 = (plain_text(messages[0]['content']) | trim) if has_leading_sys else '' -%}
+{%- set loop_messages = messages[1:] if has_leading_sys else messages -%}
+
+{%- if enable_ops is defined and enable_ops is not none -%}{%- set eff_ops = true if enable_ops else false -%}
+{%- elif enable_da_ops is defined and enable_da_ops is not none -%}{%- set eff_ops = true if enable_da_ops else false -%}
+{%- elif enable_bf_ops is defined and enable_bf_ops is not none -%}{%- set eff_ops = true if enable_bf_ops else false -%}
+{%- else -%}{%- set eff_ops = ('# The bf_ops protocol' in raw_sys_0 or '# The da_ops protocol' in raw_sys_0 or '```bf_ops' in raw_sys_0 or '```da_ops' in raw_sys_0) -%}{%- endif -%}
+
+{%- if enable_tx is defined and enable_tx is not none -%}{%- set eff_tx = true if enable_tx else false -%}
+{%- elif code_mode is defined and code_mode is not none -%}{%- set eff_tx = true if code_mode else false -%}
+{%- else -%}{%- set eff_tx = ('Code Mode (`tx` op' in raw_sys_0) -%}{%- endif -%}
+
+{%- if enable_engineer is defined and enable_engineer is not none -%}{%- set eff_eng = true if enable_engineer else false -%}
+{%- elif engineer_mode is defined and engineer_mode is not none -%}{%- set eff_eng = true if engineer_mode else false -%}
+{%- else -%}{%- set eff_eng = ('Engineer mode:' in raw_sys_0 or 'Next Steps' in raw_sys_0) -%}{%- endif -%}
+
+{%- set eff_ag = (agentic_mode if (agentic_mode is defined and agentic_mode) else '') -%}
+{%- set eff_role = (turn_role if (turn_role is defined and turn_role) else '') -%}
+{%- set eff_lens = (turn_lens if (turn_lens is defined and turn_lens) else '') -%}
+{%- set use_tail_mode = (tail_turn_mode is defined and tail_turn_mode) or (eff_role != '') or (eff_lens != '') or (eff_ag in ['boost', 'shard']) -%}
+{%- set any_kw = (enable_ops is defined) or (enable_tx is defined) or (code_mode is defined) or (enable_engineer is defined) or (eff_ag != '') -%}
+{%- set emit_harness_tag = any_kw or eff_ops or eff_tx or eff_eng -%}
+
+{%- if enable_thinking or has_leading_sys or emit_harness_tag -%}
+    {{- '<|turn>system\n' -}}
+    {%- if enable_thinking or use_tail_mode -%}{{- '<|think|>\n' -}}{%- endif -%}
+    {%- if emit_harness_tag and '<harness_mode ' not in raw_sys_0 -%}
+        {{- '<harness_mode ops="' ~ ('enabled' if eff_ops else 'disabled') ~ '" tx="' ~ ('enabled' if eff_tx else 'disabled') ~ '" engineer="' ~ ('enabled' if eff_eng else 'disabled') ~ '"' ~ (' agentic="' ~ eff_ag ~ '"' if eff_ag else '') ~ ' />' -}}
+        {%- if raw_sys_0 -%}{{- '\n\n' ~ raw_sys_0 -}}{%- endif -%}
+    {%- else -%}
+        {{- raw_sys_0 -}}
+    {%- endif -%}
+    {{- '<turn|>\n' -}}
+{%- endif -%}
+
+{%- set ep = namespace(last_human_idx=-1, last_user_idx=-1) -%}
+{%- for m in loop_messages -%}
+    {%- if m['role'] == 'user' -%}
+        {%- set ep.last_user_idx = loop.index0 -%}
+        {%- set utxt = plain_text(m.get('content')) | trim -%}
+        {%- if ('```bf_results' not in utxt) and ('```da_results' not in utxt) and (not utxt.startswith('Results of your bf_ops batch')) and (not utxt.startswith('Results of your da_ops batch')) -%}
+            {%- set ep.last_human_idx = loop.index0 -%}
+        {%- endif -%}
+    {%- endif -%}
+{%- endfor -%}
+
+{%- for message in loop_messages -%}
+    {%- set idx = loop.index0 -%}
+    {%- set role = 'model' if message['role'] == 'assistant' else message['role'] -%}
+    {{- '<|turn>' ~ role ~ '\n' -}}
+    {%- set keep_cot = (not drop_thinking) or (idx > ep.last_human_idx) -%}
+    {%- set thinking_text = (message.get('reasoning_content') or message.get('reasoning')) if keep_cot else none -%}
+    {%- if role == 'model' and thinking_text -%}
+        {{- '<|channel>thought\n' ~ thinking_text ~ '\n<channel|>' -}}
+    {%- endif -%}
+    {%- set body = plain_text(message.get('content')) | trim -%}
+    {%- if role == 'user' and use_tail_mode and idx == ep.last_user_idx -%}
+        {%- set body = body ~ '\n<turn_mode think="' ~ ('on' if enable_thinking else 'off') ~ '" role="' ~ (eff_role if eff_role else 'candidate') ~ '"' ~ (' lens="' ~ eff_lens ~ '"' if eff_lens else '') ~ ' />' -%}
+    {%- endif -%}
+    {{- body -}}
+    {%- if not message.get('wo_eos', false) -%}{{- '<turn|>\n' -}}{%- endif -%}
+{%- endfor -%}
+
+{%- if add_generation_prompt -%}
+    {{- '<|turn>model\n' -}}
+    {%- if prefill_thinking is defined and prefill_thinking -%}
+        {{- '<|channel>thought\n' ~ prefill_thinking ~ '\n<channel|>' -}}
+    {%- elif not enable_thinking -%}
+        {{- '<|channel>thought\n<channel|>' -}}
+    {%- endif -%}
+    {%- if prefill_assistant is defined and prefill_assistant -%}
+        {{- prefill_assistant -}}
+    {%- endif -%}
+{%- endif -%}

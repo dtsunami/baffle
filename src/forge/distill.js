@@ -190,6 +190,8 @@ export const SOVEREIGN_TEACHER_POOLS = {
   // Mistral 5 NemoChonk Nano (95B/A7B single-GPU TP=1) & Flash (422B/A24B TP=4) sovereign teachers
   nemochonk_nano: [{ model: 'mistralai/NemoChonk-Nano-95B-A7B-Preview', gpu: '1xb200' }],
   nemochonk: [{ model: 'mistralai/NemoChonk-Flash-422B-A24B-Preview', gpu: '4xb200' }],
+  // Meta Muse-Glimmer-1.5-30B BF16 single-GPU Blackwell teacher (74.1% DeepSWE v1.1, 65.0% AutomationBench)
+  muse_glimmer: [{ model: 'meta-models/Muse-Glimmer-1.5-30B', gpu: '1xb200' }],
   // Dual-frontier Best-of-K + natural cDPO sweep pairing DeepSeek-V4.1-Flash-1214 and Ergo 1.1T on 4xB200
   frontier: [
     { model: 'deepseek-ai/DeepSeek-V4.1-Flash-1214', gpu: '4xb200' },

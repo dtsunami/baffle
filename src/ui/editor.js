@@ -986,8 +986,14 @@ function inkKeyToEvent(input, key) {
   if (key.escape) return { type: 'escape' };
   if (key.leftArrow) return { type: key.ctrl || key.meta ? 'wordLeft' : 'left' };
   if (key.rightArrow) return { type: key.ctrl || key.meta ? 'wordRight' : 'right' };
-  if (key.upArrow) return { type: 'up' };
-  if (key.downArrow) return { type: 'down' };
+  if (key.upArrow) {
+    if (key.meta) return { type: 'budgetStep', target: key.shift || key.ctrl ? 'out' : 'think', dir: 'up' };
+    return { type: 'up' };
+  }
+  if (key.downArrow) {
+    if (key.meta) return { type: 'budgetStep', target: key.shift || key.ctrl ? 'out' : 'think', dir: 'down' };
+    return { type: 'down' };
+  }
   if (key.pageUp) return { type: 'pageUp' };
   if (key.pageDown) return { type: 'pageDown' };
   if (key.home) return { type: 'home' };
@@ -996,6 +1002,19 @@ function inkKeyToEvent(input, key) {
     return { type: key.meta || key.ctrl ? 'deleteWordBack' : 'backspace' };
   }
   if (key.ctrl && input) return { type: 'ctrl', key: input.toLowerCase() };
+  if (key.meta && (input === '=' || input === '+')) {
+    return { type: 'budgetStep', target: key.ctrl ? 'out' : 'think', dir: 'up' };
+  }
+  if (key.meta && (input === '-' || input === '_')) {
+    return { type: 'budgetStep', target: key.ctrl ? 'out' : 'think', dir: 'down' };
+  }
+  if (key.meta && (input === '.' || input === '>')) {
+    return { type: 'budgetStep', target: 'out', dir: 'up' };
+  }
+  if (key.meta && (input === ',' || input === '<')) {
+    return { type: 'budgetStep', target: 'out', dir: 'down' };
+  }
+  if (key.meta && (input === 'a' || input === 'A')) return { type: 'actNow', via: 'key' };
   if (key.meta && input === 'b') return { type: 'wordLeft' };
   if (key.meta && input === 'f') return { type: 'wordRight' };
   if (key.meta && input === 'd') return { type: 'deleteWordForward' };
