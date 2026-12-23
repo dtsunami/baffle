@@ -1,0 +1,130 @@
+{
+  "model": "meta-models/Muse-Glimmer-1.5-30B",
+  "gpu": "1xb200",
+  "lora": null,
+  "tag": "v3-dflash15",
+  "spinupSec": 111.6,
+  "totalTasks": 5,
+  "validTasks": 5,
+  "voidTasks": 0,
+  "voidRatePct": 0,
+  "det75Count": 5,
+  "det75Solved": 4,
+  "det75PassAt1": 80,
+  "dataworld25Score": null,
+  "overallScore": 80,
+  "medianTurns": 16,
+  "meanOutTokens": 11431,
+  "txRatePct": 40,
+  "gpuWallSec": 281,
+  "gpuCostUsd": 0.58,
+  "byStratum": {
+    "smoldataenvs": {
+      "count": 1,
+      "solved": 1,
+      "rewardSum": 1
+    },
+    "traj2envs_rl": {
+      "count": 1,
+      "solved": 1,
+      "rewardSum": 1
+    },
+    "mimo_cyber": {
+      "count": 1,
+      "solved": 1,
+      "rewardSum": 1
+    },
+    "seta_env": {
+      "count": 1,
+      "solved": 1,
+      "rewardSum": 1
+    },
+    "frontier_synth": {
+      "count": 1,
+      "solved": 0,
+      "rewardSum": 0
+    }
+  },
+  "tasks": [
+    {
+      "taskId": "0000_641_641256_qa_1",
+      "tag": "v3-dflash15",
+      "stratum": "smoldataenvs",
+      "status": "ok",
+      "voidReason": null,
+      "reward": 1,
+      "passed": true,
+      "turns": 8,
+      "inTokens": 38576,
+      "outTokens": 1412,
+      "thinkChars": 2531,
+      "usedTx": true,
+      "nativeTranspiledTurns": 0,
+      "elapsedMs": 37913
+    },
+    {
+      "taskId": "0b708fe1-5869-45f0-a499-build",
+      "tag": "v3-dflash15",
+      "stratum": "traj2envs_rl",
+      "status": "ok",
+      "voidReason": null,
+      "reward": 1,
+      "passed": true,
+      "turns": 18,
+      "inTokens": 341152,
+      "outTokens": 19847,
+      "thinkChars": 30280,
+      "usedTx": true,
+      "nativeTranspiledTurns": 0,
+      "elapsedMs": 122005
+    },
+    {
+      "taskId": "arvo_10055",
+      "tag": "v3-dflash15",
+      "stratum": "mimo_cyber",
+      "status": "ok",
+      "voidReason": null,
+      "reward": 1,
+      "passed": true,
+      "turns": 24,
+      "inTokens": 749595,
+      "outTokens": 3699,
+      "thinkChars": 5385,
+      "usedTx": false,
+      "nativeTranspiledTurns": 0,
+      "elapsedMs": 62464
+    },
+    {
+      "taskId": "ask_ubuntu__1001__d1",
+      "tag": "v3-dflash15",
+      "stratum": "seta_env",
+      "status": "ok",
+      "voidReason": null,
+      "reward": 1,
+      "passed": true,
+      "turns": 6,
+      "inTokens": 33369,
+      "outTokens": 1326,
+      "thinkChars": 1854,
+      "usedTx": false,
+      "nativeTranspiledTurns": 0,
+      "elapsedMs": 32108
+    },
+    {
+      "taskId": "build-cache-cas",
+      "tag": "v3-dflash15",
+      "stratum": "frontier_synth",
+      "status": "ok",
+      "voidReason": null,
+      "reward": 0,
+      "passed": false,
+      "turns": 16,
+      "inTokens": 485225,
+      "outTokens": 30869,
+      "thinkChars": 72108,
+      "usedTx": false,
+      "nativeTranspiledTurns": 0,
+      "elapsedMs": 161168
+    }
+  ]
+}

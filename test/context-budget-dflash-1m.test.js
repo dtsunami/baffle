@@ -468,6 +468,23 @@ describe('3. DFlash2 (k=16) fine-tune staging & 1,048,576-token (1M) context pat
     expect(spec.args).toContain('--mode');
     expect(spec.args).toContain('train');
     expect(spec.args).toContain('1048576');
+
+    // Muse-Glimmer-1.5-30B + Muse-Glimmer-1.5-30B-assistant (DFlash2 k=15) auto-resolves on 1xB200 (262k) and 1xB300 (1M)
+    const museCfg = parseForgeDflashArgs(['train', '-m', 'muse-glimmer-1.5-30b', '--lora', 'muse_glimmer_30b_bf_ops_v1']);
+    expect(museCfg.model).toBe('meta-models/Muse-Glimmer-1.5-30B');
+    expect(museCfg.draftRepo).toBe('meta-models/Muse-Glimmer-1.5-30B-assistant');
+    expect(museCfg.gpu).toBe('1xb200');
+    expect(museCfg.ctxLen).toBe(262144);
+    expect(museCfg.outName).toBe('muse_glimmer_30b_bf_ops_v1');
+
+    const museReadyB200 = computeOneMillionContextReadiness({
+      model: 'muse-glimmer-1.5-30b',
+      gpu: '1xb200',
+      ctxLen: 262144,
+      lora: 'muse_glimmer_30b_bf_ops_v1',
+    });
+    expect(museReadyB200.ok).toBe(true);
+    expect(museReadyB200.vramBudget.freeHeadroomGiB).toBeGreaterThan(100);
   });
 
   it('validates Python DFlash2 1M max_position_embeddings NVMe patching, /cache/dflash resolution, and forge_dflash AST', () => {

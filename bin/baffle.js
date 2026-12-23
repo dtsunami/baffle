@@ -26,7 +26,7 @@ USAGE
   baffle doctor [--json]           check environment, keys, vault, sandbox, audit chain & audio (also /doctor)
       --fix [-y]                   print a fix command for each failing check and run it only on explicit "y"
   baffle model teardown [--all|--dry-run|--json|<ap-...>]  destroy active Modal app instances (also baffle modal ...)
-  baffle forge <profiles|template|pathclear|dflash|ut-bench|dataset|validate|distill|rollout|cache|inspect|train|resume|merge|quantize|eval|jobs|diag>  Sovereign LoRA SFT/RFT/cDPO & UltraTerminal CLI
+  baffle forge <profiles|template|pathclear|dflash|ut-bench|harvest|dataset|validate|distill|rollout|cache|inspect|train|resume|merge|quantize|eval|jobs|diag>  Sovereign LoRA SFT/RFT/cDPO & UltraTerminal CLI
 
 OPTIONS
   -p, --print              headless stdout mode (no TUI)
@@ -1331,6 +1331,119 @@ async function main() {
     if (sub === 'pathclear' || sub === 'path-clear') {
       const { forgePathclearCli } = await import('../src/forge/index.js');
       return await forgePathclearCli(rawArgv.slice(2), { home: resolveBaffleHome() });
+    }
+    if (sub === 'harvest' || sub === 'scenarios' || sub === 'workstyle') {
+      const { harvestSessionScenarios, replayHarvestedEpisodeToDisk } = await import('../src/forge/index.js');
+      const home = resolveBaffleHome();
+      const tail = rawArgv.slice(2);
+      if (tail.includes('-h') || tail.includes('--help')) {
+        process.stdout.write(
+          `Usage:\n` +
+            `  baffle forge harvest [--out-dir <dir>] [--model <substr>] [--verified-only] [--no-ff] [--no-t0] [--limit <n>] [--json]\n` +
+            `  baffle forge harvest --replay <episodeId> --to <targetDir> [--at-turn <0|k|ff>] [--json]\n\n` +
+            `Extracts sentinel-scrubbed engineering scenarios (accessed files, file stats, unified diffs,\n` +
+            `t=0 replay + fast-forward rollout tasks, and workstyle SFT trajectories) recorded automatically\n` +
+            `across your daily-driver Baffle sessions!\n`,
+        );
+        return 0;
+      }
+      let sessionsDir = path.join(home, 'sessions');
+      let outDir = path.join(home, 'forge_data');
+      let modelFilter = '';
+      let verifiedOnly = false;
+      let includeFastForward = true;
+      let includeReplayT0 = true;
+      let maxTasks = 0;
+      let replayId = '';
+      let replayTargetDir = '';
+      let atTurn = 0;
+      let asJson = false;
+      for (let i = 0; i < tail.length; i++) {
+        const a = tail[i];
+        if (a === '--sessions-dir' && tail[i + 1]) sessionsDir = path.resolve(tail[++i]);
+        else if ((a === '--out-dir' || a === '-o') && tail[i + 1]) outDir = path.resolve(tail[++i]);
+        else if ((a === '--model' || a === '-m') && tail[i + 1]) modelFilter = tail[++i];
+        else if (a === '--verified-only') verifiedOnly = true;
+        else if (a === '--no-ff') includeFastForward = false;
+        else if (a === '--no-t0') includeReplayT0 = false;
+        else if ((a === '--limit' || a === '-n') && tail[i + 1]) maxTasks = Math.max(0, Number(tail[++i]) || 0);
+        else if (a === '--replay' && tail[i + 1]) replayId = tail[++i];
+        else if ((a === '--to' || a === '--target') && tail[i + 1]) replayTargetDir = path.resolve(tail[++i]);
+        else if ((a === '--at-turn' || a === '--turn') && tail[i + 1]) {
+          const rawT = tail[++i];
+          atTurn = rawT === 'ff' || rawT === 'post' ? 'ff' : Math.max(0, Number(rawT) || 0);
+        } else if (a === '--ff') atTurn = 'ff';
+        else if (a === '--json') asJson = true;
+      }
+
+      if (replayId) {
+        if (!replayTargetDir) {
+          process.stderr.write('`baffle forge harvest --replay <episodeId>` requires `--to <targetDir>`.\n');
+          return 2;
+        }
+        const rep = replayHarvestedEpisodeToDisk({
+          sessionsDir,
+          episodeId: replayId,
+          targetDir: replayTargetDir,
+          atTurn,
+        });
+        if (asJson) {
+          process.stdout.write(
+            JSON.stringify(
+              {
+                episodeId: rep.episodeId,
+                atTurn: rep.atTurn,
+                targetDir: replayTargetDir,
+                fileCount: Object.keys(rep.files).length,
+                files: Object.keys(rep.files),
+                stats: rep.stats,
+              },
+              null,
+              2,
+            ) + '\n',
+          );
+        } else {
+          process.stdout.write(
+            `✓ Materialized scenario ${rep.episodeId} (atTurn=${rep.atTurn}) -> ${replayTargetDir}\n` +
+              `  Files restored (${Object.keys(rep.files).length}): ${Object.keys(rep.files).slice(0, 12).join(', ')}\n`,
+          );
+        }
+        return 0;
+      }
+
+      const res = harvestSessionScenarios({
+        sessionsDir,
+        extraSessionsDirs: [path.join(home, 'imported_sessions', 'baffle')],
+        modelFilter,
+        verifiedOnly,
+        includeFastForward,
+        includeReplayT0,
+        maxTasks,
+        outDir,
+      });
+      if (asJson) {
+        const { rolloutTasks: _rt, sftRows: _sr, ...summary } = res;
+        process.stdout.write(JSON.stringify(summary, null, 2) + '\n');
+      } else {
+        process.stdout.write(
+          `✓ Harvested daily-driver engineering scenarios from ${res.scannedSessions} session(s)\n` +
+            `  Recorded episodes   : ${res.recordedEpisodesFound} (+ ${res.legacyEpisodesReconstructed} reconstructed from legacy transcripts)\n` +
+            `  Rollout tasks (t0+ff): ${res.rolloutTaskCount} -> ${res.writtenFiles?.scenariosPath}\n` +
+            `  Workstyle SFT rows  : ${res.sftRowCount} -> ${res.writtenFiles?.sftPath}\n` +
+            (res.episodes.length
+              ? `  Latest scenarios    :\n` +
+                res.episodes
+                  .slice(0, 8)
+                  .map(
+                    (e) =>
+                      `    • ${e.episodeId} [${e.model || 'unknown'}] files=${e.accessedFiles}->${e.mutatedFiles} turns=${e.turns}${e.verifiedByShell ? ' ✓test' : ''} :: ${e.promptPreview}`,
+                  )
+                  .join('\n') +
+                '\n'
+              : ''),
+        );
+      }
+      return 0;
     }
     if (sub === 'dataset') {
       const { archiveLocalSiblingSessionsToBaffle } = await import('../src/forge/index.js');

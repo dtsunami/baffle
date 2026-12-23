@@ -44,12 +44,13 @@ import {
   stopModalAppsSync,
 } from '../baffle/modal_reaper.js';
 import { extractBfOps, scanBlocks, transpileDsmlToBfOps } from '../harness/parser.js';
-import { DEFAULT_RIPPLE_INSTRUCT_ADAPTER } from '../baffle/model_specs.js';
+import { DEFAULT_RIPPLE_INSTRUCT_ADAPTER, getModelSpec } from '../baffle/model_specs.js';
 import { scoreCompletion } from './verifier.js';
 import { buildDavaiForgeSystemPrompt } from './flows.js';
 import { hashConversationMessages, canonicalizeMultilinePayloads } from './dataset.js';
 import { validateDatasetRecord } from './distill.js';
 import { harvestMoonshinerTasks } from './moonshiner_harvest.js';
+import { harvestSessionScenarios } from './session_harvest.js';
 import { harvestSyntheticCorrectionForTask } from './synthetic_corrections.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -90,6 +91,12 @@ export function buildRolloutTasks({
   moonshinerDir = '',
   moonshinerOnly = false,
   moonshinerRatio = 0.4,
+  fromSessions = false,
+  sessionsOnly = false,
+  sessionsRatio = 0.35,
+  sessionsDir = '',
+  sessionModelFilter = '',
+  verifiedSessionsOnly = false,
 } = {}) {
   const pool = [];
 
@@ -1445,43 +1452,69 @@ export function buildRolloutTasks({
     baseSelected = picked;
   }
 
-  if (!moonshinerSlice && !moonshinerOnly) {
-    return baseSelected;
-  }
+  const interleaveInto = (baseArr, extraArr) => {
+    if (!extraArr.length) return baseArr;
+    if (!baseArr.length) return [...extraArr];
+    const out = [];
+    let eIdx = 0;
+    const stride = Math.max(1, baseArr.length / Math.max(1, extraArr.length));
+    for (let i = 0; i < baseArr.length; i++) {
+      out.push(baseArr[i]);
+      while (eIdx < extraArr.length && i + 1 >= Math.floor((eIdx + 1) * stride)) {
+        out.push(extraArr[eIdx++]);
+      }
+    }
+    while (eIdx < extraArr.length) out.push(extraArr[eIdx++]);
+    return out;
+  };
 
-  const effSlice = moonshinerSlice || 'all';
-  const wantMsCount = moonshinerOnly
-    ? Math.max(1, count || 120)
-    : Math.max(1, Math.round((count || baseSelected.length) * Math.min(1, Math.max(0.05, moonshinerRatio))));
-  const msHarvest = harvestMoonshinerTasks({
-    seedsRoot: moonshinerDir || undefined,
-    slice: effSlice,
-    count: wantMsCount,
-    dialect: 'bf_ops',
-    codeMode: true,
-  });
-  if (!msHarvest.ok || msHarvest.tasks.length === 0) {
-    return moonshinerOnly ? [] : baseSelected;
-  }
-  if (moonshinerOnly) {
-    return msHarvest.tasks.slice(0, count > 0 ? count : msHarvest.tasks.length);
-  }
+  let workingPool = baseSelected;
 
-  const keepBuiltinCount = Math.max(0, (count || baseSelected.length) - msHarvest.tasks.length);
-  const builtinTrimmed =
-    keepBuiltinCount < baseSelected.length ? baseSelected.slice(0, keepBuiltinCount) : baseSelected;
-  // Interleave harvested real Moonshiner workspaces evenly across the built-in task pool
-  const combined = [];
-  let msIdx = 0;
-  const stride = Math.max(1, builtinTrimmed.length / Math.max(1, msHarvest.tasks.length));
-  for (let i = 0; i < builtinTrimmed.length; i++) {
-    combined.push(builtinTrimmed[i]);
-    while (msIdx < msHarvest.tasks.length && i + 1 >= Math.floor((msIdx + 1) * stride)) {
-      combined.push(msHarvest.tasks[msIdx++]);
+  if (moonshinerSlice || moonshinerOnly) {
+    const effSlice = moonshinerSlice || 'all';
+    const wantMsCount = moonshinerOnly
+      ? Math.max(1, count || 120)
+      : Math.max(1, Math.round((count || workingPool.length) * Math.min(1, Math.max(0.05, moonshinerRatio))));
+    const msHarvest = harvestMoonshinerTasks({
+      seedsRoot: moonshinerDir || undefined,
+      slice: effSlice,
+      count: wantMsCount,
+      dialect: 'bf_ops',
+      codeMode: true,
+    });
+    if (moonshinerOnly) {
+      workingPool = msHarvest.ok
+        ? msHarvest.tasks.slice(0, count > 0 ? count : msHarvest.tasks.length)
+        : [];
+    } else if (msHarvest.ok && msHarvest.tasks.length > 0) {
+      const keepCount = Math.max(0, (count || workingPool.length) - msHarvest.tasks.length);
+      const trimmed = keepCount < workingPool.length ? workingPool.slice(0, keepCount) : workingPool;
+      workingPool = interleaveInto(trimmed, msHarvest.tasks);
     }
   }
-  while (msIdx < msHarvest.tasks.length) combined.push(msHarvest.tasks[msIdx++]);
-  return combined;
+
+  if (fromSessions || sessionsOnly) {
+    const effSessionsRoot = sessionsDir || path.join(resolveBaffleHome(), 'sessions');
+    const wantSessCount = sessionsOnly
+      ? Math.max(1, count || 240)
+      : Math.max(1, Math.round((count || workingPool.length) * Math.min(1, Math.max(0.05, sessionsRatio))));
+    const sessHarvest = harvestSessionScenarios({
+      sessionsDir: effSessionsRoot,
+      modelFilter: sessionModelFilter,
+      verifiedOnly: verifiedSessionsOnly,
+      maxTasks: wantSessCount,
+    });
+    if (sessionsOnly) {
+      return count > 0 ? sessHarvest.rolloutTasks.slice(0, count) : sessHarvest.rolloutTasks;
+    }
+    if (sessHarvest.rolloutTasks.length > 0) {
+      const keepCount = Math.max(0, (count || workingPool.length) - sessHarvest.rolloutTasks.length);
+      const trimmed = keepCount < workingPool.length ? workingPool.slice(0, keepCount) : workingPool;
+      workingPool = interleaveInto(trimmed, sessHarvest.rolloutTasks);
+    }
+  }
+
+  return workingPool;
 }
 
 /**
@@ -1953,13 +1986,16 @@ export function parseForgeRolloutArgs(argv = [], { home = resolveBaffleHome() } 
   const dataDir = path.join(home, 'forge_data');
   let modelRaw = 'ripple-65b-preview';
   let lora = DEFAULT_RIPPLE_INSTRUCT_ADAPTER;
+  let explicitLora = false;
   let gpu = '';
   let count = 400;
   let samples = 6;
   let concurrency = 48;
   let maxTokens = 4096;
+  let explicitMaxTokens = false;
   let temperature = null;
   let reasoningEffort = 'low';
+  let explicitEffort = false;
   let allowDsml = false;
   let replayRatio = 0.35;
   let replayFile = path.join(dataDir, 'sft_tx_64ctx.jsonl');
@@ -1971,6 +2007,12 @@ export function parseForgeRolloutArgs(argv = [], { home = resolveBaffleHome() } 
   let moonshinerDir = '';
   let moonshinerOnly = false;
   let moonshinerRatio = 0.4;
+  let fromSessions = false;
+  let sessionsOnly = false;
+  let sessionsRatio = 0.35;
+  let sessionsDir = path.join(home, 'sessions');
+  let sessionModelFilter = '';
+  let verifiedSessionsOnly = false;
   let logprobsTopK = 0;
   let logprobsDir = '';
   let syntheticCorrections = false;
@@ -1985,15 +2027,24 @@ export function parseForgeRolloutArgs(argv = [], { home = resolveBaffleHome() } 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '-m' || a === '--model') modelRaw = argv[++i] || modelRaw;
-    else if (a === '--lora' || a === '--adapter' || a === '--checkpoint') lora = argv[++i] ?? '';
-    else if (a === '--base') lora = '';
-    else if (a === '--gpu' || a === '--modal') gpu = argv[++i] || gpu;
+    else if (a === '--lora' || a === '--adapter' || a === '--checkpoint') {
+      lora = argv[++i] ?? '';
+      explicitLora = true;
+    } else if (a === '--base') {
+      lora = '';
+      explicitLora = true;
+    } else if (a === '--gpu' || a === '--modal') gpu = argv[++i] || gpu;
     else if (a === '--count' || a === '-n') count = Math.max(1, Number(argv[++i] || count));
     else if (a === '-k' || a === '--samples' || a === '--k') samples = Math.max(1, Number(argv[++i] || samples));
     else if (a === '--concurrency') concurrency = Math.max(1, Number(argv[++i] || concurrency));
-    else if (a === '--max-tokens') maxTokens = Math.max(512, Number(argv[++i] || maxTokens));
-    else if (a === '--temp' || a === '--temperature') temperature = Number(argv[++i]);
-    else if (a === '--effort' || a === '--reasoning-effort') reasoningEffort = String(argv[++i] || reasoningEffort).trim();
+    else if (a === '--max-tokens') {
+      maxTokens = Math.max(512, Number(argv[++i] || maxTokens));
+      explicitMaxTokens = true;
+    } else if (a === '--temp' || a === '--temperature') temperature = Number(argv[++i]);
+    else if (a === '--effort' || a === '--reasoning-effort') {
+      reasoningEffort = String(argv[++i] || reasoningEffort).trim();
+      explicitEffort = true;
+    }
     else if (a === '--allow-dsml') allowDsml = true;
     else if (a === '--replay-ratio') replayRatio = Math.min(0.8, Math.max(0, Number(argv[++i] ?? replayRatio)));
     else if (a === '--replay-file') replayFile = argv[++i] || replayFile;
@@ -2015,6 +2066,23 @@ export function parseForgeRolloutArgs(argv = [], { home = resolveBaffleHome() } 
     } else if (a === '--moonshiner-ratio') {
       moonshinerRatio = Math.min(1, Math.max(0.05, Number(argv[++i] ?? moonshinerRatio)));
       if (!moonshinerSlice) moonshinerSlice = 'all';
+    } else if (a === '--from-sessions' || a === '--workstyle') {
+      fromSessions = true;
+    } else if (a === '--sessions-only' || a === '--workstyle-only') {
+      fromSessions = true;
+      sessionsOnly = true;
+    } else if (a === '--sessions-ratio' || a === '--workstyle-ratio') {
+      fromSessions = true;
+      sessionsRatio = Math.min(1, Math.max(0.05, Number(argv[++i] ?? sessionsRatio)));
+    } else if (a === '--sessions-dir') {
+      fromSessions = true;
+      sessionsDir = path.resolve(argv[++i] || sessionsDir);
+    } else if (a === '--teacher-model' || a === '--session-model') {
+      fromSessions = true;
+      sessionModelFilter = String(argv[++i] || '').trim();
+    } else if (a === '--verified-sessions-only' || a === '--verified-only') {
+      fromSessions = true;
+      verifiedSessionsOnly = true;
     } else if (a === '--logprobs-topk' || a === '--logprobs') {
       const rawK = argv[i + 1] && !argv[i + 1].startsWith('-') ? Number(argv[++i]) : 64;
       logprobsTopK = Math.max(1, Math.min(256, Math.trunc(rawK || 64)));
@@ -2031,6 +2099,19 @@ export function parseForgeRolloutArgs(argv = [], { home = resolveBaffleHome() } 
   }
 
   const model = resolveHfModelId(modelRaw);
+  const spec = getModelSpec(model);
+  const isNonRipple = spec.family && !spec.family.startsWith('ripple');
+  if (isNonRipple) {
+    if (!explicitLora) {
+      lora = spec.defaultAdapter || '';
+    }
+    if (!explicitEffort && spec.defaultReasoningEffort) {
+      reasoningEffort = spec.defaultReasoningEffort;
+    }
+    if (!explicitMaxTokens && spec.family === 'muse_glimmer') {
+      maxTokens = 16384;
+    }
+  }
   const resolvedGpu = gpu || (model.toLowerCase().includes('ripple-65b') ? '1xb300' : defaultGpuForModel(model));
   const resolvedTemp =
     typeof temperature === 'number' && Number.isFinite(temperature)
@@ -2062,6 +2143,12 @@ export function parseForgeRolloutArgs(argv = [], { home = resolveBaffleHome() } 
     moonshinerDir,
     moonshinerOnly,
     moonshinerRatio,
+    fromSessions,
+    sessionsOnly,
+    sessionsRatio,
+    sessionsDir,
+    sessionModelFilter,
+    verifiedSessionsOnly,
     logprobsTopK,
     logprobsDir: logprobsDir || (logprobsTopK > 0 ? path.join(path.dirname(outRft), 'logprobs') : ''),
     syntheticCorrections,
@@ -2082,6 +2169,12 @@ export function formatForgeRolloutDryRun(cfg) {
     moonshinerDir: cfg.moonshinerDir,
     moonshinerOnly: cfg.moonshinerOnly,
     moonshinerRatio: cfg.moonshinerRatio,
+    fromSessions: cfg.fromSessions,
+    sessionsOnly: cfg.sessionsOnly,
+    sessionsRatio: cfg.sessionsRatio,
+    sessionsDir: cfg.sessionsDir,
+    sessionModelFilter: cfg.sessionModelFilter,
+    verifiedSessionsOnly: cfg.verifiedSessionsOnly,
   });
   const byCat = {};
   let zeroCot = 0;
@@ -2290,6 +2383,12 @@ export class ForgeRolloutController extends EventEmitter {
       moonshinerDir: cfg.moonshinerDir,
       moonshinerOnly: cfg.moonshinerOnly,
       moonshinerRatio: cfg.moonshinerRatio,
+      fromSessions: cfg.fromSessions,
+      sessionsOnly: cfg.sessionsOnly,
+      sessionsRatio: cfg.sessionsRatio,
+      sessionsDir: cfg.sessionsDir,
+      sessionModelFilter: cfg.sessionModelFilter,
+      verifiedSessionsOnly: cfg.verifiedSessionsOnly,
     });
     this.emit(
       'log',

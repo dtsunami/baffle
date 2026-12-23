@@ -54,10 +54,17 @@ export function renderProgressBar(done, total, width = 22) {
 export function inferModalPhase(logs = []) {
   for (let i = logs.length - 1; i >= 0; i--) {
     const l = logs[i];
-    if (/BAFFLE_MODAL_READY|Application startup complete/i.test(l)) return 'E2EE worker ready';
+    if (/Wrote \d+ token-ID logprob sidecar/i.test(l)) return 'writing token-ID logprob sidecars';
     if (/verifying candidates in V8/i.test(l)) return 'verifying rollouts in V8 CoW sandbox';
     if (/Pass 2:.*Turn-2 CoW recovery/i.test(l)) return 'sampling Turn-2 CoW recovery rollouts';
-    if (/Completed \d+\/\d+|Dispatching \d+ perturbed|Pass 1: sampling/i.test(l)) return 'sampling batch completions';
+    if (
+      /\d+\/\d+\s+prompts complete|ready in [\d.]+s\s+[—-]\s+running \d+ prompts|Engine \d+:\s*Avg prompt throughput:|Completed \d+\/\d+/i.test(
+        l,
+      )
+    ) {
+      return 'sampling batch completions';
+    }
+    if (/BAFFLE_MODAL_READY|Application startup complete/i.test(l)) return 'E2EE worker ready';
     if (/Uploading (?:merged|lora)|upload_large_folder|pushing_to_hub/i.test(l)) return 'uploading checkpoint to HuggingFace Hub';
     if (/Quantizing layer|NVFP4|MXFP8|quantizing_nvfp4/i.test(l)) return 'quantizing NVFP4 + MXFP8 experts';
     if (/Capturing dflash2 CUDA graphs/i.test(l)) return 'capturing DFlash2 CUDA graphs';
@@ -71,10 +78,12 @@ export function inferModalPhase(logs = []) {
       return 'loading safetensors into HBM';
     }
     if (/Extracting warm JIT/i.test(l)) return 'extracting warm JIT bundle';
-    if (/Launching vLLM|Initializing a V1 LLM engine/i.test(l)) return 'starting vLLM engine';
+    if (/Booting batch teacher|Launching vLLM|Initializing a V1 LLM engine/i.test(l)) return 'starting vLLM engine';
     if (/Staging checkpoint|Staged .* to local NVMe|draft_model_nvme|local_model_nvme|model_nvme/i.test(l)) {
       return 'staging weights to local NVMe';
     }
+    if (/Volume reply-ckpt HIT/i.test(l)) return 'rehydrating cached Volume rollouts';
+    if (/Dispatching \d+ perturbed|Pass 1: sampling/i.test(l)) return 'launching Modal batch worker';
     if (/Pre-staging \d+ UltraTerminal|Pre-staged \d+\/\d+ UltraTerminal/i.test(l)) {
       return 'pre-staging task bundles ($0 GPU)';
     }
@@ -88,17 +97,28 @@ export function inferModalPhase(logs = []) {
  * Extract structured `{ done, total, label }` progress from tqdm / vLLM / batch logs.
  */
 export function extractSubProgress(logs = []) {
+  let latestEngineTelem = null;
+  for (let i = logs.length - 1; i >= Math.max(0, logs.length - 10); i--) {
+    const em =
+      /Engine \d+:.*Avg generation throughput:\s*([\d.]+)\s*tokens\/s,\s*Running:\s*(\d+)\s*reqs,\s*Waiting:\s*(\d+)\s*reqs/i.exec(
+        logs[i],
+      );
+    if (em) {
+      latestEngineTelem = {
+        tps: em[1],
+        running: Number(em[2]),
+        waiting: Number(em[3]),
+      };
+      break;
+    }
+  }
+
   for (let i = logs.length - 1; i >= Math.max(0, logs.length - 8); i--) {
     const l = logs[i];
     // UltraTerminal Harbor pre-stager progress: `Pre-staged 30/75 UltraTerminal task bundles`
     let m = /\bPre-staged\s+(\d+)\s*\/\s*(\d+)\s+UltraTerminal/i.exec(l);
     if (m) {
       return { done: Number(m[1]), total: Number(m[2]), label: `staged ${m[1]}/${m[2]}` };
-    }
-    // Batch distill / rollout progress: `Completed 120/280`
-    m = /\bCompleted\s+(\d+)\s*\/\s*(\d+)\b/i.exec(l);
-    if (m) {
-      return { done: Number(m[1]), total: Number(m[2]), label: 'batch' };
     }
     // NVMe parallel stager: `Staging checkpoint -> local NVMe: 53.1/120.7 GiB (44%, 5.31 GiB/s)`
     m = /Staging checkpoint -> local NVMe:\s*([\d.]+)\/([\d.]+)\s*GiB\s*\(\d+%,\s*([\d.]+\s*GiB\/s)\)/i.exec(l);
@@ -116,6 +136,42 @@ export function extractSubProgress(logs = []) {
       const tag = rawTag.length > 36 ? rawTag.slice(-36) : rawTag;
       return { done: Number(m[2]), total: Number(m[3]), label: `${tag} ${m[2]}/${m[3]}` };
     }
+  }
+
+  // Sticky batch distill / rollout progress across the full 80-line ring (survives periodic 10s vLLM Engine throughput logs!)
+  let totalPrompts = 0;
+  for (let i = logs.length - 1; i >= 0; i--) {
+    const l = logs[i];
+    let m =
+      /(\d+)\s*\/\s*(\d+)\s+prompts complete(?:\s*\((\d+)\s*\/\s*(\d+)\s+total,\s*([\d.]+\s*out\s*tok\/s)\))?/i.exec(
+        l,
+      );
+    if (m) {
+      const done = m[3] ? Number(m[3]) : Number(m[1]);
+      const total = m[4] ? Number(m[4]) : Number(m[2]);
+      const rateSuffix = latestEngineTelem
+        ? ` · ${latestEngineTelem.tps} tok/s (${latestEngineTelem.running} active${latestEngineTelem.waiting > 0 ? `, ${latestEngineTelem.waiting} queued` : ''})`
+        : m[5]
+          ? ` · ${m[5]}`
+          : '';
+      return { done, total, label: `${done}/${total} prompts${rateSuffix}` };
+    }
+    m = /\bCompleted\s+(\d+)\s*\/\s*(\d+)\b/i.exec(l);
+    if (m && !/checkpoint shards/i.test(l)) {
+      return { done: Number(m[1]), total: Number(m[2]), label: `${m[1]}/${m[2]} batch` };
+    }
+    if (!totalPrompts) {
+      const rm = /running\s+(\d+)\s+prompts\s*×\s*(\d+)\s+sample/i.exec(l);
+      if (rm) totalPrompts = Number(rm[1]);
+    }
+  }
+
+  if (latestEngineTelem) {
+    return {
+      done: 0,
+      total: totalPrompts || Math.max(1, latestEngineTelem.running + latestEngineTelem.waiting),
+      label: `${totalPrompts ? `0/${totalPrompts} prompts · ` : ''}${latestEngineTelem.tps} tok/s (${latestEngineTelem.running} active${latestEngineTelem.waiting > 0 ? `, ${latestEngineTelem.waiting} queued` : ''})`,
+    };
   }
   return null;
 }
@@ -202,11 +258,17 @@ export function createModalFlowStore(initial = {}) {
       const appM = /\b(ap-[A-Za-z0-9]{12,})\b/.exec(clean);
       const nextLogs = [...state.logs.slice(-79), clean];
       const inferred = inferModalPhase(nextLogs);
+      // Never regress from an active execution phase back to `'allocating Modal container'` when periodic
+      // runtime logs scroll initial boot markers out of the 80-line ring buffer!
+      const nextPhase =
+        inferred === 'allocating Modal container' && state.phase && state.phase !== 'allocating Modal container'
+          ? state.phase
+          : inferred;
       state = {
         ...state,
         appId: state.appId || (appM ? appM[1] : null),
         logs: nextLogs,
-        phase: state.mode === 'ut' && inferred === 'allocating Modal container' && state.phase ? state.phase : inferred,
+        phase: nextPhase,
         subProgress: extractSubProgress(nextLogs),
       };
       emit();

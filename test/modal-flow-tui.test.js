@@ -100,6 +100,70 @@ describe('Unified Ink TUI across Baffle Modal flows (ModalFlowPane + eval sweep 
       total: 54,
       label: 'Capturing CUDA graphs (PIECEWISE) 27/54',
     });
+
+    // Regression guard (`[paste #3]`): `forge rollout` / `forge distill` MUST stay in `'sampling batch completions'`
+    // with live prompt + throughput sub-progress even after 80 periodic vLLM `Engine 000:` lines scroll boot logs out!
+    const rolloutStore = createModalFlowStore({ mode: 'job', title: 'Rollout RFT' });
+    rolloutStore.pushLog(
+      "[baffle-distill] ✓ 'meta-models/Muse-Glimmer-1.5-30B' ready in 91.2s — running 240 prompts × 4 sample(s) @ concurrency=48",
+    );
+    rolloutStore.pushLog(
+      '[baffle-distill] [meta-models/Muse-Glimmer-1.5-30B] 35/240 prompts complete (35/240 total, 412.6 out tok/s)',
+    );
+    for (let k = 0; k < 15; k++) {
+      rolloutStore.pushLog(
+        `(APIServer pid=15) INFO 12-22 15:30:14 [loggers.py:347] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 510.9 tokens/s, Running: 5 reqs, Waiting: 0 reqs, Finished: 0 reqs`,
+      );
+    }
+    expect(rolloutStore.getState().phase).toBe('sampling batch completions');
+    expect(rolloutStore.getState().subProgress).toMatchObject({
+      done: 35,
+      total: 240,
+    });
+    expect(rolloutStore.getState().subProgress?.label).toContain('35/240 prompts · 510.9 tok/s (5 active)');
+
+    // Even if 85+ pure `Engine 000:` lines fill the entire 80-line buffer, phase NEVER regresses to `'allocating Modal container'`!
+    for (let k = 0; k < 85; k++) {
+      rolloutStore.pushLog(
+        `(APIServer pid=15) INFO 12-22 15:40:14 [loggers.py:347] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 404.9 tokens/s, Running: 5 reqs, Waiting: 0 reqs, Finished: 0 reqs`,
+      );
+    }
+    expect(rolloutStore.getState().phase).toBe('sampling batch completions');
+    expect(rolloutStore.getState().subProgress?.label).toContain('404.9 tok/s (5 active)');
+
+    // Regression guard (`[paste #4]`): `_unwrap_text_tokenizer` unwraps VLM `MuseGlimmerProcessor` into its inner
+    // `PreTrainedTokenizerBase` so `convert_tokens_to_ids`, `len(tokenizer)`, `SFTTrainer`, and `train_on_responses_only` succeed!
+    const pyProcCheck = spawnSync(
+      resolvePythonBin(),
+      [
+        '-c',
+        [
+          'import ast, pathlib',
+          'src = pathlib.Path("baffle_modal/forge_trainer.py").read_text(encoding="utf-8")',
+          'tree = ast.parse(src, filename="forge_trainer.py")',
+          'ns = {"Any": object}',
+          'for node in tree.body:',
+          '    if isinstance(node, ast.FunctionDef) and node.name == "_unwrap_text_tokenizer":',
+          '        exec(compile(ast.Module(body=[node], type_ignores=[]), "forge_trainer.py", "exec"), ns)',
+          'unwrap = ns["_unwrap_text_tokenizer"]',
+          'class FakeInnerTok:',
+          '    def convert_tokens_to_ids(self, t): return 200008',
+          '    def __len__(self): return 202048',
+          'class FakeMuseGlimmerProcessor:',
+          '    def __init__(self): self.tokenizer = FakeInnerTok()',
+          'proc = FakeMuseGlimmerProcessor()',
+          'tok, raw_p = unwrap(proc)',
+          'assert isinstance(tok, FakeInnerTok) and raw_p is proc',
+          'assert tok.convert_tokens_to_ids("<|eot|>") == 200008 and len(tok) == 202048',
+          'tok2, raw_p2 = unwrap(tok)',
+          'assert tok2 is tok and raw_p2 is None',
+          'print("UNWRAP_VLM_PROCESSOR_OK")',
+        ].join('\n'),
+      ],
+      { cwd: REPO_ROOT, encoding: 'utf8', windowsHide: true },
+    );
+    expect(pyProcCheck.status, pyProcCheck.stderr || pyProcCheck.stdout).toBe(0);
+    expect(pyProcCheck.stdout).toContain('UNWRAP_VLM_PROCESSOR_OK');
   });
 
   it('renders clean Ink TUI panes across eval (with live task stream & lineage sweep), bench, dflash, and bridge modes', () => {

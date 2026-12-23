@@ -393,9 +393,13 @@ export async function startOpenAiBridge({
             workspaceCwd && fs.existsSync(workspaceCwd) ? new Sandbox({ cwd: workspaceCwd }) : null;
           const boostOut = await runBoostedTurn({
             adapter,
+            model: modalManager.model || servedModel || '',
             system: split.system,
             messages: split.messages,
             cowBeams: bridgeCowBeams,
+            maxTokens: Number(maxTokens) || 0,
+            baseTemperature: typeof temperature === 'number' && Number.isFinite(temperature) ? temperature : null,
+            baseReasoningEffort: reasoningEffort || null,
             verifyCtx: {
               ...(verifySandbox ? { sandbox: verifySandbox } : {}),
               codeMode: Boolean(rawTplKw.enable_tx ?? true),

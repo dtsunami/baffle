@@ -1027,6 +1027,7 @@ export async function runForgeEval({
           if (String(agentic || 'solo').toLowerCase() === 'boost') {
             const boostOut = await runBoostedTurn({
               adapter,
+              model: adapter?.model || '',
               system,
               messages: loopMsgs,
               cowBeams: clCowBeams,
@@ -1039,6 +1040,7 @@ export async function runForgeEval({
                 forbidOps: task.forbidOps,
                 codeMode: task.codeMode !== false,
                 platform: plat,
+                requireOps: !clEmittedAnyOps,
               },
               maxTrunks: boostTrunks,
               leavesPerTrunk: boostLeaves,
@@ -1327,6 +1329,7 @@ export async function runForgeEval({
         const promptSentinels = extractSentinelTokens(visiblePromptText);
         const boostOut = await runBoostedTurn({
           adapter: typeof adapter.boost === 'function' ? adapter : adapter,
+          model: adapter?.model || '',
           system,
           messages: reqMessages,
           verifyCtx: {
@@ -1337,6 +1340,7 @@ export async function runForgeEval({
             forbidOps: task.forbidOps,
             codeMode: task.codeMode !== false,
             platform: plat,
+            requireOps: task.requireOps !== false,
           },
           maxTrunks: boostTrunks,
           leavesPerTrunk: boostLeaves,

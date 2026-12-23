@@ -42,9 +42,34 @@ _TARGET_JSON_VALUE_OPEN_RE = re.compile(
 _TRAILING_SENTINEL_PREFIX_RE = re.compile(r"(@(?:sym|vault):[A-Za-z0-9_./-]*)$")
 _SENTINEL_CONT_CHAR_RE = re.compile(r"^[A-Za-z0-9_./-]+")
 _PROMPT_SENTINEL_RE = re.compile(r"@(?:sym:[A-Za-z0-9_]+|vault:[A-Za-z0-9_]+(?:/[A-Za-z0-9_.-]*[A-Za-z0-9_])?)")
-_TURN_MODE_EFFORT_RE = re.compile(r'<turn_mode\b[^>]*\beffort="(\d+)"')
+_TURN_MODE_EFFORT_RE = re.compile(r'<turn_mode\b[^>]*\beffort="([A-Za-z0-9_.-]+)"')
+_TURN_MODE_STRENGTH_RE = re.compile(r'<turn_mode\b[^>]*\bstrength="(\d+)"')
+_REASONING_STRENGTH_HDR_RE = re.compile(r"Reasoning strength:\s*(\d+)\.")
+_NAMED_EFFORT_BUDGETS: dict[str, int] = {
+    "none": 0,
+    "off": 0,
+    "0": 0,
+    "minimal": 2048,
+    "low": 3072,
+    "medium": 6144,
+    "high": 9216,
+    "xhigh": 12288,
+    "max": 12288,
+}
 _MUSE_CHANNEL_HDR_RE = re.compile(r"(?:<\|start\|>assistant\s*)?(?:to=([^\s<]+))?<\|message\|>")
 _MUSE_CHANNEL_END_RE = re.compile(r"<\|eom\|>|<\|eot\|>|<\|end_of_text\|>|<\|start\|>")
+
+
+def _muse_strength_to_think_budget(strength: int) -> int:
+    if strength <= 0:
+        return 0
+    if strength <= 8:
+        return 3072
+    if strength <= 32:
+        return 6144
+    if strength <= 256:
+        return 9216
+    return 12288
 
 
 def _inspect_muse_channels(text: str, *, starts_in_think: bool) -> tuple[bool, bool, str]:
@@ -111,14 +136,21 @@ def infer_prompt_protocol_config(
 
     think_budget = default_think_budget
     if starts_in_think and think_budget <= 0:
-        m_eff = _TURN_MODE_EFFORT_RE.search(prompt_text[-512:])
-        if m_eff:
+        tail_512 = prompt_text[-512:]
+        m_str = _TURN_MODE_STRENGTH_RE.search(tail_512)
+        m_eff = _TURN_MODE_EFFORT_RE.search(tail_512)
+        if m_eff and m_eff.group(1).isdigit():
             eff = int(m_eff.group(1))
             # Generous soft ceiling above normal deliberation (`effort=15 -> 2048`, `effort=50 -> 6144`,
             # `effort=90 -> 10800`) that still prevents 32k-token infinite `<think>` spirals!
             think_budget = max(2048, eff * 120) if eff > 0 else 0
+        elif m_str:
+            think_budget = _muse_strength_to_think_budget(int(m_str.group(1)))
+        elif m_eff and m_eff.group(1).lower() in _NAMED_EFFORT_BUDGETS:
+            think_budget = _NAMED_EFFORT_BUDGETS[m_eff.group(1).lower()]
         else:
-            think_budget = 12288
+            m_hdr = _REASONING_STRENGTH_HDR_RE.search(prompt_text[:4096])
+            think_budget = _muse_strength_to_think_budget(int(m_hdr.group(1))) if m_hdr else 12288
 
     sentinels = tuple(sorted(set(_PROMPT_SENTINEL_RE.findall(prompt_text))))
     return starts_in_think, think_budget, sentinels

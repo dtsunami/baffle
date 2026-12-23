@@ -45,6 +45,7 @@ from baffle_modal.ephemeral_vllm import (
 from baffle_modal.model_specs import (
     SOVEREIGN_CHATML_TEMPLATE,
     get_model_family_spec,
+    resolve_baffle_chat_template_for_family,
     resolve_model_repo,
 )
 from baffle_modal.vllm_runtime import (
@@ -190,6 +191,9 @@ def inspect_dflash_and_1m_cpu(
 
     hf_vol.reload()
     target_repo = resolve_model_repo(target_model)
+    family_spec = get_model_family_spec(target_repo)
+    if (not draft_repo or draft_repo == DEFAULT_DRAFT_REPO) and family_spec.speculative_draft_repo:
+        draft_repo = family_spec.speculative_draft_repo
     merged_dir = Path(f"/cache/merged/{lora_name}") if lora_name else None
     tuned_dflash_dir = Path(f"/cache/dflash/{lora_name}") if lora_name else None
 
@@ -237,27 +241,51 @@ def inspect_dflash_and_1m_cpu(
 
         base_res_chk = resolve_cached_model_dir(target_repo, hf_vol=None, download_if_missing=False, lora_name="")
         base_dir_p = Path(base_res_chk["local_model_dir"])
+        def _cfg_vocab(c: dict[str, Any]) -> int | None:
+            if c.get("vocab_size"):
+                return int(c["vocab_size"])
+            for sk in ("text_config", "language_config", "llm_config"):
+                sub = c.get(sk)
+                if isinstance(sub, dict) and sub.get("vocab_size"):
+                    return int(sub["vocab_size"])
+            return None
+
         if merged_dir and merged_dir.is_dir():
             vocab_check["repair"] = repair_merged_vocab_tail_from_base(
                 merged_dir, base_dir_p, hf_vol=hf_vol, log_prefix="[dflash-pathclear]"
             )
             merged_cfg = json.loads((merged_dir / "config.json").read_text(encoding="utf-8"))
-            vocab_check["mergedVocabSize"] = merged_cfg.get("vocab_size")
+            vocab_check["mergedVocabSize"] = _cfg_vocab(merged_cfg)
         base_cfg = json.loads((base_dir_p / "config.json").read_text(encoding="utf-8"))
-        vocab_check["baseVocabSize"] = base_cfg.get("vocab_size")
-        vocab_check["draftVocabSize"] = draft_cfg.get("vocab_size")
+        vocab_check["baseVocabSize"] = _cfg_vocab(base_cfg)
+        vocab_check["draftVocabSize"] = _cfg_vocab(draft_cfg)
         vocab_check["maskTokenId"] = (draft_cfg.get("dflash_config") or {}).get("mask_token_id")
-        eff_v = vocab_check.get("mergedVocabSize") or vocab_check.get("baseVocabSize") or 0
+        eff_v = vocab_check.get("mergedVocabSize") or vocab_check.get("baseVocabSize") or vocab_check.get("draftVocabSize") or 0
         vocab_check["maskTokenInBounds"] = bool(
             vocab_check["maskTokenId"] is not None and int(vocab_check["maskTokenId"]) < int(eff_v)
         )
     except Exception as _ve:
         vocab_check["error"] = str(_ve)
 
-    budget = compute_b300_1m_vram_budget(
-        ctx_len=ctx_len,
-        draft_weights_gib=round((total_params * 2) / (1024**3), 2) if total_params > 0 else 7.53,
-    )
+    if family_spec.family == "muse_glimmer":
+        budget = compute_b300_1m_vram_budget(
+            ctx_len=ctx_len,
+            gpu_vram_gib=178.4 if ctx_len <= 262144 else 267.7,
+            target_weights_gib=55.6,
+            draft_weights_gib=round((total_params * 2) / (1024**3), 2) if total_params > 0 else 5.15,
+            target_swa_layers=39,
+            target_swa_window=2048,
+            target_global_layers=13,
+            draft_swa_layers=4,
+            draft_swa_window=int(draft_cfg.get("sliding_window") or 2048),
+            draft_global_layers=1,
+            num_kv_heads=2,
+        )
+    else:
+        budget = compute_b300_1m_vram_budget(
+            ctx_len=ctx_len,
+            draft_weights_gib=round((total_params * 2) / (1024**3), 2) if total_params > 0 else 7.53,
+        )
     return {
         "ok": Boolean_ok(draft_dir, merged_dir, lora_name, budget),
         "targetRepo": target_repo,
@@ -310,6 +338,8 @@ def probe_dflash_1m_vllm_gpu(
     t0 = time.monotonic()
     target_repo = resolve_model_repo(target_model)
     family_spec = get_model_family_spec(target_repo)
+    if (not draft_repo or draft_repo == DEFAULT_DRAFT_REPO) and family_spec.speculative_draft_repo:
+        draft_repo = family_spec.speculative_draft_repo
     cache_res = resolve_cached_model_dir(
         target_repo,
         hf_vol,
@@ -357,6 +387,7 @@ def probe_dflash_1m_vllm_gpu(
         serving_merged=serving_merged,
         lora_name=lora_name,
         draft_model_dir=local_draft_dir,
+        total_cluster_vram_gib=total_vram,
     )
     proc, err_tail = boot_vllm_and_wait_healthy(cmd, vllm_env, port=8001, timeout_s=1800.0)
     if proc is None:
@@ -396,6 +427,16 @@ def probe_dflash_1m_vllm_gpu(
             ("sampling_t03_nopp", 0.3, 0.95, 0.0, None),
             ("default_t03_pp015", 0.3, 0.95, 0.15, None),
         ]
+        if abs(float(family_spec.default_temperature) - 0.3) > 1e-3:
+            def_t = float(family_spec.default_temperature)
+            def_tp = float(family_spec.default_top_p or 0.95)
+            def_pp = float(family_spec.default_presence_penalty or 0.0)
+            regimes.extend(
+                [
+                    (f"family_default_t{def_t:g}_clean", def_t, def_tp, 0.0, []),
+                    (f"family_default_t{def_t:g}_badwords", def_t, def_tp, def_pp, None),
+                ]
+            )
         probe_messages = [
             {
                 "role": "system",
@@ -447,15 +488,19 @@ def probe_dflash_1m_vllm_gpu(
                 }
             )
 
-        # Persist warm `sm103` Triton / FlashInfer / Inductor JIT bundle to Volume so future boots skip 18m compile!
-        if not had_warm_jit:
-            existing_jit = [d for d in jit_dirs if Path(d).exists()]
-            if existing_jit:
-                tmp_tar = Path(f"/tmp/_jit_cu132_{sm_tag}.tar")
-                if _sp.run(["tar", "-cf", str(tmp_tar), *existing_jit], stderr=_sp.DEVNULL, check=False).returncode == 0:
-                    shutil.copyfile(tmp_tar, jit_tar)
-                    hf_vol.commit()
-                    print(f"[dflash-1m-probe] Persisted warm JIT kernel bundle -> {jit_tar}", flush=True)
+        # Always persist updated Triton / FlashInfer / Inductor JIT bundle (incl. newly compiled `[dflash_head]` /
+        # `[dflash2_candidate_selector]` graphs when `had_warm_jit` only held backbone kernels!) to Volume.
+        existing_jit = [d for d in jit_dirs if Path(d).exists()]
+        if existing_jit:
+            tmp_tar = Path(f"/tmp/_jit_cu132_{sm_tag}.tar")
+            if _sp.run(
+                ["tar", "--warning=no-file-changed", "--ignore-failed-read", "-cf", str(tmp_tar), *existing_jit],
+                stderr=_sp.DEVNULL,
+                check=False,
+            ).returncode in (0, 1):
+                shutil.copyfile(tmp_tar, jit_tar)
+                hf_vol.commit()
+                print(f"[dflash-1m-probe] Persisted warm JIT kernel bundle -> {jit_tar}", flush=True)
 
         return {
             "ok": True,
@@ -512,7 +557,11 @@ def train_dflash2_drafter_gpu(
     t0 = time.monotonic()
     hf_vol.reload()
     target_repo = resolve_model_repo(target_model)
-    eff_out_name = (out_name or lora_name or "ripple65b_dflash2_aligned").strip()
+    family_spec = get_model_family_spec(target_repo)
+    if (not draft_repo or draft_repo == DEFAULT_DRAFT_REPO) and family_spec.speculative_draft_repo:
+        draft_repo = family_spec.speculative_draft_repo
+    default_out_slug = "muse_glimmer_dflash2_aligned" if family_spec.family == "muse_glimmer" else "ripple65b_dflash2_aligned"
+    eff_out_name = (out_name or lora_name or default_out_slug).strip()
 
     # 1. Stage merged target checkpoint & stock DFlash2 checkpoint onto fast container NVMe
     cache_res = resolve_cached_model_dir(
@@ -553,13 +602,21 @@ def train_dflash2_drafter_gpu(
     )
 
     tokenizer = AutoTokenizer.from_pretrained(local_target_dir, trust_remote_code=True)
-    tokenizer.chat_template = SOVEREIGN_CHATML_TEMPLATE
+    tokenizer.chat_template = resolve_baffle_chat_template_for_family(family_spec) or SOVEREIGN_CHATML_TEMPLATE
+    is_muse = family_spec.family == "muse_glimmer"
+    uses_native_rc = bool(getattr(family_spec, "uses_native_reasoning_field", False))
 
-    # 2. Unpack & tokenize Sovereign ChatML SFT trajectories first (zero GPU memory needed yet!)
+    # 2. Unpack & tokenize family-template SFT trajectories first (zero GPU memory needed yet!)
     raw_lines = [ln for ln in gzip.decompress(sft_gz).decode("utf-8").split("\n") if ln.strip()]
     encoded_samples: list[tuple[torch.Tensor, torch.Tensor]] = []
-    im_start_asst = tokenizer.encode("<|im_start|>assistant\n", add_special_tokens=False)
-    im_end_id = tokenizer.convert_tokens_to_ids("<|im_end|>")
+    start_marker_str = (
+        getattr(family_spec, "sft_turn_start_response_part", None)
+        or family_spec.response_part
+        or "<|im_start|>assistant\n"
+    )
+    end_marker_str = "<|eot|>" if is_muse else "<|im_end|>"
+    im_start_asst = tokenizer.encode(start_marker_str, add_special_tokens=False)
+    im_end_id = tokenizer.convert_tokens_to_ids(end_marker_str)
 
     for ln in raw_lines:
         try:
@@ -567,10 +624,17 @@ def train_dflash2_drafter_gpu(
             msgs = row.get("messages") or []
             if len(msgs) < 2:
                 continue
-            tpl_kw = row.get("chat_template_kwargs") or {}
+            tpl_kw = dict(row.get("chat_template_kwargs") or {})
+            if family_spec.supports_reasoning_effort_kwarg and "reasoning_effort" not in tpl_kw:
+                tpl_kw["reasoning_effort"] = getattr(family_spec, "default_reasoning_effort", None) or "low"
             rendered_msgs = []
             for m in msgs:
-                if m.get("role") == "assistant" and m.get("reasoning_content") and "<think>" not in (m.get("content") or ""):
+                if (
+                    not uses_native_rc
+                    and m.get("role") == "assistant"
+                    and m.get("reasoning_content")
+                    and "<think>" not in (m.get("content") or "")
+                ):
                     rendered_msgs.append(
                         {**m, "content": f"<think>\n{m['reasoning_content']}\n</think>\n{m.get('content', '')}"}
                     )
@@ -615,7 +679,7 @@ def train_dflash2_drafter_gpu(
             continue
 
     if not encoded_samples:
-        raise RuntimeError("No valid assistant-masked Sovereign ChatML rows found for DFlash2 alignment")
+        raise RuntimeError(f"No valid assistant-masked rows found for DFlash2 alignment (family={family_spec.family})")
 
     # 3. Load all tensors from `Ripple-65B-Preview-DFlash2/model.safetensors`
     draft_sf_files = sorted(draft_p.glob("*.safetensors"))
@@ -662,15 +726,35 @@ def train_dflash2_drafter_gpu(
         """
         import gc
 
-        mdl = AutoModelForCausalLM.from_pretrained(
-            model_dir_path,
-            dtype=torch.bfloat16,
-            low_cpu_mem_usage=False,
-            trust_remote_code=True,
-        ).to(dev)
+        try:
+            mdl = AutoModelForCausalLM.from_pretrained(
+                model_dir_path,
+                dtype=torch.bfloat16,
+                low_cpu_mem_usage=False,
+                trust_remote_code=True,
+            ).to(dev)
+        except ValueError:
+            from transformers import AutoModelForImageTextToText
+
+            mdl = AutoModelForImageTextToText.from_pretrained(
+                model_dir_path,
+                dtype=torch.bfloat16,
+                low_cpu_mem_usage=False,
+                trust_remote_code=True,
+            ).to(dev)
         mdl.eval()
         mdl.requires_grad_(False)
-        layers_seq = mdl.model.layers
+        # Resolve inner text backbone across standard CausalLM (`mdl.model.layers`) and VLM wrappers
+        # (`MuseGlimmerForConditionalGeneration`: `mdl.model.language_model.layers` or `mdl.language_model.model.layers`).
+        backbone = getattr(mdl, "model", mdl)
+        if not hasattr(backbone, "layers"):
+            for sub_attr in ("language_model", "text_model"):
+                cand_sub = getattr(backbone, sub_attr, None) or getattr(mdl, sub_attr, None)
+                if cand_sub is not None:
+                    backbone = getattr(cand_sub, "model", cand_sub) if not hasattr(cand_sub, "layers") else cand_sub
+                    if hasattr(backbone, "layers"):
+                        break
+        layers_seq = backbone.layers
         n_layers = len(layers_seq)
         use_zero_idx = all(0 <= tid < n_layers for tid in target_layer_ids)
         tapped_local: dict[int, torch.Tensor] = {}
@@ -693,7 +777,7 @@ def train_dflash2_drafter_gpu(
                 tapped_local.clear()
                 inp = ids_t.unsqueeze(0).to(dev)
                 p_gpu = pos_t.to(dev)
-                _ = mdl.model(input_ids=inp, use_cache=False)
+                _ = backbone(input_ids=inp, use_cache=False)
                 cat_h = torch.cat([tapped_local[tid][0, p_gpu, :] for tid in target_layer_ids], dim=-1)
                 collected.append(cat_h.to(device="cpu", dtype=torch.bfloat16))
 
@@ -891,6 +975,9 @@ def main(
 
     hf_tok = os.environ.get("BAFFLE_HF_TOKEN", "") or os.environ.get("HF_TOKEN", "")
     resolved_target = resolve_model_repo(target_model)
+    target_family = get_model_family_spec(resolved_target)
+    if (not draft_repo or draft_repo == DEFAULT_DRAFT_REPO) and target_family.speculative_draft_repo:
+        draft_repo = target_family.speculative_draft_repo
     list(ensure_dflash_repo_cached.starmap([(resolved_target, hf_tok), (draft_repo, hf_tok)]))
 
     clean_mode = mode.strip().lower()

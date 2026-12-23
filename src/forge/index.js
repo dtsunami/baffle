@@ -193,3 +193,17 @@ export {
   defaultGpuForModel,
   defaultMaxModelLenForConfig,
 } from '../baffle/model_specs.js';
+export {
+  MAX_SCENARIO_BLOB_BYTES,
+  buildUnifiedDiff,
+  isVerificationShellCommand,
+  SessionScenarioRecorder,
+  materializeScenarioWorkspace,
+} from '../session/scenario_recorder.js';
+export {
+  buildScenarioPostStateVerifier,
+  extractRolloutsAndSftFromRecordedEpisode,
+  reconstructLegacyTranscriptScenarios,
+  harvestSessionScenarios,
+  replayHarvestedEpisodeToDisk,
+} from './session_harvest.js';

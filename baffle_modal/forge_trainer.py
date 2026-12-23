@@ -46,6 +46,7 @@ from baffle_modal.model_specs import (
 from baffle_modal.vllm_runtime import (
     compute_host_memory_mib,
     measure_directory_bytes,
+    repair_merged_vocab_tail_from_base,
     stage_dir_to_nvme_parallel,
 )
 
@@ -246,6 +247,25 @@ def _normalize_gpu(gpu: str) -> str:
 def _is_inkling_model(base_model: str) -> bool:
     low = base_model.lower()
     return "inkling" in low or "varloop" in low
+
+
+def _unwrap_text_tokenizer(tok_or_proc: Any) -> tuple[Any, Any | None]:
+    """Unwrap VLM `ProcessorMixin` wrappers (e.g. `MuseGlimmerProcessor`, `Gemma3Processor`) returned by
+    Unsloth's `FastModel.from_pretrained` into `(text_tokenizer, raw_processor)`.
+
+    Why this is critical:
+      - `MuseGlimmerProcessor` delegates `apply_chat_template`, but lacks `convert_tokens_to_ids`,
+        `encode(..., add_special_tokens=False)`, `len(tokenizer)`, `eos_token_id`, and `pad_token`, and
+        passing a VLM `ProcessorMixin` into TRL `SFTTrainer` activates `DataCollatorForVisionLanguageModeling`
+        (which fails on text-only `dataset_text_field="text"` SFT corpora!).
+      - Returning `(inner_tokenizer, raw_processor)` lets `SFTTrainer`, `DPOTrainer`, `train_on_responses_only`,
+        and `--inspect-only` operate on the pure `PreTrainedTokenizerBase` while preserving `raw_processor`
+        for `processor_config.json` / `preprocessor_config.json` export on 16-bit merges!
+    """
+    inner = getattr(tok_or_proc, "tokenizer", None)
+    if inner is not None and not hasattr(tok_or_proc, "convert_tokens_to_ids") and hasattr(inner, "convert_tokens_to_ids"):
+        return inner, tok_or_proc
+    return tok_or_proc, None
 
 
 def _safe_tar_pack(tar_dest: Path, dirs: list[str]) -> None:
@@ -577,7 +597,16 @@ def _sanitize_checkpoint_hub_metadata(
                 donor_dirs.append(b_snap)
         except OSError:
             pass
-    for tok_art in ("tokenizer_config.json", "tokenizer.json", "tokenizer.model", "special_tokens_map.json", "added_tokens.json"):
+    for tok_art in (
+        "tokenizer_config.json",
+        "tokenizer.json",
+        "tokenizer.model",
+        "special_tokens_map.json",
+        "added_tokens.json",
+        "processor_config.json",
+        "preprocessor_config.json",
+        "video_preprocessor_config.json",
+    ):
         dst_art = src_dir / tok_art
         if not dst_art.is_file():
             for d_dir in donor_dirs:
@@ -974,7 +1003,8 @@ def _apply_cot_mode_to_messages(
     pad_missing_cot: bool = False,
     force_empty_think: bool = False,
     native_reasoning_field: bool = False,
-) -> list[dict[str, str]]:
+    family_name: str = "",
+) -> list[dict[str, Any]]:
     """Project stored `reasoning_content` / inline `<think>` according to train-time `cot_mode` (`strip` | `keep`).
 
     - `strip` (default): strips any `<think>...</think>` / `<ctrl1>...<ctrl2>` from assistant `content` and
@@ -1021,14 +1051,18 @@ def _apply_cot_mode_to_messages(
         body_out = clean_body or raw_content.strip()
 
         if native_reasoning_field:
-            msg_out: dict[str, str] = {"role": "assistant", "content": body_out}
+            msg_out: dict[str, Any] = {"role": "assistant", "content": body_out}
             if i == last_asst_idx and force_empty_think:
                 msg_out["reasoning_content"] = ""
+                if family_name == "muse_glimmer":
+                    msg_out["empty_self_channel"] = True
             elif mode == "keep" and i > last_human_user_idx:
                 if cot_text:
                     msg_out["reasoning_content"] = cot_text
                 elif i == last_asst_idx and pad_missing_cot:
                     msg_out["reasoning_content"] = ""
+                    if family_name == "muse_glimmer":
+                        msg_out["empty_self_channel"] = True
             out.append(msg_out)
             continue
 
@@ -1047,16 +1081,29 @@ def _apply_cot_mode_to_messages(
     return out
 
 
-def _row_requires_final_turn_only_loss_mask(row: dict[str, Any], cot_mode: str = "strip") -> tuple[bool, int]:
+def _row_requires_final_turn_only_loss_mask(
+    row: dict[str, Any],
+    cot_mode: str = "strip",
+    *,
+    native_reasoning_field: bool = False,
+) -> tuple[bool, int]:
     """Return `(needs_final_only, num_assistant_turns)` for SFT response-only masking.
 
     Masks historical assistant turns (`0 .. k-1`) to `-100` whenever:
-      1. `cot_mode == "keep"` on a multi-turn trajectory (historical turns had `<think>` stripped for KV hygiene),
+      1. `cot_mode == "keep"` on a multi-turn trajectory whose earlier assistant turns had `<think>` /
+         `reasoning_content` stripped (either `native_reasoning_field=False`, prior completed human episodes
+         exist before `last_human_user_idx`, or any intermediate assistant turn lacks banked CoT),
       2. any historical turn contains an `[…omitted for context…]` compaction stub, OR
       3. the row is a Turn-2 CoW sandbox recovery trajectory (`tx-sandbox-recovery` tag or `:live_turn2` source),
          whose Turn-1 assistant message is an intentionally broken sandbox error even under `cot_mode == "strip"`!
+
+    When `native_reasoning_field=True` (`muse_glimmer` `to=self`, `deepseek_frontier` `<think>`) and every
+    assistant turn in the active tool-observation episode (`i > last_human_user_idx`) carries non-empty
+    `reasoning_content`, `_apply_cot_mode_to_messages` retains CoT on ALL turns — keeping `needs_final_only=False`
+    supervises the complete multi-step `shell` + `bf_ops` + `tx` verification loop without CoT-dropout bias!
     """
-    asst_msgs = [m for m in (row.get("messages") or []) if isinstance(m, dict) and m.get("role") == "assistant"]
+    raw_msgs = [m for m in (row.get("messages") or []) if isinstance(m, dict)]
+    asst_msgs = [m for m in raw_msgs if m.get("role") == "assistant"]
     if len(asst_msgs) <= 1:
         return False, len(asst_msgs)
     has_stub = any("omitted for context" in str(m.get("content") or "") for m in asst_msgs[:-1])
@@ -1067,18 +1114,78 @@ def _row_requires_final_turn_only_loss_mask(row: dict[str, Any], cot_mode: str =
         or src.endswith(":live_turn2")
         or "ro-turn2-recovery-" in src
     )
-    needs_final_only = str(cot_mode or "strip").lower() == "keep" or has_stub or is_sandbox_recovery
-    return needs_final_only, len(asst_msgs)
+    if has_stub or is_sandbox_recovery:
+        return True, len(asst_msgs)
+    is_keep = str(cot_mode or "strip").lower() == "keep"
+    if not is_keep:
+        return False, len(asst_msgs)
+    if native_reasoning_field:
+        last_human_user_idx = -1
+        for i, m in enumerate(raw_msgs):
+            if m.get("role") == "user" and not _is_tool_observation_user_turn(str(m.get("content") or "")):
+                last_human_user_idx = i
+        all_active_have_cot = True
+        for i, m in enumerate(raw_msgs):
+            if m.get("role") != "assistant":
+                continue
+            if i <= last_human_user_idx:
+                all_active_have_cot = False
+                break
+            _, inline_cot = _split_inline_cot(str(m.get("content") or ""))
+            stored_cot = str(m.get("reasoning_content") or m.get("reasoning") or "").strip()
+            if not _sanitize_cot_text(stored_cot or inline_cot):
+                all_active_have_cot = False
+                break
+        if all_active_have_cot:
+            return False, len(asst_msgs)
+    return True, len(asst_msgs)
 
 
-def _apply_cot_mode_to_dpo_row(row: dict[str, Any], cot_mode: str = "strip") -> tuple[list[dict[str, str]], str, str]:
+def _apply_cot_mode_to_dpo_row(
+    row: dict[str, Any],
+    cot_mode: str = "strip",
+    *,
+    family_name: str = "",
+) -> tuple[list[dict[str, Any]], str, str]:
     mode = str(cot_mode or "strip").strip().lower()
-    prompt_msgs = _apply_cot_mode_to_messages(row.get("prompt") or [], "strip")
+    is_muse = family_name == "muse_glimmer"
+    prompt_msgs = _apply_cot_mode_to_messages(
+        row.get("prompt") or [],
+        "keep" if (is_muse and mode == "keep") else "strip",
+        native_reasoning_field=is_muse,
+        family_name=family_name,
+    )
     raw_chosen = str(row.get("chosen") or "")
     raw_rejected = str(row.get("rejected") or "")
     failure_mode = str(row.get("failureMode") or "")
     clean_chosen, inline_cot = _split_inline_cot(raw_chosen)
     chosen_cot = _sanitize_cot_text(str(row.get("chosenReasoning") or "").strip() or inline_cot)
+    if is_muse:
+        clean_rej, rej_cot = _split_inline_cot(raw_rejected)
+        rej_body = (clean_rej or raw_rejected).lstrip()
+        chosen_body = clean_chosen or raw_chosen
+        if mode == "keep" and chosen_cot:
+            # Prompt with `add_generation_prompt=True, enable_thinking=True` ends at `<|start|>assistant`;
+            # emit identical ` to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>` prefix
+            # on both `chosen` and `rejected` so DPO log-ratios cancel across reasoning tokens!
+            muse_cot_esc = chosen_cot.replace("<|", "< |")
+            cot_prefix = f" to=self<|message|>{muse_cot_esc}<|eom|><|start|>assistant to=user<|message|>"
+            chosen_out = f"{cot_prefix}{chosen_body}"
+            if failure_mode != "leaked-cot-think-tag" and not rej_cot:
+                rejected_out = f"{cot_prefix}{rej_body}"
+            else:
+                eff_rc = _sanitize_cot_text(rej_cot).replace("<|", "< |")
+                rejected_out = (
+                    f" to=self<|message|>{eff_rc}<|eom|><|start|>assistant to=user<|message|>{rej_body}"
+                    if eff_rc and failure_mode != "leaked-cot-think-tag"
+                    else f"{cot_prefix}{raw_rejected.lstrip()}"
+                )
+        else:
+            # Prompt with `add_generation_prompt=True, enable_thinking=False` pre-opens
+            # `<|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>`.
+            chosen_out = chosen_body
+            rejected_out = raw_rejected if failure_mode == "leaked-cot-think-tag" else (clean_rej or raw_rejected)
+        return prompt_msgs, chosen_out, rejected_out
     if mode == "keep" and chosen_cot:
         cot_prefix = f"<think>\n{chosen_cot}\n</think>\n"
         chosen_out = f"{cot_prefix}{clean_chosen}" if clean_chosen else f"<think>\n{chosen_cot}\n</think>"
@@ -2533,7 +2640,7 @@ def run_lora_training(
     dpo_rpo_alpha: float = 0.1,
     dpo_steps: int = 0,
     no_hesitant_dpo: bool = False,
-    reasoning_effort: str = "low",
+    reasoning_effort: str = "",
     load_in_4bit_mode: str = "auto",  # 'auto' | 'true' | 'false'
     inspect_only: bool = False,
     resume_adapter: bool = False,
@@ -2697,6 +2804,13 @@ def run_lora_training(
     base_model = resolve_model_repo(base_model)
     family_spec = get_model_family_spec(base_model)
     is_inkling = _is_inkling_model(base_model)
+    # Resolve family-calibrated `reasoning_effort` (`"xhigh"` -> `Reasoning strength: 512.` on `muse_glimmer`,
+    # `"high"` on `qwen4_moe`, `"low"` default) so SFT/DPO/OPD prompt headers match rollout & eval serving!
+    eff_reasoning_effort = (
+        str(reasoning_effort).strip()
+        if (reasoning_effort is not None and str(reasoning_effort).strip())
+        else str(getattr(family_spec, "default_reasoning_effort", None) or "low")
+    )
 
     if merge_only:
         resume_adapter = True
@@ -2890,6 +3004,7 @@ def run_lora_training(
             }
         )
 
+    raw_vlm_processor: Any | None = None
     if load_saved_peft_directly:
         import shutil
 
@@ -2959,10 +3074,15 @@ def run_lora_training(
                 full_finetuning=False,
                 trust_remote_code=family_spec.trust_remote_code,
             )
+            tokenizer, raw_vlm_processor = _unwrap_text_tokenizer(tokenizer)
             if not merge_only:
                 FastModel.for_training(model)
         except Exception as fast_peft_err:
-            if not (family_spec.trust_remote_code or requires_sharded_hf_peft):
+            if not (
+                family_spec.trust_remote_code
+                or requires_sharded_hf_peft
+                or family_spec.family in ("muse_glimmer", "gemma", "inkling2", "inkling2_varloop")
+            ):
                 raise
             import gc
             from peft import PeftModel
@@ -3003,7 +3123,12 @@ def run_lora_training(
             }
             if bnb_cfg is not None:
                 load_kw["quantization_config"] = bnb_cfg
-            base_m = AutoModelForCausalLM.from_pretrained(load_repo, **load_kw)
+            try:
+                base_m = AutoModelForCausalLM.from_pretrained(load_repo, **load_kw)
+            except ValueError:
+                from transformers import AutoModelForImageTextToText
+
+                base_m = AutoModelForImageTextToText.from_pretrained(load_repo, **load_kw)
             if hasattr(base_m, "config"):
                 base_m.config._name_or_path = target_repo
             # NEVER shrink padded pretrained vocab tables (e.g. `Ripple-65B-Preview` has `len(tokenizer)=100278`
@@ -3050,6 +3175,12 @@ def run_lora_training(
             tokenizer.chat_template = SOVEREIGN_CHATML_TEMPLATE
         elif family_spec.family == "deepseek_frontier":
             tokenizer.chat_template = BAFFLE_DEEPSEEK_V41_TEMPLATE
+        elif getattr(family_spec, "uses_native_reasoning_field", False):
+            resolved_tpl = resolve_baffle_chat_template_for_family(family_spec)
+            if resolved_tpl:
+                tokenizer.chat_template = resolved_tpl
+            if getattr(tokenizer, "pad_token", None) is None and getattr(tokenizer, "eos_token", None) is not None:
+                tokenizer.pad_token = tokenizer.eos_token
         # Ensure resumed / `--dpo-only` / `--from-adapter` / `merge_only` runs on base checkpoints (e.g. Ripple-65B)
         # preserve `SOVEREIGN_CHATML_TEMPLATE` and bind `<|im_end|>` onto `model.generation_config.eos_token_id`!
         if family_spec.inject_sovereign_chatml:
@@ -3092,8 +3223,13 @@ def run_lora_training(
                 full_finetuning=False,
                 trust_remote_code=family_spec.trust_remote_code,
             )
+            tokenizer, raw_vlm_processor = _unwrap_text_tokenizer(tokenizer)
         except Exception as fast_load_err:
-            if not (family_spec.trust_remote_code or requires_sharded_hf_peft):
+            if not (
+                family_spec.trust_remote_code
+                or requires_sharded_hf_peft
+                or family_spec.family in ("muse_glimmer", "gemma", "inkling2", "inkling2_varloop")
+            ):
                 raise
             import gc
             from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
@@ -3132,7 +3268,12 @@ def run_lora_training(
             }
             if bnb_cfg is not None:
                 load_kw["quantization_config"] = bnb_cfg
-            model = AutoModelForCausalLM.from_pretrained(load_repo, **load_kw)
+            try:
+                model = AutoModelForCausalLM.from_pretrained(load_repo, **load_kw)
+            except ValueError:
+                from transformers import AutoModelForImageTextToText
+
+                model = AutoModelForImageTextToText.from_pretrained(load_repo, **load_kw)
             base_m_ref = model
             if hasattr(model, "config"):
                 model.config._name_or_path = target_repo
@@ -3156,6 +3297,12 @@ def run_lora_training(
             tokenizer.chat_template = SOVEREIGN_CHATML_TEMPLATE
         elif family_spec.family == "deepseek_frontier":
             tokenizer.chat_template = BAFFLE_DEEPSEEK_V41_TEMPLATE
+            if getattr(tokenizer, "pad_token", None) is None and getattr(tokenizer, "eos_token", None) is not None:
+                tokenizer.pad_token = tokenizer.eos_token
+        elif getattr(family_spec, "uses_native_reasoning_field", False):
+            resolved_tpl = resolve_baffle_chat_template_for_family(family_spec)
+            if resolved_tpl:
+                tokenizer.chat_template = resolved_tpl
             if getattr(tokenizer, "pad_token", None) is None and getattr(tokenizer, "eos_token", None) is not None:
                 tokenizer.pad_token = tokenizer.eos_token
         if family_spec.inject_sovereign_chatml:
@@ -3255,6 +3402,10 @@ def run_lora_training(
             else [m for m in (family_spec.lora_target_modules or tuple(QWEN_LORA_TARGETS)) if m in present_leaves]
         )
 
+        # Honor `family_spec.lora_alpha_ratio` (`1.0` on RL-calibrated `deepseek_frontier` and `muse_glimmer`
+        # so LoRA updates preserve deliberative CoT length calibration; `2.0` default on standard checkpoints).
+        eff_lora_alpha = max(1, int(round(lora_rank * float(getattr(family_spec, "lora_alpha_ratio", 2.0) or 2.0))))
+
         # Attach LoRA across ALL language attention + hybrid linear-attention + MLP/MoE projections via `family_spec`!
         if not used_hf_peft_fallback and family_spec.use_unsloth_auto_lora_modules and not extra_save_mods:
             try:
@@ -3265,7 +3416,7 @@ def run_lora_training(
                     finetune_attention_modules=True,
                     finetune_mlp_modules=True,
                     r=lora_rank,
-                    lora_alpha=lora_rank * 2,
+                    lora_alpha=eff_lora_alpha,
                     lora_dropout=0,
                     bias="none",
                     use_gradient_checkpointing="unsloth",
@@ -3275,7 +3426,7 @@ def run_lora_training(
                 model = FastModel.get_peft_model(
                     model,
                     r=lora_rank,
-                    lora_alpha=lora_rank * 2,
+                    lora_alpha=eff_lora_alpha,
                     lora_dropout=0,
                     bias="none",
                     target_modules=matched_targets or QWEN_LORA_TARGETS,
@@ -3286,7 +3437,7 @@ def run_lora_training(
             model = FastModel.get_peft_model(
                 model,
                 r=lora_rank,
-                lora_alpha=lora_rank * 2,
+                lora_alpha=eff_lora_alpha,
                 lora_dropout=0,
                 bias="none",
                 target_modules=matched_targets or QWEN_LORA_TARGETS,
@@ -3296,15 +3447,24 @@ def run_lora_training(
         else:
             from peft import LoraConfig, get_peft_model
 
-            peft_targets: str | list[str] = (
-                resolve_deepseek_v41_lora_targets(model)
-                if family_spec.family == "deepseek_frontier"
-                else (matched_targets or QWEN_LORA_TARGETS)
-            )
-            # Use 1.0x `lora_alpha / r` scaling on RL-aligned `deepseek_frontier` (`DeepSeek-V4.1-Flash-1214`)
-            # so dense MLA + `shared_experts` updates nudge tool/template formatting without overpowering
-            # the base checkpoint's deliberative `<think>` stopping circuit (`sft_v1` post-mortem!).
-            eff_lora_alpha = lora_rank if family_spec.family == "deepseek_frontier" else (lora_rank * 2)
+            if family_spec.family == "deepseek_frontier":
+                peft_targets: str | list[str] = resolve_deepseek_v41_lora_targets(model)
+            elif getattr(family_spec, "disable_multimodal_images", False):
+                # Scope PEFT strictly to language-backbone projections (excluding ViT/vision_tower/projector modules)
+                # on VLM-wrapped checkpoints like `MuseGlimmerForConditionalGeneration` so vLLM text-only LoRA loads cleanly!
+                allowed_leaves = set(matched_targets or QWEN_LORA_TARGETS)
+                vision_exclude = ("vision_tower", "vision_model", "visual", "multi_modal_projector", "mm_projector", "perception")
+                lang_full_names = [
+                    name
+                    for name, mod in model.named_modules()
+                    if "." in name
+                    and name.rsplit(".", 1)[-1] in allowed_leaves
+                    and not any(vx in name.lower() for vx in vision_exclude)
+                    and _is_lora_eligible_linear(mod, name.rsplit(".", 1)[-1])
+                ]
+                peft_targets = lang_full_names if lang_full_names else list(allowed_leaves)
+            else:
+                peft_targets = matched_targets or QWEN_LORA_TARGETS
             peft_cfg = LoraConfig(
                 r=lora_rank,
                 lora_alpha=eff_lora_alpha,
@@ -3401,7 +3561,7 @@ def run_lora_training(
         ]
         tpl_kw = {"tokenize": False, "add_generation_prompt": False}
         if family_spec.supports_reasoning_effort_kwarg:
-            tpl_kw["reasoning_effort"] = reasoning_effort
+            tpl_kw["reasoning_effort"] = eff_reasoning_effort
         rendered_probe = tokenizer.apply_chat_template(probe_msgs, **tpl_kw)
         detected_delim = detect_response_delimiters(rendered_probe, family_spec)
         lora_leaf_hits = sorted(
@@ -3419,12 +3579,23 @@ def run_lora_training(
             }
         )
         tok_probe = {}
-        for tok_s in ("<|im_start|>", "<|im_end|>", "<think>", "</think>"):
+        probe_specials = (
+            ("<|begin_of_text|>", "<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>")
+            if family_spec.family == "muse_glimmer"
+            else ("<|im_start|>", "<|im_end|>", "<think>", "</think>")
+        )
+        for tok_s in probe_specials:
             tok_probe[tok_s] = {
                 "id": tokenizer.convert_tokens_to_ids(tok_s),
                 "encodeNoSpecial": tokenizer.encode(tok_s, add_special_tokens=False),
             }
         cfg_obj = getattr(model, "config", None)
+        text_cfg_obj = (
+            getattr(cfg_obj, "language_config", None)
+            or getattr(cfg_obj, "text_config", None)
+            or cfg_obj
+        )
+        eff_layer_types = getattr(cfg_obj, "layer_types", None) or getattr(text_cfg_obj, "layer_types", None)
         inspect_meta = {
             "mode": "inspect_only",
             "jobId": job_id,
@@ -3432,15 +3603,17 @@ def run_lora_training(
             "family": family_spec.family,
             "modelType": getattr(cfg_obj, "model_type", None),
             "architectures": getattr(cfg_obj, "architectures", None),
-            "numHiddenLayers": getattr(cfg_obj, "num_hidden_layers", None),
-            "hiddenSize": getattr(cfg_obj, "hidden_size", None),
+            "processorClass": raw_vlm_processor.__class__.__name__ if raw_vlm_processor is not None else None,
+            "tokenizerClass": tokenizer.__class__.__name__,
+            "numHiddenLayers": getattr(cfg_obj, "num_hidden_layers", None) or getattr(text_cfg_obj, "num_hidden_layers", None),
+            "hiddenSize": getattr(cfg_obj, "hidden_size", None) or getattr(text_cfg_obj, "hidden_size", None),
             "vocabSize": len(tokenizer),
             "eosToken": getattr(tokenizer, "eos_token", None),
             "eosTokenId": getattr(tokenizer, "eos_token_id", None),
             "specialTokens": tok_probe,
             "layerTypesSummary": (
-                {lt: list(getattr(cfg_obj, "layer_types", [])).count(lt) for lt in set(getattr(cfg_obj, "layer_types", []))}
-                if getattr(cfg_obj, "layer_types", None)
+                {lt: list(eff_layer_types).count(lt) for lt in set(eff_layer_types)}
+                if eff_layer_types
                 else None
             ),
             "loadIn4bit": use_4bit,
@@ -3453,6 +3626,7 @@ def run_lora_training(
             "totalParams": total_params,
             "loraLeafModules": lora_leaf_hits,
             "modulesToSave": saved_full_mods,
+            "reasoningEffort": eff_reasoning_effort,
             "responseDelimiters": list(detected_delim) if detected_delim else None,
             "renderedPreview": rendered_probe[:420],
             "elapsedSec": round(time.monotonic() - t0, 2),
@@ -3770,7 +3944,10 @@ def run_lora_training(
         family_spec.inject_sovereign_chatml or getattr(family_spec, "use_sovereign_template_on_lora", False)
     )
 
-    use_native_reasoning_field = family_spec.family == "deepseek_frontier" and not uses_sovereign_jinja
+    use_native_reasoning_field = (
+        bool(getattr(family_spec, "uses_native_reasoning_field", False) or family_spec.family == "deepseek_frontier")
+        and not uses_sovereign_jinja
+    )
 
     def _render_chat(
         messages: list[dict],
@@ -3785,7 +3962,7 @@ def run_lora_training(
             row_re = (
                 extra_tpl_kwargs.get("reasoning_effort")
                 if isinstance(extra_tpl_kwargs, dict) and extra_tpl_kwargs.get("reasoning_effort") is not None
-                else reasoning_effort
+                else eff_reasoning_effort
             )
             tpl_kwargs["reasoning_effort"] = row_re
         if uses_sovereign_jinja and norm_extra:
@@ -3830,12 +4007,16 @@ def run_lora_training(
                 pad_missing_cot=row_allow_pad,
                 force_empty_think=force_zero_cot_prefill,
                 native_reasoning_field=use_native_reasoning_field,
+                family_name=family_spec.family,
             )
             last_proj_asst = next((m for m in reversed(proj_msgs) if m.get("role") == "assistant"), None)
             did_pad_empty_think = bool(
                 (row_allow_pad or force_zero_cot_prefill)
                 and last_proj_asst is not None
-                and str(last_proj_asst.get("content") or "").startswith("<think>\n\n</think>\n")
+                and (
+                    str(last_proj_asst.get("content") or "").startswith("<think>\n\n</think>\n")
+                    or bool(last_proj_asst.get("empty_self_channel"))
+                )
             )
             padded_empty_think_flags.append(did_pad_empty_think)
             rendered_row_txt = _render_chat(
@@ -3966,19 +4147,27 @@ def run_lora_training(
             sample_rendered = formatted_texts[0]["text"] if formatted_texts else ""
             resp_delims = detect_response_delimiters(sample_rendered, family_spec) if sample_rendered else None
             if resp_delims:
+                # Use `sft_turn_start_response_part` (`<|eot|><|start|>assistant` on `muse_glimmer`) when present so
+                # internal `<|eom|><|start|>assistant to=user` channel switches stay inside one supervised turn span!
+                turn_start_resp = getattr(family_spec, "sft_turn_start_response_part", None)
+                eff_resp_part = (
+                    turn_start_resp
+                    if (isinstance(turn_start_resp, str) and turn_start_resp and turn_start_resp in sample_rendered)
+                    else resp_delims[1]
+                )
                 try:
                     if skip_unsloth or train_on_responses_only is None:
                         tr = _apply_native_response_only_loss_mask(
                             tr,
                             tokenizer,
                             instruction_part=resp_delims[0],
-                            response_part=resp_delims[1],
+                            response_part=eff_resp_part,
                         )
                     else:
                         tr = train_on_responses_only(
                             tr,
                             instruction_part=resp_delims[0],
-                            response_part=resp_delims[1],
+                            response_part=eff_resp_part,
                         )
                     # Guard multi-turn `--cot keep`, Turn-2 CoW sandbox recovery turns, & truncated historical stubs:
                     #   1. Under `cot_mode == "keep"`, `_apply_cot_mode_to_messages` strips `<think>` from historical
@@ -3987,11 +4176,18 @@ def run_lora_training(
                     #      turns unmasked trains `P(<think>) -> 0` on 80%+ of multi-turn tokens!
                     #   2. In ALL modes (`strip` & `keep`), mask Turn-1 broken sandbox errors (`tx-sandbox-recovery` /
                     #      `:live_turn2`) and historical `[…large ops payload omitted...]` stubs to `-100`.
-                    row_mask_meta = [_row_requires_final_turn_only_loss_mask(r, cot_mode) for r in sft_rows]
+                    row_mask_meta = [
+                        _row_requires_final_turn_only_loss_mask(
+                            r,
+                            cot_mode,
+                            native_reasoning_field=use_native_reasoning_field,
+                        )
+                        for r in sft_rows
+                    ]
 
-                    # Collect atomic ChatML boundary token IDs (`<|im_end|>`, `<|im_start|>`, `<|endoftext|>`) so
-                    # accidental `AddedToken` collisions inside prose/code (e.g. ``--stop "<|im_end|>"``) are masked
-                    # (`labels = -100`) everywhere EXCEPT the genuine turn-closing boundary at the end of a span!
+                    # Collect atomic turn-closing boundary token IDs (`<|im_end|>`, `<|eot|>`, etc.) so accidental
+                    # `AddedToken` collisions inside prose/code are masked (`labels = -100`) everywhere EXCEPT
+                    # the genuine turn-closing boundary at the end of a span!
                     _unk_tid = getattr(tokenizer, "unk_token_id", None)
                     _boundary_tids: set[int] = set()
                     for _btok in (
@@ -4002,6 +4198,7 @@ def run_lora_training(
                         "<｜User｜>",
                         "<｜Assistant｜>",
                         "<｜System｜>",
+                        *(getattr(family_spec, "atomic_boundary_tokens", ()) or ()),
                     ):
                         try:
                             _bid = tokenizer.convert_tokens_to_ids(_btok)
@@ -4015,7 +4212,7 @@ def run_lora_training(
                     # `train_on_responses_only(..., response_part="<｜Assistant｜>")` starts supervising at `<think>` / `</think>`.
                     # Masking that single prompt-prefilled tag token aligns Token 0 of SFT gradient with Token 0 of vLLM decode!
                     _prefilled_think_tag_tids: set[int] = set()
-                    if use_native_reasoning_field:
+                    if family_spec.family == "deepseek_frontier" and use_native_reasoning_field:
                         for _ttok in ("<think>", "</think>"):
                             try:
                                 _tid = tokenizer.convert_tokens_to_ids(_ttok)
@@ -4027,8 +4224,13 @@ def run_lora_training(
                     _empty_think_prefix_len = 0
                     if any(padded_empty_think_flags):
                         try:
-                            _et_ids = tokenizer.encode("<think>\n\n</think>\n", add_special_tokens=False)
-                            if isinstance(_et_ids, list) and 1 <= len(_et_ids) <= 12:
+                            _et_str = (
+                                " to=self<|message|><|eom|><|start|>assistant to=user<|message|>"
+                                if family_spec.family == "muse_glimmer"
+                                else "<think>\n\n</think>\n"
+                            )
+                            _et_ids = tokenizer.encode(_et_str, add_special_tokens=False)
+                            if isinstance(_et_ids, list) and 1 <= len(_et_ids) <= 24:
                                 _empty_think_prefix_len = len(_et_ids)
                         except Exception:
                             _empty_think_prefix_len = 0
@@ -4378,7 +4580,7 @@ def run_lora_training(
                 and family_spec.supports_enable_thinking_kwarg
                 and "enable_thinking" not in raw_kw
                 and str(r_orig.get("failureMode") or "") != "leaked-cot-think-tag"
-                and not c_txt.lstrip().startswith("<think>")
+                and not c_txt.lstrip().startswith(("<think>", "to=self<|message|>"))
             ):
                 raw_kw["enable_thinking"] = False
             return raw_kw or None
@@ -4393,7 +4595,7 @@ def run_lora_training(
                 }
                 for r_orig, (p_msgs, c_txt, r_txt), w_val in zip(
                     dpo_rows,
-                    (_apply_cot_mode_to_dpo_row(r, cot_mode) for r in dpo_rows),
+                    (_apply_cot_mode_to_dpo_row(r, cot_mode, family_name=family_spec.family) for r in dpo_rows),
                     dpo_weights,
                 )
             ]
@@ -4577,6 +4779,15 @@ def run_lora_training(
                     if has_dual_adapter:
                         model.set_adapter(student_adapter_name)
                     model.eval()
+                    _opd_eos_ids: list[int] = []
+                    if isinstance(tokenizer.eos_token_id, int):
+                        _opd_eos_ids.append(tokenizer.eos_token_id)
+                    elif isinstance(tokenizer.eos_token_id, (list, tuple)):
+                        _opd_eos_ids.extend(int(x) for x in tokenizer.eos_token_id if isinstance(x, int))
+                    for _bt in getattr(family_spec, "atomic_boundary_tokens", ()) or ():
+                        _bt_id = tokenizer.convert_tokens_to_ids(_bt)
+                        if isinstance(_bt_id, int) and _bt_id >= 0 and _bt_id != getattr(tokenizer, "unk_token_id", None) and _bt_id not in _opd_eos_ids:
+                            _opd_eos_ids.append(_bt_id)
                     with torch.no_grad():
                         gen_seq = model.generate(
                             input_ids=x_s_ids,
@@ -4584,7 +4795,7 @@ def run_lora_training(
                             do_sample=True,
                             temperature=0.6,
                             top_p=0.95,
-                            eos_token_id=tokenizer.eos_token_id,
+                            eos_token_id=_opd_eos_ids if len(_opd_eos_ids) > 1 else (_opd_eos_ids[0] if _opd_eos_ids else tokenizer.eos_token_id),
                             pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
                         )
                     y_ids = gen_seq[:, x_s_ids.shape[1] :]
@@ -4768,12 +4979,22 @@ def run_lora_training(
                 del model
                 gc.collect()
                 torch.cuda.empty_cache()
-                bf16_base = AutoModelForCausalLM.from_pretrained(
-                    local_snapshot,
-                    torch_dtype=torch.bfloat16,
-                    device_map="auto" if gpu_total_gib >= 140 else "cpu",
-                    trust_remote_code=family_spec.trust_remote_code,
-                )
+                try:
+                    bf16_base = AutoModelForCausalLM.from_pretrained(
+                        local_snapshot,
+                        torch_dtype=torch.bfloat16,
+                        device_map="auto" if gpu_total_gib >= 140 else "cpu",
+                        trust_remote_code=family_spec.trust_remote_code,
+                    )
+                except ValueError:
+                    from transformers import AutoModelForImageTextToText
+
+                    bf16_base = AutoModelForImageTextToText.from_pretrained(
+                        local_snapshot,
+                        torch_dtype=torch.bfloat16,
+                        device_map="auto" if gpu_total_gib >= 140 else "cpu",
+                        trust_remote_code=family_spec.trust_remote_code,
+                    )
                 if len(tokenizer) > bf16_base.get_input_embeddings().weight.shape[0]:
                     bf16_base.resize_token_embeddings(len(tokenizer))
                 model = PeftModel.from_pretrained(bf16_base, str(peft_source_dir)).merge_and_unload()
@@ -4798,7 +5019,34 @@ def run_lora_training(
                             dst_cfg_p.write_text(json.dumps(dst_c, indent=2) + "\n", encoding="utf-8")
                     except (OSError, ValueError):
                         pass
+        # Preserve VLM `processor_config.json` / `preprocessor_config.json` on merged VLM-wrapped checkpoints
+        # (`MuseGlimmerForConditionalGeneration`, `Gemma3`, `Inkling2`) so vLLM's `AutoProcessor` init succeeds offline!
+        if raw_vlm_processor is not None and hasattr(raw_vlm_processor, "save_pretrained"):
+            try:
+                raw_vlm_processor.save_pretrained(str(merged_dir))
+            except Exception:
+                pass
+        if local_snapshot and Path(local_snapshot).is_dir():
+            import shutil as _sh_proc
+
+            for proc_fn in ("processor_config.json", "preprocessor_config.json", "video_preprocessor_config.json"):
+                src_pf = Path(local_snapshot) / proc_fn
+                dst_pf = merged_dir / proc_fn
+                if src_pf.is_file() and not dst_pf.is_file():
+                    _sh_proc.copy2(src_pf, dst_pf)
         _persist_chat_template_jinja(merged_dir)
+        if local_snapshot and Path(local_snapshot).is_dir():
+            try:
+                vocab_rep = repair_merged_vocab_tail_from_base(
+                    merged_dir,
+                    Path(local_snapshot),
+                    hf_vol=None,
+                    log_prefix="[baffle-forge]",
+                )
+                if vocab_rep.get("repaired"):
+                    _record_ev({"event": "stage", "stage": "repaired_merged_vocab_tail", "job_id": job_id, **vocab_rep})
+            except Exception:
+                pass
         merged_path = str(merged_dir)
 
         # Post-merge native `NVFP4 + MXFP8` expert quantization for `Inkling-2` (`vllm/models/inkling2` rejects BF16 experts!)
@@ -5052,6 +5300,7 @@ def run_lora_training(
         "peakReservedGiB": peak_vram_gib,
         "loraRank": lora_rank,
         "maxSeqLength": max_seq_length,
+        "reasoningEffort": eff_reasoning_effort,
         "sftCount": len(sft_rows),
         "sftSteps": sft_steps,
         "sftSec": sft_sec,
@@ -5107,6 +5356,7 @@ def main(
     dpo_rpo_alpha: float = 0.1,
     dpo_steps: int = 0,
     no_hesitant_dpo: bool = False,
+    reasoning_effort: str = "",
     resume_adapter: bool = False,
     merge_16bit: bool = False,
     export_gguf: str = "",
@@ -5319,8 +5569,12 @@ def main(
         or ("onpolicy_rft" in sft_base_name)
         or ("ds1214_agent" in sft_base_name)
         or ("agent_sft" in sft_base_name)
+        or ("ut_sft" in sft_base_name)
+        or ("ultraterminal" in sft_base_name)
     )
-    slice_n = 0 if (smoke_steps >= 60 and is_curated_tx_sft) else raw_slice_n
+    # Keep curated RFT / UltraTerminal / 64k corpora 100% un-skewed on surgical >=12-step runs
+    # (preventing `stride_across_file`'s 50% `tx-*` tag pinning from over-concentrating `tx` rows!).
+    slice_n = 0 if (smoke_steps >= 12 and is_curated_tx_sft) else raw_slice_n
     dpo_slice_n = ((dpo_steps * 8) if (0 < dpo_steps <= 150) else raw_slice_n)
     sft_arg: str | bytes = b""
     dpo_arg: str | bytes = b""
@@ -5404,6 +5658,7 @@ def main(
         dpo_rpo_alpha=dpo_rpo_alpha,
         dpo_steps=dpo_steps,
         no_hesitant_dpo=no_hesitant_dpo,
+        reasoning_effort=reasoning_effort,
         resume_adapter=resume_adapter or (add_steps > 0) or sft_only_backup or bool(from_adapter),
         merge_16bit=merge_16bit,
         export_gguf=export_gguf,

@@ -171,8 +171,14 @@ export class Sandbox {
   #translateVirtualPath(p) {
     if (!this.virtualPosixMounts.length || typeof p !== 'string') return p;
     const trimmed = p.trim();
-    if (!trimmed.startsWith('/')) return p;
-    const normPosix = path.posix.normalize(trimmed);
+    if (!trimmed) return p;
+    let posixTarget = trimmed.replace(/\\/g, '/');
+    if (!posixTarget.startsWith('/')) {
+      const cwdMount = this.virtualPosixMounts.find((m) => m.hostRoot === this.writeRoot && m.posixPrefix !== '/');
+      if (!cwdMount) return p;
+      posixTarget = path.posix.join(cwdMount.posixPrefix, posixTarget);
+    }
+    const normPosix = path.posix.normalize(posixTarget);
     for (const m of this.virtualPosixMounts) {
       if (m.posixPrefix === '/') {
         const sub = normPosix.replace(/^\/+/, '');

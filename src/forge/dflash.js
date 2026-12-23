@@ -58,13 +58,19 @@ export function computeOneMillionContextReadiness({
           ? 178.4
           : 141.0;
 
-  const bytesPerTokLayer = 2 * 8 * 128 * 2; // 8 KV heads * 128 head_dim * K/V * BF16 = 4,096 B/tok/layer
+  const isMuseGlimmer = spec.family === 'muse_glimmer';
+  const numKvHeads = isMuseGlimmer ? 2 : 8;
+  const bytesPerTokLayer = 2 * numKvHeads * 128 * 2; // K/V * numKvHeads * 128 head_dim * BF16
   const gib = 1024 ** 3;
-  const targetWeightsGiB = 121.3;
-  const draftWeightsGiB = 7.53;
-  const targetSwaKvGiB = (64 * Math.min(ctxLen, 1024) * bytesPerTokLayer) / gib;
-  const targetGlobalKvGiB = (16 * ctxLen * bytesPerTokLayer) / gib;
-  const draftSwaKvGiB = (4 * Math.min(ctxLen, 4096) * bytesPerTokLayer) / gib;
+  const targetWeightsGiB = isMuseGlimmer ? 55.6 : 121.3;
+  const draftWeightsGiB = isMuseGlimmer ? 5.15 : 7.53;
+  const targetSwaLayers = isMuseGlimmer ? 39 : 64;
+  const targetSwaWindow = isMuseGlimmer ? 2048 : 1024;
+  const targetGlobalLayers = isMuseGlimmer ? 13 : 16;
+  const draftSwaWindow = isMuseGlimmer ? 2048 : 4096;
+  const targetSwaKvGiB = (targetSwaLayers * Math.min(ctxLen, targetSwaWindow) * bytesPerTokLayer) / gib;
+  const targetGlobalKvGiB = (targetGlobalLayers * ctxLen * bytesPerTokLayer) / gib;
+  const draftSwaKvGiB = (4 * Math.min(ctxLen, draftSwaWindow) * bytesPerTokLayer) / gib;
   const draftGlobalKvGiB = (1 * ctxLen * bytesPerTokLayer) / gib;
   const ropeCacheGiB = (2 * ctxLen * 128 * 4) / gib;
 
@@ -128,11 +134,15 @@ export function parseForgeDflashArgs(argv = [], { home = resolveBaffleHome() } =
   let mode = 'pathclear';
   let modelRaw = 'ripple-65b-preview';
   let lora = DEFAULT_RIPPLE_INSTRUCT_ADAPTER;
+  let explicitLora = false;
   let draftRepo = 'ricursiveAI/Ripple-65B-Preview-DFlash2';
+  let explicitDraftRepo = false;
   let draftCheckpoint = '';
   let outName = '';
   let gpu = '1xb300';
+  let explicitGpu = false;
   let ctxLen = 1048576;
+  let explicitCtx = false;
   let steps = 200;
   let lr = 2e-5;
   let maxSeqLength = 8192;
@@ -143,11 +153,14 @@ export function parseForgeDflashArgs(argv = [], { home = resolveBaffleHome() } =
   let json = false;
 
   const defaultSftCandidates = [
+    path.join(dataDir, 'sft_onpolicy_rft_v7.jsonl'),
+    path.join(dataDir, 'sft_onpolicy_rft.jsonl'),
     path.join(dataDir, 'sft_onpolicy_rft_v5.jsonl'),
     path.join(dataDir, 'sft_onpolicy_rft_v4.jsonl'),
     path.join(dataDir, 'sft_onpolicy_rft_v3.jsonl'),
     path.join(dataDir, 'sft_tx_64ctx.jsonl'),
     path.join(dataDir, 'sft_instruct.jsonl'),
+    path.join(dataDir, 'sft_trajectories.jsonl'),
   ];
   let sftFile = defaultSftCandidates.find((p) => fs.existsSync(p)) || defaultSftCandidates[0];
 
@@ -157,18 +170,27 @@ export function parseForgeDflashArgs(argv = [], { home = resolveBaffleHome() } =
     else if (a === '--train') mode = 'train';
     else if (a === '--pathclear' || a === '--pathclear-1m' || a === '--inspect') mode = 'pathclear';
     else if (a === '-m' || a === '--model') modelRaw = argv[++i] || modelRaw;
-    else if (a === '--lora' || a === '--adapter') lora = argv[++i] ?? '';
-    else if (a === '--base') lora = '';
-    else if (a === '--draft-repo') draftRepo = argv[++i] || draftRepo;
-    else if (a === '--draft-ckpt' || a === '--draft-checkpoint') draftCheckpoint = argv[++i] || '';
+    else if (a === '--lora' || a === '--adapter') {
+      lora = argv[++i] ?? '';
+      explicitLora = true;
+    } else if (a === '--base') {
+      lora = '';
+      explicitLora = true;
+    } else if (a === '--draft-repo') {
+      draftRepo = argv[++i] || draftRepo;
+      explicitDraftRepo = true;
+    } else if (a === '--draft-ckpt' || a === '--draft-checkpoint') draftCheckpoint = argv[++i] || '';
     else if (a === '--out-name') outName = argv[++i] || '';
     else if (a === '--sft-file') sftFile = argv[++i] || sftFile;
-    else if (a === '--gpu' || a === '--modal') gpu = argv[++i] || gpu;
-    else if (a === '--ctx' || a === '--max-model-len') {
+    else if (a === '--gpu' || a === '--modal') {
+      gpu = argv[++i] || gpu;
+      explicitGpu = true;
+    } else if (a === '--ctx' || a === '--max-model-len') {
       const raw = String(argv[++i] || ctxLen);
       ctxLen = /^\d+[km]$/i.test(raw)
         ? Number(raw.slice(0, -1)) * (raw.toLowerCase().endsWith('m') ? 1048576 : 1024)
         : Number(raw);
+      explicitCtx = true;
     } else if (a === '--steps') steps = Math.max(1, Number(argv[++i] || steps));
     else if (a === '--lr') lr = Number(argv[++i] || lr);
     else if (a === '--seq-len' || a === '--max-seq-length') maxSeqLength = Math.max(1024, Number(argv[++i] || maxSeqLength));
@@ -179,14 +201,34 @@ export function parseForgeDflashArgs(argv = [], { home = resolveBaffleHome() } =
     else if (a === '--json') json = true;
   }
 
+  const resolvedModel = resolveHfModelId(modelRaw);
+  const modelSpec = getModelSpec(resolvedModel);
+  const isNonRipple = modelSpec.family && !modelSpec.family.startsWith('ripple');
+  if (isNonRipple) {
+    if (!explicitDraftRepo && modelSpec.speculativeDraftModel) {
+      draftRepo = modelSpec.speculativeDraftModel;
+    }
+    if (!explicitGpu && modelSpec.defaultServeGpu) {
+      gpu = modelSpec.defaultServeGpu;
+    }
+    if (!explicitCtx) {
+      ctxLen = defaultMaxModelLenForConfig(resolvedModel, gpu) || 262144;
+    }
+    if (!explicitLora) {
+      lora = modelSpec.defaultAdapter || '';
+    }
+  }
+  const defaultOutSlug =
+    modelSpec.family === 'muse_glimmer' ? 'muse_glimmer_dflash2_aligned' : 'ripple65b_dflash2_aligned';
+
   return {
     home,
     mode,
-    model: resolveHfModelId(modelRaw),
+    model: resolvedModel,
     lora,
     draftRepo,
     draftCheckpoint,
-    outName: outName || lora || 'ripple65b_dflash2_aligned',
+    outName: outName || lora || defaultOutSlug,
     sftFile,
     gpu,
     ctxLen,

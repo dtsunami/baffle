@@ -378,7 +378,7 @@ def map_environment_files_to_container_root(
         if not p.is_file():
             continue
         rel = p.relative_to(env_dir).as_posix()
-        if rel in handled_env_rels or rel in _ENVIRONMENT_META_FILENAMES or rel == "setup/setup.sh":
+        if rel in handled_env_rels or rel in _ENVIRONMENT_META_FILENAMES or rel.startswith("setup/"):
             continue
         out_files[f"{wd_clean}/{rel}"] = p.read_bytes()
 
@@ -537,6 +537,11 @@ def stage_ultraterminal_task_bundle(row: dict[str, Any], hf_token: str = "") -> 
         if (env_dir / "setup" / "setup.sh").is_file()
         else ""
     )
+    export_diff_sh_txt = (
+        (env_dir / "setup" / "export_agent_diff.sh").read_text(encoding="utf-8")
+        if (env_dir / "setup" / "export_agent_diff.sh").is_file()
+        else ""
+    )
     test_sh_txt = (
         (bundle_dir / "tests" / "test.sh").read_text(encoding="utf-8")
         if (bundle_dir / "tests" / "test.sh").is_file()
@@ -590,6 +595,7 @@ def stage_ultraterminal_task_bundle(row: dict[str, Any], hf_token: str = "") -> 
         "needs_dockerfile_build": needs_dockerfile_build,
         "built_image_id": built_image_id,
         "setup_sh": setup_sh_txt,
+        "export_diff_sh": export_diff_sh_txt,
         "copy_targets": copy_targets,
         "artifact_paths": parsed_toml["artifact_paths"],
         "verifier_environment_mode": parsed_toml["verifier_environment_mode"],
@@ -671,13 +677,24 @@ def _resolve_or_build_task_modal_image(
         pkgs = "pytest pytest-timeout" if ensure_pytest_timeout else "pytest"
         chk_mod = "import pytest, pytest_timeout" if ensure_pytest_timeout else "import pytest"
         return base_img.run_commands(
-            "for py in python3 python; do "
-            "  if command -v $py >/dev/null 2>&1; then "
-            f"    $py -c '{chk_mod}' >/dev/null 2>&1 || "
-            f"    $py -m pip install --no-cache-dir --quiet {pkgs} 2>/dev/null || "
-            f"    $py -m pip install --no-cache-dir --break-system-packages --quiet {pkgs} 2>/dev/null || true; "
-            "  fi; "
-            "done"
+            "set -e; export PIP_USER=0; "
+            "PYBIN=$(command -v python3 || command -v python || true); "
+            "if [ -z \"$PYBIN\" ]; then "
+            "  if command -v apk >/dev/null 2>&1; then apk add --no-cache python3 py3-pip py3-pytest >/dev/null; "
+            "  elif command -v apt-get >/dev/null 2>&1; then apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 python3-pip python3-pytest >/dev/null; fi; "
+            "  PYBIN=$(command -v python3 || command -v python); "
+            "fi; "
+            f"if ! \"$PYBIN\" -I -c '{chk_mod}' >/dev/null 2>&1; then "
+            f"  \"$PYBIN\" -m pip install --no-cache-dir --quiet {pkgs} 2>/dev/null || "
+            f"  \"$PYBIN\" -m pip install --no-cache-dir --break-system-packages --quiet {pkgs} 2>/dev/null || "
+            "  (if command -v apk >/dev/null 2>&1; then apk add --no-cache py3-pytest py3-pip >/dev/null 2>&1 || true; "
+            "   elif command -v apt-get >/dev/null 2>&1; then apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-pytest python3-pip >/dev/null 2>&1 || true; fi; "
+            f"   \"$PYBIN\" -I -c '{chk_mod}' >/dev/null 2>&1 || "
+            "   (\"$PYBIN\" -m ensurepip --upgrade >/dev/null 2>&1 || true; "
+            f"    \"$PYBIN\" -m pip install --no-cache-dir --quiet {pkgs} 2>/dev/null || "
+            f"    \"$PYBIN\" -m pip install --no-cache-dir --break-system-packages --quiet {pkgs})); "
+            "fi; "
+            f"\"$PYBIN\" -I -c '{chk_mod}'"
         )
 
     if meta.get("needs_dockerfile_build"):
@@ -764,28 +781,56 @@ _EXTRA_CONTAINER_MIRROR_DIRS: tuple[str, ...] = (
 
 
 def _snapshot_sandbox_trees(sb: Any, workdir: str, *, include_extra_roots: bool = True) -> dict[str, Any]:
-    """Snapshot text/small files (<= 512 KiB) in `workdir` and standard data roots so Baffle's host-side
-    `read`/`write`/`replace`/`list`/`glob`/`grep`/`tx` Sandbox stays 100% synchronized with `shell` mutations!
+    """Snapshot text/small files (<= 512 KiB) + directory skeletons in `workdir` and standard data roots so
+    Baffle's host-side `read`/`write`/`replace`/`list`/`glob`/`grep`/`tx` Sandbox stays 100% synchronized
+    with `shell` mutations (even on 1,500-file SWE repositories and >512 KiB dataset subdirectories)!
     """
     extra_list = list(_EXTRA_CONTAINER_MIRROR_DIRS) if include_extra_roots else []
     snap_script = (
         "python3 -c '"
-        "import base64, json, pathlib; "
+        "import base64, json, os, pathlib; "
         f"wd = pathlib.Path({workdir!r}); "
         f"extras = {extra_list!r}; "
-        "wd_out = {}; "
-        "files = [p for p in wd.rglob(\"*\") if p.is_file() and \".git\" not in p.parts][:250] if wd.is_dir() else []; "
-        "[wd_out.__setitem__(p.relative_to(wd).as_posix(), base64.b64encode(p.read_bytes()).decode(\"ascii\")) for p in files if p.stat().st_size <= 524288]; "
+        "skip = {\".git\", \"node_modules\", \".venv\", \"venv\", \"__pycache__\", \".mypy_cache\", \".pytest_cache\", \".tox\", \".gradle\", \".cache\"}; "
+        "wd_out = {}; wd_dirs = []; cands = []; "
+        "if wd.is_dir():\n"
+        "  for root, dirs, fnames in os.walk(wd):\n"
+        "    dirs[:] = [d for d in dirs if d not in skip]\n"
+        "    rp = pathlib.Path(root)\n"
+        "    if rp != wd and len(wd_dirs) < 600:\n"
+        "      wd_dirs.append(rp.relative_to(wd).as_posix())\n"
+        "    for fn in fnames:\n"
+        "      if fn.endswith((\".pyc\", \".pyo\", \".o\", \".a\", \".so\")): continue\n"
+        "      fp = rp / fn\n"
+        "      try:\n"
+        "        st = fp.stat()\n"
+        "        if st.st_size <= 524288:\n"
+        "          rel = fp.relative_to(wd).as_posix()\n"
+        "          cands.append((0 if st.st_mtime > 1740000000 else 1, rel.count(\"/\"), rel, st.st_size, fp))\n"
+        "      except OSError:\n"
+        "        pass\n"
+        "cands.sort(key=lambda x: (x[0], x[1], x[2]))\n"
+        "budget = 16777216\n"
+        "for _, _, rel, sz, fp in cands[:1500]:\n"
+        "  if budget - sz < 0: continue\n"
+        "  try:\n"
+        "    wd_out[rel] = base64.b64encode(fp.read_bytes()).decode(\"ascii\")\n"
+        "    budget -= sz\n"
+        "  except OSError:\n"
+        "    pass\n"
         "ex_out = {}; ex_dirs = []; "
         "for d in extras:\n"
         "  dp = pathlib.Path(d)\n"
         "  if dp.is_dir() and dp != wd and not str(dp).startswith(str(wd).rstrip(\"/\") + \"/\"):\n"
         "    ex_dirs.append(d)\n"
-        "    ef = [p for p in dp.rglob(\"*\") if p.is_file() and \".git\" not in p.parts][:120]\n"
+        "    ef = [p for p in dp.rglob(\"*\") if p.is_file() and \".git\" not in p.parts][:160]\n"
         "    for p in ef:\n"
-        "      if p.stat().st_size <= 524288:\n"
-        "        ex_out[p.as_posix().lstrip(\"/\")] = base64.b64encode(p.read_bytes()).decode(\"ascii\")\n"
-        "print(json.dumps({\"workdir_b64\": wd_out, \"extra_b64\": ex_out, \"extra_dirs\": ex_dirs}))"
+        "      try:\n"
+        "        if p.stat().st_size <= 524288:\n"
+        "          ex_out[p.as_posix().lstrip(\"/\")] = base64.b64encode(p.read_bytes()).decode(\"ascii\")\n"
+        "      except OSError:\n"
+        "        pass\n"
+        "print(json.dumps({\"workdir_b64\": wd_out, \"workdir_dirs\": wd_dirs, \"extra_b64\": ex_out, \"extra_dirs\": ex_dirs}))"
         "'"
     )
     rc_s, out_s, _ = _exec_sb(sb, snap_script, timeout=30)
@@ -794,7 +839,7 @@ def _snapshot_sandbox_trees(sb: Any, workdir: str, *, include_extra_roots: bool 
             return json.loads(out_s.strip().splitlines()[-1])
         except ValueError:
             pass
-    return {"workdir_b64": {}, "extra_b64": {}, "extra_dirs": []}
+    return {"workdir_b64": {}, "workdir_dirs": [], "extra_b64": {}, "extra_dirs": []}
 
 
 class LiveHarborTaskSession:
@@ -824,13 +869,16 @@ class LiveHarborTaskSession:
         # When a Dockerfile baked an `ENTRYPOINT` (e.g. `ENTRYPOINT ["/app/entrypoint.sh"]` + `CMD ["sleep", "infinity"]`),
         # omitting positional args lets Modal invoke the image's native `ENTRYPOINT + CMD` so background daemons start cleanly!
         cmd_args: tuple[str, ...] = () if (used_full_df and ep_list) else ("sleep", "infinity")
+        # Give Phase-1 sandboxes generous wall-clock headroom (`>= 45 min`) when `c=16..24` multi-turn or
+        # KV-Forest Boost tasks share a single GPU wave queue; `grade_and_close` / `close_task` terminates
+        # the container immediately upon task completion so normal tasks pay zero extra idle seconds.
         self.sb = modal.Sandbox.create(
             *cmd_args,
             app=self.modal_app,
             image=img,
             cpu=self.meta["cpus"],
             memory=self.meta["memory_mb"],
-            timeout=max(600, int(self.meta["agent_timeout_sec"]) + 300),
+            timeout=max(2700, int(self.meta["agent_timeout_sec"]) * 2 + 900),
             block_network=True,
             env=self.meta.get("env_vars") or {},
         )
@@ -876,6 +924,7 @@ class LiveHarborTaskSession:
             "ok": True,
             "workdir": self.workdir,
             "workspace_files_b64": snap["workdir_b64"],
+            "workspace_dirs": snap.get("workdir_dirs") or [],
             "extra_root_files_b64": snap["extra_b64"],
             "extra_dirs": snap["extra_dirs"],
         }
@@ -954,6 +1003,7 @@ class LiveHarborTaskSession:
                 **(
                     {
                         "workspace_files_b64": snap["workdir_b64"],
+                        "workspace_dirs": snap.get("workdir_dirs") or [],
                         "extra_root_files_b64": snap["extra_b64"],
                     }
                     if snap is not None
@@ -1035,6 +1085,15 @@ class LiveHarborTaskSession:
 
     def export_mutated_state_tar_gz(self) -> bytes:
         """Snapshot all mutated directories, artifacts, CLI entrypoints, and Dockerfile `COPY` targets for Phase-2 grading."""
+        export_diff_sh = str(self.meta.get("export_diff_sh") or "").strip()
+        if export_diff_sh:
+            _upload_bytes_to_sb(self.sb, "/tmp/_baffle_export_diff.sh", export_diff_sh.encode("utf-8"))
+            _exec_sb(
+                self.sb,
+                "bash /tmp/_baffle_export_diff.sh && rm -f /tmp/_baffle_export_diff.sh",
+                workdir=self.workdir,
+                timeout=120,
+            )
         art_paths = list(self.meta.get("artifact_paths") or [])
         # Separate-verifier tasks (e.g. ARVO C++ fuzzers with 150 MB `/home/agent/src` trees) declare
         # `environment_mode = "separate"` and transfer strictly `artifact_paths` (`/logs/artifacts/poc`)!
@@ -1116,6 +1175,10 @@ def load_clean_phase1_and_verifier_archives(safe_tid: str, include_oracle_soluti
     workdir = meta["workdir"]
 
     env_dir = bundle_dir / "environment"
+    if not meta.get("export_diff_sh") and (env_dir / "setup" / "export_agent_diff.sh").is_file():
+        meta["export_diff_sh"] = (env_dir / "setup" / "export_agent_diff.sh").read_text(encoding="utf-8")
+    if not meta.get("setup_sh") and (env_dir / "setup" / "setup.sh").is_file():
+        meta["setup_sh"] = (env_dir / "setup" / "setup.sh").read_text(encoding="utf-8")
     p1_files, _ = map_environment_files_to_container_root(
         env_dir,
         workdir,
@@ -1328,6 +1391,10 @@ def run_harbor_self_test(rows: list[dict[str, Any]], hf_token: str = "") -> dict
                         refresh_mirror=False,
                     )
                     if eff_meta.get("verifier_environment_mode") == "separate":
+                        # Verify `export_agent_diff.sh` regenerates `/logs/artifacts/agent.diff` purely from
+                        # working-tree edits (matching real agent runs where `solve.sh`'s `cp` never runs)!
+                        if eff_meta.get("export_diff_sh"):
+                            sess.exec_shell("rm -f /logs/artifacts/agent.diff", timeout_sec=10, refresh_mirror=False)
                         oracle_mut = sess.export_mutated_state_tar_gz()
                         oracle_grade = run_phase2_clean_verifier(app, eff_meta, oracle_mut, tests_bytes)
                     else:

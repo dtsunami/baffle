@@ -301,6 +301,7 @@ export async function executeBfBatch(ops, ctx) {
       // Only roll back reversible file writes if no irreversible op has already fired
       const hadIrreversible = results.some((r) => classifyOp({ op: r.op }) === 'irreversible');
       const rollbackFailures = !hadIrreversible && ctx.journal ? ctx.journal.rollback(appliedJournal) : [];
+      if (!hadIrreversible) ctx.scenarioRecorder?.rollbackPendingTurnMutations?.();
       const safeMsg = ctx.sanitizer ? ctx.sanitizer.scrub(err.message) : err.message;
       ctx.audit?.append(`op.${rawOp.op}.error`, { index: i, error: safeMsg });
       return {
@@ -319,6 +320,7 @@ async function applySingleOp(op, ctx) {
   switch (op.op) {
     case 'read': {
       const abs = ctx.sandbox.resolveForRead(op.path);
+      ctx.scenarioRecorder?.recordFileRead?.(abs, { via: 'read', lines: op.lines || null });
       const buf = fs.readFileSync(abs);
       const all = buf.toString('utf8').split(/\r?\n/);
       const from = op.lines ? op.lines[0] : 1;
@@ -347,6 +349,7 @@ async function applySingleOp(op, ctx) {
           type: ent.isDirectory() ? 'dir' : 'file',
         });
       }
+      ctx.scenarioRecorder?.recordDirList?.(abs, entries);
       return { result: { path: ctx.sandbox.rel(abs), entries } };
     }
 
@@ -401,6 +404,7 @@ async function applySingleOp(op, ctx) {
         }
       };
       walk(abs);
+      ctx.scenarioRecorder?.recordGlob?.(abs, op.pattern, files);
       return { result: { pattern: op.pattern, files } };
     }
 
@@ -416,14 +420,17 @@ async function applySingleOp(op, ctx) {
       const buf = Buffer.from(op.text, 'utf8');
       const bad = verifyWrittenBuffer(buf, { created: !existed });
       if (bad) throw new Error(`${rel} — ${bad}`);
+      ctx.scenarioRecorder?.beforeFileMutation?.(abs);
       const pre = ctx.journal.snapshot(abs);
       const entry = ctx.journal.record({ op: 'write', path: abs, pre, existed });
       Journal.atomicWrite(abs, buf);
+      const action = existed ? 'overwritten' : 'created';
+      ctx.scenarioRecorder?.afterFileMutation?.(abs, action, { via: 'write' });
       return {
         entry,
         result: {
           path: rel,
-          action: existed ? 'overwritten' : 'created',
+          action,
           lines: op.text.split('\n').length,
         },
       };
@@ -437,9 +444,11 @@ async function applySingleOp(op, ctx) {
       const buf = Buffer.from(updated, 'utf8');
       const bad = verifyWrittenBuffer(buf, { created: false });
       if (bad) throw new Error(`${rel} — ${bad}`);
+      ctx.scenarioRecorder?.beforeFileMutation?.(abs);
       const pre = ctx.journal.snapshot(abs);
       const entry = ctx.journal.record({ op: 'replace', path: abs, pre, existed: true });
       Journal.atomicWrite(abs, buf);
+      ctx.scenarioRecorder?.afterFileMutation?.(abs, 'replaced', { via: 'replace' });
       const hunks = Array.isArray(op.edits) ? op.edits.length : 1;
       const snippet = buildEditSnippet(orig, updated);
       return {
@@ -458,20 +467,26 @@ async function applySingleOp(op, ctx) {
     case 'delete': {
       const abs = ctx.sandbox.resolveForWrite(op.path);
       const isDir = fs.statSync(abs).isDirectory();
+      if (!isDir) ctx.scenarioRecorder?.beforeFileMutation?.(abs);
       const preTree = isDir ? ctx.journal.snapshotTree(abs) : null;
       const pre = !isDir ? ctx.journal.snapshot(abs) : null;
       const entry = ctx.journal.record({ op: 'delete', path: abs, pre, preTree });
       fs.rmSync(abs, { recursive: true, force: true });
+      if (!isDir) ctx.scenarioRecorder?.afterFileMutation?.(abs, 'deleted', { via: 'delete' });
       return { entry, result: { path: ctx.sandbox.rel(abs), action: 'deleted' } };
     }
 
     case 'move': {
       const from = ctx.sandbox.resolveForWrite(op.from);
       const to = ctx.sandbox.resolveForWrite(op.to);
+      ctx.scenarioRecorder?.beforeFileMutation?.(from);
+      ctx.scenarioRecorder?.beforeFileMutation?.(to);
       const pre = fs.existsSync(to) ? ctx.journal.snapshot(to) : null;
       fs.mkdirSync(path.dirname(to), { recursive: true });
       renameOver(from, to);
       const entry = ctx.journal.record({ op: 'move', from, to, pre });
+      ctx.scenarioRecorder?.afterFileMutation?.(from, 'moved-from', { via: 'move' });
+      ctx.scenarioRecorder?.afterFileMutation?.(to, 'moved-to', { via: 'move' });
       return { entry, result: { from: ctx.sandbox.rel(from), to: ctx.sandbox.rel(to), action: 'moved' } };
     }
 
@@ -501,6 +516,13 @@ async function applySingleOp(op, ctx) {
               spillDir: canSpill ? path.join(spillDir, 'shell-output') : '',
               sanitizer: ctx.sanitizer,
             });
+      ctx.scenarioRecorder?.recordShell?.({
+        cmd: op.cmd,
+        cwd: ctx.sandbox.rel(cwd),
+        exitCode: rawRes?.exitCode ?? -1,
+        durationMs: rawRes?.durationMs ?? 0,
+        origin: 'agent',
+      });
       if (typeof ctx.shellExecOverride === 'function' && rawRes) {
         const cleanOut = collapseCarriageReturns(rawRes.stdout || '');
         const cleanErr = collapseCarriageReturns(rawRes.stderr || '');

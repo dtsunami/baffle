@@ -1096,6 +1096,7 @@ export function parseForgeDistillArgs(argv = [], { home = resolveBaffleHome() } 
   let explicitMaxTokens = false;
   let temperature = null;
   let reasoningEffort = 'low';
+  let explicitEffort = false;
   let allowDsml = false;
   let requestTimeoutS = 0; // 0 = auto-scaled inside `forge_distill.py` (>= 1800s, scaled by maxTokens & concurrency)
   let shuffle = null; // null = auto (`true` when reading `--seeds <file>` in teacher mode, `false` otherwise)
@@ -1150,6 +1151,7 @@ export function parseForgeDistillArgs(argv = [], { home = resolveBaffleHome() } 
       if (Number.isFinite(tVal)) temperature = tVal;
     } else if (a === '--effort' || a === '--reasoning-effort') {
       reasoningEffort = String(argv[++i] || reasoningEffort).trim();
+      explicitEffort = true;
     } else if (a === '--allow-dsml') {
       allowDsml = true;
     } else if (a === '--request-timeout' || a === '--timeout') {
@@ -1209,10 +1211,23 @@ export function parseForgeDistillArgs(argv = [], { home = resolveBaffleHome() } 
       });
   }
 
-  // Raise default `maxTokens` floor (`>= 24576`) whenever any selected teacher is `alwaysReasoning`
-  // (e.g. `Amazon-FMR/Ergo`), unless `--max-tokens` was explicitly supplied!
+  // Raise default `maxTokens` floor (`>= 24576` on `alwaysReasoning` teachers like `Amazon-FMR/Ergo`,
+  // `>= 16384` on `muse_glimmer` / `qwen4_moe`) and honor per-family `defaultReasoningEffort` (`xhigh` / `high`)!
   if (!explicitMaxTokens && teachers.some((t) => getModelSpec(t.model)?.alwaysReasoning)) {
     maxTokens = Math.max(maxTokens, 24576);
+  } else if (
+    !explicitMaxTokens &&
+    teachers.some((t) => ['muse_glimmer', 'qwen4_moe'].includes(getModelSpec(t.model)?.family))
+  ) {
+    maxTokens = Math.max(maxTokens, 16384);
+  }
+  if (!explicitEffort && teachers.length > 0) {
+    const teacherEfforts = [
+      ...new Set(teachers.map((t) => getModelSpec(t.model)?.defaultReasoningEffort).filter(Boolean)),
+    ];
+    if (teacherEfforts.length === 1 && teachers.every((t) => Boolean(getModelSpec(t.model)?.defaultReasoningEffort))) {
+      reasoningEffort = teacherEfforts[0];
+    }
   }
 
   const effectiveShuffle = shuffle !== null ? shuffle : Boolean(seedsFile && !stageOnly);
@@ -1250,6 +1265,7 @@ export function parseForgeDistillArgs(argv = [], { home = resolveBaffleHome() } 
     explicitMaxTokens,
     temperature,
     reasoningEffort,
+    explicitEffort,
     allowDsml,
     requestTimeoutS,
     shuffle: effectiveShuffle,

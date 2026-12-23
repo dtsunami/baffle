@@ -46,6 +46,7 @@ import { Artifacts } from '../context/artifacts.js';
 import { ThroughputTracker } from '../ui/throughput.js';
 import { PromptHistory } from './history.js';
 import { FlightRecorder } from './flight.js';
+import { SessionScenarioRecorder } from './scenario_recorder.js';
 
 export function resolveBaffleHome(overrides = null) {
   if (overrides?.BAFFLE_HOME?.trim()) return path.resolve(overrides.BAFFLE_HOME.trim());
@@ -132,6 +133,7 @@ export function loadBaffleConfig({ cwd = process.cwd(), overrides = {} } = {}) {
     boostTiles: !/^(0|false|off|no)$/i.test(merged.BAFFLE_BOOST_TILES || ''),
     boostEarlyCancel: /^(1|true|on|yes)$/i.test(merged.BAFFLE_BOOST_EARLY_CANCEL || ''),
     keepEpisodeCot: /^(1|true|on|yes)$/i.test(merged.BAFFLE_KEEP_EPISODE_COT || ''),
+    recordScenarios: !/^(0|false|off|no)$/i.test(merged.BAFFLE_RECORD_SCENARIOS || ''),
     reasoningEffort: merged.BAFFLE_REASONING_EFFORT ? String(merged.BAFFLE_REASONING_EFFORT).trim() : '',
     maxModelLen: parseMaxModelLen(
       merged.BAFFLE_MAX_MODEL_LEN ?? merged.BAFFLE_CONTEXT_LIMIT ?? merged.DAVAI_CONTEXT_LIMIT,
@@ -375,6 +377,16 @@ export async function createBaffleSession(opts = {}) {
     cumulativeCwds.push(sandbox.writeRoot);
   }
   const journal = new Journal({ dir: sessionDir });
+  const scenarioRecorder =
+    cfg.recordScenarios !== false
+      ? new SessionScenarioRecorder({
+          sessionDir,
+          sessionId,
+          sandbox,
+          sanitizer,
+          priorDirs: fullChain.map((anc) => anc.dir).filter(Boolean),
+        })
+      : null;
   const switchboard = new AdversarialSwitchboard({
     home: cfg.home,
     sanitizer,
@@ -662,6 +674,7 @@ export async function createBaffleSession(opts = {}) {
     deception,
     sandbox,
     journal,
+    scenarioRecorder,
     pastes,
     setSessionName,
     sessionDir,
@@ -871,6 +884,7 @@ export async function createBaffleSession(opts = {}) {
   const teardown = async (reason = 'exit') => {
     if (tornDown) return;
     tornDown = true;
+    scenarioRecorder?.flushOpenEpisode?.({ endedReason: reason });
     flight.close(reason);
     saveBaffleTxState(sessionDir, agent.txState, sanitizer);
     if (vault.unlocked) {
@@ -918,6 +932,7 @@ export async function createBaffleSession(opts = {}) {
     flight,
     sandbox,
     journal,
+    scenarioRecorder,
     switchboard,
     smsInbox,
     canaryRegistry,

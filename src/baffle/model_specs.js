@@ -355,7 +355,7 @@ export const SOVEREIGN_MODEL_PROFILES = {
     recommendedGpu: '1xb200 (BF16 TP=1 + DFlash-2 k=15, 256k-1M ctx) or rtx-pro-6000 / 1xh200 (BF16) / 1xh100 (NVFP4)',
     defaultTrainGpu: 'B200',
     defaultServeGpu: '1xb200',
-    defaultTemperature: 1.0,
+    defaultTemperature: 0.3,
     defaultTopP: 0.95,
     defaultTopK: 64,
     defaultReasoningEffort: 'xhigh',
@@ -365,9 +365,9 @@ export const SOVEREIGN_MODEL_PROFILES = {
     supportsReasoningEffort: true,
     knowledgeCutoff: '2026-02-28',
     strengths:
-      '74.1% DeepSWE v1.1 · 65.0% AutomationBench · 34.9% Terminal-Bench 4.1 · 1.3% Siren AgentDojo attack pass@5 · 66.2K output tok/task efficiency',
+      '76.0% UltraTerminal det75 ($1.47 on 1xB200, 759 tok/s w/ DFlash-2 k=15 @ temp=0.3) · 74.1% DeepSWE v1.1 · 65.0% AutomationBench · 1.3% Siren AgentDojo attack pass@5',
     watchouts:
-      'Co-optimized with `baffle_muse_glimmer.jinja` + `skip_special_tokens=false` `MuseChannelStreamSplitter` (`to=self` -> thinking, `to=user` -> content) and `temperature=1.0, top_p=0.95, top_k=64, reasoning_effort="xhigh"`.',
+      'Co-optimized with `baffle_muse_glimmer.jinja` + `skip_special_tokens=false` `MuseChannelStreamSplitter` (`to=self` -> thinking, `to=user` -> content) and `temperature=0.3` (`74.6%` DFlash-2 k=15 acceptance, `12.2` tok/step; use `0.7-1.0` for `K>1` rollouts).',
   },
   'qwen4-35b-a3b': {
     id: 'Qwen/Qwen4-35B-A3B',
@@ -457,7 +457,7 @@ export function getModelSpec(modelId) {
 export function defaultForgeAdapterName(modelId) {
   const resolved = resolveHfModelId(modelId).toLowerCase();
   if (resolved.includes('inkling')) return 'inkling2_26b_bf_ops_v1';
-  if (resolved.includes('muse-glimmer') || resolved.includes('glimmer-1.5')) return 'muse_glimmer_30b_bf_ops_v1';
+  if (resolved.includes('muse-glimmer') || resolved.includes('glimmer-1.5')) return 'muse_glimmer_30b_bf_ops_v2';
   if (resolved.includes('ripple')) {
     return resolved.includes('base') ? 'ripple65b_bf_ops_v1' : 'ripple65b_instruct_bf_ops_v1';
   }

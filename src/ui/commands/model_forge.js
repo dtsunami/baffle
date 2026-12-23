@@ -228,6 +228,30 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
         push({ role: 'system', text: `Baffle Forge Sovereign Model Profiles:\n${lines.join('\n')}` });
         return true;
       }
+      if (sub === 'harvest' || sub === 'scenarios' || sub === 'workstyle') {
+        const { harvestSessionScenarios } = await import('../../forge/session_harvest.js');
+        const outDir = path.join(session.cfg.home, 'forge_data');
+        const verifiedOnly = rest.includes('--verified-only');
+        const mIdx = rest.findIndex((x) => x === '-m' || x === '--model');
+        const modelFilter = mIdx !== -1 && rest[mIdx + 1] ? rest[mIdx + 1] : '';
+        session.scenarioRecorder?.flushOpenEpisode?.({ endedReason: 'manual-harvest' });
+        const res = harvestSessionScenarios({
+          sessionsDir: path.join(session.cfg.home, 'sessions'),
+          extraSessionsDirs: [path.join(session.cfg.home, 'imported_sessions', 'baffle')],
+          modelFilter,
+          verifiedOnly,
+          outDir,
+        });
+        push({
+          role: 'system',
+          text:
+            `✓ Harvested workstyle scenarios across ${res.scannedSessions} session(s)\n` +
+            `  Episodes      : ${res.recordedEpisodesFound} recorded + ${res.legacyEpisodesReconstructed} legacy\n` +
+            `  Rollout tasks : ${res.rolloutTaskCount} -> ${res.writtenFiles?.scenariosPath}\n` +
+            `  Workstyle SFT : ${res.sftRowCount} -> ${res.writtenFiles?.sftPath}`,
+        });
+        return true;
+      }
       if (sub === 'dataset') {
         const { archiveLocalSiblingSessionsToBaffle } = await import('../../forge/multi_harvest.js');
         const outDir = rest[1] && !rest[1].startsWith('--') ? rest[1] : path.join(session.cfg.home, 'forge_data');
@@ -488,7 +512,7 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
       }
       push({
         role: 'info',
-        text: 'Usage: /forge <profiles | dataset | cache -m <mdl> | inspect -m <mdl> | train [...] | resume | merge | studio | jobs | diag [id] | ctl <id> <pause|resume|stop|ckpt|lr> | eval [A0|A1]>',
+        text: 'Usage: /forge <profiles | harvest [--verified-only] [-m <mdl>] | dataset | cache -m <mdl> | inspect -m <mdl> | train [...] | resume | merge | studio | jobs | diag [id] | ctl <id> <pause|resume|stop|ckpt|lr> | eval [A0|A1]>',
       });
       return true;
     }

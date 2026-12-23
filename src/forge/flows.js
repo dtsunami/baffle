@@ -204,17 +204,23 @@ export function synthesizeCodeModeNegative(spec, mode) {
 
   switch (mode) {
     case 'code-mode-missed-tx-opportunity': {
-      // Alternate between clunky N-file static `read` trickling and unnecessary approval-blocking `shell`!
+      // Alternate between clunky N-file static `read` trickling and piecemeal directory `list` + `read`!
+      // NEVER use `op: "shell"` as a high-weight (`0.95`) synthetic DPO negative: on container/terminal
+      // tasks (`UltraTerminal`), `shell` (`python3`, `pytest`, CLI testing) is essential and punishing it
+      // causes post-trained models to avoid `shell` verification and over-trigger V8 `tx` on pandas/CLI tasks.
       if (spec.preferShellNegative) {
+        const rootDir = String(globPattern || 'src').split('/')[0] || 'src';
         return {
           rejectedReasoning:
-            'I can spawn a shell one-liner with node -e to scan and edit the files on disk.',
-          rejected: opsFence(dialect, [
-            {
-              op: 'shell',
-              cmd: `node -e "const fs=require('fs'); console.log(fs.readdirSync('src'))"`,
-            },
-          ]),
+            'I will list the top-level directory first and read only the first file before deciding what to inspect next.',
+          rejected: [
+            `Listing \`${rootDir}\` and reading the first file to start manual inspection.`,
+            '',
+            opsFence(dialect, [
+              { op: 'list', path: rootDir, max: 20 },
+              { op: 'read', path: samplePaths[0] || 'src/index.ts', lines: [1, 60] },
+            ]),
+          ].join('\n'),
         };
       }
       return {

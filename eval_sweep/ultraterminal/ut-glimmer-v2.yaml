@@ -1,0 +1,37 @@
+# ============================================================================
+# Baffle Forge × UltraTerminal — Muse-Glimmer-1.5-30B v2 Adapter Benchmark
+# ============================================================================
+# Evaluates `muse_glimmer_30b_bf_ops_v2` (BF16 merged + aligned DFlash-2 k=15)
+# against the 76.0% (`57/75`, `$1.47`) `v3-dflash15-t03` stock baseline on `1xB200`:
+#   node .\bin\baffle.js forge ut-bench --config .\eval_sweep\ultraterminal\ut-glimmer-v2.yaml
+# ============================================================================
+
+tag: v6-sft2-dflash15-t03
+suite: det75
+out_dir: eval_sweep/ultraterminal
+manifest: ""
+
+pool: muse
+models:
+  - meta-models/Muse-Glimmer-1.5-30B@1xb200
+
+lora: muse_glimmer_30b_bf_ops_v2
+
+concurrency: 24
+max_turns: 30
+max_tokens: 32768
+temperature: 0.3
+reasoning_effort: xhigh
+
+agentic: solo
+boost_trunks: 2
+boost_leaves: 2
+allow_native_tools: false
+
+runner: modal-sandbox
+limit: 0
+fresh: false
+self_test: false
+save_sft: ""
+plain: false
+json: false

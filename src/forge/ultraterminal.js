@@ -26,7 +26,7 @@ import { buildBaffleSystemPrompt, buildSwaSyntaxAnchor } from '../harness/prompt
 import { extractBfOps } from '../harness/parser.js';
 import { normalizeBfBatch } from '../harness/planner.js';
 import { executeBfBatch, formatBfResults } from '../harness/executor.js';
-import { Sandbox } from '../harness/sandbox.js';
+import { BfIgnore, Sandbox } from '../harness/sandbox.js';
 import { Journal } from '../harness/journal.js';
 import { compactMessagesInPlace, detectPrematureStall, stripResidualThinkTags } from '../harness/loop.js';
 import { runBoostedTurn } from '../harness/boost.js';
@@ -370,6 +370,10 @@ export function serializeUtBenchConfigYaml(cfg, { cwd = process.cwd() } = {}) {
     '# Disable interactive Ink TUI dashboard (`true` = stream plain line logs to stderr).',
     `plain: ${Boolean(cfg.noTui)}`,
     '',
+    '# Optional JSONL output path harvesting verified passing Harbor trajectories (`shell` + `bf_ops` + `tx`) for RFT/SFT.',
+    '# Held-out evaluation rows (`pool == "dev_panel_100"` / `usage == "held_out_eval"`) are automatically excluded.',
+    `save_sft: ${formatYamlScalar(cfg.saveSftFile ? relOrAbs(cfg.saveSftFile) : '')}`,
+    '',
     '# Emit machine-readable JSON leaderboard to stdout on completion.',
     `json: ${Boolean(cfg.json)}`,
     '',
@@ -390,8 +394,9 @@ CONFIG & EXPERIMENT OPTIONS
   -f, --config, --yaml <file>   load YAML run configuration (any CLI flag overrides YAML values)
       --dump-yaml <file>        write effective runargs + defaults + usage comments to YAML and exit (use "-" for stdout)
   -t, --tag <label>             tag experiment (isolates runs/<suite>_<tag>_<model>/ & leaderboard_<suite>_<tag>.json)
-      --suite <name>            det75 (default, $0 judge) | dev100 | smoke5
+      --suite <name>            det75 (default, $0 judge) | dev100 | smoke5 | rl_prime | val
       --manifest <file>         override JSONL task manifest path
+      --save-sft <file>         harvest passing non-held-out Harbor trajectories (shell + bf_ops + tx) to SFT JSONL
   -o, --out-dir <dir>           output directory (default: ./eval_sweep/ultraterminal)
 
 MODEL & HARNESS OPTIONS
@@ -462,6 +467,7 @@ export function parseUtBenchArgs(argv = [], { cwd = process.cwd() } = {}) {
   let json = false;
   let noTui = false;
   let fresh = false;
+  let saveSftFile = '';
 
   const applyBoostN = (rawBn) => {
     const bn = Math.max(2, Math.min(128, Number(rawBn) || 16));
@@ -594,6 +600,11 @@ export function parseUtBenchArgs(argv = [], { cwd = process.cwd() } = {}) {
     const yPlain = pick('plain', 'no_tui', 'noTui');
     if (typeof yPlain === 'boolean') noTui = yPlain;
 
+    const ySaveSft = pick('save_sft', 'saveSft', 'saveSftFile');
+    if (typeof ySaveSft === 'string') {
+      saveSftFile = ySaveSft.trim() ? path.resolve(cwd, ySaveSft.trim()) : '';
+    }
+
     const yJson = pick('json');
     if (typeof yJson === 'boolean') json = yJson;
   }
@@ -625,6 +636,9 @@ export function parseUtBenchArgs(argv = [], { cwd = process.cwd() } = {}) {
     } else if (a === '--manifest') {
       const mVal = next();
       manifestFile = mVal ? path.resolve(cwd, mVal) : '';
+    } else if (a === '--save-sft' || a === '--export-sft') {
+      const sVal = next();
+      saveSftFile = sVal ? path.resolve(cwd, sVal) : '';
     } else if (a === '--out-dir' || a === '-o') {
       outDir = path.resolve(cwd, next());
     } else if (a === '--concurrency' || a === '-c') {
@@ -683,8 +697,8 @@ export function parseUtBenchArgs(argv = [], { cwd = process.cwd() } = {}) {
     }
   }
 
-  if (!['det75', 'dev100', 'smoke5'].includes(suite)) {
-    throw new Error(`Invalid --suite '${suite}' (expected det75 | dev100 | smoke5)`);
+  if (!['det75', 'dev100', 'smoke5', 'rl_prime', 'val'].includes(suite)) {
+    throw new Error(`Invalid --suite '${suite}' (expected det75 | dev100 | smoke5 | rl_prime | val)`);
   }
   if (!['modal-sandbox', 'baremetal'].includes(runner)) {
     throw new Error(`Invalid --runner '${runner}' (expected modal-sandbox | baremetal)`);
@@ -738,7 +752,11 @@ export function parseUtBenchArgs(argv = [], { cwd = process.cwd() } = {}) {
       ? 'ut_dev_panel_100.jsonl'
       : suite === 'smoke5'
         ? 'ut_smoke_5.jsonl'
-        : 'ut_det_75.jsonl';
+        : suite === 'rl_prime'
+          ? 'ut_train_rl_prime.jsonl'
+          : suite === 'val'
+            ? 'ut_val_manifest.jsonl'
+            : 'ut_det_75.jsonl';
   const explicitManifest = Boolean(manifestFile);
   const resolvedManifest = manifestFile || path.join(outDir, defaultManifestName);
   const resolvedDumpYaml =
@@ -771,6 +789,7 @@ export function parseUtBenchArgs(argv = [], { cwd = process.cwd() } = {}) {
     json,
     noTui,
     fresh,
+    saveSftFile,
     configFile: resolvedConfigFile,
     dumpYamlFile: resolvedDumpYaml,
     help,
@@ -971,6 +990,26 @@ function materializeB64Tree(rootDir, filesB64 = {}, { wipeMissing = false } = {}
   }
 }
 
+function createAsyncSlotSemaphore(maxConcurrent = 1) {
+  const cap = Math.max(1, Math.trunc(Number(maxConcurrent) || 1));
+  let active = 0;
+  const waiters = [];
+  return {
+    async acquire() {
+      if (active < cap) {
+        active++;
+        return;
+      }
+      await new Promise((resolve) => waiters.push(resolve));
+    },
+    release() {
+      const next = waiters.shift();
+      if (next) next();
+      else active = Math.max(0, active - 1);
+    },
+  };
+}
+
 export async function evaluateSingleUtTask({
   row,
   adapter,
@@ -982,7 +1021,9 @@ export async function evaluateSingleUtTask({
   agentic = 'solo',
   boostTrunks = 4,
   boostLeaves = 4,
+  boostWaveSemaphore = null,
   allowNativeTools = false,
+  includeTrajectory = false,
   tag = '',
   signal = null,
 }) {
@@ -1007,6 +1048,13 @@ export async function evaluateSingleUtTask({
     const workdir = init.workdir || '/app';
     materializeB64Tree(localMirrorDir, init.workspace_files_b64 || {});
     materializeB64Tree(localExtraRootDir, init.extra_root_files_b64 || {});
+
+    for (const wdDir of Array.isArray(init.workspace_dirs) ? init.workspace_dirs : []) {
+      const clean = String(wdDir || '').replace(/^\/+/, '');
+      if (clean && !clean.split('/').includes('..')) {
+        fs.mkdirSync(path.join(localMirrorDir, ...clean.split('/')), { recursive: true });
+      }
+    }
 
     const extraDirs = Array.isArray(init.extra_dirs) ? init.extra_dirs : [];
     for (const d of extraDirs) {
@@ -1063,7 +1111,8 @@ export async function evaluateSingleUtTask({
 
     const instruction = String(init.meta?.instruction || row.instruction || '').trim();
     const messages = [{ role: 'user', content: [{ type: 'text', text: instruction }] }];
-    const sandbox = new Sandbox({ cwd: localMirrorDir, virtualPosixRoots });
+    const containerIgnore = new BfIgnore({ root: localMirrorDir, patterns: ['.git'], useDefaults: false });
+    const sandbox = new Sandbox({ cwd: localMirrorDir, virtualPosixRoots, ignore: containerIgnore });
     const journal = new Journal({ dir: localJournalDir });
     const swaAnchor = buildSwaSyntaxAnchor({ codeMode: true, dialect: 'bf_ops' });
     const txState = {};
@@ -1073,12 +1122,18 @@ export async function evaluateSingleUtTask({
     let emptyThinkingRetries = 0;
     let forceDisableThinkingNext = false;
     let executedAnyOps = false;
+    let dirtySinceVerify = false;
+    let cowBeams = [];
     for (let step = 0; step < maxTurns; step++) {
       if (signal?.aborted) throw new Error('aborted');
       turns++;
 
-      // Auto-compact older `bf_results` observations if long-horizon terminal outputs approach context limits
-      compactMessagesInPlace(messages, 360_000, { systemChars: systemPrompt.length });
+      // Auto-compact older `bf_results` observations proportionally to the active serving context window
+      // (e.g. `262,144` tok on `1xB200` Muse-Glimmer/Qwen4/NemoChonk -> `640,000` chars vs `360,000` on 64k/128k models)
+      const activeCtxToks = Number(adapter?.maxModelLen || 0);
+      const compactCharBudget =
+        activeCtxToks >= 262144 ? Math.min(720_000, Math.floor(activeCtxToks * 2.5)) : 360_000;
+      compactMessagesInPlace(messages, compactCharBudget, { systemChars: systemPrompt.length });
 
       const disableThinkingThisTurn = forceDisableThinkingNext;
       forceDisableThinkingNext = false;
@@ -1094,21 +1149,56 @@ export async function evaluateSingleUtTask({
       let rawReply = '';
       let rawThinking = '';
 
-      if (agentic === 'boost' && (typeof adapter.boost === 'function' || typeof adapter.sendBoost === 'function')) {
-        const bRes = await runBoostedTurn({
-          adapter,
-          system: systemPrompt,
-          messages,
-          verifyCtx: { sandbox, codeMode: true },
-          maxTrunks: boostTrunks,
-          leavesPerTrunk: boostLeaves,
-          baseChatTemplateKwargs: tplKw,
-          signal,
-        });
-        rawReply = bRes.text || bRes.winner?.text || '';
-        rawThinking = bRes.thinking || bRes.winner?.thinking || '';
-        totalInTokens += bRes.usage?.in || 0;
-        totalOutTokens += bRes.totalOutTokens || bRes.usage?.out || 0;
+      if (
+        agentic === 'boost' &&
+        !disableThinkingThisTurn &&
+        (typeof adapter.boost === 'function' || typeof adapter.sendBoost === 'function')
+      ) {
+        let bRes = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (boostWaveSemaphore) await boostWaveSemaphore.acquire();
+          try {
+            bRes = await runBoostedTurn({
+              adapter,
+              model: adapter?.model || '',
+              system: systemPrompt,
+              messages,
+              cowBeams,
+              maxTokens,
+              baseTemperature: temperature,
+              baseReasoningEffort: reasoningEffort,
+              verifyCtx: {
+                sandbox,
+                txState,
+                codeMode: true,
+                priorMessages: messages,
+                platform: 'linux',
+                strictPayloads: true,
+                requireOps: !executedAnyOps,
+                preferActionOverProse: !executedAnyOps || dirtySinceVerify,
+              },
+              maxTrunks: boostTrunks,
+              leavesPerTrunk: boostLeaves,
+              baseChatTemplateKwargs: tplKw,
+              signal,
+            });
+            break;
+          } catch (boostErr) {
+            if (signal?.aborted || attempt === 1) throw boostErr;
+            const msg = String(boostErr?.message || boostErr);
+            if (!/terminated|socket|ECONNRESET|UND_ERR|fetch failed|premature close/i.test(msg)) {
+              throw boostErr;
+            }
+            await new Promise((r) => setTimeout(r, 1500));
+          } finally {
+            if (boostWaveSemaphore) boostWaveSemaphore.release();
+          }
+        }
+        cowBeams = bRes?.clusterReport?.cowBeams || [];
+        rawReply = bRes?.text || bRes?.winner?.text || '';
+        rawThinking = bRes?.thinking || bRes?.winner?.thinking || '';
+        totalInTokens += bRes?.usage?.in || 0;
+        totalOutTokens += bRes?.totalOutTokens || bRes?.usage?.out || 0;
       } else {
         // CRITICAL: Pass `cancelPrior: false` so `c=16..32` concurrent UltraTerminal task workers share
         // the same vLLM continuous batcher without cancelling each other's in-flight HTTP streams!
@@ -1260,6 +1350,10 @@ export async function evaluateSingleUtTask({
       executedAnyOps = true;
       if (norm.ops.some((o) => o.op === 'tx')) usedTx = true;
 
+      const preBatchSnap = snapshotMirrorTree(localMirrorDir);
+      const preBatchExtraSnap = snapshotMirrorTree(localExtraRootDir);
+      let ranShellThisBatch = false;
+
       const batchRes = await executeBfBatch(norm.ops, {
         sandbox,
         journal,
@@ -1270,6 +1364,7 @@ export async function evaluateSingleUtTask({
         shellTimeout: 180_000,
         signal,
         shellExecOverride: async (cmd, { rawCwd, timeoutMs }) => {
+          ranShellThisBatch = true;
           // 1. Flush any prior `write` / `replace` / `tx` edits in the same or earlier batch before `shell` runs!
           await flushDirtyMirrorToSandbox();
           const shOut = await workspaceBackend.execShell(sessionId, cmd, {
@@ -1280,16 +1375,35 @@ export async function evaluateSingleUtTask({
           //    so subsequent `read` / `replace` / `tx` ops see live container state!
           if (shOut && shOut.workspace_files_b64) {
             materializeB64Tree(localMirrorDir, shOut.workspace_files_b64, { wipeMissing: true });
+            for (const wdDir of Array.isArray(shOut.workspace_dirs) ? shOut.workspace_dirs : []) {
+              const clean = String(wdDir || '').replace(/^\/+/, '');
+              if (clean && !clean.split('/').includes('..')) {
+                fs.mkdirSync(path.join(localMirrorDir, ...clean.split('/')), { recursive: true });
+              }
+            }
             syncedSnapshot = snapshotMirrorTree(localMirrorDir);
           }
           if (shOut && shOut.extra_root_files_b64) {
             materializeB64Tree(localExtraRootDir, shOut.extra_root_files_b64, { wipeMissing: false });
             syncedExtraSnapshot = snapshotMirrorTree(localExtraRootDir);
           }
-          const { workspace_files_b64: _w, extra_root_files_b64: _e, ...cleanShellRes } = shOut || {};
+          const {
+            workspace_files_b64: _w,
+            workspace_dirs: _wd,
+            extra_root_files_b64: _e,
+            ...cleanShellRes
+          } = shOut || {};
           return cleanShellRes;
         },
       });
+
+      const postBatchDelta = diffMirrorTrees(preBatchSnap, snapshotMirrorTree(localMirrorDir));
+      const postBatchExtraDelta = diffMirrorTrees(preBatchExtraSnap, snapshotMirrorTree(localExtraRootDir));
+      if (ranShellThisBatch) {
+        dirtySinceVerify = false;
+      } else if (postBatchDelta.changed || postBatchExtraDelta.changed) {
+        dirtySinceVerify = true;
+      }
 
       const formattedObs = formatBfResults(batchRes);
       messages.push({
@@ -1307,6 +1421,56 @@ export async function evaluateSingleUtTask({
     const gradeResp = await workspaceBackend.gradeAndClose(sessionId);
     started = false;
     const grade = gradeResp.grade || gradeResp;
+    const passed = Boolean(grade.passed ?? grade.reward >= 0.999);
+    const isHeldOutEval =
+      row.pool === 'dev_panel_100' ||
+      row.usage === 'held_out_eval' ||
+      String(row._stratum || '').endsWith('_heldout') ||
+      row._stratum === 'smoldataenvs_eval' ||
+      row._stratum === 'dataworld_bench';
+
+    let sftRecord = null;
+    if (includeTrajectory && passed && !isHeldOutEval && row.training_admissible !== false) {
+      const flatMsgs = [
+        { role: 'system', content: systemPrompt },
+        ...messages.map((m) => {
+          const txt =
+            typeof m.content === 'string'
+              ? m.content
+              : Array.isArray(m.content)
+                ? m.content.map((p) => (typeof p === 'string' ? p : p?.text || '')).join('\n')
+                : '';
+          return {
+            role: m.role,
+            content: txt,
+            ...(m.role === 'assistant' && m.reasoning_content ? { reasoning_content: m.reasoning_content } : {}),
+          };
+        }),
+      ];
+      if (flatMsgs[flatMsgs.length - 1]?.role === 'assistant') {
+        sftRecord = {
+          source: `ultraterminal:${tid}`,
+          harness: 'baffle',
+          dialect: 'bf_ops',
+          tags: [
+            'sovereign',
+            'ultraterminal',
+            'onpolicy-rft',
+            'multi-turn',
+            'has-cot',
+            ...(usedTx ? ['code-mode', 'tx'] : ['shell-verified']),
+            ...(row._split ? [`split:${row._split}`] : []),
+          ],
+          chat_template_kwargs: {
+            enable_ops: true,
+            enable_tx: true,
+            enable_engineer: false,
+            ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+          },
+          messages: flatMsgs,
+        };
+      }
+    }
 
     return {
       taskId: tid,
@@ -1315,7 +1479,7 @@ export async function evaluateSingleUtTask({
       status: grade.status || 'ok',
       voidReason: grade.voidReason || null,
       reward: typeof grade.reward === 'number' ? grade.reward : 0,
-      passed: Boolean(grade.passed ?? grade.reward >= 0.999),
+      passed,
       turns,
       inTokens: totalInTokens,
       outTokens: totalOutTokens,
@@ -1323,6 +1487,7 @@ export async function evaluateSingleUtTask({
       usedTx,
       nativeTranspiledTurns,
       elapsedMs: Math.round(performance.now() - tTask0),
+      ...(sftRecord ? { sftRecord } : {}),
     };
   } catch (err) {
     return {
@@ -1761,6 +1926,18 @@ export class UtBenchController extends EventEmitter {
           spinupSec = Number(((st.timings.spinupTotalMs || 0) / 1000).toFixed(1));
           const adapter = mgr.asProviderAdapter();
 
+          // Pace simultaneous in-flight Boost leaf waves against vLLM's `--max-num-seqs` (`32` on single-GPU
+          // `1xB200`/`1xH200`, `128` on `4xB200`/`1xB300`) while still allowing `concurrency` Harbor sandboxes
+          // to run `shell` / file sync / grading concurrently with zero `Waiting` queue thrash!
+          let boostWaveSemaphore = null;
+          if (this.cfg.agentic === 'boost') {
+            const gLow = String(target.gpu || '').toLowerCase();
+            const vllmSeqCap = gLow.startsWith('4x') || gLow.startsWith('8x') || gLow.includes('b300') ? 128 : 32;
+            const streamsPerWave = Math.max(1, this.cfg.boostTrunks * this.cfg.boostLeaves);
+            const maxConcurrentWaves = Math.max(1, Math.floor(vllmSeqCap / streamsPerWave));
+            boostWaveSemaphore = createAsyncSlotSemaphore(maxConcurrentWaves);
+          }
+
           let cursor = 0;
           const workerLoop = async () => {
             while (!this.aborted) {
@@ -1773,7 +1950,7 @@ export class UtBenchController extends EventEmitter {
                 index: cachedRows.length + idx + 1,
                 total: rows.length,
               });
-              const res = await evaluateSingleUtTask({
+              const rawRes = await evaluateSingleUtTask({
                 row,
                 adapter,
                 workspaceBackend,
@@ -1784,9 +1961,16 @@ export class UtBenchController extends EventEmitter {
                 agentic: this.cfg.agentic,
                 boostTrunks: this.cfg.boostTrunks,
                 boostLeaves: this.cfg.boostLeaves,
+                boostWaveSemaphore,
                 allowNativeTools: this.cfg.allowNativeTools,
+                includeTrajectory: Boolean(this.cfg.saveSftFile),
                 tag: runTag,
               });
+              const { sftRecord, ...res } = rawRes;
+              if (sftRecord && this.cfg.saveSftFile) {
+                fs.mkdirSync(path.dirname(this.cfg.saveSftFile), { recursive: true });
+                fs.appendFileSync(this.cfg.saveSftFile, JSON.stringify(sftRecord) + '\n', 'utf8');
+              }
               completedByTask.set(row.task_id, res);
               fs.appendFileSync(resultsJsonl, JSON.stringify(res) + '\n', 'utf8');
               this.emit('task-done', res);

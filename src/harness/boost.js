@@ -26,8 +26,27 @@ import { Sandbox } from './sandbox.js';
 import { evaluateBfTx, TOMBSTONE } from './tx.js';
 import { hasInlineMultilineJsonStrings, scoreCompletion } from '../forge/verifier.js';
 import { scanForRawSecrets } from '../baffle/leak_guard.js';
+import { getModelSpec } from '../baffle/model_specs.js';
 
 const PLAN_HEADER_RE = /^\s*\[plan:\s*([a-z0-9_-]+)(?:\s*\|\s*scope:\s*([^\]|]+))?(?:\s*\|\s*sentinels:\s*([^\]]+))?\]/i;
+const PREMATURE_STALL_INTENT_RE =
+  /\b(?:i'?ll|i will|i'?m going to|i am going to|let me|let'?s|first,? i|next,? i|now i'?ll)\b/i;
+
+function detectBoostPrematureStall(prose) {
+  const text = String(prose || '').trim();
+  if (!text) return 'empty turn';
+  if (/(?:^|\s)(?:bf_ops|da_ops)\s*\{\s*"ops"\s*:/s.test(text) || /--(?:baffle|davai):[A-Za-z0-9_-]+--/.test(text)) {
+    return 'unfenced bf_ops attempt';
+  }
+  const paragraphs = text.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
+  const lastPara = paragraphs[paragraphs.length - 1] || text;
+  const sentences = lastPara.split(/(?<=[.!?])\s+/).filter((s) => s.trim());
+  const tail = sentences[sentences.length - 1] || lastPara;
+  if (PREMATURE_STALL_INTENT_RE.test(tail) && !tail.endsWith('?')) {
+    return 'announced intent without ops';
+  }
+  return null;
+}
 const PROMPT_MUTATION_INTENT_RE =
   /\b(?:migrate|refactor|rename|replace|update|fix|patch|modify|rewrite|edit|convert|change|create|write|add|remove|delete)\b/i;
 const PROMPT_READONLY_GUARD_RE =
@@ -71,16 +90,23 @@ function isToolObsText(txt) {
 
 function compactObservationStub(txt) {
   const s = String(txt || '');
-  if (s.length <= 1200 || !isToolObsText(s)) return s;
+  if (s.length <= 1600 || !isToolObsText(s)) return s;
   const headers = s
     .split('\n')
     .filter((ln) => /^\[\d+\]\s+[\w.]+/.test(ln.trim()))
     .slice(0, 8)
     .map((ln) => `  ${ln.trim().slice(0, 140)}`)
     .join('\n');
+  // Preserve both head (schemas/headers) and tail (exit codes, tracebacks, `tx` return JSON) while
+  // strictly shrinking payload size so `clean-slate` trunks never go blind to prior errors!
+  const bodyBudget = Math.min(960, Math.max(320, Math.floor(s.length * 0.45)));
+  const half = Math.floor(bodyBudget / 2);
+  const head = s.slice(0, half).trimEnd();
+  const tail = s.slice(-half).trimStart();
   return (
-    `[bf_results summary (${Math.round(s.length / 1024)} KB raw output compacted on clean-slate trunk)]\n` +
-    (headers || `  ${s.slice(0, 320).replace(/\r?\n/g, ' ')}`)
+    `[bf_results summary (${Math.max(1, Math.round(s.length / 1024))} KB raw output compacted on clean-slate trunk)]\n` +
+    (headers ? `${headers}\n` : '') +
+    `${head}\n  ...[compacted ${s.length - head.length - tail.length} chars]...\n${tail}`
   );
 }
 
@@ -303,6 +329,10 @@ export const LEAF_PROFILES = [
 export function buildLeafDiversificationSchedule({
   trunks = [],
   leavesPerTrunk = 4,
+  model = '',
+  maxTokens = 0,
+  baseTemperature = null,
+  baseReasoningEffort = null,
   baseChatTemplateKwargs = {},
   injectTailTurnMode = false,
   forceUniformThinking = false,
@@ -310,23 +340,98 @@ export function buildLeafDiversificationSchedule({
   seedBase = 3407,
 } = {}) {
   const mCount = Math.max(1, Math.min(32, Math.trunc(Number(leavesPerTrunk) || 4)));
+  const totalWaveStreams = Math.max(1, trunks.length) * mCount;
   const leaves = [];
+  const explicitDisableThink = baseChatTemplateKwargs?.enable_thinking === false;
   const forcedThinkBool =
-    forceUniformThinking && typeof baseChatTemplateKwargs?.enable_thinking === 'boolean'
-      ? baseChatTemplateKwargs.enable_thinking
-      : null;
+    explicitDisableThink
+      ? false
+      : forceUniformThinking && typeof baseChatTemplateKwargs?.enable_thinking === 'boolean'
+        ? baseChatTemplateKwargs.enable_thinking
+        : null;
+
+  const spec = model ? getModelSpec(model) : null;
+  const family = spec?.family || '';
+  const isMuseGlimmer = family === 'muse_glimmer';
+  const isNemochonk = family === 'nemochonk_moe';
+  const isQwen4 = family === 'qwen4_moe';
+  const isErgo = family === 'ergo_moe' || Boolean(spec?.alwaysReasoning);
+  const isRippleInstruct = family === 'ripple_instruct';
+  // Deliberative RL checkpoints (`Muse-Glimmer` xhigh=512, `Ergo` alwaysReasoning, `Qwen4` high, and small-wave
+  // `Ripple-65B-Preview`) lose multi-step planning accuracy when `:nocot` leaves disable thinking!
+  const preserveDeliberativeThinking =
+    isMuseGlimmer || isErgo || isQwen4 || (isRippleInstruct && totalWaveStreams <= 8);
+
+  const hasExplicitTemp = typeof baseTemperature === 'number' && Number.isFinite(baseTemperature);
+  const explicitEffort =
+    typeof baseReasoningEffort === 'string' && baseReasoningEffort.trim() ? baseReasoningEffort.trim() : null;
+  const reqMaxTokens = Number.isFinite(Number(maxTokens)) && Number(maxTokens) > 0 ? Math.trunc(Number(maxTokens)) : 0;
+
+  const MUSE_EFFORT_CYCLE = ['xhigh', 'xhigh', 'high', 'xhigh'];
+  const QWEN4_EFFORT_CYCLE = ['high', 'xhigh', 'high', 'high'];
+  const MUSE_TEMP_OFFSETS = [-0.08, 0.0, 0.05, 0.12, -0.04, 0.08, 0.02, 0.15];
 
   for (let ti = 0; ti < trunks.length; ti++) {
     const tr = trunks[ti];
     for (let li = 0; li < mCount; li++) {
-      const prof = LEAF_PROFILES[(li + ti * 3) % LEAF_PROFILES.length];
+      const slotIdx = li + ti * 3;
+      const prof = LEAF_PROFILES[slotIdx % LEAF_PROFILES.length];
       const jitter = ((li * 7 + ti * 5) % 5) * 0.02;
-      const temp = Number(Math.min(1.0, prof.temp + jitter).toFixed(2));
-      const useThink = forcedThinkBool !== null ? forcedThinkBool : prof.enableThinking;
-      const effEffort = useThink ? (prof.effort === '0' ? '20' : prof.effort) : '0';
+
+      let useThink =
+        forcedThinkBool !== null ? forcedThinkBool : preserveDeliberativeThinking ? true : prof.enableThinking;
+      if (isErgo) useThink = true;
+
+      let temp = Number(Math.min(1.0, prof.temp + jitter).toFixed(2));
+      let topP = prof.topP;
+      let pp = prof.pp;
+      let effEffort = useThink ? (prof.effort === '0' ? '20' : prof.effort) : '0';
       const effBudget = useThink ? (prof.thinkBudget || 160) : 0;
+
+      if (isMuseGlimmer) {
+        // Keep Muse-Glimmer-1.5-30B inside its DFlash-2 (k=15) high-acceptance band (`temp ~ 0.22..0.45, pp = 0.0`
+        // -> 62-75% draft acceptance, 10-12.4 tok/step) with `xhigh` (512) / `high` (256) `to=self` planning!
+        const anchorT = hasExplicitTemp ? baseTemperature : (spec?.defaultTemperature ?? 0.3);
+        const offset = MUSE_TEMP_OFFSETS[(li + ti * 2) % MUSE_TEMP_OFFSETS.length];
+        temp = Number(Math.max(0.05, Math.min(0.65, anchorT + offset)).toFixed(2));
+        topP = spec?.defaultTopP ?? 0.95;
+        pp = 0.0;
+        effEffort = !useThink ? 'none' : explicitEffort || MUSE_EFFORT_CYCLE[(li + ti) % MUSE_EFFORT_CYCLE.length];
+      } else if (isNemochonk) {
+        // Tekken v15 calibration: `top_p=1.0, min_p=0.005, pp=0.0` (`top_p < 1.0` risks cyclic decode loops).
+        const anchorT = hasExplicitTemp ? baseTemperature : (spec?.defaultTemperature ?? 1.0);
+        const offset = ((li + ti) % 4) * 0.05;
+        temp = Number(Math.max(0.1, Math.min(1.0, anchorT - 0.1 + offset)).toFixed(2));
+        topP = 1.0;
+        pp = 0.0;
+        if (explicitEffort && useThink) effEffort = explicitEffort;
+      } else if (isQwen4) {
+        const anchorT = hasExplicitTemp ? baseTemperature : (spec?.defaultTemperature ?? 1.0);
+        const offset = ((li + ti) % 4) * 0.06;
+        temp = Number(Math.max(0.1, Math.min(1.0, anchorT - 0.12 + offset)).toFixed(2));
+        topP = spec?.defaultTopP ?? 0.95;
+        pp = 0.0;
+        effEffort = !useThink ? 'off' : explicitEffort || QWEN4_EFFORT_CYCLE[(li + ti) % QWEN4_EFFORT_CYCLE.length];
+      } else if (isRippleInstruct) {
+        const anchorT = hasExplicitTemp ? baseTemperature : (spec?.defaultTemperature ?? 0.3);
+        const offset = MUSE_TEMP_OFFSETS[(li + ti * 2) % MUSE_TEMP_OFFSETS.length];
+        temp = Number(Math.max(0.05, Math.min(0.65, anchorT + offset)).toFixed(2));
+        topP = spec?.defaultTopP ?? 0.95;
+        pp = 0.0;
+        if (explicitEffort && useThink) effEffort = explicitEffort;
+      } else {
+        if (hasExplicitTemp) {
+          const offset = MUSE_TEMP_OFFSETS[(li + ti * 2) % MUSE_TEMP_OFFSETS.length];
+          temp = Number(Math.max(0.05, Math.min(1.0, baseTemperature + offset)).toFixed(2));
+        }
+        if (explicitEffort && useThink) {
+          effEffort = explicitEffort;
+        }
+      }
+
       const seed = seedBase + ti * 131 + li * 17;
-      const cid = `${tr.trunkId}:l${li}:${prof.tier}`;
+      const effTier = useThink && !prof.enableThinking ? 'calibrated-reasoner' : prof.tier;
+      const cid = `${tr.trunkId}:l${li}:${effTier}`;
       const tplKw = {
         ...baseChatTemplateKwargs,
         enable_thinking: useThink,
@@ -348,8 +453,11 @@ export function buildLeafDiversificationSchedule({
       }
 
       // Per-tier output ceiling prevents a single high-temperature explorer leaf from spinning 15k+ CoT tokens
-      // and dragging tail latency on 128-stream waves!
-      const tierMaxTokens = !useThink ? 4096 : effBudget <= 200 ? 6144 : effBudget <= 450 ? 8192 : 10240;
+      // on 128-stream waves, while giving deliberative RL families (`Muse-Glimmer`, `Ergo`, `Qwen4`, `Ripple`)
+      // full headroom so long CoT + multi-file payloads never clip mid-fence!
+      const baseTierMax = !useThink ? 4096 : effBudget <= 200 ? 6144 : effBudget <= 450 ? 8192 : 10240;
+      const familyMinTokens = isErgo ? 24576 : (isMuseGlimmer || isQwen4 || isRippleInstruct || isNemochonk) ? 16384 : 0;
+      const tierMaxTokens = Math.max(baseTierMax, familyMinTokens, reqMaxTokens);
 
       leaves.push({
         cid,
@@ -357,15 +465,15 @@ export function buildLeafDiversificationSchedule({
         trunkKind: tr.kind,
         leafIndex: li,
         trunkIndex: ti,
-        tier: prof.tier,
+        tier: effTier,
         lens: prof.lens,
         weight: prof.weight,
         enableThinking: useThink,
         thinkBudget: effBudget,
         max_tokens: tierMaxTokens,
         temperature: temp,
-        top_p: prof.topP,
-        presence_penalty: prof.pp,
+        top_p: topP,
+        presence_penalty: pp,
         seed,
         reasoning_effort: effEffort,
         chat_template_kwargs: tplKw,
@@ -433,6 +541,8 @@ function simulateCandidateInCow(candidateText, verifyCtx = {}) {
     mustContain: verifyCtx.mustContain,
     mustNotContain: verifyCtx.mustNotContain,
     minReplaceHunks: verifyCtx.minReplaceHunks,
+    enforceContextBudget: Boolean(verifyCtx.enforceContextBudget),
+    enforcePriorReadDedup: Boolean(verifyCtx.enforcePriorReadDedup),
   });
 
   if (!scored.validProtocol || scored.cotLeak || scored.breakdown.sentinelHygiene <= 0) {
@@ -462,10 +572,19 @@ function simulateCandidateInCow(candidateText, verifyCtx = {}) {
 
   const extracted = extractBfOps(text);
   if (!extracted.ops) {
+    const stallReason = detectBoostPrematureStall(extracted.prose || text);
+    if (stallReason) {
+      return {
+        valid: false,
+        reward: -0.5,
+        reason: `premature stall (${stallReason})`,
+        reasons: [`premature stall (${stallReason})`],
+      };
+    }
     const normProse = text.trim().replace(/\s+/g, ' ');
     // Group verified prose-convergence leaves into one canonical `prose:converge` cluster (rather than
-    // 120 1-vote exact-wording singletons!) so terminal convergence wins cleanly over 2-vote redundant re-reads
-    // and avoids spurious `role="synth"` arbiter passes on already-completed turns.
+    // 120 1-vote exact-wording singletons!) so genuine majority convergence wins cleanly without
+    // spurious `role="synth"` arbiter passes on already-completed turns.
     const hasNextSteps = /###\s+Next Steps/i.test(text) ? ':nextsteps' : '';
     return {
       valid: true,
@@ -515,6 +634,7 @@ function simulateCandidateInCow(candidateText, verifyCtx = {}) {
     }
 
     const txReturns = [];
+    const shellTuples = [];
     const readOnlyTuples = [];
 
     for (const op of norm.ops) {
@@ -583,6 +703,9 @@ function simulateCandidateInCow(candidateText, verifyCtx = {}) {
         if (rawReturn !== undefined) {
           txReturns.push(typeof rawReturn === 'string' ? rawReturn : JSON.stringify(rawReturn));
         }
+      } else if (op.op === 'shell') {
+        // Hash exact command + cwd so distinct `shell` invocations never collide into one cluster!
+        shellTuples.push(JSON.stringify(['shell', String(op.cmd || '').trim(), op.cwd || '']));
       } else if (op.op === 'shard') {
         readOnlyTuples.push(
           JSON.stringify([
@@ -593,7 +716,13 @@ function simulateCandidateInCow(candidateText, verifyCtx = {}) {
         );
       } else {
         readOnlyTuples.push(
-          JSON.stringify([op.op, op.path || op.to || op.url || '', op.lines || null, op.pattern || null, Boolean(op.regex)]),
+          JSON.stringify([
+            op.op,
+            op.path || op.to || op.url || op.target || op.ref || op.maneuver || op.name || '',
+            op.lines || null,
+            op.pattern || op.digits || op.value || op.text || null,
+            Boolean(op.regex),
+          ]),
         );
       }
     }
@@ -619,14 +748,30 @@ function simulateCandidateInCow(candidateText, verifyCtx = {}) {
 
     if (mutationRecords.length > 0) {
       const touched = mutationRecords.map((m) => m.path);
+      const diffPayload =
+        shellTuples.length > 0 ? { mutations: mutationRecords, shell: shellTuples } : mutationRecords;
       return {
         valid: true,
         kind: 'mutation',
         reward: scored.reward,
-        diffHash: `diff:${sha256Hex(JSON.stringify(mutationRecords))}`,
+        diffHash: `diff:${sha256Hex(JSON.stringify(diffPayload))}`,
         touchedFiles: touched,
         overlayFiles,
         summary: `${norm.ops.map((o) => o.op).join('+')} -> [${touched.join(', ')}]`,
+        opsBytes: Buffer.byteLength(text, 'utf8'),
+      };
+    }
+
+    if (shellTuples.length > 0) {
+      const firstCmd = norm.ops.find((o) => o.op === 'shell')?.cmd || '';
+      return {
+        valid: true,
+        kind: 'shell-ops',
+        reward: scored.reward,
+        diffHash: `sh:${sha256Hex(JSON.stringify({ shell: shellTuples, tx: txReturns, ro: readOnlyTuples }))}`,
+        touchedFiles: [],
+        overlayFiles: null,
+        summary: `shell (${String(firstCmd).trim().replace(/\s+/g, ' ').slice(0, 110)})`,
         opsBytes: Buffer.byteLength(text, 'utf8'),
       };
     }
@@ -756,26 +901,46 @@ export function verifyAndClusterBoostCandidates(
     if (sim.opsBytes < cl.minOpsBytes) cl.minOpsBytes = sim.opsBytes;
   }
 
-  const hasVerifiedMutation = [...clusterMap.values()].some((cl) => cl.kind === 'mutation');
+  const allClusters = [...clusterMap.values()];
+  const hasVerifiedMutation = allClusters.some((cl) => cl.kind === 'mutation');
+  const hasConcreteWorkCluster = allClusters.some((cl) => cl.kind === 'mutation' || cl.kind === 'shell-ops');
   const expectMutation = inferMutationExpectedFromContext(verifyCtx);
+  const proseVotes = allClusters
+    .filter((cl) => cl.kind === 'prose')
+    .reduce((acc, cl) => acc + cl.members.length, 0);
+  const actionVotes = valid.length - proseVotes;
 
-  const clusters = [...clusterMap.values()].map((cl) => {
+  const clusters = allClusters.map((cl) => {
     const distinctTrunks = cl.trunks.size;
     const crossTrunkMult = 1 + 0.25 * Math.min(2, Math.max(0, distinctTrunks - 1));
-    // Prevent fast read-only `inspect` scouts from outvoting verified atomic CoW mutations when
-    // the prompt requests an edit/migration and at least one candidate mutated the workspace cleanly.
+    // 1. Prevent fast read-only `inspect` scouts from outvoting verified atomic CoW mutations when
+    //    the prompt requests an edit/migration and at least one candidate mutated the workspace cleanly.
     const readonlyScoutDiscount =
       hasVerifiedMutation && expectMutation && (cl.kind === 'tx-readonly' || cl.kind === 'readonly-ops')
         ? 0.35
         : 1.0;
+    // 2. Prevent split/minority `prose:converge` pooling from prematurely exiting multi-step episodes
+    //    when >=50% of valid candidates still emit `bf_ops` (or unverified workspace edits need testing).
+    //    Genuine majority prose convergence (`proseVotes > actionVotes` once work is verified) keeps `1.0`.
+    const prematureProseDiscount =
+      cl.kind === 'prose' &&
+      ((verifyCtx.preferActionOverProse && hasConcreteWorkCluster) || (actionVotes > 0 && proseVotes <= actionVotes))
+        ? 0.35
+        : 1.0;
     const score = Number(
-      (crossTrunkMult * cl.rawVoteWeight * readonlyScoutDiscount - 0.05 * (cl.minOpsBytes / 1024)).toFixed(4),
+      (
+        crossTrunkMult * cl.rawVoteWeight * readonlyScoutDiscount * prematureProseDiscount -
+        0.05 * (cl.minOpsBytes / 1024)
+      ).toFixed(4),
     );
     const sortedMembers = [...cl.members].sort((a, b) => {
       if ((b.reward || 0) !== (a.reward || 0)) return (b.reward || 0) - (a.reward || 0);
-      const costA = a.opsBytes + Math.round((a.thinking?.length || 0) * 0.15);
-      const costB = b.opsBytes + Math.round((b.thinking?.length || 0) * 0.15);
-      return costA - costB;
+      // Within an identical diff/cluster, prefer deliberative candidates that populate `reasoning_content`
+      // so active-episode CoT continuity survives across multi-turn PagedAttention trunks!
+      const hasThinkA = Boolean(a.thinking && a.thinking.trim()) ? 1 : 0;
+      const hasThinkB = Boolean(b.thinking && b.thinking.trim()) ? 1 : 0;
+      if (hasThinkB !== hasThinkA) return hasThinkB - hasThinkA;
+      return a.opsBytes - b.opsBytes;
     });
     return {
       diffHash: cl.diffHash,
@@ -802,7 +967,11 @@ export function verifyAndClusterBoostCandidates(
   const priorNonSys = Array.isArray(verifyCtx.priorMessages)
     ? verifyCtx.priorMessages
         .filter((m) => m && m.role !== 'system')
-        .map((m) => ({ role: m.role, content: flattenMsgText(m) }))
+        .map((m) => ({
+          role: m.role,
+          content: flattenMsgText(m),
+          ...(m.role === 'assistant' && m.reasoning_content ? { reasoning_content: m.reasoning_content } : {}),
+        }))
     : [];
 
   const cowBeams = clusters.slice(1, 1 + Math.max(0, maxBeams)).map((cl) => {
@@ -811,7 +980,11 @@ export function verifyAndClusterBoostCandidates(
       priorNonSys.length > 0 && rep?.text
         ? [
             ...priorNonSys,
-            { role: 'assistant', content: rep.text },
+            {
+              role: 'assistant',
+              content: rep.text,
+              ...(rep.thinking ? { reasoning_content: rep.thinking } : {}),
+            },
             {
               role: 'user',
               content: `Results of your bf_ops batch — continue or state your conclusion:\n\n\`\`\`bf_results\n[0] cow-beam (${cl.diffHash}): ${cl.summary}\n\`\`\``,
@@ -828,7 +1001,12 @@ export function verifyAndClusterBoostCandidates(
     };
   });
 
-    softValidFallbacks.sort((a, b) => (b.reward || 0) - (a.reward || 0));
+    softValidFallbacks.sort((a, b) => {
+      if ((b.reward || 0) !== (a.reward || 0)) return (b.reward || 0) - (a.reward || 0);
+      const hasThinkA = Boolean(a.thinking && a.thinking.trim()) ? 1 : 0;
+      const hasThinkB = Boolean(b.thinking && b.thinking.trim()) ? 1 : 0;
+      return hasThinkB - hasThinkA;
+    });
 
     return {
       winner: topCluster ? topCluster.representative : null,
@@ -877,12 +1055,16 @@ export function buildBoostSynthArbiterPrompt(clusterReport, { maxOptions = 3 } =
 
 export async function runBoostedTurn({
   adapter,
+  model = '',
   system = '',
   messages = [],
   cowBeams = [],
   verifyCtx = {},
   maxTrunks = 4,
   leavesPerTrunk = 4,
+  maxTokens = 0,
+  baseTemperature = null,
+  baseReasoningEffort = null,
   baseChatTemplateKwargs = {},
   injectTailTurnMode = false,
   forceUniformThinking = false,
@@ -896,6 +1078,7 @@ export async function runBoostedTurn({
   signal,
   onProgress,
 } = {}) {
+  const effModel = model || adapter?.model || '';
   const budget = computeForestBudgetFromTelemetry(hwTelemetry, {
     maxTrunks,
     leavesPerTrunk,
@@ -910,6 +1093,10 @@ export async function runBoostedTurn({
   const leaves = buildLeafDiversificationSchedule({
     trunks,
     leavesPerTrunk: budget.leavesPerTrunk,
+    model: effModel,
+    maxTokens,
+    baseTemperature,
+    baseReasoningEffort,
     baseChatTemplateKwargs,
     injectTailTurnMode,
     forceUniformThinking,
@@ -1056,11 +1243,15 @@ export async function runBoostedTurn({
       clusterRank = entry.rank;
 
       // Nudge 4: Early Cross-Trunk CoW Consensus Cancel (frees straggler GPU decode slots immediately!).
-      // Guard: NEVER allow fast read-only inspection scouts (`tx-readonly` / `readonly-ops`) to abort
-      // in-flight mutating leaves when the task expects a file mutation (`!forbidFileMutations`)!
+      // Guard: NEVER allow fast read-only inspection scouts (`tx-readonly` / `readonly-ops`) or premature
+      // unverified `prose` exits to abort in-flight mutating/shell leaves!
       const isReadOnlyCluster = sim.kind === 'tx-readonly' || sim.kind === 'readonly-ops';
+      const isPrematureProse = sim.kind === 'prose' && Boolean(effectiveVerifyCtx.preferActionOverProse);
       const allowEarlyCancelForKind =
-        !isReadOnlyCluster || Boolean(effectiveVerifyCtx.forbidFileMutations) || !inferMutationExpectedFromContext(effectiveVerifyCtx);
+        !isPrematureProse &&
+        (!isReadOnlyCluster ||
+          Boolean(effectiveVerifyCtx.forbidFileMutations) ||
+          !inferMutationExpectedFromContext(effectiveVerifyCtx));
       if (
         useEarlyConsensusCancel &&
         allowEarlyCancelForKind &&
@@ -1174,10 +1365,12 @@ export async function runBoostedTurn({
           for await (const ev of adapter.send({
             system: sysMsg,
             messages: rawMsgs,
+            maxTokens: lf.max_tokens,
             signal: leafAc.signal,
             temperature: lf.temperature,
             reasoningEffort: lf.reasoning_effort,
             chatTemplateKwargs: lf.chat_template_kwargs,
+            cancelPrior: false,
           })) {
             if (firstByteMs === null && (ev.t === 'thinking' || ev.t === 'text')) {
               firstByteMs = Math.max(1, Math.round(performance.now() - t0));

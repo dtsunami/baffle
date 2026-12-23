@@ -150,6 +150,8 @@ export class StagedFS {
     this.files = new Map();
     /** @type {Map<string, {action: 'created'|'overwritten'|'replaced'|'deleted', beforeLines: number}>} */
     this.mutations = new Map();
+    /** @type {Set<string>} */
+    this.readAbsPaths = new Set();
 
     if (initialPending) {
       for (const [abs, state] of initialPending.entries()) {
@@ -296,6 +298,7 @@ export class StagedFS {
     this.#chargeOp();
     const abs = this.sandbox.resolveForRead(this.#hydratePath(p));
     const content = this.#readTextAt(abs);
+    this.readAbsPaths.add(abs);
     if (!lines) return content;
     if (
       !Array.isArray(lines) ||
@@ -846,13 +849,19 @@ export function opBfTx(op, ctx) {
   const hydrateContent = (txt) =>
     ctx.sanitizer ? ctx.sanitizer.hydrate(txt, { includeVault: Boolean(ctx.vault?.unlocked) }) : txt;
 
+  for (const rAbs of staged.readAbsPaths) {
+    ctx.scenarioRecorder?.recordFileRead?.(rAbs, { via: 'tx' });
+  }
+
   try {
     for (const [abs, meta] of staged.mutations.entries()) {
       const rel = ctx.sandbox.rel(abs);
+      ctx.scenarioRecorder?.beforeFileMutation?.(abs);
       if (meta.action === 'deleted') {
         const pre = ctx.journal.snapshot(abs);
         entries.push(ctx.journal.record({ op: 'delete', path: abs, pre }));
         fs.rmSync(abs, { force: true });
+        ctx.scenarioRecorder?.afterFileMutation?.(abs, 'deleted', { via: 'tx' });
         changes.push({ path: rel, action: 'deleted', delta: -meta.beforeLines });
       } else {
         const stagedText = /** @type {string} */ (staged.files.get(abs));
@@ -868,6 +877,7 @@ export function opBfTx(op, ctx) {
           }),
         );
         Journal.atomicWrite(abs, Buffer.from(diskText, 'utf8'));
+        ctx.scenarioRecorder?.afterFileMutation?.(abs, meta.action, { via: 'tx' });
         const afterLines = diskText.split('\n').length;
         changes.push({
           path: rel,
@@ -878,6 +888,7 @@ export function opBfTx(op, ctx) {
     }
   } catch (err) {
     ctx.journal.rollback(entries);
+    ctx.scenarioRecorder?.rollbackPendingTurnMutations?.();
     throw err;
   }
 

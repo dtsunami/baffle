@@ -57,6 +57,7 @@ from baffle_modal.vllm_runtime import (
     resolve_chatml_stop_token_ids,
     resolve_reasoning_parser,
     select_worker_variant,
+    should_enable_speculative_drafter,
     summarize_vllm_fatal_tail,
 )
 
@@ -352,19 +353,19 @@ def _run_ephemeral_worker_impl(
 
     load_format = cache_res.get("load_format", "")
 
-    # Resolve & NVMe-stage native `DFlash2` speculative drafter (`ricursiveAI/Ripple-65B-Preview-DFlash2`,
-    # 8.08 GB BF16, 16-token parallel block drafting) when enabled and VRAM headroom >= 180 GiB (`1xB300` / `2xB200`)!
+    # Resolve & NVMe-stage native `DFlash2` speculative drafter (`Muse-Glimmer-1.5-30B-assistant` k=15 on `1xB200`
+    # `178 GiB` / `1xH200`, or `Ripple-65B-Preview-DFlash2` k=16 on `1xB300` / `2xB200`) via `family_spec.speculative_min_vram_gib`!
     spec_disabled = bool(disable_speculative) or os.environ.get("BAFFLE_DISABLE_SPECULATIVE", "").strip().lower() in (
         "1",
         "true",
         "yes",
     )
     local_draft_dir: str | None = None
-    if (
-        not spec_disabled
-        and not serving_lora  # PEFT LoRA unmerged mode is incompatible with eagle/dflash hidden-state taps; merged `/cache/merged/v4` works natively!
-        and family_spec.speculative_draft_repo
-        and total_cluster_vram_gib >= 180
+    if should_enable_speculative_drafter(
+        family_spec,
+        total_cluster_vram_gib=total_cluster_vram_gib,
+        serving_lora=serving_lora,
+        disable_speculative=spec_disabled,
     ):
         draft_ckpt_override = os.environ.get("BAFFLE_DFLASH_CHECKPOINT", "").strip()
         local_draft_dir = resolve_cached_draft_model_dir(
@@ -390,7 +391,14 @@ def _run_ephemeral_worker_impl(
                 )
                 effective_max_len = d_max_pos
 
-    use_protocol_logits = bool(variant not in ("ergo", "nemochonk", "qwen4") and probe_vllm_protocol_logits_support())
+    # Skip `BaffleVllmLogitsProcessor` when multi-token speculative verification (`local_draft_dir` / MTP) is active:
+    # vLLM V1 flattens `(1 + k)` speculative verification tokens per sequence into `logits`, so `req_idx != logit_row`
+    # (and vLLM V1 builds that reject `--logits-processors` alongside `--speculative-config` otherwise burn a cold boot retry).
+    use_protocol_logits = bool(
+        variant not in ("ergo", "nemochonk", "qwen4")
+        and not local_draft_dir
+        and probe_vllm_protocol_logits_support()
+    )
 
     def _build_vllm_cmd(
         ctx_len: int,
@@ -2024,6 +2032,20 @@ class _SnapshotE2eeWorkerDef:
             self.family_spec,
             lora_dir=Path(f"/cache/loras/{self.lora_name}") if self.serving_lora and self.lora_name else None,
         )
+        snap_draft_dir: str | None = None
+        if should_enable_speculative_drafter(
+            self.family_spec,
+            total_cluster_vram_gib=total_vram,
+            serving_lora=self.serving_lora,
+        ):
+            snap_draft_dir = resolve_cached_draft_model_dir(
+                self.family_spec.speculative_draft_repo,
+                lora_name=self.lora_name,
+                stage_nvme=True,
+                log_prefix="[baffle-snapshot]",
+            )
+            if snap_draft_dir and eff_ctx > 131072:
+                align_draft_config_max_position_embeddings(snap_draft_dir, eff_ctx, log_prefix="[baffle-snapshot]")
         cmd = build_vllm_serve_cmd(
             local_model_dir=self.local_model_dir,
             model_repo=self.model_repo,
@@ -2035,6 +2057,8 @@ class _SnapshotE2eeWorkerDef:
             chosen_reasoning_parser=resolve_reasoning_parser(self.family_spec),
             serving_merged=self.serving_merged,
             lora_name=self.lora_name,
+            draft_model_dir=snap_draft_dir,
+            total_cluster_vram_gib=total_vram,
         ) + build_sleep_mode_vllm_flags(True)
         self.vllm_proc, err_tail = boot_vllm_and_wait_healthy(cmd, vllm_env, port=8001, timeout_s=1800.0)
         if self.vllm_proc is None:

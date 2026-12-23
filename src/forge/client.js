@@ -186,6 +186,7 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
   let sftFile = path.join(dataDir, 'sft_trajectories.jsonl');
   let sftFileExplicit = false;
   let dpoFile = path.join(dataDir, 'dpo_pairs.jsonl');
+  let dpoFileExplicit = false;
   let modelRaw = 'inkling-2-mini';
   let adapterExplicit = '';
   let gpuExplicit = '';
@@ -197,6 +198,8 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
   let learningRate = 1e-4;
   let lrExplicit = false;
   let cotExplicit = false;
+  let reasoningEffort = '';
+  let effortExplicit = false;
   let loadIn4bitMode = 'auto';
   let probeEvery = 0;
   let probePrompts = 4;
@@ -348,8 +351,13 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
     else if (a === '--sft-file') {
       sftFile = argv[++i] || sftFile;
       sftFileExplicit = true;
-    } else if (a === '--dpo-file') dpoFile = argv[++i] || dpoFile;
-    else if (a === '--include-tags' || a === '--only-tags') {
+    } else if (a === '--dpo-file') {
+      dpoFile = argv[++i] || dpoFile;
+      dpoFileExplicit = true;
+    } else if (a === '--effort' || a === '--reasoning-effort') {
+      reasoningEffort = String(argv[++i] || '').trim();
+      effortExplicit = true;
+    } else if (a === '--include-tags' || a === '--only-tags') {
       const v = argv[++i] || '';
       includeTags = includeTags ? `${includeTags},${v}` : v;
     } else if (a === '--exclude-tags' || a === '--skip-tags') {
@@ -379,6 +387,9 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
   const spec = getModelSpec(baseModel);
   const adapterName = adapterExplicit || defaultForgeAdapterName(baseModel);
   const gpu = gpuExplicit || spec.defaultTrainGpu || 'RTX-PRO-6000';
+  if (!effortExplicit) {
+    reasoningEffort = spec.defaultReasoningEffort || 'low';
+  }
 
   // Non-base `ricursiveAI/Ripple-65B-Preview` (`ripple_instruct`) surgical post-train defaults:
   // preserve its `<think>...</think>` RL circuit (`--cot keep`), gentler `5e-5` LR, `r=32`, `16k` ctx,
@@ -395,6 +406,37 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
         sftFile = tx64Candidate;
       } else if (fs.existsSync(instructCandidate)) {
         sftFile = instructCandidate;
+      }
+    }
+  } else if (spec.family === 'muse_glimmer') {
+    // 30B `Muse-Glimmer-1.5-30B` `v2` surgical BF16 LoRA defaults (`1xB200`):
+    //   - Rank-32 BF16 (`alpha/r = 1.0`), `--cot keep` (`to=self<|message|>...<|eom|>`), `effort=xhigh` (`512`), `lr=8e-6`, `32k` ctx.
+    //   - Defaults to pure SFT/RFT (`noDpo = true`) unless DPO is explicitly requested (`--dpo-only`, `--dpo-steps`,
+    //     `--gentle-dpo`, or `--dpo-file`), and prefers `dpo_onpolicy.jsonl` over off-policy synthetic `dpo_pairs.jsonl`!
+    if (!cotExplicit) cotMode = 'keep';
+    if (!lrExplicit) learningRate = 8e-6;
+    if (!rankExplicit) loraRank = 32;
+    if (!ctxExplicit) maxSeqLength = 32768;
+    if (loadIn4bitMode === 'auto') loadIn4bitMode = 'false';
+    if (!sftFileExplicit) {
+      const mgCandidates = [
+        path.join(process.cwd(), 'eval_sweep', 'ultraterminal', 'ut_sft_trajectories.jsonl'),
+        path.join(dataDir, 'ut_sft_trajectories.jsonl'),
+        path.join(dataDir, 'sft_onpolicy_rft_v7.jsonl'),
+        path.join(dataDir, 'sft_onpolicy_rft.jsonl'),
+        path.join(dataDir, 'sft_trajectories.jsonl'),
+      ];
+      const foundMg = mgCandidates.find((p) => fs.existsSync(p) && fs.statSync(p).size > 0);
+      if (foundMg) sftFile = foundMg;
+    }
+    const explicitDpoOptIn = dpoFileExplicit || dpoOnly || dpoStepsExplicit || gentleDpo;
+    if (!explicitDpoOptIn) {
+      noDpo = true;
+      dpoFile = '';
+    } else if (!dpoFileExplicit) {
+      const onPolicyDpo = path.join(dataDir, 'dpo_onpolicy.jsonl');
+      if (fs.existsSync(onPolicyDpo) && fs.statSync(onPolicyDpo).size > 0) {
+        dpoFile = onPolicyDpo;
       }
     }
   } else if (spec.family === 'deepseek_frontier') {
@@ -487,6 +529,7 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
     includeTags,
     excludeTags,
     cotMode,
+    reasoningEffort,
     sftFile,
     dpoFile: noDpo ? '' : dpoFile,
     noDpo: noDpo || !dpoFile,
@@ -535,7 +578,13 @@ export function formatForgeDryRunSummary(ctl) {
     (ctl.includeTags || ctl.excludeTags
       ? `  Tag Filter : include=[${ctl.includeTags || '*'}] · exclude=[${ctl.excludeTags || 'none'}]${ctl.replayRatio > 0 ? ` · replayRatio=${ctl.replayRatio}` : ''}\n`
       : '') +
-    `  CoT Policy : ${ctl.cotMode} (stored \`reasoning_content\` ${ctl.cotMode === 'keep' ? 'wrapped in <think>...</think>' : 'filtered out at train time'})\n` +
+    `  CoT Policy : ${ctl.cotMode} · effort=${ctl.reasoningEffort} (stored \`reasoning_content\` ${
+      ctl.cotMode === 'keep'
+        ? getModelSpec(ctl.baseModel).family === 'muse_glimmer'
+          ? 'rendered in native `to=self<|message|>...<|eom|>` channel'
+          : 'wrapped in <think>...</think>'
+        : 'filtered out at train time'
+    })\n` +
     `  In-Loop Probe : ${
       ctl.probeEvery > 0
         ? `every ${ctl.probeEvery} steps · ${ctl.probePrompts} held-out prompts · ${ctl.probeMaxTokens} max tokens [zero-gradient, structural subset of \`forge eval\`]`
@@ -551,9 +600,11 @@ export class ForgeTrainController extends EventEmitter {
     const home = opts.home || resolveBaffleHome();
     const dataDir = opts.dataDir || path.join(home, 'forge_data');
     this.baseModel = resolveHfModelId(opts.model || opts.baseModel || 'inkling-2-mini');
+    const modelSpec = getModelSpec(this.baseModel);
     this.adapterName = opts.adapterName || defaultForgeAdapterName(this.baseModel);
     this.jobId = opts.jobId || makeForgeJobId(this.adapterName);
-    this.gpu = opts.gpu || getModelSpec(this.baseModel).defaultTrainGpu || 'rtx-pro-6000';
+    this.gpu = opts.gpu || modelSpec.defaultTrainGpu || 'rtx-pro-6000';
+    this.reasoningEffort = String(opts.reasoningEffort || modelSpec.defaultReasoningEffort || 'low').trim();
     this.loraRank = Number(opts.loraRank || 16);
     this.maxSeqLength = Number(opts.maxSeqLength || 8192);
     this.numEpochs = Number(opts.numEpochs || 1);
@@ -870,6 +921,9 @@ export class ForgeTrainController extends EventEmitter {
       ...(this.excludeTags ? ['--exclude-tags', this.excludeTags] : []),
       ...(this.replayRatio > 0 ? ['--replay-ratio', String(this.replayRatio)] : []),
       ...(this.cotMode && this.cotMode !== 'strip' ? ['--cot-mode', this.cotMode] : []),
+      ...(this.reasoningEffort && this.reasoningEffort !== 'low'
+        ? ['--reasoning-effort', this.reasoningEffort]
+        : []),
     ];
     return { cmd: runner.cmd, args, runner };
   }

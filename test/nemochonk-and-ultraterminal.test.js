@@ -621,7 +621,7 @@ describe('Graceful Native Tool-Call Transpilation & Air-Gapped UltraTerminal Orc
     expect(resolveHfModelId('muse-glimmer-nvfp4')).toBe('meta-models/Muse-Glimmer-1.5-30B-NVFP4');
     const museSpec = getModelSpec('muse-glimmer-1.5-30b');
     expect(museSpec.family).toBe('muse_glimmer');
-    expect(museSpec.defaultTemperature).toBe(1.0);
+    expect(museSpec.defaultTemperature).toBe(0.3);
     expect(museSpec.defaultTopP).toBe(0.95);
     expect(museSpec.defaultTopK).toBe(64);
     expect(museSpec.defaultReasoningEffort).toBe('xhigh');
@@ -629,6 +629,54 @@ describe('Graceful Native Tool-Call Transpilation & Air-Gapped UltraTerminal Orc
     expect(defaultGpuForModel('muse-glimmer-1.5-30b')).toBe('1xb200');
     expect(defaultMaxModelLenForConfig('muse-glimmer-1.5-30b', '1xb200')).toBe(262144);
     expect(defaultMaxModelLenForConfig('muse-glimmer-1.5-30b', '1xb300')).toBe(1048576);
+
+    const {
+      ForgeTrainController,
+      parseForgeRolloutArgs,
+      parseForgeTrainArgs,
+      synthesizeCodeModeNegative,
+    } = await import('../src/forge/index.js');
+    const mgRo = parseForgeRolloutArgs(['-m', 'muse-glimmer-1.5-30b', '--moonshiner', 'all']);
+    expect(mgRo.model).toBe('meta-models/Muse-Glimmer-1.5-30B');
+    expect(mgRo.lora).toBe('');
+    expect(mgRo.gpu).toBe('1xb200');
+    expect(mgRo.reasoningEffort).toBe('xhigh');
+    expect(mgRo.maxTokens).toBe(16384);
+    expect(mgRo.temperature).toBe(0.6);
+
+    const mgTr = parseForgeTrainArgs(['-m', 'muse-glimmer-1.5-30b']);
+    expect(mgTr.baseModel).toBe('meta-models/Muse-Glimmer-1.5-30B');
+    expect(mgTr.adapterName).toBe('muse_glimmer_30b_bf_ops_v2');
+    expect(mgTr.cotMode).toBe('keep');
+    expect(mgTr.reasoningEffort).toBe('xhigh');
+    expect(mgTr.noDpo).toBe(true);
+    expect(mgTr.dpoFile).toBe('');
+    expect(mgTr.loraRank).toBe(32);
+    expect(mgTr.learningRate).toBe(8e-6);
+    expect(mgTr.loadIn4bitMode).toBe('false');
+    const mgSpawn = new ForgeTrainController(mgTr).buildModalSpawnSpec({ includeJobId: false });
+    expect(mgSpawn.args).toContain('--reasoning-effort');
+    expect(mgSpawn.args).toContain('xhigh');
+
+    // Synthetic Code-Mode `missed-tx` negative must NEVER penalize `op: "shell"` (preserving UltraTerminal CLI/pandas use)
+    const missedAlt = synthesizeCodeModeNegative(
+      { dialect: 'bf_ops', globPattern: 'src/**/*.ts', samplePaths: ['src/a.ts'], preferShellNegative: true },
+      'code-mode-missed-tx-opportunity',
+    );
+    expect(missedAlt.rejected).not.toContain('"op": "shell"');
+    expect(missedAlt.rejected).toContain('"op": "list"');
+
+    const utHarvestCfg = parseUtBenchArgs([
+      '-m',
+      'muse-glimmer-1.5-30b@1xb200',
+      '--suite',
+      'rl_prime',
+      '--save-sft',
+      './eval_sweep/ultraterminal/ut_sft_trajectories.jsonl',
+    ]);
+    expect(utHarvestCfg.suite).toBe('rl_prime');
+    expect(utHarvestCfg.manifestFile).toContain('ut_train_rl_prime.jsonl');
+    expect(utHarvestCfg.saveSftFile).toContain('ut_sft_trajectories.jsonl');
 
     // 2. Native ATEM (`<atem:function_calls>`) & Ergo (`<ctrl3>`) -> `bf_ops` + `@NAME` transpilation
     const atemRaw = [
@@ -793,7 +841,7 @@ describe('Graceful Native Tool-Call Transpilation & Air-Gapped UltraTerminal Orc
           '    assert sids == [200008, 200001] and 200007 not in sids, sids',
           '',
           'pl_mg = build_vllm_chat_payload(model="meta-models/Muse-Glimmer-1.5-30B", messages=ep_msgs[:2], family_spec=mg_sp, chat_template_kwargs={"enable_ops": True, "enable_tx": True})',
-          'assert pl_mg["temperature"] == 1.0 and pl_mg["top_p"] == 0.95 and pl_mg["top_k"] == 64, pl_mg',
+          'assert pl_mg["temperature"] == 0.3 and pl_mg["top_p"] == 0.95 and pl_mg["top_k"] == 64, pl_mg',
           'assert pl_mg["skip_special_tokens"] is False, pl_mg',
           'assert pl_mg["reasoning_effort"] == "xhigh" and pl_mg["chat_template_kwargs"]["reasoning_effort"] == "xhigh", pl_mg',
           'assert "<atem:function_calls>" in pl_mg["bad_words"]',
@@ -829,13 +877,68 @@ describe('Graceful Native Tool-Call Transpilation & Air-Gapped UltraTerminal Orc
           'ins_user = inspect_generation_prefix(" to=self<|message|>Draft \\"@99\\"<|eom|><|start|>assistant to=user<|message|>```bf_ops\\n{\\"ops\\":[{\\"op\\":\\"list\\",\\"path\\":\\".\\"}]}\\n", starts_in_think=True)',
           'assert ins_user.in_think is False and ins_user.in_ops_fence is True and len(ins_user.pending_payloads) == 0, ins_user',
           '',
+          '# Verify 1xB200 (178 GiB floor) enables DFlash2 (k=15) & unlocks --max-num-seqs 32 at 262k on Muse-Glimmer',
+          'from baffle_modal.vllm_runtime import should_enable_speculative_drafter',
+          'assert should_enable_speculative_drafter(mg_sp, total_cluster_vram_gib=178) is True, "1xB200 (178 GiB floor) MUST enable Glimmer DFlash2!"',
+          'assert should_enable_speculative_drafter(mg_sp, total_cluster_vram_gib=141) is True, "1xH200 (141 GiB) MUST enable Glimmer DFlash2!"',
+          'assert should_enable_speculative_drafter(mg_sp, total_cluster_vram_gib=178, serving_lora=True) is False',
+          'rip_sp = get_model_family_spec("ripple-65b-preview")',
+          'assert should_enable_speculative_drafter(rip_sp, total_cluster_vram_gib=178) is False, "65B+DFlash2 stays gated to >=180 GiB"',
+          'assert should_enable_speculative_drafter(rip_sp, total_cluster_vram_gib=267) is True',
+          'cmd_mg_b200 = build_vllm_serve_cmd(',
+          '    local_model_dir="/tmp/muse_nvme",',
+          '    model_repo="meta-models/Muse-Glimmer-1.5-30B",',
+          '    family_spec=mg_sp,',
+          '    tp_size=1,',
+          '    ctx_len=262144,',
+          '    mode="interactive",',
+          '    total_cluster_vram_gib=178,',
+          '    draft_model_dir="/tmp/muse_dflash_nvme",',
+          '    write_template_file=False,',
+          ')',
+          'assert cmd_mg_b200[cmd_mg_b200.index("--max-num-seqs") + 1] == "32", cmd_mg_b200',
+          '',
+          '# Verify Muse-Glimmer strength/named-effort think_budget scaling in protocol_logits & Muse channel stripping in forge_probe',
+          '_, b_low, _ = infer_prompt_protocol_config(\'<|start|>user<|message|>hi\\n<turn_mode strength="8" effort="low" think="on" /><|eot|><|start|>assistant\')',
+          '_, b_med, _ = infer_prompt_protocol_config(\'<|start|>user<|message|>hi\\n<turn_mode strength="32" effort="medium" think="on" /><|eot|><|start|>assistant\')',
+          '_, b_xh, _ = infer_prompt_protocol_config(\'<|start|>user<|message|>hi\\n<turn_mode strength="512" effort="xhigh" think="on" /><|eot|><|start|>assistant\')',
+          'assert (b_low, b_med, b_xh) == (3072, 6144, 12288), (b_low, b_med, b_xh)',
+          'from baffle_modal.forge_probe import _extract_post_cot_body, score_protocol_structural',
+          'vis_m, unc_m = _extract_post_cot_body(" to=self<|message|>draft ```bf_ops\\nbad```<|eom|><|start|>assistant to=user<|message|>```bf_ops\\n{\\"ops\\":[{\\"op\\":\\"list\\",\\"path\\":\\".\\"}]}\\n```<|eot|>", muse_starts_in_self=True)',
+          'assert unc_m is False and score_protocol_structural(vis_m)["reason"] == "ok", (vis_m, unc_m)',
+          '_, unc_cut = _extract_post_cot_body(" to=self<|message|>still thinking without eom", muse_starts_in_self=True)',
+          'assert unc_cut is True',
+          'assert score_protocol_structural("<atem:function_calls></atem:function_calls>")["bleed"] is True',
+          '',
+          '# Verify SFT/DPO native `to=self` / `to=user` alignment in forge_trainer (zero `<think>` pollution in Muse `to=user`!)',
+          'from baffle_modal.forge_trainer import _apply_cot_mode_to_messages, _apply_cot_mode_to_dpo_row, _row_requires_final_turn_only_loss_mask',
+          'assert mg_sp.uses_native_reasoning_field is True and mg_sp.lora_alpha_ratio == 1.0',
+          'assert mg_sp.default_reasoning_effort == "xhigh"',
+          'assert mg_sp.sft_turn_start_response_part == "<|eot|><|start|>assistant"',
+          'mg_proj = _apply_cot_mode_to_messages(ep_msgs, "keep", native_reasoning_field=True, family_name="muse_glimmer")',
+          'assert "<think>" not in mg_proj[4]["content"] and mg_proj[4]["reasoning_content"] == "ACTIVE_TURN1_COT", mg_proj[4]',
+          'assert "reasoning_content" not in mg_proj[2], "Completed prior human episode CoT must be pruned"',
+          '# Multi-episode row with pruned Episode-1 CoT still masks prior turns, while single-episode multi-turn Harbor loop with full CoT supervises ALL turns!',
+          'assert _row_requires_final_turn_only_loss_mask({"messages": [*ep_msgs, {"role": "assistant", "reasoning_content": "TURN2_COT", "content": "Done."}]}, "keep", native_reasoning_field=True) == (True, 3)',
+          'active_ut_row = {"messages": ep_msgs[3:] + [{"role": "assistant", "reasoning_content": "TURN2_COT", "content": "Done."}]}',
+          'assert _row_requires_final_turn_only_loss_mask(active_ut_row, "keep", native_reasoning_field=True) == (False, 2)',
+          'assert _row_requires_final_turn_only_loss_mask(active_ut_row, "keep", native_reasoning_field=False) == (True, 2)',
+          'mg_pad = _apply_cot_mode_to_messages([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}], "keep", force_empty_think=True, native_reasoning_field=True, family_name="muse_glimmer")',
+          'assert mg_pad[-1].get("empty_self_channel") is True',
+          '_, dpo_c, dpo_r = _apply_cot_mode_to_dpo_row({"prompt": [{"role": "user", "content": "q"}], "chosen": "good", "chosenReasoning": "step 1", "rejected": "bad"}, "keep", family_name="muse_glimmer")',
+          'assert dpo_c.startswith(" to=self<|message|>step 1<|eom|><|start|>assistant to=user<|message|>good"), dpo_c',
+          'assert dpo_r.startswith(" to=self<|message|>step 1<|eom|><|start|>assistant to=user<|message|>bad"), dpo_r',
+          '',
           '# Verify SFT response-only loss masking delimiters & bf_ops recipient directives match Muse-Glimmer rendered output',
           'assert detect_response_delimiters("<|start|>user<|message|>hi<|eot|><|start|>assistant to=user<|message|>ok<|eot|>", mg_sp) == ("<|start|>user<|message|>", "<|start|>assistant")',
           'if env is not None:',
           '    mg_tpl = env.from_string(BAFFLE_MUSE_GLIMMER_TEMPLATE)',
           '    mg_sft = mg_tpl.render(messages=[{"role": "user", "content": "hi"}, {"role": "assistant", "reasoning_content": "plan", "content": "ok"}], add_generation_prompt=False, enable_ops=True)',
           '    assert detect_response_delimiters(mg_sft, mg_sp) == ("<|start|>user<|message|>", "<|start|>assistant")',
+          '    assert mg_sp.sft_turn_start_response_part in mg_sft and mg_sft.count(mg_sp.sft_turn_start_response_part) == 1, "Single turn-start delimiter per assistant turn!"',
           '    assert \'# Valid recipients: "self", "user".\' in mg_sft, mg_sft',
+          '    mg_sft_nocot = mg_tpl.render(messages=mg_pad, add_generation_prompt=False, enable_thinking=False)',
+          '    assert "<|eot|><|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>ok<|eot|>" in mg_sft_nocot, mg_sft_nocot[-160:]',
           '    mg_nocot = mg_tpl.render(messages=[{"role": "user", "content": "hi"}], add_generation_prompt=True, enable_thinking=False)',
           '    assert mg_nocot.endswith("<|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>"), mg_nocot[-120:]',
           'print("MUSE_GLIMMER_AND_ALL_TEMPLATES_OK")',

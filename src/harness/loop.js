@@ -623,6 +623,13 @@ export class BaffleAgent extends EventEmitter {
 
     this.#appendUserMessage(ledgerMsg);
     this.audit?.append('op.operator-shell', { cmd: safeCmd, exitCode: res.exitCode, durationMs: res.durationMs });
+    this.scenarioRecorder?.recordShell?.({
+      cmd: safeCmd,
+      cwd: this.sandbox.rel(targetCwd) || '.',
+      exitCode: res.exitCode,
+      durationMs: res.durationMs,
+      origin: 'operator',
+    });
     this.logEvent?.('operator-shell', {
       cmd: safeCmd,
       exitCode: res.exitCode,
@@ -786,6 +793,7 @@ export class BaffleAgent extends EventEmitter {
           cfg: this.cfg,
           txState: this.txState,
           txTimeoutMs: this.cfg?.txTimeoutMs,
+          scenarioRecorder: this.scenarioRecorder || null,
         },
       );
       const durationMs = Date.now() - started;
@@ -933,6 +941,15 @@ export class BaffleAgent extends EventEmitter {
 
       this.#appendUserMessage(safeInput);
       this.logEvent?.('user', { text: safeInput });
+      this.scenarioRecorder?.beginEpisode?.({
+        prompt: safeInput,
+        pastes: consumed.pastes || [],
+        provider: this.router?.name || this.cfg?.provider || '',
+        model: this.router?.model || this.cfg?.model || '',
+        codeMode: Boolean(this.cfg?.codeMode),
+        agenticMode: this.cfg?.agenticMode || 'solo',
+        reasoningEffort: this.cfg?.reasoningEffort || '',
+      });
 
       let repairs = 0;
       let nudges = 0;
@@ -1044,9 +1061,16 @@ export class BaffleAgent extends EventEmitter {
             const activeAdapter = this.router.pickAdapter({ isFollowUpStep: step > 0 });
             const boostRes = await runBoostedTurn({
               adapter: activeAdapter,
+              model: activeAdapter?.model || this.cfg?.model || '',
               system: this.systemPrompt,
               messages: this.messages,
               cowBeams: this.cowBeams,
+              maxTokens: this.cfg?.maxTokens || 0,
+              baseTemperature:
+                typeof this.cfg?.temperature === 'number' && Number.isFinite(this.cfg.temperature)
+                  ? this.cfg.temperature
+                  : null,
+              baseReasoningEffort: this.cfg?.reasoningEffort || null,
               verifyCtx: {
                 sandbox: this.sandbox,
                 sanitizer: this.sanitizer,
@@ -1267,11 +1291,13 @@ export class BaffleAgent extends EventEmitter {
               thinkingChars: fullThinking.length,
               partialTextChars: fullText.length,
             });
+            this.scenarioRecorder?.finalizeEpisode?.({ endedReason: 'cancelled' });
             this.emit('cancelled');
             return;
           } else if (!degenerateHit) {
             const safeErr = this.sanitizer.scrub(err.message || String(err));
             this.logEvent?.('error', { message: safeErr });
+            this.scenarioRecorder?.finalizeEpisode?.({ endedReason: `error:${safeErr.slice(0, 80)}` });
             this.emit('error', { message: safeErr });
             return;
           }
@@ -1496,6 +1522,11 @@ export class BaffleAgent extends EventEmitter {
             this.emit('nudge', { attempt: nudges, reason: stallReason });
             continue;
           }
+          this.scenarioRecorder?.finalizeEpisode?.({
+            finalText: safeAssistantText,
+            finalThinking: safeThinking,
+            endedReason: 'done',
+          });
           this.emit('done', { stats: this.stats });
           return;
         }
@@ -1506,6 +1537,14 @@ export class BaffleAgent extends EventEmitter {
         if (norm.errors.length > 0) {
           const errBlock = formatBfResults({ status: 'plan-failed', errors: norm.errors, results: [] });
           this.messages.push({ role: 'user', content: [{ type: 'text', text: errBlock }] });
+          this.scenarioRecorder?.commitTurnStep?.({
+            turn: turnNumber,
+            assistantText: safeAssistantText,
+            thinking: safeThinking,
+            ops: extracted.ops,
+            status: 'plan-failed',
+            formattedResults: errBlock,
+          });
           this.logEvent?.('ops-result', { status: 'plan-failed', errors: norm.errors, results: [] });
           this.emit('ops-result', { status: 'plan-failed', errors: norm.errors, results: [] });
           continue;
@@ -1563,6 +1602,7 @@ export class BaffleAgent extends EventEmitter {
           cfg: this.cfg,
           txState: this.txState,
           txTimeoutMs: this.cfg?.txTimeoutMs,
+          scenarioRecorder: this.scenarioRecorder || null,
           setSessionName: this.setSessionName,
           sessionDir: this.sessionDir,
           shellTimeout: this.cfg?.shellTimeout || 120_000,
@@ -1658,6 +1698,14 @@ export class BaffleAgent extends EventEmitter {
         await this.#persistKeymap();
 
         const formatted = formatBfResults(outcome);
+        this.scenarioRecorder?.commitTurnStep?.({
+          turn: turnNumber,
+          assistantText: safeAssistantText,
+          thinking: safeThinking,
+          ops: norm.ops,
+          status: outcome.status,
+          formattedResults: formatted,
+        });
         this.logEvent?.('ops-result', { status: outcome.status, results: outcome.results, errors: outcome.errors });
         this.emit('ops-result', outcome);
 

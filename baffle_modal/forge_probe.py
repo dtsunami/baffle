@@ -38,7 +38,7 @@ REF_RE = re.compile(r"^@([A-Za-z0-9_.-]+)$")
 # Vendor tool-call syntax that must never appear in a sovereign completion.
 BLEED_RE = re.compile(
     r"(?:<\uff5ctool\u2581calls\u2581begin\uff5c>|<tool_call>|</tool_call>|<function_calls>"
-    r"|<\|tool_call_start\|>|<\|im_start\|>|<\|endoftext\|>)"
+    r"|<atem:function_calls>|<atem:invoke|<\|tool_call_start\|>|<\|im_start\|>|<\|endoftext\|>)"
 )
 
 
@@ -256,11 +256,30 @@ def code_mode_probe_prompts() -> list[dict[str, Any]]:
     ]
 
 
-def _extract_post_cot_body(raw_completion: str, *, thinking_prefilled: bool = False) -> tuple[str, bool]:
-    """Strip `<think>...</think>` prefix before structural scoring so draft fences inside CoT
-    never false-match, and detect `unclosed_think` if `max_new_tokens` expired mid-thought.
+def _extract_post_cot_body(
+    raw_completion: str,
+    *,
+    thinking_prefilled: bool = False,
+    muse_starts_in_self: bool = False,
+) -> tuple[str, bool]:
+    """Strip `<think>...</think>` or Muse `to=self<|message|>...<|eom|>` prefix before structural scoring
+    so draft fences inside CoT never false-match, and detect `unclosed_think` if `max_new_tokens` expired mid-thought.
     """
     txt = str(raw_completion or "")
+    # Muse-Glimmer channel completions (`skip_special_tokens=False`):
+    if "<|message|>" in txt or "<|eom|>" in txt or "<|eot|>" in txt or muse_starts_in_self:
+        user_hdr = "to=user<|message|>"
+        if user_hdr in txt:
+            after_user = txt.split(user_hdr, 1)[1]
+            for end_tok in ("<|eot|>", "<|eom|>", "<|end_of_text|>"):
+                if end_tok in after_user:
+                    after_user = after_user.split(end_tok, 1)[0]
+            return after_user, False
+        if muse_starts_in_self or "to=self<|message|>" in txt:
+            return "", True
+        for end_tok in ("<|eot|>", "<|eom|>", "<|end_of_text|>"):
+            txt = txt.replace(end_tok, "")
+        return txt, False
     if "</think>" in txt:
         return txt.split("</think>", 1)[1], False
     if thinking_prefilled or "<think>" in txt:
@@ -317,8 +336,28 @@ def run_probe(
                 rendered = render_chat(item["messages"], add_gen=True, extra_tpl_kwargs=item_kw)
             except TypeError:
                 rendered = render_chat(item["messages"], add_gen=True)
-            thinking_prefilled = bool(use_thinking and str(rendered).rstrip().endswith("<think>"))
+            rstripped_rendered = str(rendered).rstrip()
+            thinking_prefilled = bool(use_thinking and rstripped_rendered.endswith("<think>"))
+            muse_starts_in_self = bool(
+                use_thinking
+                and (
+                    rstripped_rendered.endswith("<|start|>assistant")
+                    or rstripped_rendered.endswith("<|start|>assistant to=self<|message|>")
+                )
+            )
             inputs = tokenizer(rendered, return_tensors="pt", return_token_type_ids=False).to(model.device)
+            probe_eos_ids: list[int] = []
+            if isinstance(tokenizer.eos_token_id, int):
+                probe_eos_ids.append(tokenizer.eos_token_id)
+            elif isinstance(tokenizer.eos_token_id, (list, tuple)):
+                probe_eos_ids.extend(int(x) for x in tokenizer.eos_token_id if isinstance(x, int))
+            for b_tok in ("<|eot|>", "<|im_end|>"):
+                try:
+                    b_id = tokenizer.convert_tokens_to_ids(b_tok)
+                    if isinstance(b_id, int) and b_id >= 0 and b_id != getattr(tokenizer, "unk_token_id", None) and b_id not in probe_eos_ids:
+                        probe_eos_ids.append(b_id)
+                except Exception:
+                    pass
             gen_kw = dict(
                 max_new_tokens=eff_max_toks,
                 use_cache=True,
@@ -326,6 +365,7 @@ def run_probe(
                 temperature=None,
                 top_p=None,
                 top_k=None,
+                eos_token_id=probe_eos_ids if len(probe_eos_ids) > 1 else (probe_eos_ids[0] if probe_eos_ids else tokenizer.eos_token_id),
                 pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
             )
             with torch.no_grad():
@@ -344,6 +384,7 @@ def run_probe(
             visible_body, unclosed_think = _extract_post_cot_body(
                 completion,
                 thinking_prefilled=thinking_prefilled,
+                muse_starts_in_self=muse_starts_in_self,
             )
             if unclosed_think:
                 sc = {

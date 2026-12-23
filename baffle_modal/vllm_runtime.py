@@ -353,26 +353,45 @@ def repair_merged_vocab_tail_from_base(
     if not m_cfg_p.is_file() or not b_cfg_p.is_file():
         return {"repaired": False, "reason": "missing_config"}
 
+    def _extract_vocab_size(cfg_obj: dict[str, Any]) -> int:
+        for top_k in ("vocab_size",):
+            if cfg_obj.get(top_k):
+                return int(cfg_obj[top_k])
+        for sub_k in ("text_config", "language_config", "llm_config"):
+            sub = cfg_obj.get(sub_k)
+            if isinstance(sub, dict) and sub.get("vocab_size"):
+                return int(sub["vocab_size"])
+        return 0
+
     m_cfg = json.loads(m_cfg_p.read_text(encoding="utf-8"))
     b_cfg = json.loads(b_cfg_p.read_text(encoding="utf-8"))
-    m_vocab = int(m_cfg.get("vocab_size") or 0)
-    b_vocab = int(b_cfg.get("vocab_size") or 0)
+    m_vocab = _extract_vocab_size(m_cfg)
+    b_vocab = _extract_vocab_size(b_cfg)
     if b_vocab <= 0 or m_vocab >= b_vocab:
         return {"repaired": False, "vocabSize": m_vocab}
+
+    vocab_tensor_candidates = (
+        "model.embed_tokens.weight",
+        "lm_head.weight",
+        "model.language_model.embed_tokens.weight",
+        "language_model.model.embed_tokens.weight",
+        "language_model.lm_head.weight",
+        "model.language_model.lm_head.weight",
+    )
 
     def _locate_shards(root: Path) -> dict[str, Path]:
         idx_p = root / "model.safetensors.index.json"
         if idx_p.is_file():
             wm = json.loads(idx_p.read_text(encoding="utf-8")).get("weight_map", {})
-            return {k: root / v for k, v in wm.items() if k in ("model.embed_tokens.weight", "lm_head.weight")}
+            return {k: root / v for k, v in wm.items() if k in vocab_tensor_candidates}
         single = root / "model.safetensors"
         if single.is_file():
-            return {"model.embed_tokens.weight": single, "lm_head.weight": single}
+            return {k: single for k in vocab_tensor_candidates}
         return {}
 
     m_map = _locate_shards(Path(merged_dir))
     b_map = _locate_shards(Path(base_dir))
-    target_keys = [k for k in ("model.embed_tokens.weight", "lm_head.weight") if k in m_map and k in b_map]
+    target_keys = [k for k in vocab_tensor_candidates if k in m_map and k in b_map]
     if not target_keys:
         return {"repaired": False, "reason": "missing_vocab_tensors"}
 
@@ -485,7 +504,11 @@ def repair_merged_vocab_tail_from_base(
     if not repaired_tensors:
         return {"repaired": False, "vocabSize": m_vocab}
 
-    m_cfg["vocab_size"] = b_vocab
+    if "vocab_size" in m_cfg or not any(isinstance(m_cfg.get(sk), dict) for sk in ("text_config", "language_config", "llm_config")):
+        m_cfg["vocab_size"] = b_vocab
+    for sub_k in ("text_config", "language_config", "llm_config"):
+        if isinstance(m_cfg.get(sub_k), dict) and "vocab_size" in m_cfg[sub_k]:
+            m_cfg[sub_k]["vocab_size"] = b_vocab
     m_cfg_p.write_text(json.dumps(m_cfg, indent=2) + "\n", encoding="utf-8")
 
     idx_p = Path(merged_dir) / "model.safetensors.index.json"
@@ -692,6 +715,26 @@ def align_draft_config_max_position_embeddings(
         flush=True,
     )
     return {"patched": True, "previousMaxPositionEmbeddings": cur_max, "maxPositionEmbeddings": int(target_ctx_len)}
+
+
+def should_enable_speculative_drafter(
+    family_spec: ModelFamilySpec,
+    *,
+    total_cluster_vram_gib: int,
+    serving_lora: bool = False,
+    disable_speculative: bool = False,
+) -> bool:
+    """Return True when `family_spec.speculative_draft_repo` should be co-loaded in `vllm serve`.
+
+    Uses `family_spec.speculative_min_vram_gib` (`90` GiB on `Muse-Glimmer-1.5-30B` + `5.5 GB` DFlash2,
+    `180` GiB on `Ripple-65B-Preview` + `8.1 GB` DFlash2) so `1xB200` (`probe_gpu_cluster -> 178 GiB`)
+    and `1xH200` (`141 GiB`) automatically enable `DFlash2 (k=15)` on Glimmer while keeping 65B+DFlash2
+    gated to `1xB300` / `2xB200`. Unmerged PEFT `--enable-lora` remains excluded (`serving_lora=True`).
+    """
+    if disable_speculative or serving_lora or not getattr(family_spec, "speculative_draft_repo", None):
+        return False
+    min_vram = int(getattr(family_spec, "speculative_min_vram_gib", 180) or 180)
+    return int(total_cluster_vram_gib or 0) >= min_vram
 
 
 def resolve_cached_draft_model_dir(
@@ -1499,6 +1542,10 @@ def build_vllm_serve_cmd(
     is_inkling = is_inkling_repo(model_repo)
     is_nemochonk = family_spec.family == "nemochonk_moe"
     is_qwen4 = family_spec.family == "qwen4_moe"
+    is_muse_glimmer = family_spec.family == "muse_glimmer"
+    # Ultra-lean KV architectures on single-GPU B200/H200 (`NemoChonk` 1-head MLA, `Qwen4` 3:1 GDN+NVFP4 QSA,
+    # and `Muse-Glimmer` 39×SWA-2048 + 13×NoPE 2-KV-head GQA = 13 KiB/tok -> 3.4 GiB/seq @ 262k in >110 GiB free KV!)
+    has_lean_256k_kv = is_nemochonk or is_qwen4 or (is_muse_glimmer and total_cluster_vram_gib >= 135)
     is_vllm_035_plus = is_nemochonk or is_qwen4
 
     if mode == "batch":
@@ -1509,16 +1556,16 @@ def build_vllm_serve_cmd(
         if max_num_seqs_override > 0:
             eff_max_seqs = str(int(max_num_seqs_override))
         elif ctx_len >= 524288 or is_inkling or (
-            ctx_len >= 262144 and not (is_nemochonk or is_qwen4) and total_cluster_vram_gib < 400
+            ctx_len >= 262144 and not has_lean_256k_kv and total_cluster_vram_gib < 400
         ):
             eff_max_seqs = "8"
         elif total_cluster_vram_gib >= 400 and cpu_offload_gb == 0:
             # `4xB200` (712 GiB HBM3e, 5.78M KV slots on DeepSeek-V4.1 MLA / NemoChonk fp8_ds_mla) & `4xB300`:
             # unlock `B=128` concurrent sequences for Multi-Trunk KV-Forest boosting & UltraTerminal rollouts!
             eff_max_seqs = "128"
-        elif is_nemochonk or is_qwen4:
-            # NemoChonk (`fp8_ds_mla`, 1 KV head) & Qwen4 (`3:1` GDN + QSA 2-KV-head `nvfp4` cache, 3.6x smaller than BF16)
-            # hold 32+ concurrent 256k sequences natively on a single `1xB200`!
+        elif has_lean_256k_kv:
+            # NemoChonk (`fp8_ds_mla`), Qwen4 (`nvfp4` QSA), and Muse-Glimmer (`39×SWA + 13×2KV` = 13 KiB/tok)
+            # hold 32+ concurrent 256k sequences natively on a single `1xB200` / `1xH200`!
             eff_max_seqs = "32"
         else:
             eff_max_seqs = "16"

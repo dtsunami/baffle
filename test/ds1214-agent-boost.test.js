@@ -1536,4 +1536,189 @@ describe('CP-1 Multi-Trunk KV-Forest, HBM Watermark Governor & CoW StagedFS Siev
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }
   });
+
+  it('Muse-Glimmer & UltraTerminal Boost Parity: hashes distinct shell commands, preserves DFlash2 xhigh/t0.3 regime, blocks Turn-2 premature prose exits, and preserves clean-slate error tails', async () => {
+    const { evaluateSingleUtTask } = await import('../src/forge/ultraterminal.js');
+    const { parseForgeDistillArgs } = await import('../src/forge/distill.js');
+
+    // 1. Family-calibrated `2x2` leaf schedule for `meta-models/Muse-Glimmer-1.5-30B`:
+    //    - 100% deliberative `enableThinking: true` (zero `:nocot` forced pre-close!)
+    //    - `xhigh` / `high` reasoning strength (`512` / `256`), `presence_penalty = 0`, `temp in [0.20, 0.45]` (DFlash2 74% band)
+    //    - `max_tokens >= 24576` when `maxTokens: 24576` is passed by `ut-bench`
+    const trunks2 = buildKvForestTrunks({
+      system: '# The bf_ops protocol',
+      messages: [
+        { role: 'user', content: 'Implement /app/render CLI' },
+        {
+          role: 'assistant',
+          content: '```bf_ops\n{"ops":[{"op":"shell","cmd":"pytest -q"}]}\n```',
+          reasoning_content: 'Run tests first',
+        },
+        {
+          role: 'user',
+          content:
+            '```bf_results\n[0] shell: exit=1\n' +
+            'stdout line\n'.repeat(180) +
+            'AssertionError: expected {{ key }} to render 42\n```',
+        },
+        { role: 'assistant', content: '```bf_ops\n{"ops":[{"op":"read","path":"render.py"}]}\n```' },
+        { role: 'user', content: '```bf_results\n[0] read: render.py\nprint("stub")\n```' },
+      ],
+      maxTrunks: 2,
+    });
+    // `clean-slate` compacts bulky prior observation while preserving the trailing AssertionError!
+    expect(trunks2[1].messages[3].content).toContain('[bf_results summary');
+    expect(trunks2[1].messages[3].content).toContain('AssertionError: expected {{ key }} to render 42');
+
+    const mgLeaves = buildLeafDiversificationSchedule({
+      trunks: trunks2,
+      leavesPerTrunk: 2,
+      model: 'meta-models/Muse-Glimmer-1.5-30B',
+      maxTokens: 24576,
+    });
+    expect(mgLeaves).toHaveLength(4);
+    for (const lf of mgLeaves) {
+      expect(lf.enableThinking).toBe(true);
+      expect(['xhigh', 'high']).toContain(lf.reasoning_effort);
+      expect(lf.presence_penalty).toBe(0);
+      expect(lf.top_p).toBe(0.95);
+      expect(lf.temperature).toBeGreaterThanOrEqual(0.2);
+      expect(lf.temperature).toBeLessThanOrEqual(0.5);
+      expect(lf.max_tokens).toBe(24576);
+    }
+
+    // 2. Distinct `shell` commands MUST hash into distinct `sh:` clusters (never collide into one empty-path `ro:` cluster!),
+    //    and deliberative CoT candidates win tie-breaks over 0-think candidates within the same cluster.
+    const shRep = verifyAndClusterBoostCandidates([
+      {
+        cid: 'nocot-noop',
+        trunkId: 'full-episode',
+        thinking: '',
+        text: '```bf_ops\n{"ops":[{"op":"shell","cmd":"ls"}]}\n```',
+        weight: 1.0,
+      },
+      {
+        cid: 'think-pytest-a',
+        trunkId: 'full-episode',
+        thinking: 'Run the full pytest suite with verbose traceback.',
+        text: '```bf_ops\n{"ops":[{"op":"shell","cmd":"pytest -q tests/test_render.py"}]}\n```',
+        weight: 1.0,
+      },
+      {
+        cid: 'think-pytest-b',
+        trunkId: 'clean-slate',
+        thinking: '',
+        text: '```bf_ops\n{"ops":[{"op":"shell","cmd":"pytest -q tests/test_render.py"}]}\n```',
+        weight: 1.0,
+      },
+    ]);
+    expect(shRep.clusters).toHaveLength(2);
+    expect(shRep.topCluster.kind).toBe('shell-ops');
+    expect(shRep.topCluster.voteCount).toBe(2);
+    expect(shRep.winner.cid).toBe('think-pytest-a');
+
+    // 3. Premature Turn-2 `prose:converge` protection & stall-intent rejection:
+    //    - "I'll run the test suite next." without `bf_ops` is rejected outright as a premature stall.
+    //    - On a dirty unverified workspace (`preferActionOverProse: true`), a 2-vote premature prose exit
+    //      cannot outvote a verified `shell` test run!
+    const dirtyTurnRep = verifyAndClusterBoostCandidates(
+      [
+        {
+          cid: 'stall-leaf',
+          trunkId: 'full-episode',
+          thinking: 'planning',
+          text: "I've written the file; now let me run pytest to verify.",
+        },
+        {
+          cid: 'premature-done-1',
+          trunkId: 'full-episode',
+          thinking: 'done',
+          text: 'Implemented `/app/render` according to specification.',
+        },
+        {
+          cid: 'premature-done-2',
+          trunkId: 'clean-slate',
+          thinking: 'done',
+          text: 'Completed `/app/render` implementation.',
+        },
+        {
+          cid: 'verify-shell',
+          trunkId: 'full-episode',
+          thinking: 'Run verification test before concluding.',
+          text: '```bf_ops\n{"ops":[{"op":"shell","cmd":"python3 /app/render --help && pytest -q"}]}\n```',
+          weight: 1.05,
+        },
+      ],
+      { preferActionOverProse: true },
+    );
+    expect(dirtyTurnRep.rejected.some((r) => r.cid === 'stall-leaf')).toBe(true);
+    expect(dirtyTurnRep.topCluster.kind).toBe('shell-ops');
+    expect(dirtyTurnRep.winner.cid).toBe('verify-shell');
+
+    // 4. End-to-end `evaluateSingleUtTask` in `agentic: 'boost'` mode:
+    //    Turn 1 writes `/app/tool.py` (sets `dirtySinceVerify = true`), Turn 2 sees 2 premature prose leaves vs
+    //    1 `shell` verification leaf -> picks `shell` (clears `dirtySinceVerify`), Turn 3 converges cleanly!
+    let turnCall = 0;
+    const mockBoostAdapter = {
+      name: 'mock-glimmer-boost',
+      model: 'meta-models/Muse-Glimmer-1.5-30B',
+      maxModelLen: 262144,
+      async *boost({ leaves }) {
+        turnCall++;
+        for (let i = 0; i < leaves.length; i++) {
+          const lf = leaves[i];
+          expect(lf.enableThinking).toBe(true);
+          let text;
+          if (turnCall === 1) {
+            text =
+              i === 0
+                ? 'Done without touching anything.' // rejected by Turn-1 `requireOps: true`!
+                : '```bf_ops\n{"ops":[{"op":"write","path":"/app/tool.py","text":"print(42)\\n","overwrite":true}]}\n```';
+          } else if (turnCall === 2) {
+            text =
+              i < 2
+                ? 'Finished writing /app/tool.py.' // discounted because `dirtySinceVerify === true`!
+                : '```bf_ops\n{"ops":[{"op":"shell","cmd":"python3 /app/tool.py"}]}\n```';
+          } else {
+            text = 'Verified `/app/tool.py` outputs `42`.';
+          }
+          yield { t: 'leaf_thinking', cid: lf.cid, streamId: `s-${i}`, delta: `step ${turnCall} thought` };
+          yield { t: 'leaf_text', cid: lf.cid, streamId: `s-${i}`, delta: text };
+          yield { t: 'leaf_done', cid: lf.cid, streamId: `s-${i}`, in: 100, out: 40, reason: 'end_turn' };
+        }
+      },
+    };
+
+    let shellRan = false;
+    const utRes = await evaluateSingleUtTask({
+      row: { task_id: 'ut-boost-e2e', stratum: 'termgrade_heldout', instruction: 'Write and test /app/tool.py' },
+      adapter: mockBoostAdapter,
+      workspaceBackend: {
+        async startTask() {
+          return { workdir: '/app', workspace_files_b64: {}, extra_root_files_b64: {}, extra_dirs: [] };
+        },
+        async syncFiles() {},
+        async execShell(_sid, cmd) {
+          if (cmd.includes('python3 /app/tool.py')) shellRan = true;
+          return { exit_code: 0, stdout: '42\n', stderr: '' };
+        },
+        async gradeAndClose() {
+          return { reward: shellRan ? 1.0 : 0.0, passed: shellRan };
+        },
+        async closeTask() {},
+      },
+      agentic: 'boost',
+      boostTrunks: 2,
+      boostLeaves: 2,
+    });
+    expect(shellRan).toBe(true);
+    expect(utRes.passed).toBe(true);
+    expect(utRes.turns).toBe(3);
+    expect(utRes.thinkChars).toBeGreaterThan(0);
+
+    // 5. `parseForgeDistillArgs` honors `muse_glimmer` `xhigh` + `16384` token floor automatically
+    const mgDist = parseForgeDistillArgs(['--teachers', 'muse_glimmer']);
+    expect(mgDist.reasoningEffort).toBe('xhigh');
+    expect(mgDist.maxTokens).toBe(16384);
+  });
 });

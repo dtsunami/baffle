@@ -894,6 +894,11 @@ def _run_batch_vllm_impl(
                                 for w in [*DEFAULT_BAD_WORDS, *family_spec.extra_bad_words]
                                 if w != "<｜DSML｜"
                             ]
+                        eff_item_re = (
+                            str(item["reasoning_effort"])
+                            if item.get("reasoning_effort") not in (None, "")
+                            else str(getattr(family_spec, "default_reasoning_effort", None) or "low")
+                        )
                         payload = build_vllm_chat_payload(
                             model=eff_served_model,
                             messages=item["messages"],
@@ -902,7 +907,7 @@ def _run_batch_vllm_impl(
                             temperature=temp,
                             bad_words=item_bad_words,
                             stop_token_ids=stop_token_ids,
-                            reasoning_effort=str(item.get("reasoning_effort") or "low"),
+                            reasoning_effort=eff_item_re,
                             chat_template_kwargs=item.get("chat_template_kwargs"),
                             mode="batch",
                             explicit_max_tokens=explicit_max_tokens,
@@ -1025,7 +1030,8 @@ def _run_batch_vllm_impl(
                                 await asyncio.to_thread(hf_vol.commit)
 
                     done_n += 1
-                    if done_n % max(1, min(20, len(pending_indices) // 4 or 1)) == 0 or done_n == len(pending_indices):
+                    report_every = max(1, min(5, len(pending_indices) // 20 or 1))
+                    if done_n == 1 or done_n % report_every == 0 or done_n == len(pending_indices):
                         el = max(0.1, time.monotonic() - t_gen0)
                         tps = round(total_out_toks / el, 1)
                         print(

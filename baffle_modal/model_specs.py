@@ -130,6 +130,20 @@ class ModelFamilySpec:
     # without resizing vocab or touching `save_embed_and_lm_head` on already-aligned Instruct checkpoints!
     use_sovereign_template_on_lora: bool = False
     save_embed_and_lm_head: bool = False
+    # True when the family's canonical Baffle Jinja template consumes `message.reasoning_content`
+    # natively (e.g. `deepseek_frontier` `<think>`, `muse_glimmer` `to=self<|message|>...<|eom|>`,
+    # `inkling2` `<|content_thinking|>`, `gemma` `<|channel>thought`) rather than expecting
+    # `<think>...</think>` stuffed inline into `message.content`.
+    uses_native_reasoning_field: bool = False
+    # `lora_alpha / r` multiplier (`1.0` for gentle adaptation on RL-calibrated checkpoints like
+    # `DeepSeek-V4.1-Flash-1214` and `Muse-Glimmer-1.5-30B`; `2.0` default for standard SFT).
+    lora_alpha_ratio: float = 2.0
+    # Optional stricter multi-token assistant turn-start delimiter for SFT loss masking when
+    # `response_part` can also appear mid-turn (e.g. `<|eot|><|start|>assistant` on `muse_glimmer`,
+    # distinguishing turn start from internal `<|eom|><|start|>assistant to=user` channel switches).
+    sft_turn_start_response_part: str | None = None
+    # Family-specific atomic turn-closing boundary tokens masked (`-100`) if accidentally emitted mid-turn.
+    atomic_boundary_tokens: tuple[str, ...] = ()
 
     # Serving defaults (`ephemeral_vllm.py`)
     use_nightly_vllm: bool = False
@@ -175,6 +189,10 @@ class ModelFamilySpec:
     speculative_draft_repo: str | None = None
     speculative_method: str | None = None
     speculative_num_tokens: int = 0
+    # Minimum cluster VRAM GiB required to co-load `speculative_draft_repo` alongside the target checkpoint.
+    # Note: `probe_gpu_cluster` floors `1xB200` (`178.4 GiB`) to `178`, so `180` restricts 65B+DFlash2 to
+    # `1xB300` / `2xB200`, while `90` unlocks 30B+DFlash2 (`~61 GiB` combined) on `1xB200` / `1xH200` / `RTX-PRO-6000`!
+    speculative_min_vram_gib: int = 180
     disable_multimodal_images: bool = False
     default_ctx_140g: int = 131072
     default_ctx_75g: int = 65536
@@ -538,6 +556,8 @@ FAMILY_SPECS: dict[str, ModelFamilySpec] = {
         ),
         instruction_part="<｜User｜>",
         response_part="<｜Assistant｜>",
+        uses_native_reasoning_field=True,
+        lora_alpha_ratio=1.0,
         supports_reasoning_effort_kwarg=True,
         use_nightly_vllm=False,
         reasoning_parser_candidates=("deepseek_v41", "deepseek_v4", "deepseek_v3", "deepseek_r1"),
@@ -606,6 +626,8 @@ FAMILY_SPECS: dict[str, ModelFamilySpec] = {
             "k_proj",
             "v_proj",
             "o_proj",
+            "output_gate_proj",
+            "g_proj",
             "gate_proj",
             "up_proj",
             "down_proj",
@@ -614,12 +636,18 @@ FAMILY_SPECS: dict[str, ModelFamilySpec] = {
         response_part="<|start|>assistant",
         fallback_instruction_parts=("<|start|>user",),
         fallback_response_parts=("<|start|>assistant to=",),
+        uses_native_reasoning_field=True,
+        lora_alpha_ratio=1.0,
+        sft_turn_start_response_part="<|eot|><|start|>assistant",
+        atomic_boundary_tokens=("<|eot|>", "<|end_of_text|>"),
         supports_reasoning_effort_kwarg=True,
         use_nightly_vllm=True,
         omit_gpu_memory_utilization=True,
         direct_reasoning_parser=None,
         reasoning_parser_candidates=(),
-        default_temperature=1.0,
+        # `det75` live ablation on `1xB200`: `temp=0.3` unlocks `74.6%` DFlash2 (k=15) draft acceptance
+        # (`12.2` tok/step, `759 tok/s`, `$1.47`) and raises Pass@1 from `64.0%` (`temp=1.0`) -> `76.0%` (`57/75`)!
+        default_temperature=0.3,
         default_top_p=0.95,
         default_top_k=64,
         default_reasoning_effort="xhigh",
@@ -628,6 +656,7 @@ FAMILY_SPECS: dict[str, ModelFamilySpec] = {
         speculative_draft_repo="meta-models/Muse-Glimmer-1.5-30B-assistant",
         speculative_method="dflash",
         speculative_num_tokens=15,
+        speculative_min_vram_gib=90,
         disable_multimodal_images=True,
         default_ctx_140g=262144,
         default_ctx_75g=131072,
