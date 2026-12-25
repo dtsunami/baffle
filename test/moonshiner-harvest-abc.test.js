@@ -472,7 +472,7 @@ describe('Pattern C: Shared-CoT Minimal Synthetic Corrections & Isolated Compani
     const frozenReasoning =
       '[plan: replace | scope: app/dsn.py | sentinels: @vault:db/password]\nUpdate make_dsn return f-string in app/dsn.py to append ?sslmode=verify-full while keeping @vault:db/password verbatim.';
 
-    // Failed rollout: valid reasoning + semantically right edit, but stuffed multi-line `\n` inline inside JSON instead of `@p1`/`@p2`!
+    // Failed rollout: valid reasoning + semantically right edit, but truncated closing ``` fence + inline `\n` JSON strings!
     const flawedCandidate = {
       model: 'deepseek-ai/DeepSeek-V4.1-Flash-1214',
       finishReason: 'stop',
@@ -491,13 +491,12 @@ describe('Pattern C: Shared-CoT Minimal Synthetic Corrections & Isolated Compani
             },
           ],
         }),
-        '```',
       ].join('\n'),
     };
 
     const evFlawed = evaluateRolloutCandidate(sampleTask, flawedCandidate);
     expect(evFlawed.perfect).toBe(false);
-    expect(evFlawed.reasons.join(' ')).toContain('inline escaped multi-line');
+    expect(evFlawed.reasons.join(' ')).toContain('unterminated bf_ops code fence');
 
     // Rollout selection with `enableSyntheticCorrections: true` and `allowCanonicalFallback: false`:
     //   - Primary `accepted` / `sftRow` stays FALSE / NULL (companion isolation invariant!)

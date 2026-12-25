@@ -2637,6 +2637,20 @@ async function main() {
       const ctl = new UtBenchController(cfg);
       const useUtTui = shouldUseModalTui({ json: cfg.json, noTui: cfg.noTui });
 
+      let utMonSrv = null;
+      if (cfg.port > 0 && !cfg.selfTest) {
+        const { startMonitorServer } = await import('../src/server/monitor_server.js');
+        utMonSrv = await startMonitorServer({
+          host: cfg.host || '127.0.0.1',
+          port: cfg.port,
+          home: resolveBaffleHome(),
+        });
+        process.stderr.write(
+          `[ut-bench] ⚡ Live Speculation & Acceptance-Length GUI -> ${utMonSrv.serveAuthUrl || utMonSrv.serveUrl}\n`,
+        );
+      }
+
+      try {
       if (cfg.selfTest) {
         const lim = cfg.limit > 0 ? cfg.limit : 5;
         let rep;
@@ -2813,6 +2827,9 @@ async function main() {
       } finally {
         process.off('SIGINT', utSig);
         process.off('SIGTERM', utSig);
+      }
+      } finally {
+        await utMonSrv?.close().catch(() => {});
       }
     }
     process.stderr.write(

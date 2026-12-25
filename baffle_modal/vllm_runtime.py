@@ -1978,7 +1978,9 @@ def build_vllm_chat_payload(
     top_p: float | None = None,
     min_p: float | None = None,
     top_k: int | None = None,
+    typical_p: float | None = None,
     presence_penalty: float | None = None,
+    repetition_penalty: float | None = None,
     seed: int | None = None,
     bad_words: list[str] | None = None,
     allow_native_tools: bool = False,
@@ -2263,8 +2265,12 @@ def build_vllm_chat_payload(
         payload["min_p"] = eff_min_p
     if eff_top_k is not None:
         payload["top_k"] = eff_top_k
+    if typical_p is not None:
+        payload["typical_p"] = float(typical_p)
     if eff_pp is not None:
         payload["presence_penalty"] = eff_pp
+    if repetition_penalty is not None:
+        payload["repetition_penalty"] = float(repetition_penalty)
     if seed is not None:
         payload["seed"] = int(seed)
     if continue_final_msg:

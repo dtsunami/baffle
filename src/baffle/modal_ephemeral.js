@@ -19,6 +19,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sealToPublicKey, aeadDecrypt, generateX25519Keypair } from '../vault/secretbox.js';
@@ -36,6 +37,54 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..');
 const MODAL_SCRIPT = path.resolve(REPO_ROOT, 'baffle_modal', 'ephemeral_vllm.py');
 const WIN = process.platform === 'win32';
+
+function defaultHomeDir() {
+  return process.env.BAFFLE_HOME?.trim()
+    ? path.resolve(process.env.BAFFLE_HOME.trim())
+    : path.join(os.homedir(), '.baffle');
+}
+
+export function activeModalWorkerPath(baffleHome = defaultHomeDir()) {
+  return path.join(baffleHome, 'active_modal_worker.json');
+}
+
+export function writeActiveModalWorkerFile(info, baffleHome = defaultHomeDir()) {
+  try {
+    fs.mkdirSync(baffleHome, { recursive: true });
+    const file = activeModalWorkerPath(baffleHome);
+    fs.writeFileSync(file, JSON.stringify(info, null, 2) + '\n', { mode: 0o600 });
+    return file;
+  } catch {
+    return null;
+  }
+}
+
+export function readActiveModalWorkerFile(baffleHome = defaultHomeDir()) {
+  try {
+    const file = activeModalWorkerPath(baffleHome);
+    if (!fs.existsSync(file)) return null;
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!parsed?.url || !parsed?.pubkeyBase64) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function removeActiveModalWorkerFile({ workerUrl = '', pid = 0 } = {}, baffleHome = defaultHomeDir()) {
+  try {
+    const file = activeModalWorkerPath(baffleHome);
+    if (!fs.existsSync(file)) return;
+    if (workerUrl || pid) {
+      const cur = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (workerUrl && cur?.url && cur.url !== workerUrl) return;
+      if (!workerUrl && pid && cur?.pid && cur.pid !== pid) return;
+    }
+    fs.unlinkSync(file);
+  } catch {
+    /* ignore cleanup errors */
+  }
+}
 
 /**
  * Automatically locate `baffle/.venv` (installed via `pip install -e .`), system `modal`,
@@ -682,6 +731,13 @@ export class ModalEphemeralManager {
     const rawTemp = process.env.BAFFLE_TEMPERATURE;
     this.temperatureOverride =
       rawTemp !== undefined && rawTemp !== '' && Number.isFinite(Number(rawTemp)) ? Number(rawTemp) : null;
+    this.topPOverride = null;
+    this.topKOverride = null;
+    this.minPOverride = null;
+    this.typicalPOverride = null;
+    this.presencePenaltyOverride = null;
+    this.repetitionPenaltyOverride = null;
+    this.specControlSeq = 0;
     this.activeStreamCtrl = null;
     this.proc = null;
     this.workerUrl = null;
@@ -699,6 +755,8 @@ export class ModalEphemeralManager {
     this.maxModelLen = defaultMaxModelLenForConfig(this.model, this.gpuConfig.gpu);
     this.configuredMaxModelLen = null;
     this.state = 'stopped'; // 'stopped' | 'spawning' | 'ready' | 'error'
+    this.stoppedUnexpectedly = false;
+    this._killing = false;
     this.lastError = null;
     this.heartbeatTimer = null;
     /** @type {Set<(ev: object) => void>} */
@@ -745,19 +803,219 @@ export class ModalEphemeralManager {
           : 0,
       uptimeSec: this.startedAt ? Math.round((Date.now() - this.startedAt) / 1000) : 0,
       idleKillSec: this.idleKillSec,
+      stoppedUnexpectedly: Boolean(this.stoppedUnexpectedly),
       timings: { ...this.timings },
       thinkBudgetTokens: this.thinkBudgetTokens,
       maxTokensOverride: this.maxTokensOverride,
+      specParams: this.getSpecParams(),
       presets: Object.keys(MODAL_GPU_CONFIGS),
       lastError: this.lastError,
     };
   }
 
   /**
+   * Return active speculation/sampling meta-parameters merged with the model family's calibrated defaults.
+   */
+  getSpecParams() {
+    const spec = getModelSpec(this.model);
+    const remoteOv = this.lastHw?.specOverrides || {};
+    const pickNum = (localVal, remoteKey, defVal) =>
+      typeof localVal === 'number' && Number.isFinite(localVal)
+        ? localVal
+        : typeof remoteOv[remoteKey] === 'number' && Number.isFinite(remoteOv[remoteKey])
+          ? remoteOv[remoteKey]
+          : defVal ?? null;
+    const effEffort =
+      this.reasoningEffort || remoteOv.reasoning_effort || spec.defaultReasoningEffort || 'low';
+    return {
+      seq: Math.max(this.specControlSeq || 0, Number(remoteOv.seq) || 0),
+      speculative: this.speculative || null,
+      defaults: {
+        temperature: spec.defaultTemperature ?? 0.2,
+        topP: spec.defaultTopP ?? 0.95,
+        topK: spec.defaultTopK ?? -1,
+        minP: spec.defaultMinP ?? 0.0,
+        typicalP: 1.0,
+        presencePenalty: spec.defaultPresencePenalty ?? 0.0,
+        repetitionPenalty: 1.0,
+        reasoningEffort: spec.defaultReasoningEffort || 'low',
+      },
+      overrides: {
+        temperature: this.temperatureOverride ?? remoteOv.temperature ?? null,
+        topP: this.topPOverride ?? remoteOv.top_p ?? null,
+        topK: this.topKOverride ?? remoteOv.top_k ?? null,
+        minP: this.minPOverride ?? remoteOv.min_p ?? null,
+        typicalP: this.typicalPOverride ?? remoteOv.typical_p ?? null,
+        presencePenalty: this.presencePenaltyOverride ?? remoteOv.presence_penalty ?? null,
+        repetitionPenalty: this.repetitionPenaltyOverride ?? remoteOv.repetition_penalty ?? null,
+        reasoningEffort: this.reasoningEffort ?? remoteOv.reasoning_effort ?? null,
+      },
+      effective: {
+        temperature: pickNum(this.temperatureOverride, 'temperature', spec.defaultTemperature ?? 0.2),
+        topP: pickNum(this.topPOverride, 'top_p', spec.defaultTopP ?? 0.95),
+        topK: pickNum(this.topKOverride, 'top_k', spec.defaultTopK ?? -1),
+        minP: pickNum(this.minPOverride, 'min_p', spec.defaultMinP ?? 0.0),
+        typicalP: pickNum(this.typicalPOverride, 'typical_p', 1.0),
+        presencePenalty: pickNum(this.presencePenaltyOverride, 'presence_penalty', spec.defaultPresencePenalty ?? 0.0),
+        repetitionPenalty: pickNum(this.repetitionPenaltyOverride, 'repetition_penalty', 1.0),
+        reasoningEffort: effEffort,
+      },
+    };
+  }
+
+  #applyLocalSpecUpdates(updates = {}) {
+    if (!updates || typeof updates !== 'object') return false;
+    let changed = false;
+    const parseOptFloat = (val, lo, hi) => {
+      if (val === null || val === '' || val === 'auto' || val === 'default') return null;
+      const n = Number(val);
+      if (!Number.isFinite(n)) return undefined;
+      return Math.max(lo, Math.min(hi, Math.round(n * 10000) / 10000));
+    };
+    const parseOptInt = (val, lo, hi) => {
+      if (val === null || val === '' || val === 'auto' || val === 'default') return null;
+      const n = Math.trunc(Number(val));
+      if (!Number.isFinite(n)) return undefined;
+      if (n <= 0) return -1;
+      return Math.max(lo, Math.min(hi, n));
+    };
+
+    if (updates.clearAll || updates.resetOverrides) {
+      this.temperatureOverride = null;
+      this.topPOverride = null;
+      this.topKOverride = null;
+      this.minPOverride = null;
+      this.typicalPOverride = null;
+      this.presencePenaltyOverride = null;
+      this.repetitionPenaltyOverride = null;
+      this.reasoningEffort = null;
+      changed = true;
+    }
+
+    const setIf = (keys, prop, parser) => {
+      for (const k of keys) {
+        if (k in updates) {
+          const nxt = parser(updates[k]);
+          if (nxt !== undefined && this[prop] !== nxt) {
+            this[prop] = nxt;
+            changed = true;
+          }
+          break;
+        }
+      }
+    };
+
+    setIf(['temperature', 'temp'], 'temperatureOverride', (v) => parseOptFloat(v, 0.0, 2.0));
+    setIf(['topP', 'top_p'], 'topPOverride', (v) => parseOptFloat(v, 0.05, 1.0));
+    setIf(['topK', 'top_k'], 'topKOverride', (v) => parseOptInt(v, 1, 512));
+    setIf(['minP', 'min_p'], 'minPOverride', (v) => parseOptFloat(v, 0.0, 0.5));
+    setIf(['typicalP', 'typical_p'], 'typicalPOverride', (v) => parseOptFloat(v, 0.05, 1.0));
+    setIf(['presencePenalty', 'presence_penalty'], 'presencePenaltyOverride', (v) => parseOptFloat(v, -2.0, 2.0));
+    setIf(['repetitionPenalty', 'repetition_penalty'], 'repetitionPenaltyOverride', (v) => parseOptFloat(v, 0.5, 2.0));
+
+    for (const rk of ['reasoningEffort', 'reasoning_effort']) {
+      if (rk in updates) {
+        const raw = updates[rk];
+        const nxt =
+          raw === null || /^(?:|auto|default)$/i.test(String(raw).trim()) ? null : String(raw).trim();
+        if (this.reasoningEffort !== nxt) {
+          this.reasoningEffort = nxt;
+          changed = true;
+        }
+        break;
+      }
+    }
+
+    if (changed || updates.resetBaseline || updates.reset_baseline) {
+      this.specControlSeq = (this.specControlSeq || 0) + 1;
+    }
+    return changed;
+  }
+
+  /**
+   * Push live speculation & sampling meta-parameter overrides (`temperature`, `topP`, `topK`, `minP`,
+   * `typicalP`, `presencePenalty`, `repetitionPenalty`, `reasoningEffort`, `resetBaseline`, `clearAll`)
+   * both locally AND over sealed E2EE `/e2ee/spec_control` to the active Modal GPU container!
+   */
+  async updateSpecControl(updates = {}) {
+    this.#applyLocalSpecUpdates(updates);
+    let remoteAck = null;
+    if (this.isReady()) {
+      const replyKey = crypto.randomBytes(32);
+      try {
+        const sealed = await sealToPublicKey(
+          JSON.stringify({
+            op: 'spec_control',
+            updates,
+            replyKey: replyKey.toString('base64'),
+            ts: Date.now(),
+          }),
+          this.workerPubKey,
+        );
+        const res = await fetch(`${this.workerUrl}/e2ee/spec_control`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(sealed),
+          signal: AbortSignal.timeout(3000),
+        });
+        if (res.ok) {
+          const env = await res.json();
+          if (env && env.ciphertext && env.nonce) {
+            const pt = await aeadDecrypt(env, replyKey, 'baffle-spec-ctl:0');
+            remoteAck = JSON.parse(pt.toString('utf8'));
+            pt.fill(0);
+            if (remoteAck?.hw) {
+              this.lastHw = remoteAck.hw;
+            }
+          }
+        }
+      } catch {
+        /* fallback to local client-side overrides if worker predates /e2ee/spec_control */
+      } finally {
+        replyKey.fill(0);
+      }
+    }
+    const specParams = this.getSpecParams();
+    const ev = {
+      event: 'spec_control_ack',
+      gpu: this.gpuConfig.gpu,
+      model: this.model,
+      specParams,
+      hw: remoteAck?.hw || this.lastHw || null,
+      remoteApplied: Boolean(remoteAck?.ok),
+    };
+    this.#emitTelemetry(ev);
+    return { ok: true, ...ev };
+  }
+
+  /**
    * Live mid-stream operator control (`act_now` to cut `<think>` and act immediately from KV prefix cache,
    * or `set_budgets` to dial `thinkBudgetTokens` / `maxTokensOverride` on the fly with mouse wheel!).
    */
-  control({ action, steerNote = '', thinkBudget, maxTokens } = {}) {
+  control({ action, steerNote = '', thinkBudget, maxTokens, ...specRest } = {}) {
+    if (
+      action === 'set_spec' ||
+      specRest.temperature !== undefined ||
+      specRest.topP !== undefined ||
+      specRest.top_p !== undefined ||
+      specRest.topK !== undefined ||
+      specRest.top_k !== undefined ||
+      specRest.minP !== undefined ||
+      specRest.min_p !== undefined ||
+      specRest.typicalP !== undefined ||
+      specRest.typical_p !== undefined ||
+      specRest.presencePenalty !== undefined ||
+      specRest.presence_penalty !== undefined ||
+      specRest.repetitionPenalty !== undefined ||
+      specRest.repetition_penalty !== undefined ||
+      specRest.reasoningEffort !== undefined ||
+      specRest.reasoning_effort !== undefined ||
+      specRest.clearAll ||
+      specRest.resetOverrides ||
+      specRest.resetBaseline
+    ) {
+      this.#applyLocalSpecUpdates(specRest);
+    }
     if (thinkBudget !== undefined) {
       if (thinkBudget === null || thinkBudget === 'auto') this.thinkBudgetTokens = null;
       else if (thinkBudget === 0 || thinkBudget === 'off') this.thinkBudgetTokens = 0;
@@ -819,11 +1077,24 @@ export class ModalEphemeralManager {
   /**
    * Connect directly to an already-running E2EE endpoint (used in unit tests & custom tunnels).
    */
-  attachEndpoint({ url, pubkeyBase64, model, gpu = '4xh100' }) {
+  attachEndpoint({
+    url,
+    pubkeyBase64,
+    model,
+    gpu = '4xh100',
+    lora = undefined,
+    speculative = undefined,
+    servingMerged = undefined,
+    maxModelLen = undefined,
+  }) {
     this.workerUrl = url;
     this.workerPubKey = Buffer.from(pubkeyBase64, 'base64');
     if (model) this.model = resolveHfModelId(model);
     this.gpuConfig = normalizeGpuPreset(gpu);
+    if (lora !== undefined) this.activeLora = lora;
+    if (speculative !== undefined) this.speculative = speculative;
+    if (servingMerged !== undefined) this.servingMerged = Boolean(servingMerged);
+    if (typeof maxModelLen === 'number' && maxModelLen > 0) this.maxModelLen = maxModelLen;
     this.startedAt = Date.now();
     this.state = 'ready';
   }
@@ -902,6 +1173,8 @@ export class ModalEphemeralManager {
     let coldPrepMs = 0;
 
     this.state = 'spawning';
+    this.stoppedUnexpectedly = false;
+    this._killing = false;
     this.spawnStartedAt = Date.now();
     this.speculative = null;
     this.gpuSnapshotActive = false;
@@ -1052,6 +1325,21 @@ export class ModalEphemeralManager {
             if (info.lora !== undefined) this.activeLora = info.lora || null;
             this.startedAt = Date.now();
             this.state = 'ready';
+            if (!this.modalCommand) {
+              writeActiveModalWorkerFile({
+                url: this.workerUrl,
+                pubkeyBase64: info.pubkey,
+                model: this.model,
+                lora: this.activeLora || null,
+                servingMerged: this.servingMerged,
+                speculative: this.speculative || null,
+                gpu: this.gpuConfig.gpu,
+                gpuLabel: this.gpuConfig.label,
+                maxModelLen: this.maxModelLen,
+                pid: process.pid,
+                startedAt: new Date().toISOString(),
+              });
+            }
             clearAllTimers();
             this.#startHeartbeats();
             resolve(this.status());
@@ -1099,10 +1387,18 @@ export class ModalEphemeralManager {
         if (child.pid) untrackModalChildPid(child.pid);
         if (code === 0 && this.modalAppId) untrackModalAppId(this.modalAppId);
         const wasSpawning = this.state === 'spawning';
+        const wasReady = this.state === 'ready';
+        const prevUrl = this.workerUrl;
+        if (!this.modalCommand && prevUrl) {
+          removeActiveModalWorkerFile({ workerUrl: prevUrl });
+        }
         this.proc = null;
         this.workerUrl = null;
         if (this.workerPubKey) this.workerPubKey.fill(0);
         this.workerPubKey = null;
+        if (wasReady && !this._killing) {
+          this.stoppedUnexpectedly = true;
+        }
         this.state = 'stopped';
         if (wasSpawning) {
           reject(new Error(`Modal sandbox exited before ready (code ${code})`));
@@ -1153,6 +1449,8 @@ export class ModalEphemeralManager {
     let shutdownRpcMs = 0;
     let procExitMs = 0;
 
+    this._killing = true;
+    this.stoppedUnexpectedly = false;
     this.#stopHeartbeats();
     if (this.isReady()) {
       const tRpc0 = performance.now();
@@ -1222,6 +1520,9 @@ export class ModalEphemeralManager {
       }
     }
 
+    if (!this.modalCommand && this.workerUrl) {
+      removeActiveModalWorkerFile({ workerUrl: this.workerUrl });
+    }
     if (this.workerPubKey) {
       this.workerPubKey.fill(0);
       this.workerPubKey = null;
@@ -1232,6 +1533,8 @@ export class ModalEphemeralManager {
     }
     this.workerUrl = null;
     this.startedAt = null;
+    this.stoppedUnexpectedly = false;
+    this._killing = false;
     this.state = 'stopped';
 
     const teardownTotalMs = Math.max(1, Math.round(performance.now() - tKill0));
@@ -1778,6 +2081,12 @@ export class ModalEphemeralManager {
           };
 
           try {
+            const effTopP = self.topPOverride ?? modelSpec.defaultTopP;
+            const effMinP = self.minPOverride ?? modelSpec.defaultMinP;
+            const effTopK = self.topKOverride ?? modelSpec.defaultTopK;
+            const effTypicalP = self.typicalPOverride ?? undefined;
+            const effPresence = self.presencePenaltyOverride ?? passPresencePenalty;
+            const effRepetition = self.repetitionPenaltyOverride ?? undefined;
             const inner = {
               streamId,
               cancelPrior: Boolean(cancelPrior),
@@ -1788,13 +2097,13 @@ export class ModalEphemeralManager {
               ...(passTplKwargs && typeof passTplKwargs === 'object'
                 ? { chat_template_kwargs: passTplKwargs }
                 : {}),
-              ...(modelSpec.defaultTopP !== undefined ? { top_p: modelSpec.defaultTopP } : {}),
-              ...(modelSpec.defaultMinP !== undefined ? { min_p: modelSpec.defaultMinP } : {}),
-              ...(modelSpec.defaultTopK !== undefined ? { top_k: modelSpec.defaultTopK } : {}),
+              ...(effTopP !== undefined ? { top_p: effTopP } : {}),
+              ...(effMinP !== undefined ? { min_p: effMinP } : {}),
+              ...(effTopK !== undefined ? { top_k: effTopK } : {}),
+              ...(effTypicalP !== undefined ? { typical_p: effTypicalP } : {}),
               ...(self.allowNativeTools ? { allowNativeTools: true } : {}),
-              ...(passPresencePenalty !== undefined
-                ? { presence_penalty: passPresencePenalty }
-                : {}),
+              ...(effPresence !== undefined ? { presence_penalty: effPresence } : {}),
+              ...(effRepetition !== undefined ? { repetition_penalty: effRepetition } : {}),
               max_tokens: safeMaxTokens,
               temperature: passTemp,
               replyKey: replyKey.toString('base64'),

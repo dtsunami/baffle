@@ -11,6 +11,9 @@
  *      real turns to poison behavioral profiling.
  */
 import { fireChaffDecoys } from './chaff.js';
+import { isSovereignOpenWeightModel } from './model_specs.js';
+
+const FIRST_PARTY_CLOUD_PROVIDERS = new Set(['anthropic', 'gemini', 'openai', 'grok']);
 
 export class BaffleRouter {
   /**
@@ -161,6 +164,35 @@ export class BaffleRouter {
         `Sovereign-only mode is active — blocked outbound call to cloud provider "${adapter.name}". ` +
           `Spawn E2EE Modal (\`/modal spawn 1xb200 inkling-2-mini\`) or switch to local \`ollama\` / \`llamacpp\`.`,
       );
+    }
+
+    if (!isSovereign) {
+      const chosenForStep = this.executorProvider
+        ? isFollowUpStep
+          ? this.executorProvider
+          : this.primary
+        : this.primary;
+      if (
+        this.modalManager?.stoppedUnexpectedly &&
+        (!this.executorProvider || chosenForStep?.isModalRef)
+      ) {
+        const gpu = this.modalManager.gpuConfig?.gpu || '1xb200';
+        const mdl = this.modalManager.model || adapter.model || 'muse-glimmer-1.5-30b';
+        throw new Error(
+          `Ephemeral Modal worker for "${mdl}" stopped (idle timeout or container exit) — blocked silent fallback to cloud provider "${adapter.name}". ` +
+            `Respawn with \`/modal spawn ${gpu} ${mdl}\` (or run \`/modal kill\` to acknowledge cloud routing).`,
+        );
+      }
+      if (
+        FIRST_PARTY_CLOUD_PROVIDERS.has(adapter.name) &&
+        isSovereignOpenWeightModel(adapter.model)
+      ) {
+        const gpu = this.modalManager?.gpuConfig?.gpu || '1xb200';
+        throw new Error(
+          `Sovereign open-weight model "${adapter.model}" cannot be served by cloud provider "${adapter.name}" (Modal worker is ${this.modalManager?.state || 'not running'}). ` +
+            `Spawn E2EE Modal (\`/modal spawn ${gpu} ${adapter.model}\` or launch with \`--modal ${gpu}\`) or switch to local \`ollama\` / \`llamacpp\`.`,
+        );
+      }
     }
 
     const quarantined = this.canaryRegistry?.state?.quarantinedProviders?.find(

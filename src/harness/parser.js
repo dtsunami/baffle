@@ -208,6 +208,7 @@ function splitPayloads(body) {
   const envelope = [];
   const payloads = new Map();
   let relaxedDelimiterUsed = false;
+  let firstAutoClosed = null;
 
   let i = 0;
   while (i < lines.length) {
@@ -232,25 +233,35 @@ function splitPayloads(body) {
     const content = [];
     i++;
     let closed = false;
+    let nextPayloadBoundary = false;
     while (i < lines.length) {
       if (closeRe.test(lines[i])) {
         closed = true;
         i++;
         break;
       }
+      const nextOpen = lines[i].match(PAYLOAD_OPEN);
+      if (nextOpen && nextOpen[2].toLowerCase() !== 'end') {
+        nextPayloadBoundary = true;
+        break;
+      }
       content.push(lines[i]);
       i++;
     }
     if (!closed) {
-      // Auto-heal benign small-model truncation when `--baffle:ID--` is the final payload right before fence close!
-      if (content.length > 0 && i >= lines.length) {
+      // Auto-heal benign truncation when `--baffle:ID--` omits `--baffle:end--` before the next payload or fence close!
+      if (content.length > 0 && (nextPayloadBoundary || i >= lines.length)) {
         payloads.set(id, content.join('\n'));
-        return {
-          envelope: envelope.join('\n').trim(),
-          payloads,
-          autoClosedPayload: id,
-          relaxedDelimiterUsed,
-        };
+        if (!firstAutoClosed) firstAutoClosed = id;
+        if (i >= lines.length) {
+          return {
+            envelope: envelope.join('\n').trim(),
+            payloads,
+            autoClosedPayload: firstAutoClosed,
+            relaxedDelimiterUsed,
+          };
+        }
+        continue;
       }
       const nsLabel = ns || 'baffle';
       throw new ParseError(`payload block --${nsLabel}:${id}-- is never closed with --${nsLabel}:end--`);
@@ -261,7 +272,7 @@ function splitPayloads(body) {
   return {
     envelope: envelope.join('\n').trim(),
     payloads,
-    autoClosedPayload: null,
+    autoClosedPayload: firstAutoClosed,
     relaxedDelimiterUsed,
   };
 }
@@ -351,8 +362,60 @@ export function parseBfOps(body, recoveryNotes = null) {
 
   if (!rawOps.length) throw new ParseError('bf_ops contains no operations');
 
+  // Deterministically lift inline multi-line JSON strings on op payload fields into synthetic `@NAME`
+  // payload entries so execution & normalization treat inline `\n` identically to `--baffle:NAME--`!
+  const MULTILINE_LIFT_KEYS = new Set(['text', 'old', 'new', 'code', 'cmd', 'payload']);
+  let inlineLiftIdx = 1;
+  let liftedInlineCount = 0;
+  const liftInlineField = (val) => {
+    if (typeof val !== 'string' || !val.includes('\n')) return val;
+    if (val.startsWith('@vault:') || val.startsWith('@sym:')) return val;
+    let id = `__inline_${inlineLiftIdx++}`;
+    while (payloads.has(id)) id = `__inline_${inlineLiftIdx++}`;
+    payloads.set(id, val);
+    liftedInlineCount++;
+    return `@${id}`;
+  };
+  const liftedRawOps = rawOps.map((opObj) => {
+    if (!opObj || typeof opObj !== 'object' || Array.isArray(opObj)) return opObj;
+    let mutated = false;
+    const copy = { ...opObj };
+    for (const k of MULTILINE_LIFT_KEYS) {
+      if (typeof copy[k] === 'string' && copy[k].includes('\n')) {
+        copy[k] = liftInlineField(copy[k]);
+        mutated = true;
+      }
+    }
+    if (Array.isArray(copy.edits)) {
+      let editsMutated = false;
+      const nextEdits = copy.edits.map((h) => {
+        if (!h || typeof h !== 'object') return h;
+        let hm = false;
+        const hc = { ...h };
+        if (typeof hc.old === 'string' && hc.old.includes('\n')) {
+          hc.old = liftInlineField(hc.old);
+          hm = true;
+        }
+        if (typeof hc.new === 'string' && hc.new.includes('\n')) {
+          hc.new = liftInlineField(hc.new);
+          hm = true;
+        }
+        if (hm) editsMutated = true;
+        return hm ? hc : h;
+      });
+      if (editsMutated) {
+        copy.edits = nextEdits;
+        mutated = true;
+      }
+    }
+    return mutated ? copy : opObj;
+  });
+  if (liftedInlineCount > 0 && Array.isArray(recoveryNotes)) {
+    recoveryNotes.push('lifted inline multi-line JSON string to @NAME payload');
+  }
+
   const seen = new Set();
-  const resolved = rawOps.map((o) => resolveRefs(o, payloads, seen));
+  const resolved = liftedRawOps.map((o) => resolveRefs(o, payloads, seen));
 
   const unused = [...payloads.keys()].filter((k) => !seen.has(k));
   if (unused.length) {
@@ -482,6 +545,61 @@ export function extractBfOps(text) {
     prose,
     recovered: reasons.length ? reasons.join(', ') : null,
   };
+}
+
+/**
+ * Render a normalized `ops` array into a canonical single-fence `bf_ops` / `da_ops` block,
+ * lifting all multi-line strings (`\n`) and `tx.code` payloads into `--baffle:p1-- ... --baffle:end--`
+ * (or `--davai:p1-- ... --davai:end--`) blocks while preserving `@vault:*` and `@sym:*` sentinels verbatim.
+ */
+export function renderCanonicalBfOps(ops, { dialect = 'bf_ops', prose = '' } = {}) {
+  const fenceTag = dialect === 'da_ops' ? 'da_ops' : 'bf_ops';
+  const payNs = dialect === 'da_ops' ? 'davai' : 'baffle';
+  const payloads = [];
+  let pIdx = 1;
+  const LIFT_KEYS = new Set(['text', 'old', 'new', 'code', 'cmd', 'payload']);
+
+  const maybeLift = (key, val, opName) => {
+    if (typeof val !== 'string') return val;
+    if (val.startsWith('@vault:') || val.startsWith('@sym:')) return val;
+    if (val.includes('\n') || (opName === 'tx' && key === 'code')) {
+      const id = `p${pIdx++}`;
+      payloads.push({ id, body: val });
+      return `@${id}`;
+    }
+    return val;
+  };
+
+  const canonicalOps = (Array.isArray(ops) ? ops : []).map((opObj) => {
+    if (!opObj || typeof opObj !== 'object') return opObj;
+    const copy = { ...opObj };
+    for (const k of LIFT_KEYS) {
+      if (typeof copy[k] === 'string') {
+        copy[k] = maybeLift(k, copy[k], copy.op);
+      }
+    }
+    if (Array.isArray(copy.edits)) {
+      copy.edits = copy.edits.map((h) => {
+        if (!h || typeof h !== 'object') return h;
+        const hc = { ...h };
+        if (typeof hc.old === 'string') hc.old = maybeLift('old', hc.old, copy.op);
+        if (typeof hc.new === 'string') hc.new = maybeLift('new', hc.new, copy.op);
+        return hc;
+      });
+    }
+    return copy;
+  });
+
+  const openFor = (id) => [`--${payNs}`, `:${id}--`].join('');
+  const closeFor = [`--${payNs}`, ':end--'].join('');
+  const lines = [
+    `\`\`\`${fenceTag}`,
+    JSON.stringify({ ops: canonicalOps }, null, 2),
+    ...payloads.flatMap((p) => [openFor(p.id), p.body, closeFor]),
+    '```',
+  ];
+  const cleanProse = String(prose || '').trim();
+  return cleanProse ? `${cleanProse}\n\n${lines.join('\n')}` : lines.join('\n');
 }
 
 const DSML_CALLS_RE = /<[｜|]DSML[｜|]\s*calls>([\s\S]*?)<\/[｜|]DSML[｜|]\s*calls>/g;

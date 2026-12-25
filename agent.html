@@ -491,6 +491,55 @@
         <div class="kpi"><div class="lbl">Speculative Decode</div><div class="val" id="perf-spec">—</div></div>
       </div>
       <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+          <h3 style="margin:0;">⚡ Live Speculation Meta-Params &amp; Real-Time Acceptance-Length Trend (<span id="spec-mode-pill" style="color:var(--teal);">awaiting Modal worker</span>)</h3>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button type="button" onclick="window.__specPreset({temperature:0,topK:1,topP:1,minP:0})">Greedy T=0</button>
+            <button type="button" class="primary" onclick="window.__specPreset({temperature:0.3,topK:64,topP:0.95,minP:0})">DFlash Peak T=0.3</button>
+            <button type="button" onclick="window.__specPreset({temperature:0.7,topK:64,topP:0.95})">Explore T=0.7</button>
+            <button type="button" onclick="window.__specPreset({resetBaseline:true})">⟳ Zero Regime</button>
+            <button type="button" class="warn" onclick="window.__specPreset({clearAll:true})">↺ Model Defaults</button>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:10px;margin-bottom:10px;font-family:var(--mono);font-size:11.5px;">
+          <label style="background:var(--panel-2);padding:8px 10px;border-radius:8px;border:1px solid var(--border);">
+            <div style="display:flex;justify-content:space-between;"><span>Temperature</span><b id="lbl-sp-temp" style="color:var(--cyan);">0.30</b></div>
+            <input type="range" id="rng-sp-temp" min="0" max="1.5" step="0.05" value="0.30" style="width:100%;margin-top:4px;" />
+          </label>
+          <label style="background:var(--panel-2);padding:8px 10px;border-radius:8px;border:1px solid var(--border);">
+            <div style="display:flex;justify-content:space-between;"><span>Top-K (-1=full)</span><b id="lbl-sp-topk" style="color:var(--cyan);">64</b></div>
+            <input type="range" id="rng-sp-topk" min="0" max="128" step="1" value="64" style="width:100%;margin-top:4px;" />
+          </label>
+          <label style="background:var(--panel-2);padding:8px 10px;border-radius:8px;border:1px solid var(--border);">
+            <div style="display:flex;justify-content:space-between;"><span>Top-P</span><b id="lbl-sp-topp" style="color:var(--cyan);">0.95</b></div>
+            <input type="range" id="rng-sp-topp" min="0.10" max="1.00" step="0.02" value="0.95" style="width:100%;margin-top:4px;" />
+          </label>
+          <label style="background:var(--panel-2);padding:8px 10px;border-radius:8px;border:1px solid var(--border);">
+            <div style="display:flex;justify-content:space-between;"><span>Min-P</span><b id="lbl-sp-minp" style="color:var(--cyan);">0.000</b></div>
+            <input type="range" id="rng-sp-minp" min="0" max="0.20" step="0.005" value="0" style="width:100%;margin-top:4px;" />
+          </label>
+          <label style="background:var(--panel-2);padding:8px 10px;border-radius:8px;border:1px solid var(--border);">
+            <div style="display:flex;justify-content:space-between;"><span>Presence Pen</span><b id="lbl-sp-pp" style="color:var(--cyan);">0.00</b></div>
+            <input type="range" id="rng-sp-pp" min="0" max="1.5" step="0.05" value="0" style="width:100%;margin-top:4px;" />
+          </label>
+          <label style="background:var(--panel-2);padding:8px 10px;border-radius:8px;border:1px solid var(--border);">
+            <div style="display:flex;justify-content:space-between;"><span>Reasoning</span><b id="lbl-sp-eff" style="color:var(--purple);">xhigh</b></div>
+            <select id="sel-sp-eff" style="width:100%;margin-top:5px;">
+              <option value="auto">default</option>
+              <option value="none">none (:nocot)</option>
+              <option value="low">low</option>
+              <option value="medium">medium</option>
+              <option value="high">high</option>
+              <option value="xhigh">xhigh (512)</option>
+            </select>
+          </label>
+        </div>
+        <div id="spec-live-readout" style="font-family:var(--mono);font-size:11.8px;color:var(--muted);margin-bottom:8px;">
+          Window E[L]: — tok/verify · Post-Tweak Regime E[L]: — · Cumulative E[L]: — · Active Reqs: 0
+        </div>
+        <canvas id="spec-trend-canvas" width="1100" height="150" style="width:100%;height:150px;background:#050811;border:1px solid var(--border);border-radius:8px;"></canvas>
+      </div>
+      <div class="card">
         <h3>Per-Second Token Throughput (Green = Visible Text · Purple = &lt;think&gt; · Amber = Slowdown)</h3>
         <canvas id="tps-canvas" width="1100" height="200"></canvas>
       </div>
@@ -891,9 +940,14 @@
       $('perf-avg').textContent = `${(snap.avgTps || 0).toFixed(1)} tok/s`;
       $('perf-peak').textContent = `${(snap.peakTps || 0).toFixed(1)} tok/s`;
       $('perf-ttft').textContent = snap.ttftMs != null ? `${Math.round(snap.ttftMs)} ms` : '—';
-      $('perf-spec').textContent = st.specSummary?.specAcceptRate != null
-        ? `${(st.specSummary.specAcceptRate > 1 ? st.specSummary.specAcceptRate : st.specSummary.specAcceptRate * 100).toFixed(0)}%`
-        : '—';
+      const winAcc = st.specSummary?.specWindowAcceptRate ?? st.specSummary?.specAcceptRate;
+      const winLen = st.specSummary?.specWindowAcceptLen ?? st.specSummary?.specMeanAcceptLen;
+      $('perf-spec').textContent = winLen != null
+        ? `${Number(winLen).toFixed(2)} tok (${winAcc != null ? Math.round((winAcc > 1 ? winAcc : winAcc * 100)) + '%' : '—'})`
+        : (winAcc != null ? `${(winAcc > 1 ? winAcc : winAcc * 100).toFixed(0)}%` : '—');
+      if (typeof syncSpecDeckFromState === 'function') {
+        syncSpecDeckFromState(st.modal, st.specParams, st.specSummary, st.specTrend, st.specMarkers);
+      }
       drawThroughputCanvas(snap.buckets || []);
 
       if (st.throughput?.session) {
@@ -1238,6 +1292,193 @@
         appendMsg('system', '⏹ Turn cancelled.');
       }
       refreshState();
+    } else if (d.event === 'hw_telemetry') {
+      specTrendHistory.push({
+        ts: d.ts ? d.ts * 1000 : Date.now(),
+        winAcceptLen: d.specWindowAcceptLen ?? d.specMeanAcceptLen ?? null,
+        cumAcceptLen: d.specMeanAcceptLen ?? null,
+        regimeAcceptLen: d.specRegimeAcceptLen ?? null,
+        winAcceptRate: d.specWindowAcceptRate ?? d.specAcceptRate ?? null,
+        tokPerSec: d.genWindowTokPerSec ?? null,
+        runningReqs: d.runningReqs ?? 0,
+      });
+      if (specTrendHistory.length > 90) specTrendHistory.shift();
+      renderSpecReadoutAndChart(d);
+    } else if (d.event === 'spec_regime_changed') {
+      if (d.marker) {
+        specMarkersHistory.push({ ...d.marker, trendIndex: specTrendHistory.length });
+        if (specMarkersHistory.length > 24) specMarkersHistory.shift();
+      }
+      if (d.specParams) syncSpecSliders(d.specParams, true);
+      renderSpecReadoutAndChart(d.hw || lastState?.specSummary || {});
+    }
+  };
+
+  let specTrendHistory = [];
+  let specMarkersHistory = [];
+  let specSliderEditingUntil = 0;
+  let specDebounceTimer = null;
+
+  function syncSpecSliders(sp, force = false) {
+    if (!sp?.effective || (!force && Date.now() < specSliderEditingUntil)) return;
+    const eff = sp.effective;
+    if (eff.temperature != null) {
+      $('rng-sp-temp').value = String(eff.temperature);
+      $('lbl-sp-temp').textContent = Number(eff.temperature).toFixed(2);
+    }
+    if (eff.topK != null) {
+      const kVal = eff.topK <= 0 ? 0 : eff.topK;
+      $('rng-sp-topk').value = String(kVal);
+      $('lbl-sp-topk').textContent = kVal === 0 ? 'full' : String(kVal);
+    }
+    if (eff.topP != null) {
+      $('rng-sp-topp').value = String(eff.topP);
+      $('lbl-sp-topp').textContent = Number(eff.topP).toFixed(2);
+    }
+    if (eff.minP != null) {
+      $('rng-sp-minp').value = String(eff.minP);
+      $('lbl-sp-minp').textContent = Number(eff.minP).toFixed(3);
+    }
+    if (eff.presencePenalty != null) {
+      $('rng-sp-pp').value = String(eff.presencePenalty);
+      $('lbl-sp-pp').textContent = Number(eff.presencePenalty).toFixed(2);
+    }
+    const ovRe = sp.overrides?.reasoningEffort;
+    $('sel-sp-eff').value = ovRe || 'auto';
+    $('lbl-sp-eff').textContent = eff.reasoningEffort || 'auto';
+  }
+
+  function renderSpecReadoutAndChart(hw = {}) {
+    const wLen = hw?.specWindowAcceptLen ?? hw?.specMeanAcceptLen;
+    const rLen = hw?.specRegimeAcceptLen;
+    const cLen = hw?.specMeanAcceptLen;
+    const wRate = hw?.specWindowAcceptRate ?? hw?.specAcceptRate;
+    const wTps = hw?.genWindowTokPerSec ?? hw?.specRegimeTokPerSec;
+    if (wLen != null) {
+      $('perf-spec').textContent = `${Number(wLen).toFixed(2)} tok (${wRate != null ? Math.round((wRate > 1 ? wRate : wRate * 100)) + '%' : '—'})`;
+    }
+    $('spec-live-readout').textContent =
+      `Window E[L]: ${wLen != null ? Number(wLen).toFixed(2) + ' tok/verify' : '—'}` +
+      `${wRate != null ? ` (${((wRate > 1 ? wRate : wRate * 100)).toFixed(1)}% draft accept)` : ''}` +
+      ` · Post-Tweak Regime E[L]: ${rLen != null ? Number(rLen).toFixed(2) + ' tok' : '(waiting for next decode)'}` +
+      ` · Cumulative E[L]: ${cLen != null ? Number(cLen).toFixed(2) + ' tok' : '—'}` +
+      `${wTps ? ` · GPU Gen: ${wTps} tok/s` : ''} · Active Reqs: ${hw?.runningReqs ?? 0}`;
+
+    const cv = $('spec-trend-canvas');
+    if (!cv) return;
+    const ctx = cv.getContext('2d');
+    const W = cv.width, H = cv.height;
+    ctx.clearRect(0, 0, W, H);
+    const pts = specTrendHistory.filter((p) => p.winAcceptLen != null || p.cumAcceptLen != null);
+    if (!pts.length) {
+      ctx.fillStyle = '#8ea3c8';
+      ctx.font = '12px monospace';
+      ctx.fillText('Waiting for speculative decode telemetry ticks (/metrics · 1.2s interval)…', 20, H / 2);
+      return;
+    }
+    const maxY = Math.max(4, ...pts.map((p) => Math.max(p.winAcceptLen || 1, p.cumAcceptLen || 1) + 1));
+    const padL = 42, padR = 16, padT = 16, padB = 20;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    const xAt = (i) => padL + (pts.length <= 1 ? plotW / 2 : (i / (pts.length - 1)) * plotW);
+    const yAt = (v) => padT + plotH - (Math.max(1, Math.min(maxY, v)) - 1) / Math.max(1, maxY - 1) * plotH;
+
+    ctx.strokeStyle = 'rgba(142,163,200,0.15)';
+    ctx.lineWidth = 1;
+    [1, Math.round(maxY / 2), Math.round(maxY)].forEach((gv) => {
+      const y = yAt(gv);
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+      ctx.fillStyle = '#8ea3c8'; ctx.font = '10px monospace';
+      ctx.fillText(`${gv}x`, 6, y + 3);
+    });
+
+    // Cumulative E[L] baseline (dashed muted)
+    ctx.strokeStyle = 'rgba(142,163,200,0.55)';
+    ctx.setLineDash([4, 4]);
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    pts.forEach((p, i) => {
+      const v = p.cumAcceptLen ?? p.winAcceptLen ?? 1;
+      if (i === 0) ctx.moveTo(xAt(i), yAt(v)); else ctx.lineTo(xAt(i), yAt(v));
+    });
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Sliding-Window E[L] (bright cyan)
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    pts.forEach((p, i) => {
+      const v = p.winAcceptLen ?? p.cumAcceptLen ?? 1;
+      if (i === 0) ctx.moveTo(xAt(i), yAt(v)); else ctx.lineTo(xAt(i), yAt(v));
+    });
+    ctx.stroke();
+
+    // Vertical regime-change markers
+    specMarkersHistory.forEach((mk) => {
+      const idx = Math.max(0, Math.min(pts.length - 1, (mk.trendIndex || pts.length) - 1));
+      const mx = xAt(idx);
+      ctx.strokeStyle = '#f59e0b';
+      ctx.lineWidth = 1.3;
+      ctx.beginPath(); ctx.moveTo(mx, padT); ctx.lineTo(mx, H - padB); ctx.stroke();
+      ctx.fillStyle = '#fcd34d';
+      ctx.font = '10px monospace';
+      ctx.fillText(String(mk.label || '').slice(0, 22), Math.min(W - 140, mx + 4), padT + 10);
+    });
+  }
+
+  function syncSpecDeckFromState(modal, specParams, hw, trend, markers) {
+    if (modal?.state === 'ready') {
+      $('spec-mode-pill').textContent = `${modal.gpu?.toUpperCase() || 'GPU'} · ${modal.speculative || 'AR (no drafter)'}`;
+    }
+    if (Array.isArray(trend) && trend.length > specTrendHistory.length) specTrendHistory = trend.slice(-90);
+    if (Array.isArray(markers) && markers.length >= specMarkersHistory.length) specMarkersHistory = markers.slice(-24);
+    if (specParams) syncSpecSliders(specParams, false);
+    if (hw) renderSpecReadoutAndChart(hw);
+  }
+
+  function pushLiveSpecControls() {
+    specSliderEditingUntil = Date.now() + 1800;
+    const rawK = Number($('rng-sp-topk').value);
+    const payload = {
+      temperature: Number($('rng-sp-temp').value),
+      topK: rawK <= 0 ? -1 : rawK,
+      topP: Number($('rng-sp-topp').value),
+      minP: Number($('rng-sp-minp').value),
+      presencePenalty: Number($('rng-sp-pp').value),
+      reasoningEffort: $('sel-sp-eff').value === 'auto' ? null : $('sel-sp-eff').value,
+    };
+    clearTimeout(specDebounceTimer);
+    specDebounceTimer = setTimeout(async () => {
+      const r = await api('/api/modal/spec', payload);
+      if (r.ok) {
+        $('hud-status').textContent = `⚡ Live spec params pushed (${r.marker?.label || 'updated'}${r.remoteApplied ? ' · E2EE container synced' : ''})`;
+      }
+    }, 180);
+  }
+
+  [['rng-sp-temp', 'lbl-sp-temp', (v) => Number(v).toFixed(2)],
+   ['rng-sp-topk', 'lbl-sp-topk', (v) => Number(v) <= 0 ? 'full' : String(v)],
+   ['rng-sp-topp', 'lbl-sp-topp', (v) => Number(v).toFixed(2)],
+   ['rng-sp-minp', 'lbl-sp-minp', (v) => Number(v).toFixed(3)],
+   ['rng-sp-pp', 'lbl-sp-pp', (v) => Number(v).toFixed(2)]].forEach(([rid, lid, fmt]) => {
+    const el = $(rid);
+    if (el) el.addEventListener('input', () => {
+      $(lid).textContent = fmt(el.value);
+      pushLiveSpecControls();
+    });
+  });
+  $('sel-sp-eff')?.addEventListener('change', () => {
+    $('lbl-sp-eff').textContent = $('sel-sp-eff').value;
+    pushLiveSpecControls();
+  });
+
+  window.__specPreset = async (payload) => {
+    const r = await api('/api/modal/spec', payload);
+    if (r.ok) {
+      if (r.specParams) syncSpecSliders(r.specParams, true);
+      if (Array.isArray(r.markers)) specMarkersHistory = r.markers;
+      renderSpecReadoutAndChart(r.hw || {});
+      $('hud-status').textContent = `⚡ Applied speculation preset: ${r.marker?.label || 'updated'}`;
     }
   };
 

@@ -356,10 +356,24 @@ export function detectStreamRepetition(text) {
 const STALL_INTENT_RE =
   /\b(?:i'?ll|i will|i'?m going to|i am going to|let me|let'?s|first,? i|next,? i|now i'?ll)\b/i;
 
-export function detectPrematureStall(prose) {
+function stripMarkdownCodeForStallCheck(text) {
+  return String(text || '')
+    .replace(/`{3,}[\s\S]*?`{3,}/g, ' ')
+    .replace(/~{3,}[\s\S]*?~{3,}/g, ' ')
+    .replace(/`[^`\n]+`/g, ' ');
+}
+
+export function detectPrematureStall(prose, opts = {}) {
   const text = String(prose || '').trim();
   if (!text) return 'empty turn';
-  if (/(?:^|\s)(?:bf_ops|da_ops)\s*\{\s*"ops"\s*:/s.test(text) || /--baffle:[A-Za-z0-9_-]+--/.test(text)) {
+  if (opts?.afterObservation && /^(?:pong|ping)[.!?]*$/i.test(text)) {
+    return 'degenerate single-word echo after bf_results';
+  }
+  const unquoted = stripMarkdownCodeForStallCheck(text);
+  if (
+    /(?:^|\s)(?:bf_ops|da_ops)\s*\{\s*"ops"\s*:/s.test(unquoted) ||
+    /^[ \t]*--(?:baffle|davai):[A-Za-z0-9_.-]+--[ \t]*\r?$/m.test(unquoted)
+  ) {
     return 'unfenced bf_ops attempt';
   }
   const paragraphs = text.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
@@ -1513,7 +1527,9 @@ export class BaffleAgent extends EventEmitter {
             nudges = 0;
             continue;
           }
-          const stallReason = detectPrematureStall(extracted.prose || safeAssistantText);
+          const stallReason = detectPrematureStall(extracted.prose || safeAssistantText, {
+            afterObservation: step > 0,
+          });
           if (stallReason && nudges++ < MAX_NUDGES) {
             const nudgeMsg =
               `[STALL_NUDGE] Your turn ended without a \`\`\`bf_ops block (${stallReason}). ` +

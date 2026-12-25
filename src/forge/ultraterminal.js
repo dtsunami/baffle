@@ -416,6 +416,8 @@ MODEL & HARNESS OPTIONS
       --self-test               run $0-GPU UT-PC-3 Harbor air-gap & No-Op/Oracle calibration gate
       --export-manifests        export UltraTerminal JSONL manifests and exit
       --dry-run                 print resolved JSON config and exit
+      --port <port>             serve live Speculation Meta-Params & Acceptance-Length GUI (/serve.html, /agent.html, /lab.html)
+      --web                     shortcut for --port 45960
       --plain, --no-tui         disable Ink TUI (--tui to force-enable)
       --json                    print JSON summary to stdout
   -h, --help                    show this help
@@ -468,6 +470,8 @@ export function parseUtBenchArgs(argv = [], { cwd = process.cwd() } = {}) {
   let noTui = false;
   let fresh = false;
   let saveSftFile = '';
+  let port = 0;
+  let host = '127.0.0.1';
 
   const applyBoostN = (rawBn) => {
     const bn = Math.max(2, Math.min(128, Number(rawBn) || 16));
@@ -690,6 +694,16 @@ export function parseUtBenchArgs(argv = [], { cwd = process.cwd() } = {}) {
       noTui = true;
     } else if (a === '--tui') {
       noTui = false;
+    } else if (a === '--port') {
+      const p = Number(next());
+      if (!Number.isInteger(p) || p < 0 || p > 65535) {
+        throw new Error(`Invalid --port '${p}' (expected 0..65535)`);
+      }
+      port = p;
+    } else if (a === '--web') {
+      port = port || 45960;
+    } else if (a === '--host') {
+      host = next() || '127.0.0.1';
     } else if (a === '--fresh') {
       fresh = true;
     } else if (a === '--no-fresh' || a === '--resume') {
@@ -790,6 +804,8 @@ export function parseUtBenchArgs(argv = [], { cwd = process.cwd() } = {}) {
     noTui,
     fresh,
     saveSftFile,
+    port,
+    host,
     configFile: resolvedConfigFile,
     dumpYamlFile: resolvedDumpYaml,
     help,
@@ -1315,7 +1331,7 @@ export async function evaluateSingleUtTask({
         //      or modified the sandbox at all (e.g. when a 75%-budget Pass-2 continuation wrote prose instead
         //      of `bf_ops`) — nudge up to 2 times (disabling redundant re-thinking if CoT already ran long).
         const stallReason =
-          detectPrematureStall(extracted.prose || cleanText) ||
+          detectPrematureStall(extracted.prose || cleanText, { afterObservation: executedAnyOps }) ||
           (!executedAnyOps ? 'no bf_ops executed in sandbox yet' : null);
         if (stallReason && nudges++ < 2) {
           if (turnThink.length >= 30_000) forceDisableThinkingNext = true;

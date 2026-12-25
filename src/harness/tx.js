@@ -816,12 +816,24 @@ export function evaluateBfTx(op, ctx) {
     }
   }
 
-  const wrapped = `'use strict';\n(function() {\n${body}\n})()`;
+  const makeWrapped = (src) => `'use strict';\n(function() {\n${src}\n})()`;
   let script;
+  let repairedCode;
   try {
-    script = new vm.Script(wrapped, { filename: 'baffle-tx.js' });
+    script = new vm.Script(makeWrapped(body), { filename: 'baffle-tx.js' });
   } catch (err) {
-    throw new Error(`tx syntax error: ${err.message}`, { cause: err });
+    const candidate = repairDoubleEscapedRegexLiterals(body);
+    if (candidate !== body) {
+      try {
+        script = new vm.Script(makeWrapped(candidate), { filename: 'baffle-tx.js' });
+        body = candidate;
+        repairedCode = candidate;
+      } catch {
+        throw new Error(`tx syntax error: ${err.message}`, { cause: err });
+      }
+    } else {
+      throw new Error(`tx syntax error: ${err.message}`, { cause: err });
+    }
   }
 
   const timeout = ctx.txTimeoutMs || ctx.cfg?.txTimeoutMs || DEFAULT_TIMEOUT_MS;
@@ -838,7 +850,288 @@ export function evaluateBfTx(op, ctx) {
     );
   }
 
-  return { staged, rawReturn, logs };
+  return { staged, rawReturn, logs, ...(repairedCode ? { repairedCode } : {}) };
+}
+
+const REGEX_PREFIX_KEYWORDS = new Set([
+  'return',
+  'throw',
+  'case',
+  'typeof',
+  'void',
+  'delete',
+  'in',
+  'of',
+  'instanceof',
+  'new',
+  'yield',
+  'await',
+  'else',
+  'do',
+]);
+
+function tryScanStandardRegex(src, startIdx) {
+  const n = src.length;
+  let i = startIdx + 1;
+  let inClass = false;
+  while (i < n) {
+    const ch = src[i];
+    if (ch === '\n' || ch === '\r') return null;
+    if (ch === '\\') {
+      if (i + 1 >= n || src[i + 1] === '\n' || src[i + 1] === '\r') return null;
+      i += 2;
+      continue;
+    }
+    if (ch === '[') {
+      inClass = true;
+      i++;
+      continue;
+    }
+    if (ch === ']' && inClass) {
+      inClass = false;
+      i++;
+      continue;
+    }
+    if (ch === '/' && !inClass) {
+      const pattern = src.slice(startIdx + 1, i);
+      let fEnd = i + 1;
+      while (fEnd < n && /[A-Za-z]/.test(src[fEnd])) fEnd++;
+      const flags = src.slice(i + 1, fEnd);
+      const nextCh = fEnd < n ? src[fEnd] : '';
+      // If a stray `\` or identifier/slash immediately follows `/flags`, `\\/` prematurely terminated the literal!
+      if (nextCh === '\\' || nextCh === '/' || /[A-Za-z0-9_$]/.test(nextCh)) {
+        return null;
+      }
+      try {
+        new RegExp(pattern, flags);
+        return { endIdx: fEnd, raw: src.slice(startIdx, fEnd) };
+      } catch {
+        return null;
+      }
+    }
+    i++;
+  }
+  return null;
+}
+
+function tryScanDoubleEscapedRegex(src, startIdx) {
+  const n = src.length;
+  let i = startIdx + 1;
+  let inClass = false;
+  let sawDoubleEscape = false;
+  let pat = '';
+
+  while (i < n) {
+    const ch = src[i];
+    if (ch === '\n' || ch === '\r') return null;
+    if (ch === '\\') {
+      if (i + 1 < n && src[i + 1] === '\\') {
+        sawDoubleEscape = true;
+        const escapedNext = i + 2 < n ? src[i + 2] : '';
+        if (escapedNext && escapedNext !== '\n' && escapedNext !== '\r') {
+          // `\\/` or `\\(` or `\\[`: unescape one level AND treat `escapedNext` as escaped inside the regex!
+          if (escapedNext === '\\' && i + 3 < n && src[i + 3] === '\\') {
+            // 4 backslashes `\\\\` -> literal escaped backslash `\\`
+            pat += '\\\\';
+            i += 4;
+            continue;
+          }
+          pat += '\\' + escapedNext;
+          i += 3;
+          continue;
+        }
+      }
+      if (i + 1 >= n || src[i + 1] === '\n' || src[i + 1] === '\r') return null;
+      pat += src.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (ch === '[') {
+      inClass = true;
+      pat += ch;
+      i++;
+      continue;
+    }
+    if (ch === ']' && inClass) {
+      inClass = false;
+      pat += ch;
+      i++;
+      continue;
+    }
+    if (ch === '/' && !inClass) {
+      if (!sawDoubleEscape || !pat) return null;
+      let fEnd = i + 1;
+      while (fEnd < n && /[dgimsuvy]/.test(src[fEnd])) fEnd++;
+      const flags = src.slice(i + 1, fEnd);
+      const nextCh = fEnd < n ? src[fEnd] : '';
+      if (/[A-Za-z0-9_$\\]/.test(nextCh)) return null;
+      try {
+        new RegExp(pat, flags);
+        return { endIdx: fEnd, replacement: `/${pat}/${flags}` };
+      } catch {
+        return null;
+      }
+    }
+    pat += ch;
+    i++;
+  }
+  return null;
+}
+
+/**
+ * Compile-gated repair for JSON-style double-escaped regex literals inside raw `--baffle:ID--` `tx` payloads
+ * (e.g. `/http:\\/\\/127\\.0\\.0\\.1:8010/g` or `/pool\\.query\\s*\\(/g`).
+ *
+ * Never modifies strings, comments, template literals, or regexes that already compile cleanly.
+ */
+export function repairDoubleEscapedRegexLiterals(code) {
+  const src = String(code ?? '');
+  if (!src.includes('\\\\')) return src;
+
+  const n = src.length;
+  let out = '';
+  let i = 0;
+  let canStartRegex = true;
+
+  while (i < n) {
+    const ch = src[i];
+    const next = i + 1 < n ? src[i + 1] : '';
+
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+      out += ch;
+      i++;
+      continue;
+    }
+
+    // Line comment
+    if (ch === '/' && next === '/') {
+      const nl = src.indexOf('\n', i + 2);
+      if (nl === -1) {
+        out += src.slice(i);
+        break;
+      }
+      out += src.slice(i, nl + 1);
+      i = nl + 1;
+      continue;
+    }
+
+    // Block comment
+    if (ch === '/' && next === '*') {
+      const end = src.indexOf('*/', i + 2);
+      if (end === -1) {
+        out += src.slice(i);
+        break;
+      }
+      out += src.slice(i, end + 2);
+      i = end + 2;
+      continue;
+    }
+
+    // Single or double quoted string
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      let j = i + 1;
+      while (j < n) {
+        if (src[j] === '\\') {
+          j += 2;
+          continue;
+        }
+        if (src[j] === quote) {
+          j++;
+          break;
+        }
+        j++;
+      }
+      out += src.slice(i, j);
+      i = j;
+      canStartRegex = false;
+      continue;
+    }
+
+    // Template literal (skip untouched)
+    if (ch === '`') {
+      let j = i + 1;
+      let depth = 0;
+      while (j < n) {
+        if (src[j] === '\\') {
+          j += 2;
+          continue;
+        }
+        if (src[j] === '$' && src[j + 1] === '{') {
+          depth++;
+          j += 2;
+          continue;
+        }
+        if (src[j] === '}' && depth > 0) {
+          depth--;
+          j++;
+          continue;
+        }
+        if (src[j] === '`' && depth === 0) {
+          j++;
+          break;
+        }
+        j++;
+      }
+      out += src.slice(i, j);
+      i = j;
+      canStartRegex = false;
+      continue;
+    }
+
+    // Potential regex literal
+    if (ch === '/' && canStartRegex) {
+      const std = tryScanStandardRegex(src, i);
+      if (std) {
+        out += std.raw;
+        i = std.endIdx;
+        canStartRegex = false;
+        continue;
+      }
+      const repaired = tryScanDoubleEscapedRegex(src, i);
+      if (repaired) {
+        out += repaired.replacement;
+        i = repaired.endIdx;
+        canStartRegex = false;
+        continue;
+      }
+    }
+
+    // Identifier or keyword
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[A-Za-z0-9_$]/.test(src[j])) j++;
+      const word = src.slice(i, j);
+      out += word;
+      i = j;
+      canStartRegex = REGEX_PREFIX_KEYWORDS.has(word);
+      continue;
+    }
+
+    // Number literal
+    if (/[0-9]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[0-9A-Za-z_.]/.test(src[j])) j++;
+      out += src.slice(i, j);
+      i = j;
+      canStartRegex = false;
+      continue;
+    }
+
+    // `++` / `--`
+    if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
+      out += ch + next;
+      i += 2;
+      canStartRegex = false;
+      continue;
+    }
+
+    out += ch;
+    i++;
+    canStartRegex = ch !== ')' && ch !== ']';
+  }
+
+  return out;
 }
 
 export function opBfTx(op, ctx) {

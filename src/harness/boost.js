@@ -598,8 +598,15 @@ function simulateCandidateInCow(candidateText, verifyCtx = {}) {
     };
   }
 
-  if (extracted.parseError || extracted.recovered) {
-    return { valid: false, reward: scored.reward, reason: extracted.parseError || `needed recovery (${extracted.recovered})` };
+  const nonLiftRecovered = extracted.recovered
+    ? extracted.recovered
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => s && !s.includes('lifted inline multi-line'))
+        .join(', ')
+    : '';
+  if (extracted.parseError || nonLiftRecovered) {
+    return { valid: false, reward: scored.reward, reason: extracted.parseError || `needed recovery (${nonLiftRecovered})` };
   }
   if (hasInlineMultilineJsonStrings(text)) {
     return { valid: false, reward: scored.reward, reason: 'inline escaped multi-line JSON string' };

@@ -407,6 +407,68 @@
       </div>
     </div>
 
+    <div class="card" id="live-spec-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <h2 style="margin:0;">⚡ Live Speculation Meta-Params &amp; Acceptance-Length Monitor</h2>
+        <span class="badge offline" id="live-spec-badge">Waiting for live worker</span>
+      </div>
+      <p class="sub" style="margin-top:6px;">
+        Tweak sampling/speculation meta-params in real time during <code>ut-bench --web</code> or <code>baffle --modal --web</code> and watch sliding-window accepted tokens/verify (<code>E[L]</code>) respond immediately over E2EE.
+      </p>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
+        <button type="button" class="live-preset-btn" data-sp='{"temperature":0,"topK":1,"topP":1,"minP":0}'>Greedy T=0</button>
+        <button type="button" class="primary live-preset-btn" data-sp='{"temperature":0.3,"topK":64,"topP":0.95,"minP":0}'>DFlash Peak (T=0.3 · K=64)</button>
+        <button type="button" class="live-preset-btn" data-sp='{"temperature":0.6,"topK":64,"topP":0.95}'>Rollout (T=0.6)</button>
+        <button type="button" class="live-preset-btn" data-sp='{"temperature":1.0,"topP":1.0,"minP":0.005,"topK":-1}'>NemoChonk (T=1.0 · minP=0.005)</button>
+        <button type="button" class="live-preset-btn" data-sp='{"resetBaseline":true}'>⟳ Zero Regime</button>
+        <button type="button" class="live-preset-btn" data-sp='{"clearAll":true}'>↺ Defaults</button>
+      </div>
+      <div class="knob-grid" style="margin-bottom:10px;">
+        <div class="ctrl">
+          <label>Live Temperature <b id="lv-lbl-temp">0.30</b></label>
+          <input type="range" id="lv-temp" min="0" max="1.5" step="0.05" value="0.30" />
+        </div>
+        <div class="ctrl">
+          <label>Live Top-K (<code>0 = full vocab</code>) <b id="lv-lbl-topk">64</b></label>
+          <input type="range" id="lv-topk" min="0" max="128" step="1" value="64" />
+        </div>
+        <div class="ctrl">
+          <label>Live Top-P <b id="lv-lbl-topp">0.95</b></label>
+          <input type="range" id="lv-topp" min="0.10" max="1.00" step="0.02" value="0.95" />
+        </div>
+        <div class="ctrl">
+          <label>Live Min-P <b id="lv-lbl-minp">0.000</b></label>
+          <input type="range" id="lv-minp" min="0" max="0.20" step="0.005" value="0" />
+        </div>
+        <div class="ctrl">
+          <label>Presence Penalty <b id="lv-lbl-pp">0.00</b></label>
+          <input type="range" id="lv-pp" min="0" max="1.5" step="0.05" value="0" />
+        </div>
+        <div class="ctrl">
+          <label>Repetition Penalty <b id="lv-lbl-rep">1.00</b></label>
+          <input type="range" id="lv-rep" min="0.80" max="1.40" step="0.02" value="1.00" />
+        </div>
+      </div>
+      <div class="kpi-grid" style="margin-bottom:10px;">
+        <div class="tile">
+          <div class="k">Window E[L] (~12s)</div>
+          <div class="v" id="lv-win-len">—</div>
+          <div class="d" id="lv-win-rate">waiting for decode…</div>
+        </div>
+        <div class="tile">
+          <div class="k">Post-Tweak Regime E[L]</div>
+          <div class="v" id="lv-reg-len">—</div>
+          <div class="d" id="lv-reg-sub">resets on slider move</div>
+        </div>
+        <div class="tile">
+          <div class="k">GPU Gen &amp; Active Seqs</div>
+          <div class="v" id="lv-tps">—</div>
+          <div class="d" id="lv-reqs">cumulative E[L]: —</div>
+        </div>
+      </div>
+      <canvas id="cv-spec-trend" width="600" height="135"></canvas>
+    </div>
+
     <div class="card">
       <h2>Synthesized Command Lines (Copy &amp; Run)</h2>
       <p class="sub">Exact commands for `baffle` REPL + Live Monitor, `baffle forge eval`, `modal run`, and container-internal `vllm serve`.</p>
@@ -693,6 +755,211 @@ document.querySelectorAll('select, input').forEach((el) => {
   el.addEventListener('change', updateAll);
 });
 
+let lvTrend = [];
+let lvMarkers = [];
+let lvSliderLockUntil = 0;
+let lvDebounce = null;
+let lvSseStarted = false;
+
+function lvSyncSliders(sp, force = false) {
+  if (!sp?.effective || (!force && Date.now() < lvSliderLockUntil)) return;
+  const eff = sp.effective;
+  const setR = (id, lblId, val, fmt) => {
+    const el = document.getElementById(id);
+    const lb = document.getElementById(lblId);
+    if (el && val != null) el.value = String(val);
+    if (lb && val != null) lb.textContent = fmt(val);
+  };
+  setR('lv-temp', 'lv-lbl-temp', eff.temperature, (v) => Number(v).toFixed(2));
+  const kUi = eff.topK == null || eff.topK <= 0 ? 0 : eff.topK;
+  setR('lv-topk', 'lv-lbl-topk', kUi, (v) => (Number(v) <= 0 ? 'full' : String(v)));
+  setR('lv-topp', 'lv-lbl-topp', eff.topP, (v) => Number(v).toFixed(2));
+  setR('lv-minp', 'lv-lbl-minp', eff.minP, (v) => Number(v).toFixed(3));
+  setR('lv-pp', 'lv-lbl-pp', eff.presencePenalty, (v) => Number(v).toFixed(2));
+  setR('lv-rep', 'lv-lbl-rep', eff.repetitionPenalty ?? 1.0, (v) => Number(v).toFixed(2));
+}
+
+function lvRenderMetricsAndChart(hw = {}, modal = null) {
+  const b = document.getElementById('live-spec-badge');
+  if (b && modal) {
+    if (modal.state === 'ready') {
+      b.className = 'badge live';
+      b.textContent = `● ${String(modal.gpu || 'GPU').toUpperCase()} · ${modal.speculative || 'AR'}`;
+    } else {
+      b.className = 'badge offline';
+      b.textContent = `○ Worker ${modal.state || 'detached'}`;
+    }
+  }
+  const wLen = hw?.specWindowAcceptLen ?? hw?.specMeanAcceptLen;
+  const wRate = hw?.specWindowAcceptRate ?? hw?.specAcceptRate;
+  const rLen = hw?.specRegimeAcceptLen;
+  const rRate = hw?.specRegimeAcceptRate;
+  const cLen = hw?.specMeanAcceptLen;
+  const tps = hw?.genWindowTokPerSec ?? hw?.specRegimeTokPerSec;
+
+  document.getElementById('lv-win-len').textContent = wLen != null ? `${Number(wLen).toFixed(2)} tok` : '—';
+  document.getElementById('lv-win-rate').textContent =
+    wRate != null ? `${((wRate > 1 ? wRate : wRate * 100)).toFixed(1)}% draft accept` : 'waiting for decode…';
+  document.getElementById('lv-reg-len').textContent = rLen != null ? `${Number(rLen).toFixed(2)} tok` : '—';
+  document.getElementById('lv-reg-sub').textContent =
+    rRate != null ? `${((rRate > 1 ? rRate : rRate * 100)).toFixed(1)}% accept (${hw?.specRegimeDraftSteps || 0} drafts)` : 'resets on slider move';
+  document.getElementById('lv-tps').textContent = tps ? `${tps} tok/s` : `${hw?.runningReqs ?? 0} active`;
+  document.getElementById('lv-reqs').textContent =
+    `reqs: ${hw?.runningReqs ?? 0} · cum E[L]: ${cLen != null ? Number(cLen).toFixed(2) : '—'}`;
+
+  const cv = document.getElementById('cv-spec-trend');
+  if (!cv) return;
+  const ctx = cv.getContext('2d');
+  const W = cv.width, H = cv.height;
+  ctx.clearRect(0, 0, W, H);
+  const pts = lvTrend.filter((p) => p.winAcceptLen != null || p.cumAcceptLen != null);
+  if (!pts.length) {
+    ctx.fillStyle = '#8ea3c8';
+    ctx.font = '11.5px monospace';
+    ctx.fillText('Live E[L] trend appears automatically once speculative decode steps stream…', 16, H / 2);
+    return;
+  }
+  const maxY = Math.max(4, ...pts.map((p) => Math.max(p.winAcceptLen || 1, p.cumAcceptLen || 1) + 1));
+  const padL = 36, padR = 12, padT = 14, padB = 18;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const xAt = (i) => padL + (pts.length <= 1 ? plotW / 2 : (i / (pts.length - 1)) * plotW);
+  const yAt = (v) => padT + plotH - ((Math.max(1, Math.min(maxY, v)) - 1) / Math.max(1, maxY - 1)) * plotH;
+
+  ctx.strokeStyle = 'rgba(142,163,200,0.16)';
+  ctx.lineWidth = 1;
+  [1, Math.round(maxY / 2), Math.round(maxY)].forEach((gv) => {
+    const y = yAt(gv);
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+    ctx.fillStyle = '#8ea3c8'; ctx.font = '10px monospace';
+    ctx.fillText(`${gv}x`, 4, y + 3);
+  });
+
+  // Dashed cumulative E[L]
+  ctx.strokeStyle = 'rgba(142,163,200,0.55)';
+  ctx.setLineDash([4, 4]);
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  pts.forEach((p, i) => {
+    const v = p.cumAcceptLen ?? p.winAcceptLen ?? 1;
+    if (i === 0) ctx.moveTo(xAt(i), yAt(v)); else ctx.lineTo(xAt(i), yAt(v));
+  });
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Solid sliding-window E[L]
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 2.3;
+  ctx.beginPath();
+  pts.forEach((p, i) => {
+    const v = p.winAcceptLen ?? p.cumAcceptLen ?? 1;
+    if (i === 0) ctx.moveTo(xAt(i), yAt(v)); else ctx.lineTo(xAt(i), yAt(v));
+  });
+  ctx.stroke();
+
+  // Amber regime-tweak markers
+  lvMarkers.forEach((mk) => {
+    const idx = Math.max(0, Math.min(pts.length - 1, (mk.trendIndex || pts.length) - 1));
+    const mx = xAt(idx);
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.moveTo(mx, padT); ctx.lineTo(mx, H - padB); ctx.stroke();
+    ctx.fillStyle = '#fcd34d'; ctx.font = '9.5px monospace';
+    ctx.fillText(String(mk.label || '').slice(0, 20), Math.min(W - 125, mx + 3), padT + 9);
+  });
+}
+
+async function lvPushSpec(payload) {
+  try {
+    const res = await fetch('/api/modal/spec', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const r = await res.json();
+    if (r.ok) {
+      if (r.specParams) lvSyncSliders(r.specParams, Boolean(payload.clearAll || payload.temperature !== undefined && Object.keys(payload).length <= 4));
+      if (Array.isArray(r.trend) && r.trend.length) lvTrend = r.trend;
+      if (Array.isArray(r.markers)) lvMarkers = r.markers;
+      lvRenderMetricsAndChart(r.hw || {});
+    }
+  } catch { /* ignore offline */ }
+}
+
+function initLiveSpecMonitor(st) {
+  if (Array.isArray(st.specTrend)) lvTrend = st.specTrend.slice(-90);
+  if (Array.isArray(st.specMarkers)) lvMarkers = st.specMarkers.slice(-24);
+  if (st.specParams) lvSyncSliders(st.specParams, true);
+  lvRenderMetricsAndChart(st.specSummary || st.modal?.lastHw || {}, st.modal);
+
+  if (lvSseStarted) return;
+  lvSseStarted = true;
+
+  const schedulePush = () => {
+    lvSliderLockUntil = Date.now() + 1800;
+    const rawK = Number(document.getElementById('lv-topk').value);
+    const body = {
+      temperature: Number(document.getElementById('lv-temp').value),
+      topK: rawK <= 0 ? -1 : rawK,
+      topP: Number(document.getElementById('lv-topp').value),
+      minP: Number(document.getElementById('lv-minp').value),
+      presencePenalty: Number(document.getElementById('lv-pp').value),
+      repetitionPenalty: Number(document.getElementById('lv-rep').value),
+    };
+    clearTimeout(lvDebounce);
+    lvDebounce = setTimeout(() => lvPushSpec(body), 180);
+  };
+
+  [['lv-temp', 'lv-lbl-temp', (v) => Number(v).toFixed(2)],
+   ['lv-topk', 'lv-lbl-topk', (v) => (Number(v) <= 0 ? 'full' : String(v))],
+   ['lv-topp', 'lv-lbl-topp', (v) => Number(v).toFixed(2)],
+   ['lv-minp', 'lv-lbl-minp', (v) => Number(v).toFixed(3)],
+   ['lv-pp', 'lv-lbl-pp', (v) => Number(v).toFixed(2)],
+   ['lv-rep', 'lv-lbl-rep', (v) => Number(v).toFixed(2)]].forEach(([id, lid, fmt]) => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.addEventListener('input', () => {
+        document.getElementById(lid).textContent = fmt(el.value);
+        schedulePush();
+      });
+    }
+  });
+
+  document.querySelectorAll('.live-preset-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      try {
+        const pl = JSON.parse(btn.getAttribute('data-sp'));
+        lvSliderLockUntil = 0;
+        lvPushSpec(pl);
+      } catch {}
+    });
+  });
+
+  try {
+    const es = new EventSource('/api/monitor/stream');
+    es.onmessage = (msg) => {
+      try {
+        const ev = JSON.parse(msg.data);
+        if (ev.event === 'hw_telemetry') {
+          lvTrend.push({
+            ts: Date.now(),
+            winAcceptLen: ev.specWindowAcceptLen ?? ev.specMeanAcceptLen ?? null,
+            cumAcceptLen: ev.specMeanAcceptLen ?? null,
+          });
+          if (lvTrend.length > 90) lvTrend.shift();
+          lvRenderMetricsAndChart(ev, { state: 'ready', gpu: ev.gpu || 'gpu', speculative: document.getElementById('live-spec-badge')?.textContent?.split('·')[1]?.trim() || 'spec' });
+        } else if (ev.event === 'spec_regime_changed') {
+          if (ev.marker) {
+            lvMarkers.push({ ...ev.marker, trendIndex: lvTrend.length });
+            if (lvMarkers.length > 24) lvMarkers.shift();
+          }
+          if (ev.specParams) lvSyncSliders(ev.specParams, true);
+          lvRenderMetricsAndChart(ev.hw || {});
+        }
+      } catch {}
+    };
+  } catch {}
+}
+
 // Auto-detect `baffle --port` monitor API to populate trained Forge adapters & live Modal badge!
 (async function probeLocalMonitor() {
   if (location.protocol === 'file:') return;
@@ -714,6 +981,7 @@ document.querySelectorAll('select, input').forEach((el) => {
       } else {
         badge.textContent = `● Monitor Connected (${location.host})`;
       }
+      initLiveSpecMonitor(st);
     }
     if (jobsRes.ok) {
       const { jobs = [] } = await jobsRes.json();

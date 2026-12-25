@@ -469,10 +469,24 @@ describe('Davai UX parity upgrades for Baffle TUI & Agent Web GUI', () => {
       assert.equal(metaOnDisk.name, 'gui-ops');
       assert.equal(metaOnDisk.tabTitle, 'baffle-gui-ops');
 
-      // 5. `findBaffleSession` resolves by session name (`gui-ops` or `baffle-gui-ops`) and `/api/agent/nudge` works when idle
-      const { findBaffleSession } = await import('../src/session/bootstrap.js');
+      // 5. `findBaffleSession` resolves by session name (`gui-ops` or `baffle-gui-ops`), `--resume` replays `session-name` events without TDZ on `sessionObj`, and `/api/agent/nudge` works when idle
+      const { findBaffleSession, createBaffleSession: createResumedSession } = await import('../src/session/bootstrap.js');
       assert.equal(findBaffleSession(tmpHome, 'gui-ops')?.id, sess.id);
       assert.equal(findBaffleSession(tmpHome, 'baffle-gui-ops')?.id, sess.id);
+
+      const resumedNamed = await createResumedSession({
+        cwd: tmpWork,
+        resume: sess.id,
+        fastForTests: true,
+        providerOverride: sess.router.primaryProvider,
+      });
+      try {
+        assert.equal(resumedNamed.name, 'gui-ops');
+        assert.equal(resumedNamed.tabTitle, 'baffle-gui-ops');
+        assert.equal(resumedNamed.resumed?.id, sess.id);
+      } finally {
+        await resumedNamed.teardown('test');
+      }
 
       const nudgeRes = await (
         await fetch(`${srv.url}/api/agent/nudge`, {

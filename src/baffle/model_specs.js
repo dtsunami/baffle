@@ -404,6 +404,25 @@ export function resolveHfModelId(raw = 'deepseek-v4.1-flash') {
   return MODAL_MODEL_ALIASES[s.toLowerCase()] || s;
 }
 
+const SOVEREIGN_OPEN_WEIGHT_SUBSTR_RE =
+  /(?:^|\/)(?:muse-glimmer|muse_glimmer|glimmer-1\.5|muse-spark|inkling-?2|varloop|nemochonk|mistral-?5|qwen4|qwen3(?:\.[568]|-30b|-32b|-next)|ripple-?65b|ricursiveai|arex-?2|ergo(?:-mxfp|-bf16|$)|deepseek-(?:v4|v3|r1|flash)|kimi-k3|gemma-4)(?:\b|[-_])/i;
+
+/**
+ * Return true when `modelId` identifies a sovereign open-weight checkpoint or Modal alias
+ * that cannot be served by proprietary first-party cloud APIs (`anthropic`, `gemini`, `openai`, `grok`).
+ */
+export function isSovereignOpenWeightModel(modelId) {
+  const raw = String(modelId || '').trim();
+  if (!raw) return false;
+  const low = raw.toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(MODAL_MODEL_ALIASES, low)) return true;
+  const resolved = resolveHfModelId(raw).toLowerCase();
+  for (const prof of Object.values(SOVEREIGN_MODEL_PROFILES)) {
+    if (prof.id.toLowerCase() === resolved) return true;
+  }
+  return SOVEREIGN_OPEN_WEIGHT_SUBSTR_RE.test(low) || SOVEREIGN_OPEN_WEIGHT_SUBSTR_RE.test(resolved);
+}
+
 export function getModelSpec(modelId) {
   const resolved = resolveHfModelId(modelId);
   const low = resolved.toLowerCase();

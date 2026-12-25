@@ -43,7 +43,7 @@ import {
   untrackModalAppId,
   stopModalAppsSync,
 } from '../baffle/modal_reaper.js';
-import { extractBfOps, scanBlocks, transpileDsmlToBfOps } from '../harness/parser.js';
+import { extractBfOps, renderCanonicalBfOps, scanBlocks, transpileDsmlToBfOps } from '../harness/parser.js';
 import { DEFAULT_RIPPLE_INSTRUCT_ADAPTER, getModelSpec } from '../baffle/model_specs.js';
 import { scoreCompletion } from './verifier.js';
 import { buildDavaiForgeSystemPrompt } from './flows.js';
@@ -1523,25 +1523,38 @@ export function buildRolloutTasks({
 export function evaluateRolloutCandidate(task, cand) {
   const finishReason = String(cand?.finishReason || 'stop');
   if (finishReason.startsWith('http_') || finishReason.startsWith('err:')) {
+    const errReason = finishReason.split(':', 1)[0];
     return {
       valid: false,
       perfect: false,
+      repaired: false,
+      styleNotes: [],
+      styleOnlyFailure: false,
       reward: -1,
-      reason: finishReason.split(':', 1)[0],
+      reason: errReason,
+      reasons: [errReason],
+      hardReasons: [errReason],
       cleanBody: '',
       thinking: '',
       recoverableError: '',
+      concisenessCost: 0,
     };
   }
   if (finishReason === 'length') {
     return {
       valid: false,
       perfect: false,
+      repaired: false,
+      styleNotes: [],
+      styleOnlyFailure: false,
       reward: 0,
       reason: 'hit_max_tokens_length',
+      reasons: ['hit_max_tokens_length'],
+      hardReasons: ['hit_max_tokens_length'],
       cleanBody: '',
       thinking: '',
       recoverableError: '',
+      concisenessCost: 0,
     };
   }
 
@@ -1549,19 +1562,29 @@ export function evaluateRolloutCandidate(task, cand) {
   const stripped = stripResidualThinkTags(rawText);
   const thinking = sanitizeReasoningContent(String(cand?.thinking || stripped.extractedThink || '').trim());
   let cleanBody = stripped.cleanText.trim();
+  let bodyRewritten = false;
   if (cleanBody.includes('DSML')) {
     const dsmlRes = transpileDsmlToBfOps(cleanBody, { dialect: task.dialect || 'bf_ops' });
-    if (dsmlRes.transpiled) cleanBody = dsmlRes.text;
+    if (dsmlRes.transpiled && dsmlRes.text !== cleanBody) {
+      cleanBody = dsmlRes.text;
+      bodyRewritten = true;
+    }
   }
   if (!cleanBody) {
     return {
       valid: false,
       perfect: false,
+      repaired: false,
+      styleNotes: [],
+      styleOnlyFailure: false,
       reward: 0,
       reason: 'empty_visible_body',
+      reasons: ['empty_visible_body'],
+      hardReasons: ['empty_visible_body'],
       cleanBody: '',
       thinking,
       recoverableError: '',
+      concisenessCost: Math.round(thinking.length * 0.25),
     };
   }
 
@@ -1587,68 +1610,42 @@ export function evaluateRolloutCandidate(task, cand) {
     verifyPostState: task.verifyPostState,
   });
 
-  // Reject 2-line inline `\n` JSON strings on `write`/`replace` RFT candidates (which otherwise slip past
-  // `verifier.js`'s `>= 2` newline threshold and teach the model to inline `\n` on multi-hunk edits!).
-  let hasAnyInlineWriteReplaceNewline = false;
-  if (scored.emittedOps) {
-    const opBlk = scanBlocks(cleanBody).blocks.find((b) => b.kind === 'bf_ops');
-    if (opBlk?.body) {
-      const envLines = [];
-      let inPay = false;
-      for (const ln of opBlk.body.split('\n')) {
-        if (!inPay && /^--(?:baffle|davai):[A-Za-z0-9_.-]+--\s*$/.test(ln)) {
-          inPay = true;
-          continue;
-        }
-        if (inPay && /^--(?:baffle|davai):end--\s*$/.test(ln)) {
-          inPay = false;
-          continue;
-        }
-        if (!inPay) envLines.push(ln);
-      }
-      try {
-        const rawEnv = JSON.parse(envLines.join('\n'));
-        for (const ro of rawEnv?.ops || []) {
-          if (ro?.op === 'write' || ro?.op === 'replace') {
-            for (const k of ['text', 'old', 'new']) {
-              if (typeof ro[k] === 'string' && !ro[k].startsWith('@') && ro[k].includes('\n')) {
-                hasAnyInlineWriteReplaceNewline = true;
-              }
-            }
-            for (const h of ro?.edits || []) {
-              if (
-                (typeof h?.old === 'string' && !h.old.startsWith('@') && h.old.includes('\n')) ||
-                (typeof h?.new === 'string' && !h.new.startsWith('@') && h.new.includes('\n'))
-              ) {
-                hasAnyInlineWriteReplaceNewline = true;
-              }
-            }
-          }
-        }
-      } catch {
-        /* parser already validated */
-      }
-    }
-  }
-  if (hasAnyInlineWriteReplaceNewline && !scored.reasons.some((r) => r.includes('inline escaped multi-line'))) {
-    scored.reasons.push('used inline escaped multi-line JSON string instead of @NAME payload');
-  }
-
+  const hardReasons = Array.isArray(scored.hardReasons)
+    ? scored.hardReasons
+    : Array.isArray(scored.reasons)
+      ? scored.reasons
+      : [];
+  const styleNotes = Array.isArray(scored.styleNotes) ? scored.styleNotes : [];
   const actionMatch = task.requireOps === false ? !scored.emittedOps : Boolean(scored.emittedOps);
-  // In `verifier.js`, perfect 4-part score is `0.40 + 0.30 + 0.30 + 0.10 = 1.10` with 0 reasons & 0 recovery.
+  // Execution-verified perfect gate: `1.10` native canonical (or `>= 1.05` after deterministic style normalization)
+  // with zero hard execution/protocol errors!
   const perfect = Boolean(
     scored.validProtocol &&
       actionMatch &&
       !scored.cotLeak &&
-      !hasAnyInlineWriteReplaceNewline &&
       scored.reward >= 1.05 &&
-      scored.reasons.length === 0,
+      hardReasons.length === 0,
   );
+
+  // When a candidate passed execution after a deterministic procedural normalization (inline `\n` payload lift,
+  // benign delimiter/auto-close recovery, or double-escaped `tx` regex repair), canonicalize `cleanBody` into
+  // `--baffle:p1--` / `--davai:p1--` payload blocks with repaired `tx` code so SFT `chosen` always teaches clean form
+  // while preserving `thinking` (`reasoning_content`) verbatim!
+  if (scored.repaired && Array.isArray(scored.ops) && scored.ops.length > 0) {
+    const { prose } = scanBlocks(cleanBody);
+    const dialect =
+      task.dialect || (cleanBody.includes('```da_ops') ? 'da_ops' : 'bf_ops');
+    const canonicalBody = renderCanonicalBfOps(scored.ops, { dialect, prose });
+    if (canonicalBody !== cleanBody) {
+      cleanBody = canonicalBody;
+      bodyRewritten = true;
+    }
+  }
 
   // Extract a realistic Turn-2 `da_results`/`bf_results` error message if Turn 1 emitted ops that failed sandbox/replace/grep/context-budget checks!
   let recoverableError = '';
-  if (!perfect && scored.emittedOps && scored.reasons.length > 0) {
-    const matchedErr = scored.reasons.find(
+  if (!perfect && scored.emittedOps && hardReasons.length > 0) {
+    const matchedErr = hardReasons.find(
       (r) =>
         r.startsWith('tx execution failed:') ||
         r.startsWith('tx syntax/async error:') ||
@@ -1666,22 +1663,30 @@ export function evaluateRolloutCandidate(task, cand) {
     }
   }
 
+  const styleOnlyFailure = !perfect && hardReasons.length === 0 && styleNotes.length > 0;
+
   return {
     valid: scored.validProtocol && actionMatch,
     perfect,
+    repaired: Boolean(scored.repaired),
+    styleNotes,
+    styleOnlyFailure,
     reward: scored.reward,
-    reason: perfect ? 'ok' : scored.reasons[0] || 'suboptimal_reward',
-    reasons: scored.reasons,
+    reason: perfect ? 'ok' : hardReasons[0] || 'suboptimal_reward',
+    reasons: hardReasons,
+    hardReasons,
     cleanBody,
     thinking,
     recoverableError,
-    ...(cand?.logprobsSidecar ? { logprobsSidecar: cand.logprobsSidecar } : {}),
+    // Only attach token-ID logprob sidecar when visible `cleanBody` was not rewritten by canonicalization,
+    // preserving exact 1:1 vocabulary token-ID alignment (`tokenizer_free = true`)!
+    ...(!bodyRewritten && cand?.logprobsSidecar ? { logprobsSidecar: cand.logprobsSidecar } : {}),
     concisenessCost: cleanBody.length + Math.round(thinking.length * 0.25),
   };
 }
 
 /**
- * Select the shortest `1.10` execution-verified winner (`sftRow`), optional on-policy preference pair (`dpoPair`),
+ * Select the shortest execution-verified winner (`sftRow`), optional on-policy preference pair (`dpoPair`),
  * optional Turn-2 recovery seed (`recoveryTask`), and optional opt-in Shared-CoT minimal synthetic correction
  * (`syntheticCorrection`) across $K$ rollouts of `task`.
  */
@@ -1699,16 +1704,28 @@ export function selectBestRolloutForTask(
     .sort((a, b) => {
       // On thinking rows (`enable_thinking !== false`), prefer winners that actually emitted a clean `<think>` trace
       if (!wantZeroCot) {
-        const aHasCot = a.ev.thinking.length > 0 ? 0 : 1;
-        const bHasCot = b.ev.thinking.length > 0 ? 0 : 1;
+        const aHasCot = (a.ev.thinking?.length || 0) > 0 ? 0 : 1;
+        const bHasCot = (b.ev.thinking?.length || 0) > 0 ? 0 : 1;
         if (aHasCot !== bHasCot) return aHasCot - bHasCot;
       }
+      // Prefer natively canonical (`1.10`, zero style repairs) over harness-normalized (`1.05`) when both exist
+      const aRep = a.ev.repaired ? 1 : 0;
+      const bRep = b.ev.repaired ? 1 : 0;
+      if (aRep !== bRep) return aRep - bRep;
       return a.ev.concisenessCost - b.ev.concisenessCost;
     });
 
+  // Never include style-only defects in DPO `losers` — DPO only contrasts genuine hard/semantic execution failures!
   const losers = evaluated
     .map((ev, idx) => ({ ev, raw: candidates[idx], idx }))
-    .filter((x) => !x.ev.perfect && x.ev.cleanBody.length > 0 && x.ev.reward <= 0.85);
+    .filter(
+      (x) =>
+        !x.ev.perfect &&
+        !x.ev.styleOnlyFailure &&
+        (x.ev.hardReasons?.length || 0) > 0 &&
+        (x.ev.cleanBody?.length || 0) > 0 &&
+        x.ev.reward <= 0.85,
+    );
 
   // When `0/K` on-policy candidates solve a blind-spot task (`implicit-tx`, `:nocot` prose convergence,
   // `regex-grep`, `multihunk`, `grounded-spec`, or `tx-sandbox-recovery`), verify & rescue with `canonicalFallback`

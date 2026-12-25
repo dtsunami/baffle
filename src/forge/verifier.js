@@ -21,7 +21,7 @@ import vm from 'node:vm';
 import { scanBlocks, extractBfOps } from '../harness/parser.js';
 import { normalizeBfBatch, simulateReplaceContent } from '../harness/planner.js';
 import { Sandbox } from '../harness/sandbox.js';
-import { evaluateBfTx, TOMBSTONE } from '../harness/tx.js';
+import { evaluateBfTx, repairDoubleEscapedRegexLiterals, TOMBSTONE } from '../harness/tx.js';
 import { scanForRawSecrets } from '../baffle/leak_guard.js';
 
 export const VENDOR_TOOL_BLEED_RE =
@@ -281,17 +281,34 @@ export function verifyTxCodePayload(code) {
     return { ok: false, hard: true, reason: 'tx "code" is empty' };
   }
 
+  let effectiveCode = code;
+  let repairedCode;
   try {
-    new vm.Script(`'use strict';\n(function() {\n${code}\n})()`, { filename: 'verify-tx.js' });
+    new vm.Script(`'use strict';\n(function() {\n${effectiveCode}\n})()`, { filename: 'verify-tx.js' });
   } catch (err) {
-    return {
-      ok: false,
-      hard: true,
-      reason: `tx syntax/async error: ${err.message}`,
-    };
+    const candidate = repairDoubleEscapedRegexLiterals(effectiveCode);
+    if (candidate !== effectiveCode) {
+      try {
+        new vm.Script(`'use strict';\n(function() {\n${candidate}\n})()`, { filename: 'verify-tx.js' });
+        effectiveCode = candidate;
+        repairedCode = candidate;
+      } catch {
+        return {
+          ok: false,
+          hard: true,
+          reason: `tx syntax/async error: ${err.message}`,
+        };
+      }
+    } else {
+      return {
+        ok: false,
+        hard: true,
+        reason: `tx syntax/async error: ${err.message}`,
+      };
+    }
   }
 
-  const skeleton = stripJsStringsAndComments(code);
+  const skeleton = stripJsStringsAndComments(effectiveCode);
 
   if (/\b(?:async\s+function|\bawait\b)/.test(skeleton)) {
     return {
@@ -326,7 +343,18 @@ export function verifyTxCodePayload(code) {
     };
   }
 
-  return { ok: true, hard: false, reason: 'ok' };
+  return {
+    ok: true,
+    hard: false,
+    reason: 'ok',
+    ...(repairedCode
+      ? {
+          repaired: true,
+          repairedCode,
+          styleNote: 'repaired double-escaped regex literal in tx payload',
+        }
+      : {}),
+  };
 }
 
 /**
@@ -342,7 +370,7 @@ function verifyTxAgainstFiles(op, files) {
       fs.writeFileSync(full, body, 'utf8');
     }
     const sandbox = new Sandbox({ cwd: tmpDir });
-    const { staged, rawReturn } = evaluateBfTx(op, {
+    const { staged, rawReturn, repairedCode } = evaluateBfTx(op, {
       sandbox,
       vault: { unlocked: true, has: () => true },
       txState: {},
@@ -359,6 +387,7 @@ function verifyTxAgainstFiles(op, files) {
       ok: true,
       postFiles,
       rawReturnStr: typeof rawReturn === 'string' ? rawReturn : JSON.stringify(rawReturn ?? null),
+      ...(repairedCode ? { repairedCode } : {}),
     };
   } catch (err) {
     return { ok: false, error: err.message, postFiles: files, rawReturnStr: '' };
@@ -505,18 +534,40 @@ export function scoreCompletion(completionText, ctx = {}) {
     return finalizeScore(breakdown, reasons, { validProtocol: false, emittedOps: true, cotLeak });
   }
 
-  // Passed single fenced envelope + schema! (+0.40, deduction if auto-repair or CoT tag leak occurred)
-  breakdown.envelopeSchema = cotLeak ? 0.15 : extracted.recovered ? 0.25 : 0.4;
-  if (extracted.recovered) {
-    reasons.push(`needed parser recovery (${extracted.recovered})`);
+  const styleNotes = [];
+  const recParts = extracted.recovered
+    ? extracted.recovered
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [];
+  const HARD_RECOVERY_RE = /^(?:deduped \d+ duplicate|restarted after aborted repeated-op|aborted repeated-op|discarded malformed duplicate)/i;
+  const hardRecParts = recParts.filter((p) => HARD_RECOVERY_RE.test(p));
+  const styleRecParts = recParts.filter((p) => !HARD_RECOVERY_RE.test(p));
+  const liftedInlineByParser = styleRecParts.some((p) => p.includes('lifted inline multi-line'));
+  const hasRawInlineMultiline = hasInlineMultilineJsonStrings(singleBlock.body) || liftedInlineByParser;
+
+  if (hardRecParts.length > 0) {
+    reasons.push(`needed parser recovery (${hardRecParts.join(', ')})`);
+  }
+  for (const sr of styleRecParts) {
+    styleNotes.push(sr);
+  }
+  if (hasRawInlineMultiline && !liftedInlineByParser) {
+    styleNotes.push('lifted inline multi-line JSON string to @NAME payload');
   }
 
-  // 2. Payload block discipline (+0.30)
-  if (!hasInlineMultilineJsonStrings(singleBlock.body) && !extracted.recovered) {
-    breakdown.payloadDiscipline = 0.3;
-  } else {
-    reasons.push('used inline escaped multi-line JSON string instead of @NAME payload');
-  }
+  // Passed single fenced envelope + schema! (+0.40 native, 0.35 capped deduction on benign style repair, 0.25 on hard recovery)
+  breakdown.envelopeSchema = cotLeak
+    ? 0.15
+    : hardRecParts.length > 0
+      ? 0.25
+      : styleNotes.length > 0
+        ? 0.35
+        : 0.4;
+
+  // 2. Payload block discipline (+0.30 — normalized payloads resolve cleanly; raw inline multiline tracked via `hasInlineMultiline` + `styleNotes`)
+  breakdown.payloadDiscipline = hardRecParts.length > 0 && hasRawInlineMultiline ? 0 : 0.3;
 
   // 3. Workspace truth, byte-exact `replace`, `tx` Code-Mode execution, anti-repetition & context-budget discipline (+0.30)
   let workingFiles = { ...files };
@@ -525,6 +576,7 @@ export function scoreCompletion(completionText, ctx = {}) {
   let allToolSemanticsValid = true;
   let totalReplaceHunks = 0;
   let txExecOutputs = '';
+  let txCodeRepaired = false;
   const serializedOpsContent = JSON.stringify(norm.ops);
 
   if (extracted.recovered && /deduped \d+ duplicate/.test(extracted.recovered)) {
@@ -632,6 +684,13 @@ export function scoreCompletion(completionText, ctx = {}) {
         reasons.push(txStatic.reason);
         break;
       }
+      if (txStatic.repairedCode) {
+        op.code = txStatic.repairedCode;
+        txCodeRepaired = true;
+        if (txStatic.styleNote && !styleNotes.includes(txStatic.styleNote)) {
+          styleNotes.push(txStatic.styleNote);
+        }
+      }
       if (ctx.forbidFileMutations && fileKeys.length === 0) {
         const txSkel = stripJsStringsAndComments(op.code);
         if (/\b(?:write|replace|replaceAll|remove|move)\s*\(/.test(txSkel)) {
@@ -645,6 +704,13 @@ export function scoreCompletion(completionText, ctx = {}) {
           allToolSemanticsValid = false;
           reasons.push(`tx execution failed: ${txRun.error}`);
         } else {
+          if (txRun.repairedCode) {
+            op.code = txRun.repairedCode;
+            txCodeRepaired = true;
+            if (!styleNotes.includes('repaired double-escaped regex literal in tx payload')) {
+              styleNotes.push('repaired double-escaped regex literal in tx payload');
+            }
+          }
           if (ctx.forbidFileMutations) {
             const postKeys = Object.keys(txRun.postFiles);
             const didMutate =
@@ -819,6 +885,10 @@ export function scoreCompletion(completionText, ctx = {}) {
     }
   }
 
+  if (!cotLeak && hardRecParts.length === 0 && (styleNotes.length > 0 || txCodeRepaired)) {
+    breakdown.envelopeSchema = 0.35;
+  }
+
   if (allPathsValid && allToolSemanticsValid) {
     breakdown.replaceExact = 0.3;
   }
@@ -840,6 +910,9 @@ export function scoreCompletion(completionText, ctx = {}) {
     emittedTx,
     emittedShard,
     cotLeak,
+    hasInlineMultiline: Boolean(hasRawInlineMultiline),
+    repaired: Boolean(styleNotes.length > 0 || txCodeRepaired),
+    styleNotes,
     ops: norm.ops,
   });
 }
@@ -867,9 +940,14 @@ function finalizeScore(breakdown, reasons, meta) {
             breakdown.sentinelHygiene
           ).toFixed(4),
         );
+  const styleNotes = Array.isArray(meta?.styleNotes) ? meta.styleNotes : [];
   return {
     reward: raw,
+    hasInlineMultiline: false,
+    repaired: false,
     ...meta,
+    styleNotes,
+    hardReasons: reasons,
     breakdown,
     reasons,
   };

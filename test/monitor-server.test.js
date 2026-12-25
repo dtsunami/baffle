@@ -224,4 +224,134 @@ describe('monitor_server & CLI --port / --host flags', () => {
       iso.dispose();
     }
   });
+
+  it('attaches to active_modal_worker.json (e.g. ut-bench --web), pushes E2EE /api/modal/spec updates, and tracks sliding-window E[L]', async () => {
+    const http = await import('node:http');
+    const { generateX25519Keypair, openSealed, aeadEncrypt } = await import('../src/vault/secretbox.js');
+    const { writeActiveModalWorkerFile, removeActiveModalWorkerFile } = await import('../src/baffle/modal_ephemeral.js');
+    const { parseUtBenchArgs } = await import('../src/forge/ultraterminal.js');
+
+    const utArgs = parseUtBenchArgs(['--suite', 'smoke5', '--web']);
+    expect(utArgs.port).toBe(45960);
+    const utPortArgs = parseUtBenchArgs(['--suite', 'smoke5', '--port', '45991']);
+    expect(utPortArgs.port).toBe(45991);
+
+    const iso = isolatedHome();
+    const workerKp = await generateX25519Keypair();
+    let lastSpecUpdates = null;
+    let draftSteps = 100;
+    let draftToks = 1500;
+    let acceptedToks = 1120;
+
+    const fakeModalWorker = http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const pt = await openSealed(body, workerKp.publicKey, workerKp.privateKey);
+      const inner = JSON.parse(pt.toString('utf8'));
+      const replyKey = Buffer.from(inner.replyKey, 'base64');
+
+      if (req.url === '/e2ee/spec_control') {
+        lastSpecUpdates = inner.updates;
+        draftSteps += 20;
+        draftToks += 300;
+        acceptedToks += inner.updates.temperature === 0 ? 285 : 190;
+        const hw = {
+          specDraftSteps: draftSteps,
+          specDraftTokens: draftToks,
+          specAcceptedTokens: acceptedToks,
+          specAcceptRate: +(acceptedToks / draftToks).toFixed(3),
+          specMeanAcceptLen: +(1 + acceptedToks / draftSteps).toFixed(2),
+          specWindowAcceptRate: inner.updates.temperature === 0 ? 0.95 : 0.633,
+          specWindowAcceptLen: inner.updates.temperature === 0 ? 15.25 : 10.5,
+          specRegimeDraftSteps: 20,
+          specRegimeAcceptRate: inner.updates.temperature === 0 ? 0.95 : 0.633,
+          specRegimeAcceptLen: inner.updates.temperature === 0 ? 15.25 : 10.5,
+          genWindowTokPerSec: 812.4,
+          runningReqs: 24,
+          specOverrides: { seq: 1, temperature: inner.updates.temperature, top_k: inner.updates.topK },
+        };
+        const ackBuf = Buffer.from(JSON.stringify({ ok: true, specOverrides: hw.specOverrides, hw }));
+        const env = await aeadEncrypt(ackBuf, replyKey, 'baffle-spec-ctl:0', 0);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(env));
+        return;
+      }
+
+      if (req.url === '/e2ee/telemetry') {
+        const hw = {
+          specDraftSteps: draftSteps,
+          specDraftTokens: draftToks,
+          specAcceptedTokens: acceptedToks,
+          specAcceptRate: +(acceptedToks / draftToks).toFixed(3),
+          specMeanAcceptLen: +(1 + acceptedToks / draftSteps).toFixed(2),
+          specWindowAcceptLen: 12.2,
+          specWindowAcceptRate: 0.746,
+          runningReqs: 24,
+        };
+        const env = await aeadEncrypt(Buffer.from(JSON.stringify(hw)), replyKey, 'baffle-telemetry:0', 0);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(env));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise((r) => fakeModalWorker.listen(0, '127.0.0.1', r));
+    const wPort = fakeModalWorker.address().port;
+    const workerUrl = `http://127.0.0.1:${wPort}`;
+
+    let mon = null;
+    try {
+      writeActiveModalWorkerFile(
+        {
+          url: workerUrl,
+          pubkeyBase64: Buffer.from(workerKp.publicKey).toString('base64'),
+          model: 'meta-models/Muse-Glimmer-1.5-30B',
+          lora: 'muse_glimmer_30b_bf_ops_v3',
+          servingMerged: true,
+          speculative: 'dflash(k=15)',
+          gpu: '1xb200',
+          gpuLabel: '1x B200 (180 GiB)',
+          maxModelLen: 262144,
+          pid: process.pid,
+        },
+        iso.home,
+      );
+
+      // Start standalone monitor server (zero local session, simulating `ut-bench --web` or sidecar GUI)
+      mon = await startMonitorServer({ host: '127.0.0.1', port: 0, home: iso.home });
+      const authHdr = mon.authHeaders;
+
+      const initSpec = await (await fetch(`${mon.url}/api/modal/spec`, { headers: authHdr })).json();
+      expect(initSpec.ok).toBe(true);
+      expect(initSpec.attached).toBe(true);
+      expect(initSpec.externalWorker).toBe(true);
+      expect(initSpec.modal.speculative).toBe('dflash(k=15)');
+      expect(initSpec.hw.specWindowAcceptLen).toBe(12.2);
+
+      // Push real-time Greedy T=0 speculation tweak from GUI -> E2EE Modal container
+      const upd = await (
+        await fetch(`${mon.url}/api/modal/spec`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', ...authHdr },
+          body: JSON.stringify({ temperature: 0, topK: 1, topP: 1.0 }),
+        })
+      ).json();
+      expect(upd.ok).toBe(true);
+      expect(upd.remoteApplied).toBe(true);
+      expect(lastSpecUpdates).toEqual({ temperature: 0, topK: 1, topP: 1.0 });
+      expect(upd.specParams.effective.temperature).toBe(0);
+      expect(upd.specParams.effective.topK).toBe(1);
+      expect(upd.hw.specRegimeAcceptLen).toBe(15.25);
+      expect(upd.markers.length).toBe(1);
+      expect(upd.markers[0].label).toContain('T=0');
+    } finally {
+      removeActiveModalWorkerFile({ workerUrl }, iso.home);
+      await mon?.close();
+      await new Promise((r) => fakeModalWorker.close(() => r()));
+      iso.dispose();
+    }
+  });
 });

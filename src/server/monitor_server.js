@@ -22,7 +22,8 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { resolveBaffleHome, listBaffleSessions } from '../session/bootstrap.js';
 import { stripBfOpsForDisplay } from '../harness/parser.js';
-import { listForgeJobs, summarizeForgeTelemetry } from '../forge/client.js';
+import { listForgeJobs, summarizeForgeTelemetry, pushForgeControl } from '../forge/client.js';
+import { ModalEphemeralManager, readActiveModalWorkerFile } from '../baffle/modal_ephemeral.js';
 import { AdversarialSwitchboard } from '../channels/voice/switchboard.js';
 import { autoProvisionVoipms, rankVoipmsPops } from '../channels/voice/voipms_onboarding.js';
 import {
@@ -499,8 +500,38 @@ export async function startMonitorServer({
   /** @type {Set<import('node:http').ServerResponse>} */
   const sseClients = new Set();
   const recentRing = [];
+  const specTrendRing = [];
+  const specRegimeMarkers = [];
   let pollTimer = null;
   let unsubModal = null;
+  let externalModalManager = null;
+  let externalAttachedUrl = '';
+  let unsubExternalModal = null;
+
+  const recordSpecTelemetryTick = (hw, source = 'poll') => {
+    if (!hw || typeof hw !== 'object') return;
+    const winLen = hw.specWindowAcceptLen ?? hw.specMeanAcceptLen ?? null;
+    const cumLen = hw.specMeanAcceptLen ?? null;
+    const winRate = hw.specWindowAcceptRate ?? hw.specAcceptRate ?? null;
+    const cumRate = hw.specAcceptRate ?? null;
+    specTrendRing.push({
+      ts: Date.now(),
+      source,
+      winAcceptLen: winLen,
+      cumAcceptLen: cumLen,
+      regimeAcceptLen: hw.specRegimeAcceptLen ?? null,
+      winAcceptRate: winRate,
+      cumAcceptRate: cumRate,
+      regimeAcceptRate: hw.specRegimeAcceptRate ?? null,
+      tokPerSec: hw.genWindowTokPerSec ?? hw.specRegimeTokPerSec ?? null,
+      runningReqs: hw.runningReqs ?? 0,
+      kvUsagePct: hw.kvUsagePct ?? 0,
+      prefixHitPct: hw.prefixHitPct ?? 0,
+      draftSteps: hw.specDraftSteps ?? 0,
+      seq: hw.specOverrides?.seq ?? 0,
+    });
+    if (specTrendRing.length > 120) specTrendRing.shift();
+  };
 
   const broadcast = (eventObj) => {
     const payload = { ts: Date.now(), ...eventObj };
@@ -819,6 +850,11 @@ export async function startMonitorServer({
     if (typeof sess?.modalManager?.onTelemetry !== 'function') return;
     unsubModal?.();
     unsubModal = sess.modalManager.onTelemetry((ev) => {
+      if (ev.event === 'hw_telemetry') {
+        recordSpecTelemetryTick(ev, 'poll');
+      } else if (ev.event === 'turn_complete' && ev.hw) {
+        recordSpecTelemetryTick(ev.hw, 'turn');
+      }
       broadcast(ev);
       if (ev.event === 'token_tick') {
         if (!activeTurnT0) activeTurnT0 = performance.now();
@@ -871,14 +907,57 @@ export async function startMonitorServer({
       }
     });
 
-    if (pollTimer) clearInterval(pollTimer);
-    pollTimer = setInterval(() => {
-      if (sess.modalManager?.isReady?.() && sseClients.size > 0) {
-        sess.modalManager.sampleHardwareTelemetry().catch(() => {});
-      }
-    }, 1200);
-    pollTimer.unref?.();
   };
+
+  const resolveLiveModalManager = () => {
+    if (session?.modalManager?.isReady?.()) {
+      return session.modalManager;
+    }
+    const discovered = readActiveModalWorkerFile(home);
+    if (discovered?.url && discovered?.pubkeyBase64) {
+      if (!externalModalManager || externalAttachedUrl !== discovered.url) {
+        unsubExternalModal?.();
+        externalModalManager = new ModalEphemeralManager({
+          defaultModel: discovered.model || 'muse-glimmer-1.5-30b',
+          defaultGpu: discovered.gpu || '1xb200',
+        });
+        externalModalManager.attachEndpoint({
+          url: discovered.url,
+          pubkeyBase64: discovered.pubkeyBase64,
+          model: discovered.model,
+          gpu: discovered.gpu || '1xb200',
+          lora: discovered.lora || null,
+          speculative: discovered.speculative || null,
+          servingMerged: discovered.servingMerged,
+          maxModelLen: discovered.maxModelLen,
+        });
+        externalAttachedUrl = discovered.url;
+        unsubExternalModal = externalModalManager.onTelemetry((ev) => {
+          if (ev.event === 'hw_telemetry') {
+            recordSpecTelemetryTick(ev, 'external-poll');
+          }
+          broadcast({ ...ev, externalWorker: true });
+        });
+      }
+      return externalModalManager;
+    }
+    if (externalModalManager) {
+      unsubExternalModal?.();
+      unsubExternalModal = null;
+      externalModalManager = null;
+      externalAttachedUrl = '';
+    }
+    return session?.modalManager || null;
+  };
+
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(() => {
+    const activeMgr = resolveLiveModalManager();
+    if (activeMgr?.isReady?.() && sseClients.size > 0) {
+      activeMgr.sampleHardwareTelemetry().catch(() => {});
+    }
+  }, 1200);
+  pollTimer.unref?.();
 
   if (session) attachSession(session);
 
@@ -1468,10 +1547,13 @@ export async function startMonitorServer({
           'cache-control': 'no-cache, no-transform',
           connection: 'keep-alive',
         });
+        const liveMgr = resolveLiveModalManager();
         const hello = {
           event: 'hello',
           sessionActive: Boolean(session),
-          modal: session?.modalManager?.status() || { state: 'detached' },
+          modal: liveMgr?.status?.() || { state: 'detached' },
+          specTrend: specTrendRing.slice(-60),
+          specMarkers: specRegimeMarkers.slice(-20),
           forgeJobsCount: listForgeJobs(home).length,
         };
         res.write(`data: ${JSON.stringify(hello)}\n\n`);
@@ -1480,12 +1562,17 @@ export async function startMonitorServer({
         }
         sseClients.add(res);
         req.on('close', () => sseClients.delete(res));
+        if (liveMgr?.isReady?.()) {
+          liveMgr.sampleHardwareTelemetry().catch(() => {});
+        }
         return;
       }
 
       if (req.method === 'GET' && pathname === '/api/monitor/status') {
         const jobs = listForgeJobs(home);
         const sessions = listBaffleSessions(home).slice(0, 15);
+        const liveMgr = resolveLiveModalManager();
+        const modalStatus = liveMgr?.status?.() || { state: 'detached' };
         const body = {
           ok: true,
           home,
@@ -1500,13 +1587,100 @@ export async function startMonitorServer({
                 txStateKeys: session.agent?.txSnapshot ? session.agent.txSnapshot().stateKeys : [],
               }
             : null,
-          modal: session?.modalManager?.status() || { state: 'detached' },
-          specSummary: session?.modalManager?.status()?.lastHw || null,
+          modal: modalStatus,
+          specSummary: modalStatus.lastHw || null,
+          specParams: modalStatus.specParams || null,
+          specTrend: specTrendRing.slice(-60),
+          specMarkers: specRegimeMarkers.slice(-20),
           forgeJobs: jobs.slice(0, 12).map(({ dir: _d, ...rest }) => rest),
           recentSessions: sessions.map(({ dir: _d, ...rest }) => rest),
         };
         res.writeHead(200, { 'content-type': MIME['.json'] });
         res.end(JSON.stringify(body));
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/modal/spec') {
+        const liveMgr = resolveLiveModalManager();
+        if (liveMgr?.isReady?.() && !liveMgr.lastHw) {
+          await liveMgr.sampleHardwareTelemetry().catch(() => {});
+        }
+        const mSt = liveMgr?.status?.() || { state: 'detached' };
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            attached: Boolean(liveMgr?.isReady?.()),
+            externalWorker: Boolean(liveMgr && liveMgr === externalModalManager),
+            modal: mSt,
+            specParams: mSt.specParams || null,
+            hw: mSt.lastHw || null,
+            trend: specTrendRing.slice(-90),
+            markers: specRegimeMarkers.slice(-24),
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/modal/spec') {
+        const body = await readJsonBody(req);
+        const liveMgr = resolveLiveModalManager();
+        if (!liveMgr) {
+          res.writeHead(404, { 'content-type': MIME['.json'] });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              error: 'No active Modal worker or Baffle session found — launch `baffle --modal`, `baffle serve`, or `baffle forge ut-bench` first.',
+            }),
+          );
+          return;
+        }
+        const ack = await liveMgr.updateSpecControl(body);
+        if (ack.hw) {
+          recordSpecTelemetryTick(ack.hw, 'spec-control');
+        }
+        const eff = ack.specParams?.effective || {};
+        const labelParts = [];
+        if (body.clearAll || body.resetOverrides) labelParts.push('reset->defaults');
+        else {
+          if (body.temperature !== undefined || body.temp !== undefined) labelParts.push(`T=${eff.temperature}`);
+          if (body.topK !== undefined || body.top_k !== undefined) labelParts.push(`topK=${eff.topK}`);
+          if (body.topP !== undefined || body.top_p !== undefined) labelParts.push(`topP=${eff.topP}`);
+          if (body.minP !== undefined || body.min_p !== undefined) labelParts.push(`minP=${eff.minP}`);
+          if (body.typicalP !== undefined || body.typical_p !== undefined) labelParts.push(`typP=${eff.typicalP}`);
+          if (body.presencePenalty !== undefined || body.presence_penalty !== undefined) labelParts.push(`pp=${eff.presencePenalty}`);
+          if (body.repetitionPenalty !== undefined || body.repetition_penalty !== undefined) labelParts.push(`rep=${eff.repetitionPenalty}`);
+          if (body.reasoningEffort !== undefined || body.reasoning_effort !== undefined) labelParts.push(`eff=${eff.reasoningEffort}`);
+          if (!labelParts.length && (body.resetBaseline || body.reset_baseline)) labelParts.push('baseline-reset');
+        }
+        const marker = {
+          ts: Date.now(),
+          seq: ack.specParams?.seq ?? 0,
+          label: labelParts.join(' · ') || 'spec-update',
+          effective: eff,
+          trendIndex: specTrendRing.length,
+        };
+        specRegimeMarkers.push(marker);
+        if (specRegimeMarkers.length > 32) specRegimeMarkers.shift();
+        broadcast({
+          event: 'spec_regime_changed',
+          marker,
+          specParams: ack.specParams,
+          hw: ack.hw || null,
+          remoteApplied: ack.remoteApplied,
+        });
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            remoteApplied: ack.remoteApplied,
+            specParams: ack.specParams,
+            hw: ack.hw || null,
+            marker,
+            trend: specTrendRing.slice(-90),
+            markers: specRegimeMarkers.slice(-24),
+          }),
+        );
         return;
       }
 
@@ -1576,6 +1750,16 @@ export async function startMonitorServer({
         });
         res.writeHead(200, { 'content-type': MIME['.json'] });
         res.end(JSON.stringify({ ok: true, jobs }));
+        return;
+      }
+      if (req.method === 'POST' && pathname.startsWith('/api/forge/jobs/') && pathname.endsWith('/control')) {
+        const subPath = pathname.slice('/api/forge/jobs/'.length, -'/control'.length);
+        const jid = path.basename(decodeURIComponent(subPath));
+        const body = await readJsonBody(req);
+        const ack = await pushForgeControl(jid, body);
+        broadcast({ event: 'forge_control_pushed', jobId: jid, control: ack });
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, jobId: jid, control: ack }));
         return;
       }
       if (req.method === 'GET' && pathname.startsWith('/api/forge/jobs/')) {
@@ -2114,7 +2298,8 @@ export async function startMonitorServer({
         ]);
         const hyd = (s) => (session.sanitizer ? session.sanitizer.hydrate(String(s ?? ''), { includeVault: false }) : String(s ?? ''));
         const ctx = analyzeSessionContext(session);
-        const mSt = session.modalManager?.status?.() || {};
+        const liveMgr = resolveLiveModalManager();
+        const mSt = liveMgr?.status?.() || session.modalManager?.status?.() || {};
 
         // Load persisted transcript entries (keeping `paste` entries strictly sentinel-redacted!)
         const transcriptItems = [];
@@ -2210,7 +2395,11 @@ export async function startMonitorServer({
               thinkBudget: mSt.thinkBudgetTokens ?? session.cfg?.thinkBudget ?? null,
               maxTokens: mSt.maxTokensOverride ?? session.cfg?.maxTokens ?? 16384,
             },
+            modal: mSt,
             specSummary: mSt.lastHw || null,
+            specParams: mSt.specParams || null,
+            specTrend: specTrendRing.slice(-90),
+            specMarkers: specRegimeMarkers.slice(-24),
             context: {
               ...ctx,
               segments: (ctx.segments || []).map((s) => ({
@@ -2628,6 +2817,7 @@ export async function startMonitorServer({
       unsubAgent?.();
       unsubSessionName?.();
       unsubModal?.();
+      unsubExternalModal?.();
       unsubForge?.();
       unsubSwitchboard?.();
       for (const c of sseClients) {

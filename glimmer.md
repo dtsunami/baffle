@@ -87,3 +87,128 @@ with  bf16 it takes ~56G but omg it just smoked other small models on my ultrate
    📎 artifact #3 [python] (4 lines · Ctrl+A or /copy 3)
    📎 artifact #4 [powershell] (36 lines · Ctrl+A or /copy 4)
  last turn #24: 105.7 tok/s (peak 242) · 9921 tok in 124.9s · ttft 31.12s  ▆▇▄▆█▆▆▃▆▆▅█▇▆▆▆        
+
+
+┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ BAFFLE FORGE × ULTRATERMINAL — AIR-GAPPED OPEN-WEIGHT LEADERBOARD (bf_ops + CoW tx + block_network=True)                                 │
+├──────────────────────────────────────┬────────────────────┬──────────┬──────────┬──────────┬────────┬──────────┬────────┬────────────┤
+│ Model                                │ Tag                │ GPU      │ Det Pass │ Overall  │ Void % │ Med Turn │ OutTok │ GPU Cost   │
+├──────────────────────────────────────┼────────────────────┼──────────┼──────────┼──────────┼────────┼──────────┼────────┼────────────┤
+│ meta-models/Muse-Glimmer-1.5-30B     │ harvest-glimmer-v2 │ 1xb200   │    99.4% │    99.4% │   0.0% │        9 │   2987 │      $1.32 │
+└──────────────────────────────────────┴────────────────────┴──────────┴──────────┴──────────┴────────┴──────────┴────────┴────────────┘
+
+   node .\bin\baffle.js forge ut-bench `
+     -m muse-glimmer-1.5-30b@1xb200 `
+     --base `
+     --manifest .\eval_sweep\ultraterminal\ut_hard_probe_full.jsonl `
+     --temp 0.3 `
+     --concurrency 24 `
+     --tag probe-glimmer-hardfull-t03
+
+   python -c "import json; from pathlib import Path; p=Path('eval_sweep/ultraterminal'); rows=[json.loads(l) for l in p.joinpath('ut_hard_probe_full.jsonl').read_text('utf-8').splitlines() if l.strip()]; picks=[next(r for r in rows if r['pool']=='mimo_code'), next(r for r in rows if r['task_id']=='rtl-watchdog-timer-irq')]; out=p.joinpath('ut_oracle_check_mimo_rtl.jsonl'); out.write_text('\n'.join(json.dumps(r) for r in picks)+'\n','utf-8'); print('wrote:', [r['task_id'] for r in picks])"
+
+
+## daily driver --> eval/RL
+
+OK, I am thinking I want the daily driver model to geenerate scenarios automatically(so store the accessed files and file stats and diffs across session for replay or ff). I think this is a key feature we want for baffle, we should auto harvest the sessions from whatever model and then have a harvest that will extract the rollout, we need this! It will enable any engineer to develop a dataset that will fine tune the model to her workstyle!
+
+
+   # 1. Finish Glimmer 1.5's true baseline + SFT harvest on the 76 fixed mimo_code (65) + RTL (11) tasks (~$1.10 on 1xB200)
+   .\.venv\Scripts\python.exe -c "import json, pathlib; p=pathlib.Path('eval_sweep/ultraterminal'); rows=[json.loads(l) for l in 
+ p.joinpath('ut_hard_probe_full.jsonl').read_text('utf-8').splitlines() if l.strip()]; sub=[r for r in rows if r.get('pool')=='mimo_code' or 
+ r.get('_meta',{}).get('tb4_domain')=='Hardware']; out=p.joinpath('ut_mimo_and_rtl_76.jsonl'); out.write_text('\n'.join(json.dumps(r) for r in sub)+'\n','utf-8'); print('wrote', len(sub), 
+ 'tasks ->', out)"
+
+   node .\bin\baffle.js forge ut-bench `
+     -m muse-glimmer-1.5-30b@1xb200 `
+     --base `
+     --manifest .\eval_sweep\ultraterminal\ut_mimo_and_rtl_76.jsonl `
+     --temp 0.3 `
+     --concurrency 24 `
+     --tag probe-glimmer-mimo-rtl76-fixed `
+     --save-sft .\eval_sweep\ultraterminal\ut_sft_mimo_rtl_winners.jsonl
+
+   # 2. Harvest workstyle scenarios + SFT from your local Baffle sessions ($0 local CPU)
+   node .\bin\baffle.js forge harvest
+   # Optional filters / disk replay & fast-forward:
+   #   node .\bin\baffle.js forge harvest --verified-only --model claude
+   #   node .\bin\baffle.js forge harvest --replay <episodeId> --to .\tmp_replay --at-turn 0
+   #   node .\bin\baffle.js forge harvest --replay <episodeId> --to .\tmp_ff --ff
+
+   # 3. Sample execution-verified Best-of-K Glimmer rollouts on your harvested workstyle + Moonshiner tasks
+   node .\bin\baffle.js forge rollout `
+     -m muse-glimmer-1.5-30b `
+     --base `
+     --gpu 1xb200 `
+     --from-sessions `
+     --sessions-ratio 0.4 `
+     --moonshiner all `
+     --moonshiner-ratio 0.4 `
+     --count 240 `
+     -k 4
+   📎 artifact #1 [powershell] (32 lines · Ctrl+A or /copy 1)
+ last turn #99: 107.2 tok/s (peak 145) · 2362 tok in 31.1s · ttft 9.11s  ▇▆▇▇▅█▅▇▆▅▅▆▅▅▆▁                                                                                Ctrl+T or /tps plot
+
+
+   .\.venv\Scripts\python.exe -c "import json, pathlib; p=pathlib.Path('eval_sweep/ultraterminal'); rows=[json.loads(l) for l in p.joinpath('ut_hard_probe_full.jsonl').read_text('utf-8').splitlines() if l.strip()]; sub=[r for r in rows if r.get('pool')=='mimo_code' or r.get('_meta',{}).get('tb4_domain')=='Hardware']; out=p.joinpath('ut_mimo_and_rtl_76.jsonl'); out.write_text('\n'.join(json.dumps(r) for r in sub)+'\n','utf-8'); print('wrote', len(sub), 'tasks ->', out)"
+
+
+      node -e '     const fs = require("fs"), path = require("path"), os = require("os");     const out = path.join(os.homedir(), ".baffle/forge_data/sft_glimmer_v2_mix.jsonl");     const srcs = [       path.join(os.homedir(), ".baffle/forge_data/sft_onpolicy_rft_v7.jsonl"),       "eval_sweep/ultraterminal/ut_sft_trajectories.jsonl",       "eval_sweep/ultraterminal/ut_sft_mimo_rtl_winners.jsonl",     ];     const rows = [];     for (const f of srcs) {       for (const raw of fs.readFileSync(f, "utf8").split(/\r?\n/).filter(Boolean)) {         const fixed = raw.replace(/(?<!\\)\\(@(?:sym|vault):)/g, "\\\\$1");         JSON.parse(fixed);         rows.push(fixed);       }     }     fs.writeFileSync(out, rows.join("\n") + "\n");     console.log("Wrote", rows.length, "valid rows ->", out);   '
+
+   node .\bin\baffle.js forge ut-bench `
+     --config .\eval_sweep\ultraterminal\ut-glimmer-v2.yaml `
+     --lora muse_glimmer_30b_bf_ops_v3 `
+     --tag v7-sft3-micro-t03
+
+┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ BAFFLE FORGE × ULTRATERMINAL — AIR-GAPPED OPEN-WEIGHT LEADERBOARD (bf_ops + CoW tx + block_network=True)                                 │
+├──────────────────────────────────────┬────────────────────┬──────────┬──────────┬──────────┬────────┬──────────┬────────┬────────────┤
+│ Model                                │ Tag                │ GPU      │ Det Pass │ Overall  │ Void % │ Med Turn │ OutTok │ GPU Cost   │
+├──────────────────────────────────────┼────────────────────┼──────────┼──────────┼──────────┼────────┼──────────┼────────┼────────────┤
+│ Muse-Glimmer-1.5-30B+muse_glimmer_30 │ v7-sft3-micro-t03  │ 1xb200   │    74.7% │    74.7% │   0.0% │        8 │   8650 │      $1.41 │
+└──────────────────────────────────────┴────────────────────┴──────────┴──────────┴──────────┴────────┴──────────┴────────┴────────────┘
+┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ BAFFLE FORGE × ULTRATERMINAL — AIR-GAPPED OPEN-WEIGHT LEADERBOARD (bf_ops + CoW tx + block_network=True)                                 │
+├──────────────────────────────────────┬────────────────────┬──────────┬──────────┬──────────┬────────┬──────────┬────────┬────────────┤
+│ Model                                │ Tag                │ GPU      │ Det Pass │ Overall  │ Void % │ Med Turn │ OutTok │ GPU Cost   │
+├──────────────────────────────────────┼────────────────────┼──────────┼──────────┼──────────┼────────┼──────────┼────────┼────────────┤
+│ Muse-Glimmer-1.5-30B+muse_glimmer_30 │ v7-sft3-micro-base │ 1xb200   │    66.7% │    66.7% │   0.0% │        8 │   9135 │      $1.20 │
+└──────────────────────────────────────┴────────────────────┴──────────┴──────────┴──────────┴────────┴──────────┴────────┴────────────┘
+
+┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ BAFFLE FORGE × ULTRATERMINAL — AIR-GAPPED OPEN-WEIGHT LEADERBOARD (bf_ops + CoW tx + block_network=True)                                 │
+├──────────────────────────────────────┬────────────────────┬──────────┬──────────┬──────────┬────────┬──────────┬────────┬────────────┤
+│ Model                                │ Tag                │ GPU      │ Det Pass │ Overall  │ Void % │ Med Turn │ OutTok │ GPU Cost   │
+├──────────────────────────────────────┼────────────────────┼──────────┼──────────┼──────────┼────────┼──────────┼────────┼────────────┤
+│ meta-models/Muse-Glimmer-1.5-30B     │ v7-true-stock-base │ 1xb200   │    69.3% │    69.3% │   0.0% │        9 │   8547 │      $1.19 │
+└──────────────────────────────────────┴────────────────────┴──────────┴──────────┴──────────┴────────┴──────────┴────────┴────────────┘
+
+   node .\bin\baffle.js forge ut-bench `
+     --config .\eval_sweep\ultraterminal\ut-glimmer-v2.yaml `
+     --tag v7-sft3-micro-base
+
+node .\bin\baffle.js -m muse-glimmer-1.5-30b --modal 1xb200 --lora muse_glimmer_30b_bf_ops_v3
+node .\baffle\bin\baffle.js -m muse-glimmer-1.5-30b --modal 1xb200 --lora muse_glimmer_30b_bf_ops_v3 --web
+
+  node .\bin\baffle.js forge rollout -m muse-glimmer-1.5-30b --base --gpu 1xb200 --from-sessions --sessions-ratio 0.4 --moonshiner all --moonshiner-ratio 0.4 --synthetic-corrections --logprobs-topk 64 --count 640 -k 4
+
+   # 3. Train & merge v4 RFT adapter (effort=xhigh, --cot keep, --no-dpo) and align DFlash2 (k=15)
+   node .\bin\baffle.js forge train `
+     -m muse-glimmer-1.5-30b `
+     --gpu 1xb200 `
+     --adapter muse_glimmer_30b_bf_ops_v4 `
+     --cot keep `
+     --effort xhigh `
+     --steps 24 `
+     --grad-accum 8 `
+     --lr 6e-6 `
+     --no-dpo `
+     --merge
+
+   node .\bin\baffle.js forge dflash train -m muse-glimmer-1.5-30b --gpu 1xb200 --lora muse_glimmer_30b_bf_ops_v4 --steps 120
+
+   # 4. Benchmark v4 on det75 (temp 0.3, solo)
+   node .\bin\baffle.js forge ut-bench `
+     --config .\eval_sweep\ultraterminal\ut-glimmer-v2.yaml `
+     --lora muse_glimmer_30b_bf_ops_v4 `
+     --tag v8-resilient-t03

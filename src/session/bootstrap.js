@@ -531,6 +531,7 @@ export async function createBaffleSession(opts = {}) {
   );
   const formatTabTitle = (nm = sessionName) => (nm ? `baffle-${nm}` : 'baffle');
   const nameListeners = new Set();
+  let sessionObj = null;
 
   const writeMeta = (endedReason = null) => {
     const doc = {
@@ -875,7 +876,6 @@ export async function createBaffleSession(opts = {}) {
   /** @type {import('../channels/modem/rendezvous.js').EncryptedP2pSession|null} */
   let p2pSession = null;
   let tornDown = false;
-  let sessionObj = null;
 
   /**
    * Ephemeral teardown: wipes unlocked RAM keys, unregisters SIP (`Expires: 0`), terminates

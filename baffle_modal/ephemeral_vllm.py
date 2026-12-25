@@ -617,7 +617,7 @@ def _run_ephemeral_worker_impl(
             }
         )
         print(f"BAFFLE_MODAL_READY {handshake}", flush=True)
-        uvicorn.run(api, host="0.0.0.0", port=8000, access_log=False, log_level="warning")
+        uvicorn.run(api, host="0.0.0.0", port=8000, access_log=False, log_level="warning", timeout_keep_alive=75)
 
 
 @app.function(
@@ -1253,17 +1253,57 @@ def create_e2ee_fastapi_app(
         }
         return (json.dumps(env, separators=(",", ":")) + "\n").encode("utf-8")
 
+    # Live container-side speculation & sampling meta-parameter state (`POST /e2ee/spec_control`).
+    # Applies in real time across interactive sessions AND multi-worker `ut-bench` / `forge eval` sweeps,
+    # while tracking both a ~12s sliding-window acceptance length and a post-tweak regime baseline!
+    spec_lock = threading.Lock()
+    spec_state: dict = {
+        "seq": 0,
+        "forceOverride": True,
+        "overrides": {
+            "temperature": None,
+            "top_p": None,
+            "top_k": None,
+            "min_p": None,
+            "typical_p": None,
+            "presence_penalty": None,
+            "repetition_penalty": None,
+            "reasoning_effort": None,
+        },
+        "regimeBase": {"steps": 0.0, "drafts": 0.0, "accepted": 0.0, "genToks": 0.0, "monoS": time.monotonic()},
+        "pendingBaselineReset": False,
+        "ring": [],  # list of (mono_s, sd_steps, sd_d, sd_a, gen_toks)
+    }
+
+    def _active_spec_overrides_snapshot() -> dict:
+        with spec_lock:
+            return {
+                "seq": spec_state["seq"],
+                "forceOverride": bool(spec_state["forceOverride"]),
+                **{k: v for k, v in spec_state["overrides"].items() if v is not None},
+            }
+
+    def _resolve_live_sampling_param(key: str, caller_val: Any) -> Any:
+        with spec_lock:
+            ov = spec_state["overrides"].get(key)
+            force = bool(spec_state["forceOverride"])
+        if ov is not None and (force or caller_val is None):
+            return ov
+        return caller_val
+
     # IMPORTANT: Because `from __future__ import annotations` is active, NEVER annotate nested route
     # params with locally-imported `Request` / `StreamingResponse` (FastAPI evaluates stringified
     # annotations against module globals, turning unresolved `req: Request` into a `422` query param!).
     # Built-in `body: dict` + `response_model=None` resolves in Python builtins 100% cleanly!
     def _sample_vllm_and_gpu_metrics() -> dict:
+        now_mono = time.monotonic()
         snap: dict = {
             "ts": round(time.time(), 4),
-            "monoMs": round(time.monotonic() * 1000, 2),
+            "monoMs": round(now_mono * 1000, 2),
             "model": model_repo,
             "tp": tp_size,
             "sm": sm_tag,
+            "specOverrides": _active_spec_overrides_snapshot(),
         }
         try:
             r_m = httpx.get(f"http://127.0.0.1:{vllm_port}/metrics", timeout=0.6)
@@ -1302,13 +1342,61 @@ def create_e2ee_fastapi_app(
                     "vllm:spec_decode_num_accepted_tokens_total",
                     v_map.get("vllm:spec_decode_num_accepted_tokens", 0.0),
                 )
+                gen_tot = v_map.get("vllm:generation_tokens_total", 0.0)
                 snap["specDraftSteps"] = int(sd_steps)
                 snap["specDraftTokens"] = int(sd_d)
                 snap["specAcceptedTokens"] = int(sd_a)
                 snap["specAcceptRate"] = round(sd_a / sd_d, 3) if sd_d > 0 else None
                 snap["specMeanAcceptLen"] = round(1.0 + (sd_a / sd_steps), 2) if sd_steps > 0 else None
                 snap["promptTokTotal"] = int(v_map.get("vllm:prompt_tokens_total", 0))
-                snap["genTokTotal"] = int(v_map.get("vllm:generation_tokens_total", 0))
+                snap["genTokTotal"] = int(gen_tot)
+
+                with spec_lock:
+                    if spec_state["pendingBaselineReset"]:
+                        spec_state["regimeBase"] = {
+                            "steps": sd_steps,
+                            "drafts": sd_d,
+                            "accepted": sd_a,
+                            "genToks": gen_tot,
+                            "monoS": now_mono,
+                        }
+                        spec_state["pendingBaselineReset"] = False
+
+                    ring: list = spec_state["ring"]
+                    ring.append((now_mono, sd_steps, sd_d, sd_a, gen_tot))
+                    if len(ring) > 96:
+                        del ring[: len(ring) - 96]
+
+                    # Sliding ~12s active window (falls back to earliest distinct draft sample in buffer)
+                    ref_pt = ring[0]
+                    for cand_pt in reversed(ring[:-1]):
+                        if (now_mono - cand_pt[0]) >= 12.0 and sd_steps > cand_pt[1]:
+                            ref_pt = cand_pt
+                            break
+                        if sd_steps > cand_pt[1]:
+                            ref_pt = cand_pt
+                    w_dt = max(0.001, now_mono - ref_pt[0])
+                    w_steps = max(0.0, sd_steps - ref_pt[1])
+                    w_d = max(0.0, sd_d - ref_pt[2])
+                    w_a = max(0.0, sd_a - ref_pt[3])
+                    w_gen = max(0.0, gen_tot - ref_pt[4])
+
+                    rb = spec_state["regimeBase"]
+                    r_steps = max(0.0, sd_steps - rb["steps"])
+                    r_d = max(0.0, sd_d - rb["drafts"])
+                    r_a = max(0.0, sd_a - rb["accepted"])
+                    r_dt = max(0.001, now_mono - rb["monoS"])
+                    r_gen = max(0.0, gen_tot - rb["genToks"])
+
+                snap["specWindowDraftSteps"] = int(w_steps)
+                snap["specWindowAcceptRate"] = round(w_a / w_d, 3) if w_d > 0 else snap["specAcceptRate"]
+                snap["specWindowAcceptLen"] = round(1.0 + (w_a / w_steps), 2) if w_steps > 0 else snap["specMeanAcceptLen"]
+                snap["genWindowTokPerSec"] = round(w_gen / w_dt, 1) if (w_gen > 0 and len(ring) >= 2) else 0.0
+
+                snap["specRegimeDraftSteps"] = int(r_steps)
+                snap["specRegimeAcceptRate"] = round(r_a / r_d, 3) if r_d > 0 else None
+                snap["specRegimeAcceptLen"] = round(1.0 + (r_a / r_steps), 2) if r_steps > 0 else None
+                snap["specRegimeTokPerSec"] = round(r_gen / r_dt, 1) if r_gen > 0 else None
         except Exception:
             pass
 
@@ -1392,6 +1480,79 @@ def create_e2ee_fastapi_app(
         cancelled = await _cancel_vllm_streams(target_id=sid)
         return {"ok": True, "cancelled": cancelled}
 
+    @api.post("/e2ee/spec_control", response_model=None)
+    async def spec_control(body: dict):
+        inner = unseal_json(body)
+        activity[0] = time.monotonic()
+        reply_key = base64.b64decode(inner["replyKey"]) if inner.get("replyKey") else None
+        updates = inner.get("updates") if isinstance(inner.get("updates"), dict) else inner
+
+        def _clamp_float(val: Any, lo: float, hi: float) -> float | None:
+            if val is None or val == "" or val == "default" or val == "auto":
+                return None
+            f = float(val)
+            return max(lo, min(hi, round(f, 4)))
+
+        def _clamp_int(val: Any, lo: int, hi: int) -> int | None:
+            if val is None or val == "" or val == "default" or val == "auto":
+                return None
+            iv = int(val)
+            if iv == -1 or iv == 0:
+                return -1
+            return max(lo, min(hi, iv))
+
+        changed = False
+        with spec_lock:
+            if updates.get("clearAll") or updates.get("resetOverrides"):
+                for k in list(spec_state["overrides"].keys()):
+                    spec_state["overrides"][k] = None
+                changed = True
+            key_aliases = (
+                (("temperature", "temp"), "temperature", lambda v: _clamp_float(v, 0.0, 2.0)),
+                (("top_p", "topP"), "top_p", lambda v: _clamp_float(v, 0.05, 1.0)),
+                (("top_k", "topK"), "top_k", lambda v: _clamp_int(v, 1, 512)),
+                (("min_p", "minP"), "min_p", lambda v: _clamp_float(v, 0.0, 0.5)),
+                (("typical_p", "typicalP"), "typical_p", lambda v: _clamp_float(v, 0.05, 1.0)),
+                (("presence_penalty", "presencePenalty"), "presence_penalty", lambda v: _clamp_float(v, -2.0, 2.0)),
+                (("repetition_penalty", "repetitionPenalty"), "repetition_penalty", lambda v: _clamp_float(v, 0.5, 2.0)),
+            )
+            for aliases, canon_k, parser in key_aliases:
+                for ak in aliases:
+                    if ak in updates:
+                        nxt = parser(updates[ak])
+                        if spec_state["overrides"].get(canon_k) != nxt:
+                            spec_state["overrides"][canon_k] = nxt
+                            changed = True
+                        break
+            for rk in ("reasoning_effort", "reasoningEffort"):
+                if rk in updates:
+                    rv = updates[rk]
+                    nxt_r = None if (rv is None or str(rv).strip().lower() in ("", "auto", "default")) else str(rv).strip()
+                    if spec_state["overrides"].get("reasoning_effort") != nxt_r:
+                        spec_state["overrides"]["reasoning_effort"] = nxt_r
+                        changed = True
+                    break
+            if "forceOverride" in updates or "force_override" in updates:
+                fo = updates.get("forceOverride", updates.get("force_override"))
+                spec_state["forceOverride"] = bool(fo)
+            if changed or updates.get("resetBaseline") or updates.get("reset_baseline"):
+                spec_state["seq"] = int(spec_state["seq"]) + 1
+                spec_state["pendingBaselineReset"] = True
+
+        snap = await asyncio.to_thread(_sample_vllm_and_gpu_metrics)
+        ack = {"ok": True, "specOverrides": _active_spec_overrides_snapshot(), "hw": snap}
+        if reply_key is None:
+            return {"ok": True, "seq": ack["specOverrides"]["seq"]}
+        pt = json.dumps(ack, separators=(",", ":")).encode("utf-8")
+        nonce = nacl_random(24)
+        ct = crypto_aead_xchacha20poly1305_ietf_encrypt(pt, b"baffle-spec-ctl:0", nonce, reply_key)
+        return {
+            "seq": 0,
+            "cipher": "xchacha20-poly1305",
+            "nonce": base64.b64encode(nonce).decode("ascii"),
+            "ciphertext": base64.b64encode(ct).decode("ascii"),
+        }
+
     @api.post("/e2ee/shutdown", response_model=None)
     async def shutdown(body: dict):
         _ = unseal_json(body)
@@ -1413,15 +1574,17 @@ def create_e2ee_fastapi_app(
             messages=inner["messages"],
             family_spec=family_spec,
             max_tokens=inner.get("max_tokens"),
-            temperature=inner.get("temperature"),
-            top_p=inner.get("top_p"),
-            min_p=inner.get("min_p"),
-            top_k=inner.get("top_k"),
-            presence_penalty=inner.get("presence_penalty"),
+            temperature=_resolve_live_sampling_param("temperature", inner.get("temperature")),
+            top_p=_resolve_live_sampling_param("top_p", inner.get("top_p")),
+            min_p=_resolve_live_sampling_param("min_p", inner.get("min_p")),
+            top_k=_resolve_live_sampling_param("top_k", inner.get("top_k")),
+            typical_p=_resolve_live_sampling_param("typical_p", inner.get("typical_p")),
+            presence_penalty=_resolve_live_sampling_param("presence_penalty", inner.get("presence_penalty")),
+            repetition_penalty=_resolve_live_sampling_param("repetition_penalty", inner.get("repetition_penalty")),
             bad_words=inner.get("bad_words"),
             allow_native_tools=bool(inner.get("allowNativeTools") or inner.get("allow_native_tools")),
             stop_token_ids=stop_token_ids,
-            reasoning_effort=inner.get("reasoning_effort"),
+            reasoning_effort=_resolve_live_sampling_param("reasoning_effort", inner.get("reasoning_effort")),
             chat_template_kwargs=inner.get("chat_template_kwargs"),
             stream=True,
             guided_protocol=bool(inner.get("guidedProtocol")),
@@ -1737,14 +1900,23 @@ def create_e2ee_fastapi_app(
                 messages=leaf_msgs,
                 family_spec=family_spec,
                 max_tokens=leaf.get("max_tokens", inner.get("max_tokens")),
-                temperature=leaf.get("temperature", inner.get("temperature")),
-                top_p=leaf.get("top_p", inner.get("top_p")),
-                top_k=leaf.get("top_k", inner.get("top_k")),
-                presence_penalty=leaf.get("presence_penalty", inner.get("presence_penalty")),
+                temperature=_resolve_live_sampling_param("temperature", leaf.get("temperature", inner.get("temperature"))),
+                top_p=_resolve_live_sampling_param("top_p", leaf.get("top_p", inner.get("top_p"))),
+                min_p=_resolve_live_sampling_param("min_p", leaf.get("min_p", inner.get("min_p"))),
+                top_k=_resolve_live_sampling_param("top_k", leaf.get("top_k", inner.get("top_k"))),
+                typical_p=_resolve_live_sampling_param("typical_p", leaf.get("typical_p", inner.get("typical_p"))),
+                presence_penalty=_resolve_live_sampling_param(
+                    "presence_penalty", leaf.get("presence_penalty", inner.get("presence_penalty"))
+                ),
+                repetition_penalty=_resolve_live_sampling_param(
+                    "repetition_penalty", leaf.get("repetition_penalty", inner.get("repetition_penalty"))
+                ),
                 seed=leaf.get("seed", inner.get("seed")),
                 bad_words=leaf.get("bad_words", inner.get("bad_words")),
                 stop_token_ids=stop_token_ids,
-                reasoning_effort=leaf.get("reasoning_effort", inner.get("reasoning_effort", "low")),
+                reasoning_effort=_resolve_live_sampling_param(
+                    "reasoning_effort", leaf.get("reasoning_effort", inner.get("reasoning_effort", "low"))
+                ),
                 chat_template_kwargs=leaf.get("chat_template_kwargs", inner.get("chat_template_kwargs")),
                 stream=True,
                 guided_protocol=bool(leaf.get("guidedProtocol", inner.get("guidedProtocol"))),
@@ -2133,7 +2305,7 @@ class _SnapshotE2eeWorkerDef:
                 ),
                 flush=True,
             )
-            uvicorn.run(api, host="0.0.0.0", port=8000, access_log=False, log_level="warning")
+            uvicorn.run(api, host="0.0.0.0", port=8000, access_log=False, log_level="warning", timeout_keep_alive=75)
 
 
 # Resolve PEP-563 stringified annotations to real Python type objects for Modal's `parameter_serde_registry`!

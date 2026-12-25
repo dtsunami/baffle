@@ -848,7 +848,7 @@ describe('3. Post-Training SFT & Contrastive cDPO Flows (Engineer Next-Steps + C
     expect(defaultRoV6.lora).toBe('ripple65b_instruct_tx_64k_v6');
     expect(defaultRoV6.outBlended).toContain('sft_onpolicy_rft_v7.jsonl');
 
-    // 2-line inline `\n` on `replace` is rejected as an RFT winner (`perfect === false`), while `@NAME` passes!
+    // 2-line inline `\n` on `replace` is normalized into canonical `--davai:p1--` payloads (`repaired === true`), while `@NAME` scores 1.10!
     const allTasks = buildRolloutTasks({ count: 0 });
     expect(allTasks.some((t) => t.id.includes('nested-backtick-syntax-error-da'))).toBe(true);
     expect(allTasks.some((t) => t.id.includes('ro-multiline-payload-billing-receipt-fn'))).toBe(true);
@@ -867,8 +867,10 @@ describe('3. Post-Training SFT & Contrastive cDPO Flows (Engineer Next-Steps + C
         '```',
       ].join('\n'),
     });
-    expect(inline2LineCand.perfect).toBe(false);
-    expect(inline2LineCand.reason).toContain('inline escaped multi-line JSON string');
+    expect(inline2LineCand.perfect).toBe(true);
+    expect(inline2LineCand.repaired).toBe(true);
+    expect(inline2LineCand.styleNotes.join(' ')).toContain('lifted inline multi-line');
+    expect(inline2LineCand.cleanBody).toContain('--davai:p1--');
 
     const payloadMhCand = evaluateRolloutCandidate(mhTask, {
       finishReason: 'stop',

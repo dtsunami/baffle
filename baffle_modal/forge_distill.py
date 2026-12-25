@@ -776,9 +776,10 @@ def _run_batch_vllm_impl(
         total_vram,
         requested_ctx=0,
     )
-    # Cap batch teacher context at 65536 so models like Inkling-2 (262k default_ctx_140g) keep generous
-    # KV concurrency at 16-64 parallel sequences while still giving Ergo/DeepSeek full 65536 headroom!
-    ctx_len = min(ctx_len, 65536)
+    # Cap batch teacher/rollout context at 131072 on >=140 GiB GPUs (B200/H200/B300, where SWA/DeltaNet
+    # models like Muse-Glimmer-1.5, Inkling-2, and Qwen4 have >100 GiB KV headroom for multi-turn `--from-sessions`
+    # fast-forward prompts, while Ergo/DeepSeek stay at their 65536 `default_ctx_140g`) and 65536 on smaller GPUs!
+    ctx_len = min(ctx_len, 131072 if int(total_vram or 0) >= 140 else 65536)
     chosen_reasoning_parser = resolve_reasoning_parser(family_spec)
     stop_token_ids = resolve_chatml_stop_token_ids(local_model_dir, family_spec)
 
@@ -870,8 +871,15 @@ def _run_batch_vllm_impl(
             total_out_toks = 0
             logged_http_errs = 0
 
-            limits = httpx.Limits(max_connections=concurrency + 16, max_keepalive_connections=concurrency + 8)
-            http_timeout = httpx.Timeout(eff_req_timeout_s, connect=60.0)
+            # Disable stale keep-alive socket reuse (`max_keepalive_connections=0` / `keepalive_expiry=0.0`):
+            # vLLM's uvicorn frontend defaults to `--timeout-keep-alive 5`s, so reusing an idle pooled TCP socket
+            # across `s_i` samples races server-side EOF (`httpx.RemoteProtocolError` / `ReadError` with empty `str(e)`)!
+            limits = httpx.Limits(
+                max_connections=concurrency + 16,
+                max_keepalive_connections=0,
+                keepalive_expiry=0.0,
+            )
+            http_timeout = httpx.Timeout(eff_req_timeout_s, connect=60.0, pool=120.0)
             async with httpx.AsyncClient(timeout=http_timeout, limits=limits) as client:
 
                 async def _one_prompt(idx: int) -> None:
@@ -918,7 +926,26 @@ def _run_batch_vllm_impl(
                         async with sem:
                             try:
                                 active_payload = dict(payload)
-                                r = await client.post("http://127.0.0.1:8001/v1/chat/completions", json=active_payload)
+                                r = None
+                                for _post_try in range(3):
+                                    try:
+                                        r = await client.post(
+                                            "http://127.0.0.1:8001/v1/chat/completions",
+                                            json=active_payload,
+                                            headers={"connection": "close"},
+                                        )
+                                        break
+                                    except (
+                                        httpx.RemoteProtocolError,
+                                        httpx.ReadError,
+                                        httpx.WriteError,
+                                        httpx.ConnectError,
+                                        httpx.PoolTimeout,
+                                    ):
+                                        if _post_try >= 2:
+                                            raise
+                                        await asyncio.sleep(0.25 * (_post_try + 1))
+                                assert r is not None
                                 if r.status_code == 400:
                                     if want_lp:
                                         check_vllm_http_error_for_logprobs(r.status_code, r.text, eff_lp_topk)
@@ -928,6 +955,7 @@ def _run_batch_vllm_impl(
                                         r = await client.post(
                                             "http://127.0.0.1:8001/v1/chat/completions",
                                             json=active_payload,
+                                            headers={"connection": "close"},
                                         )
                                 if r.status_code == 200:
                                     data = r.json()
@@ -989,7 +1017,13 @@ def _run_batch_vllm_impl(
                                 # Fail closed: degraded/missing token-ID logprob capture is never softened!
                                 raise
                             except Exception as req_err:
-                                err_snip = re.sub(r"\s+", " ", str(req_err).strip())[:160]
+                                raw_err_msg = str(req_err).strip()
+                                err_label = (
+                                    f"{type(req_err).__name__}: {raw_err_msg}"
+                                    if raw_err_msg
+                                    else f"{type(req_err).__name__}({req_err!r})"
+                                )
+                                err_snip = re.sub(r"\s+", " ", err_label)[:160]
                                 if logged_http_errs < 5:
                                     logged_http_errs += 1
                                     print(

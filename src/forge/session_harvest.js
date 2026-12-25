@@ -30,11 +30,76 @@ import { materializeScenarioWorkspace, buildUnifiedDiff } from '../session/scena
 import { extractSentinelTokens } from './distill.js';
 import { canonicalizeMultilinePayloads } from './dataset.js';
 
+export const DEFAULT_HARVEST_FF_MAX_CHARS = 160_000;
+
 function normalizeRel(p) {
   return String(p || '')
     .trim()
     .replace(/\\/g, '/')
     .replace(/^\.\//, '');
+}
+
+/**
+ * Bound multi-turn fast-forward (`ff`) rollout prompt size so 30+ turn daily-driver sessions
+ * (`ws-*_ep-*-ff32`) never overflow batch vLLM `--max-model-len` while preserving `system`,
+ * the initial user goal, and the most recent 2 exchanges verbatim.
+ */
+export function compactHarvestPrefixMessages(messages, maxChars = DEFAULT_HARVEST_FF_MAX_CHARS) {
+  const cloned = JSON.parse(JSON.stringify(Array.isArray(messages) ? messages : []));
+  const measure = () =>
+    cloned.reduce(
+      (sum, m) =>
+        sum +
+        String(m?.content || '').length +
+        (typeof m?.reasoning_content === 'string' ? m.reasoning_content.length : 0),
+      0,
+    );
+
+  if (measure() <= maxChars || cloned.length <= 6) {
+    return cloned;
+  }
+
+  const targetChars = Math.floor(maxChars * 0.72);
+  const protectedFrom = Math.max(2, cloned.length - 4); // protect system + first user goal + latest 2 exchanges
+
+  for (let i = 2; i < protectedFrom && measure() > targetChars; i++) {
+    const m = cloned[i];
+    const txt = String(m?.content || '');
+    if (m?.role === 'user' && txt.slice(0, 256).includes('```bf_results') && txt.length > 900) {
+      const headerLines = txt
+        .split('\n')
+        .filter((ln) => /^\[\d+\]\s+\w+/.test(ln.trim()))
+        .slice(0, 8)
+        .map((ln) => `  ${ln.slice(0, 140)}`)
+        .join('\n');
+      m.content =
+        `[earlier bf_results compacted to free context (~${Math.round(txt.length / 1024)} KB); re-read specific line ranges if needed]\n` +
+        (headerLines || '  (op results omitted)');
+    }
+  }
+
+  for (let i = 2; i < protectedFrom && measure() > targetChars; i++) {
+    const m = cloned[i];
+    if (m?.role === 'assistant') {
+      if (typeof m.reasoning_content === 'string' && m.reasoning_content.length > 0) {
+        delete m.reasoning_content;
+      }
+      const txt = String(m.content || '');
+      if (txt.length > 8000) {
+        m.content = `${txt.slice(0, 2000)}\n…[earlier assistant turn truncated by auto-compact]…\n${txt.slice(-1200)}`;
+      }
+    }
+  }
+
+  for (let i = 2; i < protectedFrom && measure() > targetChars; i++) {
+    const m = cloned[i];
+    const txt = String(m?.content || '');
+    if (m?.role === 'user' && txt.length > 1800) {
+      m.content = `${txt.slice(0, 1200)}\n…[earlier observation truncated by auto-compact]…\n${txt.slice(-400)}`;
+    }
+  }
+
+  return cloned;
 }
 
 /**
@@ -293,7 +358,8 @@ export function extractRolloutsAndSftFromRecordedEpisode(
       if (turnMutatedText) {
         const preStepSnap = materializeScenarioWorkspace(episode, { sessionDir, atTurn: ti });
         const postStepSnap = materializeScenarioWorkspace(episode, { sessionDir, atTurn: ti + 1 });
-        const promptSentinels = extractSentinelTokens(JSON.stringify(prefixMsgs));
+        const boundedPrefixMsgs = compactHarvestPrefixMessages(prefixMsgs);
+        const promptSentinels = extractSentinelTokens(JSON.stringify(boundedPrefixMsgs));
         const postSentinels = extractSentinelTokens(JSON.stringify(postStepSnap.files));
         const expectedSentinels = promptSentinels.filter((s) => postSentinels.includes(s));
 
@@ -321,7 +387,7 @@ export function extractRolloutsAndSftFromRecordedEpisode(
           },
           files: preStepSnap.files,
           expectedPostFiles: postStepSnap.files,
-          messages: JSON.parse(JSON.stringify(prefixMsgs)),
+          messages: boundedPrefixMsgs,
           verifyPostState: buildScenarioPostStateVerifier({
             baseFiles: preStepSnap.files,
             expectedPostFiles: postStepSnap.files,

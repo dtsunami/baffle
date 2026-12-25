@@ -820,7 +820,7 @@ export function scoreDistillCandidate(cand, ctx = { mode: 'chat' }) {
   if (mode === 'bf_ops') {
     let liftedFromInline = false;
     let proto = scoreCompletion(cleanBody, { expectedSentinels, requireOps: true, requireTx });
-    if (proto.validProtocol && proto.breakdown.payloadDiscipline === 0) {
+    if (proto.validProtocol && (proto.breakdown.payloadDiscipline === 0 || proto.hasInlineMultiline)) {
       const lifted = canonicalizeMultilinePayloads(cleanBody, { dialect: targetDialect });
       if (lifted) {
         const recheck = scoreCompletion(lifted, { expectedSentinels, requireOps: true, requireTx });

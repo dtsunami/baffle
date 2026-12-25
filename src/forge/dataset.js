@@ -1102,7 +1102,11 @@ export function buildForgeDataset({
               priorMessages: normHistory,
             };
             let strict = scoreCompletion(finalAssistant, verifyOpts);
-            if (strict.validProtocol && strict.breakdown.payloadDiscipline === 0 && multiCheck.hasOps) {
+            if (
+              strict.validProtocol &&
+              (strict.breakdown.payloadDiscipline === 0 || strict.hasInlineMultiline) &&
+              multiCheck.hasOps
+            ) {
               const lifted = canonicalizeMultilinePayloads(finalAssistant, { dialect: targetDialect || 'bf_ops' });
               if (lifted) {
                 const recheck = scoreCompletion(lifted, { ...verifyOpts, requireOps: true });
