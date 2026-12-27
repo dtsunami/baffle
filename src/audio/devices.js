@@ -25,8 +25,11 @@ const _binaryProbeCache = new Map();
  * false `ffplay=no` from `baffle doctor` on a machine where playback worked perfectly, so a
  * timeout is now treated as "unknown, try again" rather than as "absent".
  */
-export function hasBinary(bin, { args = ['-version'], timeoutMs = 3000, noCache = false } = {}) {
-  const key = `${bin}:${args.join(' ')}`;
+export function hasBinary(
+  bin,
+  { args = ['-version'], timeoutMs = 3000, noCache = false, allowHelpExit = false } = {},
+) {
+  const key = `${bin}:${args.join(' ')}:${allowHelpExit ? 'h' : '0'}`;
   if (!noCache && _binaryProbeCache.get(key) === true) return true;
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
@@ -34,6 +37,11 @@ export function hasBinary(bin, { args = ['-version'], timeoutMs = 3000, noCache 
       _binaryProbeCache.set(key, true);
       return true;
     } catch (err) {
+      // Tools like macOS `/usr/bin/afplay -h` print help and exit 255 with no zero-exit flag.
+      if (allowHelpExit && typeof err?.status === 'number' && !err?.code && !err?.signal) {
+        _binaryProbeCache.set(key, true);
+        return true;
+      }
       // ENOENT / EACCES: genuinely not present — no point retrying.
       if (err?.code !== 'ETIMEDOUT' && err?.signal !== 'SIGTERM') return false;
       // Timeout on the last attempt: report absent rather than hanging a doctor run.
@@ -155,12 +163,12 @@ export function listAudioDevices({ refresh = false } = {}) {
       }
     } else if (platform === 'darwin') {
       if (hasBinary('ffmpeg')) {
-        const res = spawnSyncStderr('ffmpeg', ['-hide_banner', '-f', 'avfoundation', '-list_devices', 'true', '-i', '""']);
+        const res = spawnSyncStderr('ffmpeg', ['-hide_banner', '-f', 'avfoundation', '-list_devices', 'true', '-i', '']);
         let inAudio = false;
         for (const line of res.split('\n')) {
           if (line.includes('AVFoundation audio devices')) inAudio = true;
           else if (inAudio) {
-            const m = /\[(\d+)\]\s+(.+)$/.exec(line.trim());
+            const m = /\]\s+\[(\d+)\]\s+(.+)$/.exec(line.trim()) || /^\[(\d+)\]\s+(.+)$/.exec(line.trim());
             if (m) devices.push({ id: `avf:${m[1]}`, kind: 'input', name: m[2], platform });
           }
         }

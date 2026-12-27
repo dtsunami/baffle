@@ -1212,7 +1212,7 @@ def _compact_sft_messages_to_fit_context(
         if m.get("role") == "user" and ("```bf_results" in txt[:256] or "```da_results" in txt[:256]) and len(txt) > 900:
             hdrs = [
                 "  " + ln[:140]
-                for ln in txt.splitlines()
+                for ln in txt.split("\n")
                 if re.match(r"^\[\d+\]\s+\w+", ln.strip())
             ][:8]
             kb = max(1, round(len(txt) / 1024))

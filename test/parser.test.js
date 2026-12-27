@@ -163,4 +163,43 @@ describe('parser: malformed model output', () => {
       { op: 'write', path: 'src/note.txt', text: 'line 1\n</da_ops> inside payload stays literal' },
     ]);
   });
+
+  it('does not self-abort a valid bf_ops block whose payload quotes the repeated-op sentinel string', () => {
+    const sentinel = '// [aborted:' + ' repeated op]';
+    const turnWithQuotedSentinel = [
+      fence(
+        'bf_ops',
+        [
+          '{"ops":[{"op":"replace","path":"test/vllm-parity.test.js","old":"@1","new":"@2"}]}',
+          payload('1', 'const has = src.exists();'),
+          payload('2', `const has = src.includes('${sentinel}');`),
+        ].join('\n'),
+      ),
+    ].join('\n');
+
+    const parsed = extractBfOps(turnWithQuotedSentinel);
+    expect(parsed.parseError).toBeNull();
+    expect(parsed.recovered).toBeNull();
+    expect(parsed.ops).toEqual([
+      {
+        op: 'replace',
+        path: 'test/vllm-parity.test.js',
+        old: 'const has = src.exists();',
+        new: `const has = src.includes('${sentinel}');`,
+      },
+    ]);
+
+    // A genuine standalone sentinel line still marks the broken block as aborted
+    const genuineAbort = [
+      `${TICK}bf_ops`,
+      '{"ops":[{"op":"read","path":"a.js"},',
+      sentinel,
+      TICK,
+      fence('bf_ops', '{"ops":[{"op":"read","path":"b.js"}]}'),
+    ].join('\n');
+    const rescued = extractBfOps(genuineAbort);
+    expect(rescued.parseError).toBeNull();
+    expect(rescued.ops).toEqual([{ op: 'read', path: 'b.js' }]);
+    expect(rescued.recovered).toContain('restarted after aborted repeated-op block');
+  });
 });

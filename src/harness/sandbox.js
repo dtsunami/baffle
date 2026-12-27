@@ -202,7 +202,7 @@ export class Sandbox {
   }
 
   rel(p) {
-    const abs = path.resolve(p);
+    const abs = realpathAllowingMissing(path.resolve(p));
     if (isInside(this.writeRoot, abs)) {
       const r = path.relative(this.writeRoot, abs);
       return r === '' ? '.' : r.split(path.sep).join('/');

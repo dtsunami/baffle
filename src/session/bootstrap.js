@@ -66,7 +66,10 @@ function readEnvSafe(file) {
 
 export function loadBaffleConfig({ cwd = process.cwd(), overrides = {} } = {}) {
   const home = resolveBaffleHome(overrides);
-  const davaiHome = path.join(os.homedir(), '.davai');
+  const explicitDavaiHome = overrides?.DAVAI_HOME?.trim() || process.env.DAVAI_HOME?.trim();
+  const davaiHome = explicitDavaiHome
+    ? path.resolve(explicitDavaiHome)
+    : path.join(path.dirname(home), '.davai');
 
   // Layer: ~/.davai/.env (convenient API key inheritance!) -> ~/.baffle/.env -> ./.env -> process.env -> CLI flags
   const merged = {
@@ -105,8 +108,13 @@ export function loadBaffleConfig({ cwd = process.cwd(), overrides = {} } = {}) {
     DEFAULT_MODELS[provider] ||
     'claude-sonnet-4-5';
 
-  const roDirs = (merged.BAFFLE_RO_DIRS || merged.DAVAI_RO_DIRS || '')
-    .split(path.delimiter)
+  const rawRoDirs = merged.BAFFLE_RO_DIRS || merged.DAVAI_RO_DIRS || '';
+  const roDelim =
+    process.platform !== 'win32' && !rawRoDirs.includes(':') && rawRoDirs.includes(';')
+      ? ';'
+      : path.delimiter;
+  const roDirs = rawRoDirs
+    .split(roDelim)
     .map((s) => s.trim())
     .filter(Boolean);
 
@@ -146,16 +154,17 @@ export function loadBaffleConfig({ cwd = process.cwd(), overrides = {} } = {}) {
     maxTokens: (() => {
       const raw = String(merged.BAFFLE_MAX_TOKENS ?? merged.DAVAI_MAX_TOKENS ?? '')
         .trim()
-        .replace(/^["']|["']$/g, '');
+        .replace(/^["']|["']$/g, '')
+        .replace(/_/g, '');
       const km = raw.match(/^(\d+(?:\.\d+)?)k$/i);
       const val = km ? Math.round(Number(km[1]) * 1024) : Number(raw);
-      // Raise default output ceiling to 32768 so multi-file `bf_ops` + `<think>` turns on Gemini/Claude/GPT
-      // do not truncate mid-payload at 16k tokens!
-      return Number.isFinite(val) && val >= 256 ? Math.min(131072, Math.trunc(val)) : 32768;
+      // Cap cloud Gemini at 65536 output tokens so `BAFFLE_MAX_TOKENS=128_000` never triggers a Gemini 400!
+      const cap = provider === 'gemini' ? 65536 : 131072;
+      return Number.isFinite(val) && val >= 256 ? Math.min(cap, Math.trunc(val)) : 32768;
     })(),
     thinkBudget: (() => {
       if (merged.BAFFLE_THINK_BUDGET === undefined || merged.BAFFLE_THINK_BUDGET === '') return null;
-      const raw = String(merged.BAFFLE_THINK_BUDGET).trim().toLowerCase();
+      const raw = String(merged.BAFFLE_THINK_BUDGET).trim().toLowerCase().replace(/_/g, '');
       if (/^(?:0|off|none|false)$/.test(raw)) return 0;
       if (/^(?:auto|max|inf|default)$/.test(raw)) return null;
       const km = raw.match(/^(\d+(?:\.\d+)?)k$/);
@@ -163,7 +172,11 @@ export function loadBaffleConfig({ cwd = process.cwd(), overrides = {} } = {}) {
       return Number.isFinite(n) && n > 0 ? Math.trunc(n) : null;
     })(),
     streamTimeoutMs: (() => {
-      const raw = Number(merged.BAFFLE_STREAM_TIMEOUT_MS ?? merged.DAVAI_STREAM_TIMEOUT_MS ?? 0);
+      const raw = Number(
+        String(merged.BAFFLE_STREAM_TIMEOUT_MS ?? merged.DAVAI_STREAM_TIMEOUT_MS ?? 0)
+          .trim()
+          .replace(/_/g, ''),
+      );
       return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 180_000;
     })(),
     txTimeoutMs: (() => {
@@ -212,9 +225,15 @@ function isEphemeralTestSession(meta) {
   const cwd = String(meta.cwd || '');
   if (!cwd) return false;
   const tmpRoot = os.tmpdir();
-  const normCwd = process.platform === 'win32' ? path.resolve(cwd).toLowerCase() : path.resolve(cwd);
-  const normTmp = process.platform === 'win32' ? path.resolve(tmpRoot).toLowerCase() : path.resolve(tmpRoot);
-  return normCwd.startsWith(normTmp) && !fs.existsSync(cwd);
+  let realTmp = tmpRoot;
+  try {
+    realTmp = fs.realpathSync(tmpRoot);
+  } catch {
+    /* keep tmpRoot */
+  }
+  const norm = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
+  const normCwd = norm(cwd);
+  return (normCwd.startsWith(norm(tmpRoot)) || normCwd.startsWith(norm(realTmp))) && !fs.existsSync(cwd);
 }
 
 export function findBaffleSession(home, prefixOrTrue) {
@@ -966,6 +985,7 @@ export async function createBaffleSession(opts = {}) {
     teardown,
   };
   deception.attachSession(sessionObj);
+  flight.mark('idle');
   return sessionObj;
 }
 

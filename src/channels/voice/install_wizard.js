@@ -31,7 +31,7 @@ export function checkSipInstallReadiness({ vault = null, switchboard = null } = 
   const ttsBin =
     process.platform === 'win32'
       ? 'System.Speech (PowerShell)'
-      : process.platform === 'darwin' && hasBinary('say')
+      : process.platform === 'darwin' && hasBinary('say', { args: ['-v', '?'] })
         ? 'say (macOS)'
         : hasBinary('espeak-ng')
           ? 'espeak-ng'

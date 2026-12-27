@@ -296,7 +296,7 @@ export async function runDoctor(opts = {}) {
     // extra ~300 ms process spawn.
     const fallbackSpec =
       process.platform === 'darwin'
-        ? { bin: 'afplay', backend: 'afplay', args: ['-version'] }
+        ? { bin: 'afplay', backend: 'afplay', args: ['-h'], allowHelpExit: true }
         : process.platform === 'linux'
           ? { bin: 'aplay', backend: 'aplay', args: ['-version'] }
           : process.platform === 'win32'
@@ -307,7 +307,12 @@ export async function runDoctor(opts = {}) {
               }
             : null;
     const fallback =
-      !ffplay && fallbackSpec ? binProbe(fallbackSpec.bin, { args: fallbackSpec.args }) : false;
+      !ffplay && fallbackSpec
+        ? binProbe(fallbackSpec.bin, {
+            args: fallbackSpec.args,
+            ...(fallbackSpec.allowHelpExit ? { allowHelpExit: true } : {}),
+          })
+        : false;
     const canPlay = ffplay || fallback;
     const backend = ffplay ? 'ffplay' : fallback ? fallbackSpec.backend : 'none';
 

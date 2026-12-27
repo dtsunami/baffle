@@ -456,11 +456,13 @@ export function parseBfOps(body, recoveryNotes = null) {
   return dedupedResolved;
 }
 
+const ABORTED_REPEATED_OP_LINE_RE = /^[ \t]*\/\/ \[aborted: repeated op\][ \t]*\r?$/m;
+
 export function extractBfOps(text) {
   const { blocks, prose } = scanBlocks(text);
   const allOpBlocks = blocks.filter((b) => b.kind === 'bf_ops');
-  const abortedCount = allOpBlocks.filter((b) => b.body.includes('// [aborted: repeated op]')).length;
-  const opBlocks = allOpBlocks.filter((b) => !b.body.includes('// [aborted: repeated op]'));
+  const abortedCount = allOpBlocks.filter((b) => ABORTED_REPEATED_OP_LINE_RE.test(b.body)).length;
+  const opBlocks = allOpBlocks.filter((b) => !ABORTED_REPEATED_OP_LINE_RE.test(b.body));
   const artifacts = blocks.filter((b) => b.kind === 'artifact');
 
   if (!opBlocks.length) {

@@ -80,8 +80,8 @@ export function synthesizeSpeech8k(text) {
       if (fs.existsSync(tmpWav)) {
         return wavBufferToPcm16(fs.readFileSync(tmpWav)).pcm;
       }
-    } else if (process.platform === 'darwin' && hasBinary('say')) {
-      execFileSync('say', ['-o', tmpWav, '--data-format=LEI16@8000', String(text)], {
+    } else if (process.platform === 'darwin' && hasBinary('say', { args: ['-v', '?'] })) {
+      execFileSync('say', ['-o', tmpWav, '--file-format=WAVE', '--data-format=LEI16@8000', String(text)], {
         stdio: 'ignore',
         timeout: 12_000,
       });
