@@ -2015,6 +2015,7 @@ export function parseForgeRolloutArgs(argv = [], { home = resolveBaffleHome() } 
   let explicitEffort = false;
   let allowDsml = false;
   let replayRatio = 0.35;
+  let explicitReplayRatio = false;
   let replayFile = path.join(dataDir, 'sft_tx_64ctx.jsonl');
   let outRft = path.join(dataDir, 'sft_onpolicy_rft.jsonl');
   let outBlended = path.join(dataDir, 'sft_onpolicy_rft_v7.jsonl');
@@ -2063,8 +2064,10 @@ export function parseForgeRolloutArgs(argv = [], { home = resolveBaffleHome() } 
       explicitEffort = true;
     }
     else if (a === '--allow-dsml') allowDsml = true;
-    else if (a === '--replay-ratio') replayRatio = Math.min(0.8, Math.max(0, Number(argv[++i] ?? replayRatio)));
-    else if (a === '--replay-file') replayFile = argv[++i] || replayFile;
+    else if (a === '--replay-ratio') {
+      replayRatio = Math.min(0.8, Math.max(0, Number(argv[++i] ?? replayRatio)));
+      explicitReplayRatio = true;
+    } else if (a === '--replay-file') replayFile = argv[++i] || replayFile;
     else if (a === '--out') outRft = argv[++i] || outRft;
     else if (a === '--out-blended') outBlended = argv[++i] || outBlended;
     else if (a === '--out-dpo') outDpo = argv[++i] || outDpo;
@@ -2125,8 +2128,11 @@ export function parseForgeRolloutArgs(argv = [], { home = resolveBaffleHome() } 
     if (!explicitEffort && spec.defaultReasoningEffort) {
       reasoningEffort = spec.defaultReasoningEffort;
     }
-    if (!explicitMaxTokens && spec.family === 'muse_glimmer') {
-      maxTokens = 16384;
+    if (spec.family === 'muse_glimmer') {
+      if (!explicitMaxTokens) maxTokens = 16384;
+      // Do not blend Ripple's `sft_tx_64ctx.jsonl` (`da_ops` + stripped historical `<think>`) into
+      // native `to=self` Muse-Glimmer RFT unless `--replay-ratio` was explicitly requested!
+      if (!explicitReplayRatio) replayRatio = 0;
     }
   }
   const resolvedGpu = gpu || (model.toLowerCase().includes('ripple-65b') ? '1xb300' : defaultGpuForModel(model));

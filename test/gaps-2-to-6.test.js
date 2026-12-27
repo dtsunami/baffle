@@ -363,7 +363,8 @@ describe('Item 5: iOS Secure Enclave FaceID Bridge & Symmetric-CGNAT Zero-Knowle
     const swift = fs.readFileSync(path.join(REPO_ROOT, 'ios', 'BafflePocketApp.swift'), 'utf8');
     expect(swift).toContain('kSecAttrTokenIDSecureEnclave');
     expect(swift).toContain('SecAccessControlCreateWithFlags');
-    expect(swift).toContain('.biometryCurrentSet');
+    expect(swift).toContain('.userPresence');
+    expect(swift).toContain('.deviceOwnerAuthentication');
     expect(swift).toContain('SecKeyCreateEncryptedData');
     expect(swift).toContain('SecKeyCreateDecryptedData');
     expect(swift).toContain('WKScriptMessageHandler');

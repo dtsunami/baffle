@@ -409,6 +409,17 @@
       <span class="pill ok" id="pill-conn">SSE connecting…</span>
       <span class="pill cyan" id="pill-route">router/model</span>
       <span class="pill warn" id="pill-vault">🔒 vault</span>
+      <button class="pill" id="btn-phone-unlock" title="Unlock vault via phone (Face ID / passcode, 10s challenge)">📱 Unlock</button>
+      <span class="pill" id="pill-reveal" style="display:none">👁 reveal <span id="lbl-reveal-countdown"></span></span>
+      <div id="phone-unlock-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.75);z-index:9999;align-items:center;justify-content:center">
+        <div style="background:var(--panel,#111827);border:1px solid var(--border,#374151);border-radius:12px;padding:20px;max-width:420px;text-align:center">
+          <h3 style="margin:0 0 8px">📱 Phone Unlock</h3>
+          <p style="margin:0 0 12px;font-size:13px;color:var(--muted,#9ca3af)">Scan with Baffle Pocket → Vault tab → Scan Unlock QR, then Face ID / Touch ID / passcode.</p>
+          <div id="phone-unlock-qr" style="background:#fff;padding:12px;display:inline-block;border-radius:8px"></div>
+          <p id="phone-unlock-status" style="margin:12px 0 0;font-family:var(--mono,monospace);font-size:12px;color:var(--cyan,#22d3ee)">Waiting for phone…</p>
+          <button id="btn-phone-unlock-cancel" style="margin-top:12px">Cancel</button>
+        </div>
+      </div>
       <span class="pill purple" id="pill-obf">obf:pii (0 @sym)</span>
     </div>
     <nav class="studio-nav">
@@ -655,6 +666,38 @@
   let currentSessionName = '';
 
   const $ = (id) => document.getElementById(id);
+  let phoneUnlockPoll = null;
+  async function startPhoneUnlockGui() {
+    const modal = $('phone-unlock-modal');
+    const statusEl = $('phone-unlock-status');
+    const qrEl = $('phone-unlock-qr');
+    try {
+      const r = await api('/api/vault/phone-unlock/start', {});
+      if (!r.ok) { statusEl.textContent = `✗ ${r.error || 'Failed to start phone unlock'}`; return; }
+      qrEl.innerHTML = r.qrSvg || '';
+      modal.style.display = 'flex';
+      statusEl.textContent = `Waiting for phone… (expires in ${Math.round(r.ttlMs / 1000)}s)`;
+      clearInterval(phoneUnlockPoll);
+      phoneUnlockPoll = setInterval(async () => {
+        try {
+          const st = await fetch(`/api/vault/phone-unlock/${r.id}`).then((x) => x.json());
+          if (!st.ok) { clearInterval(phoneUnlockPoll); statusEl.textContent = '✗ Challenge expired — retry'; return; }
+          if (st.status === 'consumed') {
+            clearInterval(phoneUnlockPoll);
+            statusEl.textContent = '✓ Unlocked!';
+            setTimeout(() => { modal.style.display = 'none'; }, 800);
+          }
+        } catch { /* retry */ }
+      }, 500);
+    } catch (err) {
+      statusEl.textContent = `✗ ${err.message}`;
+    }
+  }
+  document.getElementById('btn-phone-unlock')?.addEventListener('click', startPhoneUnlockGui);
+  document.getElementById('btn-phone-unlock-cancel')?.addEventListener('click', () => {
+    clearInterval(phoneUnlockPoll);
+    $('phone-unlock-modal').style.display = 'none';
+  });
   const escHtml = (s) => String(s ?? '')
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
@@ -921,6 +964,14 @@
       $('pill-route').textContent = `${st.provider}/${st.model}`;
       $('pill-vault').textContent = st.vaultUnlocked ? '🔓 vault' : '🔒 vault';
       $('pill-vault').className = `pill ${st.vaultUnlocked ? 'ok' : 'warn'}`;
+      const revealPill = $('pill-reveal');
+      if (st.revealActive && st.revealUntil) {
+        revealPill.style.display = 'inline-flex';
+        const secs = Math.max(0, Math.round((st.revealUntil - Date.now()) / 1000));
+        $('lbl-reveal-countdown').textContent = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
+      } else {
+        revealPill.style.display = 'none';
+      }
       $('pill-obf').textContent = `obf:${st.obfuscateLevel} (${st.symbolCount} @sym)`;
 
       const pct = Math.min(100, Math.round(st.context?.usagePct || 0));

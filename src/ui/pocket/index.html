@@ -201,6 +201,16 @@
         <button id="btnUnlockVault" class="btn" style="flex:0 0 105px">Unlock</button>
         <button id="btnFaceIdUnlock" class="btn secondary" style="display:none;flex:0 0 112px">Face ID</button>
       </div>
+      <div class="card" style="margin-top:10px">
+        <h2>📱 Unlock Rig Vault (10s challenge)</h2>
+        <p class="hint">Scan the QR shown by <code>/vault unlock phone</code> or the GUI Unlock button, then Face ID / Touch ID / passcode. The passphrase is sealed to the rig — never sent in plaintext.</p>
+        <div class="row">
+          <button id="btnScanUnlockQr" class="btn green">📷 Scan Unlock QR</button>
+          <button id="btnStopUnlockScan" class="btn danger" style="display:none">✕ Stop</button>
+        </div>
+        <video id="unlockQrVideo" playsinline muted autoplay style="width:100%;max-height:220px;border-radius:12px;background:#000;object-fit:cover;display:none;margin:8px 0"></video>
+        <div id="unlockScanStatus" style="display:none;font-family:ui-monospace,monospace;font-size:11.5px;color:var(--cyan);margin-top:8px"></div>
+      </div>
       <div id="vaultControls" style="display:none;margin-top:10px">
         <div class="row">
           <input id="newSlug" type="text" placeholder="slug (e.g. sip/password)" />

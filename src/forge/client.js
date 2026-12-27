@@ -419,11 +419,17 @@ export function parseForgeTrainArgs(argv = [], { sub = 'train', home = resolveBa
     if (!ctxExplicit) maxSeqLength = 32768;
     if (loadIn4bitMode === 'auto') loadIn4bitMode = 'false';
     if (!sftFileExplicit) {
+      // Prefer curated Glimmer multi-source mixes & pure on-policy RFT winners BEFORE single-stratum
+      // `eval_sweep/ultraterminal/ut_sft_trajectories.jsonl` (159 `knowledge_work`-only rows) so running
+      // `forge train` without `--sft-file` never silently shadows freshly harvested RFT/hardfull mixes!
       const mgCandidates = [
+        path.join(dataDir, 'sft_glimmer_v5_branch.jsonl'),
+        path.join(dataDir, 'sft_glimmer_v2_mix.jsonl'),
+        path.join(dataDir, 'sft_onpolicy_rft.jsonl'),
+        path.join(dataDir, 'sft_onpolicy_rft_v7.jsonl'),
+        path.join(process.cwd(), 'eval_sweep', 'ultraterminal', 'ut_sft_hardfull_v3_winners.jsonl'),
         path.join(process.cwd(), 'eval_sweep', 'ultraterminal', 'ut_sft_trajectories.jsonl'),
         path.join(dataDir, 'ut_sft_trajectories.jsonl'),
-        path.join(dataDir, 'sft_onpolicy_rft_v7.jsonl'),
-        path.join(dataDir, 'sft_onpolicy_rft.jsonl'),
         path.join(dataDir, 'sft_trajectories.jsonl'),
       ];
       const foundMg = mgCandidates.find((p) => fs.existsSync(p) && fs.statSync(p).size > 0);

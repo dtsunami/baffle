@@ -19,6 +19,7 @@ import crypto from 'node:crypto';
 import dotenv from 'dotenv';
 
 import { Vault } from '../vault/secretbox.js';
+import { PhoneUnlockBroker } from '../vault/phone_unlock.js';
 import { SentinelSanitizer } from '../baffle/sanitizer.js';
 import { SessionKeymap } from '../baffle/keymap.js';
 import { BaffleRouter } from '../baffle/router.js';
@@ -347,6 +348,7 @@ export async function createBaffleSession(opts = {}) {
     file: path.join(cfg.home, 'vault.enc'),
     fastForTests: Boolean(opts.fastForTests),
   });
+  const phoneUnlock = new PhoneUnlockBroker();
   if (opts.vaultPassphrase) {
     await vault.unlock(opts.vaultPassphrase);
   }
@@ -906,6 +908,7 @@ export async function createBaffleSession(opts = {}) {
     if (agent.txState) {
       for (const k of Object.keys(agent.txState)) delete agent.txState[k];
     }
+    phoneUnlock.dispose();
     sanitizer.wipe();
     vault.wipe();
   };
@@ -926,6 +929,9 @@ export async function createBaffleSession(opts = {}) {
     dir: sessionDir,
     cfg,
     vault,
+    phoneUnlock,
+    revealUntil: 0,
+    adminUntil: 0,
     sanitizer,
     keymap,
     audit,

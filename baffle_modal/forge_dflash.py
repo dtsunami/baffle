@@ -927,6 +927,17 @@ def train_dflash2_drafter_gpu(
     if int(ctx_max_pos or 0) > int(out_cfg.get("max_position_embeddings") or 0):
         out_cfg["max_position_embeddings"] = int(ctx_max_pos)
     (out_dir / "config.json").write_text(json.dumps(out_cfg, indent=2) + "\n", encoding="utf-8")
+
+    # Copy all non-weight tokenizer / processor / remote-code assets from `draft_p` so offline vLLM
+    # (`HF_HUB_OFFLINE=1`) boots `/cache/dflash/<eff_out_name>` directly without cold-fallback spinup stalls!
+    for aux_f in sorted(draft_p.iterdir()):
+        if not aux_f.is_file():
+            continue
+        if aux_f.name in ("config.json", "baffle_dflash_meta.json", ".baffle_nvme_ready"):
+            continue
+        if aux_f.name.endswith(".safetensors") or aux_f.name == "model.safetensors.index.json":
+            continue
+        shutil.copy2(aux_f, out_dir / aux_f.name)
     meta = {
         "baseDraftRepo": draft_repo,
         "alignedToTarget": target_repo,

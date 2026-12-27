@@ -1141,6 +1141,218 @@ def _row_requires_final_turn_only_loss_mask(
     return True, len(asst_msgs)
 
 
+_ZERO_MUTATION_REJECT_MARKERS: tuple[str, ...] = (
+    "BATCH REJECTED",
+    "[PROTOCOL_ERROR]",
+    "[STALL_NUDGE]",
+    "[EMPTY_THINKING_TURN]",
+)
+
+
+def _find_rejected_assistant_turn_indices(row: dict[str, Any]) -> set[int]:
+    """Identify 0-based assistant turn indices (`0 .. K-2`, never the final winning turn `K-1`) whose
+    immediately following user observation indicates a rejected/aborted protocol or path batch
+    (`BATCH REJECTED`, `[PROTOCOL_ERROR]`, `[STALL_NUDGE]`, `[EMPTY_THINKING_TURN]`).
+
+    Masking these spans to `labels = -100` under full-episode multi-turn SFT (`native_reasoning_field=True`)
+    keeps the recovery observation in KV context while ensuring zero positive gradient reinforces
+    hallucinated paths or failed `replace`/`tx` attempts.
+    """
+    raw_msgs = [m for m in (row.get("messages") or []) if isinstance(m, dict)]
+    total_asst = sum(1 for m in raw_msgs if m.get("role") == "assistant")
+    if total_asst <= 1:
+        return set()
+    bad_indices: set[int] = set()
+    asst_ord = 0
+    for i, m in enumerate(raw_msgs):
+        if m.get("role") != "assistant":
+            continue
+        if asst_ord < total_asst - 1 and i + 1 < len(raw_msgs):
+            nxt = raw_msgs[i + 1]
+            if isinstance(nxt, dict) and nxt.get("role") == "user":
+                obs = str(nxt.get("content") or "")
+                if any(marker in obs for marker in _ZERO_MUTATION_REJECT_MARKERS):
+                    bad_indices.add(asst_ord)
+        asst_ord += 1
+    return bad_indices
+
+
+def _compact_sft_messages_to_fit_context(
+    messages: list[dict[str, Any]],
+    max_seq_length: int = 32768,
+) -> tuple[list[dict[str, Any]], bool, bool]:
+    """Compact middle `bf_results` / `da_results` observations when a multi-turn trajectory would exceed
+    `max_seq_length` and suffer right-truncation (cutting off the final winning patch & prose stop turn!).
+
+    Returns `(compacted_messages, did_compact, fits_budget)`.
+    Preserves `system`, the initial user goal, all assistant actions, and the final 2 exchanges verbatim.
+    """
+    max_chars = max(16000, int(max_seq_length * 2.85))
+    hard_cap_chars = max(20000, int(max_seq_length * 3.35))
+
+    def _msg_chars(m: dict[str, Any]) -> int:
+        return len(str(m.get("content") or "")) + len(str(m.get("reasoning_content") or m.get("reasoning") or ""))
+
+    def _tot_chars(arr: list[dict[str, Any]]) -> int:
+        return sum(_msg_chars(x) for x in arr if isinstance(x, dict))
+
+    cur = [dict(m) for m in (messages or []) if isinstance(m, dict)]
+    if _tot_chars(cur) <= max_chars or len(cur) <= 6:
+        return cur, False, (_tot_chars(cur) <= hard_cap_chars)
+
+    target_chars = int(max_chars * 0.80)
+    protected_from = max(2, len(cur) - 4)  # protect system + user goal + final 2 exchanges
+    did_compact = False
+
+    for i in range(2, protected_from):
+        if _tot_chars(cur) <= target_chars:
+            break
+        m = cur[i]
+        txt = str(m.get("content") or "")
+        if m.get("role") == "user" and ("```bf_results" in txt[:256] or "```da_results" in txt[:256]) and len(txt) > 900:
+            hdrs = [
+                "  " + ln[:140]
+                for ln in txt.splitlines()
+                if re.match(r"^\[\d+\]\s+\w+", ln.strip())
+            ][:8]
+            kb = max(1, round(len(txt) / 1024))
+            m["content"] = (
+                f"[earlier bf_results compacted to free context (~{kb} KB); re-read specific line ranges if needed]\n"
+                + ("\n".join(hdrs) if hdrs else "  (op results omitted)")
+            )
+            did_compact = True
+
+    for i in range(2, len(cur) - 1):
+        if _tot_chars(cur) <= max_chars:
+            break
+        m = cur[i]
+        txt = str(m.get("content") or "")
+        if m.get("role") == "user" and len(txt) > 12000:
+            m["content"] = f"{txt[:6000]}\n…[earlier observation output compacted]…\n{txt[-3000:]}"
+            did_compact = True
+
+    return cur, did_compact, (_tot_chars(cur) <= hard_cap_chars)
+
+
+def _compute_sft_row_marginal_weight(
+    row: dict[str, Any],
+    *,
+    needs_final_only: bool = False,
+    rejected_turn_count: int = 0,
+) -> float:
+    """Compute per-row SFT importance & turn-mass normalization weight in `[0.15, 2.0]`.
+
+    1. Honors explicit `row["sft_weight"]` when supplied by mix builders (`marginal-win=1.25`, `breadth-reserve=0.60`).
+    2. Normalizes multi-turn supervised token mass by `1 / sqrt(K_supervised)` when all intermediate turns
+       are supervised (`needs_final_only=False`), preventing 15-turn exploratory trajectories from exerting
+       15x-20x the gradient pull of concise 1-turn RFT protocol/convergence examples.
+    3. Boosts high-signal marginal / targeted-weakness rows (`marginal-win`, `anti-repetition`,
+       `tx-sandbox-recovery`, `grounded-spec`, `weakness:*`) while down-weighting `breadth-reserve` / easy replay.
+    """
+    raw_msgs = [m for m in (row.get("messages") or []) if isinstance(m, dict)]
+    total_asst = max(1, sum(1 for m in raw_msgs if m.get("role") == "assistant"))
+    sup_turns = 1 if needs_final_only else max(1, total_asst - max(0, int(rejected_turn_count)))
+
+    explicit_w = row.get("sft_weight")
+    if isinstance(explicit_w, (int, float)) and not isinstance(explicit_w, bool) and explicit_w > 0:
+        base_w = float(explicit_w)
+    else:
+        base_w = 1.0
+        tags = {str(t) for t in (row.get("tags") or []) if t}
+        if "marginal-win" in tags or any(t.startswith("weakness:") for t in tags):
+            base_w *= 1.25
+        elif tags.intersection({"anti-repetition", "tx-sandbox-recovery", "grounded-spec", "multihunk-edits-payload"}):
+            base_w *= 1.15
+        elif "breadth-reserve" in tags or "easy-replay" in tags:
+            base_w *= 0.55
+
+    turn_norm = 1.0 / (float(sup_turns) ** 0.5) if sup_turns > 1 else 1.0
+    return round(min(2.0, max(0.15, base_w * turn_norm)), 4)
+
+
+def _compute_weighted_marginal_sft_loss(
+    raw_loss: Any,
+    *,
+    row_weight: Any = None,
+    min_ce_margin: float = 0.18,
+) -> Any:
+    """Apply smooth marginality saturation + per-row turn-mass weight to SFT cross-entropy loss.
+
+    Once a trajectory's detached mean token NLL (`raw_loss`) is already well-mastered (`<= min_ce_margin`,
+    `0.18` nats ~= `83.5%` mean token probability), `sigmoid((loss - min_ce_margin) / tau)` smoothly
+    attenuates redundant gradient push so surgical fine-tuning on RL-calibrated checkpoints focuses on
+    genuinely surprising/marginal tokens without eroding deliberative RL priors.
+    """
+    import torch
+
+    loss = raw_loss
+    if row_weight is not None:
+        if isinstance(row_weight, torch.Tensor):
+            w_val = row_weight.to(device=loss.device, dtype=torch.float32).mean()
+        else:
+            w_val = torch.tensor(float(row_weight), device=loss.device, dtype=torch.float32)
+        loss = loss * w_val.to(dtype=loss.dtype)
+
+    if min_ce_margin and min_ce_margin > 0:
+        det_l = loss.detach().float() if row_weight is None else raw_loss.detach().float()
+        tau = max(0.06, float(min_ce_margin) * 0.5)
+        gate = torch.sigmoid((det_l - float(min_ce_margin)) / tau).to(device=loss.device, dtype=loss.dtype)
+        loss = loss * gate
+
+    return loss
+
+
+def _install_weighted_marginal_sft_loss(
+    sft_trainer: Any,
+    row_weights: list[float],
+    *,
+    min_ce_margin: float = 0.18,
+) -> dict[str, Any]:
+    """Attach per-row `sft_weight` routing + smooth SFT marginality gating onto `SFTTrainer` without
+    exposing extra keys to `model(**inputs)` or Unsloth's fused cross-entropy kernel.
+    """
+    import torch
+
+    ds = getattr(sft_trainer, "train_dataset", None)
+    if ds is not None and len(row_weights) == len(ds) and hasattr(ds, "add_column"):
+        if "sft_weight" not in ds.column_names:
+            sft_trainer.train_dataset = ds.add_column("sft_weight", [float(w) for w in row_weights])
+
+    orig_collator = getattr(sft_trainer, "data_collator", None)
+    if callable(orig_collator):
+        def _sft_weighted_collator(features: list[dict[str, Any]]) -> dict[str, Any]:
+            ws: list[float] = []
+            clean_feats: list[dict[str, Any]] = []
+            for feat in features:
+                if isinstance(feat, dict) and "sft_weight" in feat:
+                    ws.append(float(feat["sft_weight"]))
+                    clean_feats.append({k: v for k, v in feat.items() if k != "sft_weight"})
+                else:
+                    ws.append(1.0)
+                    clean_feats.append(feat)
+            batch = orig_collator(clean_feats)
+            if isinstance(batch, dict):
+                batch["_baffle_sft_weight"] = torch.tensor(ws, dtype=torch.float32)
+            return batch
+
+        sft_trainer.data_collator = _sft_weighted_collator
+
+    orig_compute_loss = sft_trainer.compute_loss
+
+    def _wrapped_sft_compute_loss(model_arg: Any, inputs: Any, *args: Any, **kwargs: Any) -> Any:
+        w_t = inputs.pop("_baffle_sft_weight", None) if isinstance(inputs, dict) else None
+        ret_out = bool(kwargs.get("return_outputs", False))
+        res = orig_compute_loss(model_arg, inputs, *args, **kwargs)
+        if ret_out and isinstance(res, tuple):
+            raw_l, outs = res[0], res[1]
+            adj_l = _compute_weighted_marginal_sft_loss(raw_l, row_weight=w_t, min_ce_margin=min_ce_margin)
+            return (adj_l, outs, *res[2:])
+        return _compute_weighted_marginal_sft_loss(res, row_weight=w_t, min_ce_margin=min_ce_margin)
+
+    sft_trainer.compute_loss = _wrapped_sft_compute_loss
+    return {"installed": True, "rows": len(row_weights), "minCeMargin": min_ce_margin}
+
+
 def _apply_cot_mode_to_dpo_row(
     row: dict[str, Any],
     cot_mode: str = "strip",
@@ -1524,9 +1736,26 @@ def _install_weighted_marginal_dpo_loss(
             dpo_trainer._baffle_dpo_loss_called = False
             try:
                 loss, metrics = orig_gblm(model_arg, batch, *args, **kwargs)
-                # Fallback if a custom/patched trainer bypassed `self.dpo_loss` directly
-                if not dpo_trainer._baffle_dpo_loss_called and w_t is not None:
-                    loss = loss * w_t.to(device=loss.device, dtype=loss.dtype).mean()
+                # Fallback if a custom/patched trainer (e.g. Unsloth `PatchDPOTrainer`) bypassed `self.dpo_loss`:
+                # still enforce BOTH `pair_weights` AND `max_margin` marginality saturation + chosen floor!
+                if not dpo_trainer._baffle_dpo_loss_called:
+                    m_dict = metrics if isinstance(metrics, dict) else {}
+                    c_val = float(m_dict.get("rewards/chosen", 0.0) or 0.0)
+                    r_val = float(
+                        m_dict.get("rewards/rejected", c_val - float(m_dict.get("rewards/margins", 0.0) or 0.0)) or 0.0
+                    )
+                    c_t = torch.tensor([c_val], device=loss.device, dtype=torch.float32)
+                    r_t = torch.tensor([r_val], device=loss.device, dtype=torch.float32)
+                    pw_t = w_t.mean().view(1) if w_t is not None else None
+                    loss = _compute_weighted_marginal_dpo_losses(
+                        loss.view(1),
+                        c_t,
+                        r_t,
+                        live_chosen_rewards=None,
+                        pair_weights=pw_t,
+                        max_margin=max_margin,
+                        chosen_floor_weight=chosen_floor_weight,
+                    ).mean()
                 return loss, metrics
             finally:
                 dpo_trainer._baffle_active_weights = None
@@ -3996,8 +4225,25 @@ def run_lora_training(
 
     formatted_texts: list[dict[str, str]] = []
     padded_empty_think_flags: list[bool] = []
+    compacted_sft_rows_count = 0
+    dropped_overlong_sft_rows = 0
     if sft_rows:
+        kept_sft_rows: list[dict[str, Any]] = []
         for r in sft_rows:
+            comp_msgs, did_comp, fits_ctx = _compact_sft_messages_to_fit_context(
+                r.get("messages") or [],
+                max_seq_length=max_seq_length,
+            )
+            if not fits_ctx and len(sft_rows) > 8:
+                # Never right-truncate a multi-turn trajectory mid-exploration (slicing off the final winning patch
+                # & prose conclusion turn trains infinite exploration loops!).
+                dropped_overlong_sft_rows += 1
+                continue
+            if did_comp:
+                compacted_sft_rows_count += 1
+                r = {**r, "messages": comp_msgs}
+            kept_sft_rows.append(r)
+
             r_kw = r.get("chat_template_kwargs") or {}
             force_zero_cot_prefill = bool(supports_think_kw and (r_kw.get("enable_thinking") is False))
             row_allow_pad = pad_cotless_sft and not force_zero_cot_prefill
@@ -4027,6 +4273,19 @@ def run_lora_training(
             if _strip_leading_bos and rendered_row_txt.startswith(_strip_leading_bos):
                 rendered_row_txt = rendered_row_txt[len(_strip_leading_bos) :]
             formatted_texts.append({"text": rendered_row_txt})
+        sft_rows = kept_sft_rows
+        if compacted_sft_rows_count > 0 or dropped_overlong_sft_rows > 0:
+            _record_ev(
+                {
+                    "event": "stage",
+                    "stage": "sft_context_tail_guard",
+                    "job_id": job_id,
+                    "kept": len(sft_rows),
+                    "compacted_middle_obs": compacted_sft_rows_count,
+                    "dropped_overlong": dropped_overlong_sft_rows,
+                    "max_seq_length": max_seq_length,
+                }
+            )
     sft_ds = Dataset.from_list(formatted_texts) if formatted_texts else None
 
     # Compute target `max_steps` cleanly for `--add-steps N` bursts (`blenderbot` 3DGS burst style!):
@@ -4184,6 +4443,7 @@ def run_lora_training(
                         )
                         for r in sft_rows
                     ]
+                    row_rejected_turns = [_find_rejected_assistant_turn_indices(r) for r in sft_rows]
 
                     # Collect atomic turn-closing boundary token IDs (`<|im_end|>`, `<|eot|>`, etc.) so accidental
                     # `AddedToken` collisions inside prose/code are masked (`labels = -100`) everywhere EXCEPT
@@ -4237,6 +4497,7 @@ def run_lora_training(
 
                     if hasattr(tr, "train_dataset") and "labels" in tr.train_dataset.column_names and (
                         any(flag for flag, _ in row_mask_meta)
+                        or any(bool(s) for s in row_rejected_turns)
                         or _boundary_tids
                         or _empty_think_prefix_len > 0
                         or _prefilled_think_tag_tids
@@ -4271,6 +4532,15 @@ def run_lora_training(
                             if idx < len(row_mask_meta) and row_mask_meta[idx][0] and len(spans) >= 2:
                                 last_start = spans[-1][0]
                                 lbls = [-100] * last_start + lbls[last_start:]
+                            # 2b. On full-episode multi-turn rows (`needs_final_only=False`), mask any intermediate
+                            #     assistant span (`0 .. len(spans)-2`) that triggered `BATCH REJECTED` / `[PROTOCOL_ERROR]`!
+                            elif idx < len(row_rejected_turns) and row_rejected_turns[idx] and len(spans) >= 2:
+                                bad_set = row_rejected_turns[idx]
+                                for sp_idx in range(len(spans) - 1):
+                                    if sp_idx in bad_set:
+                                        b0, b1 = spans[sp_idx]
+                                        for p_b in range(b0, b1):
+                                            lbls[p_b] = -100
                             # 3. On CoT-less harvested `davai` rows padded with `<think>\n\n</think>\n`, mask those
                             #    tag tokens (`-100`) so only the post-`</think>` body (`da_ops` / prose) gets gradient!
                             if (
@@ -4287,6 +4557,24 @@ def run_lora_training(
                             return example
 
                         tr.train_dataset = tr.train_dataset.map(_mask_prior_and_interior_eos, with_indices=True)
+
+                    # 4. Install SFT per-row turn-mass (`1/sqrt(K)`) + marginality NLL saturation (`min_ce_margin=0.18` on
+                    #    RL-calibrated instruct checkpoints; `0.0` on blank-slate pretrain bases) so 15-turn already-solved
+                    #    trajectories cannot drown out concise 1-turn RFT & stop-convergence examples!
+                    sft_row_weights = [
+                        _compute_sft_row_marginal_weight(
+                            r,
+                            needs_final_only=row_mask_meta[ri][0] if ri < len(row_mask_meta) else False,
+                            rejected_turn_count=len(row_rejected_turns[ri]) if ri < len(row_rejected_turns) else 0,
+                        )
+                        for ri, r in enumerate(sft_rows)
+                    ]
+                    eff_sft_min_ce = 0.0 if family_spec.inject_sovereign_chatml else 0.18
+                    _install_weighted_marginal_sft_loss(
+                        tr,
+                        sft_row_weights,
+                        min_ce_margin=eff_sft_min_ce,
+                    )
                 except Exception as mask_err:
                     _record_ev(
                         {
@@ -4303,6 +4591,7 @@ def run_lora_training(
                         "job_id": job_id,
                         "instruction_part": resp_delims[0],
                         "response_part": resp_delims[1],
+                        "rejected_spans_masked": sum(len(s) for s in row_rejected_turns),
                     }
                 )
             else:
@@ -5567,6 +5856,7 @@ def main(
     is_curated_tx_sft = (
         ("tx_64ctx" in sft_base_name)
         or ("onpolicy_rft" in sft_base_name)
+        or ("sft_glimmer" in sft_base_name)
         or ("ds1214_agent" in sft_base_name)
         or ("agent_sft" in sft_base_name)
         or ("ut_sft" in sft_base_name)

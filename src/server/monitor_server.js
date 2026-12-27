@@ -55,6 +55,12 @@ import {
   BenchmarkLockdownController,
   verifyClusterPayload,
 } from '../baffle/tarpit_lockdown.js';
+import {
+  isRevealActive,
+  isAdminActive,
+  startPhoneUnlock,
+  completePhoneUnlock,
+} from '../vault/phone_unlock.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..');
@@ -496,6 +502,8 @@ export async function startMonitorServer({
 
   const getSwitchboard = () => session?.switchboard || standaloneSwitchboard;
   const getManeuvers = () => session?.maneuvers || standaloneManeuvers;
+
+
 
   /** @type {Set<import('node:http').ServerResponse>} */
   const sseClients = new Set();
@@ -1453,6 +1461,81 @@ export async function startMonitorServer({
         return;
       }
 
+      // ── Phone Unlock (public submit/status; authed start/complete) ──
+      if (req.method === 'POST' && pathname === '/api/vault/phone-unlock/start') {
+        if (!isAuthed) {
+          res.writeHead(401, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'Authentication required' }));
+          return;
+        }
+        if (!session?.phoneUnlock) {
+          res.writeHead(400, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'No active session with phone unlock' }));
+          return;
+        }
+        const body = await readJsonBody(req).catch(() => ({}));
+        const baseUrl = `http://${req.headers.host || '127.0.0.1'}`;
+        const ch = startPhoneUnlock(session, {
+          baseUrl,
+          source: 'gui',
+          revealMs: Number(body.revealMs) || undefined,
+          adminMs: Number(body.adminMs) || undefined,
+        });
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, id: ch.id, publicKey: ch.publicKey, expiresAt: ch.expiresAt, ttlMs: ch.ttlMs, qrPayload: ch.qrPayload, qrSvg: renderQrSvg(ch.qrPayload) }));
+        return;
+      }
+
+      const phoneUnlockMatch = /^\/api\/vault\/phone-unlock\/([A-Za-z0-9_-]+)(?:\/(submit|complete))?$/.exec(pathname);
+      if (phoneUnlockMatch) {
+        const [, id, action] = phoneUnlockMatch;
+        if (req.method === 'GET' && !action) {
+          const ch = session?.phoneUnlock?.getChallenge(id);
+          if (!ch) {
+            res.writeHead(404, { 'content-type': MIME['.json'] });
+            res.end(JSON.stringify({ ok: false, error: 'Challenge not found or expired' }));
+            return;
+          }
+          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: true, ...ch }));
+          return;
+        }
+        if (req.method === 'POST' && action === 'submit') {
+          const body = await readJsonBody(req).catch(() => ({}));
+          const r = session?.phoneUnlock?.submitUnlock(id, body.envelope || body);
+          if (!r?.ok) {
+            res.writeHead(400, { 'content-type': MIME['.json'] });
+            res.end(JSON.stringify({ ok: false, error: r?.error || 'Invalid or expired unlock challenge' }));
+            return;
+          }
+          try {
+            const info = await completePhoneUnlock(session, id);
+            res.writeHead(200, { 'content-type': MIME['.json'] });
+            res.end(JSON.stringify({ ok: true, vaultUnlocked: true, count: info.count, revealUntil: session.revealUntil, adminUntil: session.adminUntil }));
+          } catch (err) {
+            res.writeHead(400, { 'content-type': MIME['.json'] });
+            res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+          }
+          return;
+        }
+        if (req.method === 'POST' && action === 'complete') {
+          if (!isAuthed) {
+            res.writeHead(401, { 'content-type': MIME['.json'] });
+            res.end(JSON.stringify({ ok: false, error: 'Authentication required' }));
+            return;
+          }
+          try {
+            const info = await completePhoneUnlock(session, id);
+            res.writeHead(200, { 'content-type': MIME['.json'] });
+            res.end(JSON.stringify({ ok: true, vaultUnlocked: true, count: info.count, revealUntil: session.revealUntil, adminUntil: session.adminUntil }));
+          } catch (err) {
+            res.writeHead(400, { 'content-type': MIME['.json'] });
+            res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+          }
+          return;
+        }
+      }
+
       // Enforce authentication on all protected `/api/*` routes in both `applianceMode` and Web GUI key mode
       if ((applianceMode || webAuthEnabled) && pathname.startsWith('/api/') && !isAuthed) {
         res.writeHead(401, { 'content-type': MIME['.json'] });
@@ -2218,6 +2301,11 @@ export async function startMonitorServer({
       }
 
       if (req.method === 'POST' && pathname === '/api/appliance/backup/export') {
+        if (!isAdminActive(session)) {
+          res.writeHead(403, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'Admin grant required — unlock via phone to enable admin actions' }));
+          return;
+        }
         const body = await readJsonBody(req);
         const backup = await exportApplianceBackup({
           home,
@@ -2237,6 +2325,11 @@ export async function startMonitorServer({
       }
 
       if (req.method === 'POST' && pathname === '/api/appliance/ddns') {
+        if (!isAdminActive(session)) {
+          res.writeHead(403, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'Admin grant required — unlock via phone to enable admin actions' }));
+          return;
+        }
         const body = await readJsonBody(req);
         if (body.action === 'sync') {
           const synced = await ddnsUpdater.syncNow({ force: true });
@@ -2262,6 +2355,11 @@ export async function startMonitorServer({
       }
 
       if (req.method === 'POST' && pathname === '/api/appliance/backup/import') {
+        if (!isAdminActive(session)) {
+          res.writeHead(403, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'Admin grant required — unlock via phone to enable admin actions' }));
+          return;
+        }
         const body = await readJsonBody(req);
         const restored = await importApplianceBackup({
           home,
@@ -2284,6 +2382,71 @@ export async function startMonitorServer({
         return;
       }
 
+      // ── Vault secrets (reveal-gated) & previous-session transcripts ──
+      if (req.method === 'GET' && pathname === '/api/vault/secrets') {
+        if (!session?.vault) {
+          res.writeHead(400, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'No active session' }));
+          return;
+        }
+        if (u.searchParams.get('reveal') === '1') {
+          if (!isRevealActive(session)) {
+            res.writeHead(403, { 'content-type': MIME['.json'] });
+            res.end(JSON.stringify({ ok: false, error: 'Reveal window inactive — unlock via phone to view unredacted data' }));
+            return;
+          }
+          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: true, reveal: true, entries: session.vault.entries() }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, reveal: false, slugs: session.vault.list() }));
+        return;
+      }
+
+      if (req.method === 'GET' && pathname.startsWith('/api/sessions/') && pathname.endsWith('/transcript')) {
+        const sid = decodeURIComponent(pathname.slice('/api/sessions/'.length, -'/transcript'.length));
+        const target = listBaffleSessions(home).find((s) => s.id === sid);
+        if (!target) {
+          res.writeHead(404, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: `Session "${sid}" not found` }));
+          return;
+        }
+        const wantReveal = u.searchParams.get('reveal') === '1';
+        if (wantReveal && !isRevealActive(session)) {
+          res.writeHead(403, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'Reveal window inactive — unlock via phone to view unredacted data' }));
+          return;
+        }
+        const { SentinelSanitizer } = await import('../baffle/sanitizer.js');
+        const { SessionKeymap } = await import('../baffle/keymap.js');
+        const sanitizer = new SentinelSanitizer({ level: 'pii', vault: session?.vault || null });
+        if (session?.vault?.unlocked) {
+          const km = new SessionKeymap({ sessionDir: target.dir, sessionId: target.id, vault: session.vault });
+          if (km.exists) {
+            try { sanitizer.loadMap(await km.load()); } catch { /* unreadable keymap */ }
+          }
+        }
+        const includeVault = wantReveal && isRevealActive(session);
+        const hyd = (s) => sanitizer.hydrate(String(s ?? ''), { includeVault });
+        const items = [];
+        const tf = path.join(target.dir, 'transcript.jsonl');
+        if (fs.existsSync(tf)) {
+          for (const ln of fs.readFileSync(tf, 'utf8').split(/\r?\n/).filter(Boolean).slice(-200)) {
+            try {
+              const ev = JSON.parse(ln);
+              if (ev.type === 'user' && ev.text) items.push({ role: 'user', text: hyd(ev.text), meta: 'prompt' });
+              else if (ev.type === 'assistant' && ev.text) items.push({ role: 'assistant', text: stripBfOpsForDisplay(hyd(ev.text)), meta: '' });
+              else if (ev.type === 'steered' && ev.text) items.push({ role: 'user', text: `[steer] ${hyd(ev.text)}`, meta: 'steer' });
+              else if (ev.type === 'operator-shell') items.push({ role: 'user', text: `$ ${hyd(ev.cmd || '')}`, meta: 'shell' });
+            } catch { /* skip malformed */ }
+          }
+        }
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, sessionId: target.id, reveal: includeVault, transcript: items }));
+        return;
+      }
+
       // ── Live Agent Web Workbench APIs (`/agent.html`) ──
       if (req.method === 'GET' && pathname === '/api/agent/state') {
         if (!session) {
@@ -2296,7 +2459,8 @@ export async function startMonitorServer({
           import('../ui/throughput.js'),
           import('../context/artifacts.js'),
         ]);
-        const hyd = (s) => (session.sanitizer ? session.sanitizer.hydrate(String(s ?? ''), { includeVault: false }) : String(s ?? ''));
+        const revealActive = isRevealActive(session);
+        const hyd = (s) => (session.sanitizer ? session.sanitizer.hydrate(String(s ?? ''), { includeVault: revealActive }) : String(s ?? ''));
         const ctx = analyzeSessionContext(session);
         const liveMgr = resolveLiveModalManager();
         const mSt = liveMgr?.status?.() || session.modalManager?.status?.() || {};
@@ -2389,6 +2553,10 @@ export async function startMonitorServer({
             provider: session.router?.name || '',
             model: session.router?.model || '',
             vaultUnlocked: Boolean(session.vault?.unlocked),
+            revealActive,
+            revealUntil: session.revealUntil || 0,
+            adminActive: isAdminActive(session),
+            adminUntil: session.adminUntil || 0,
             obfuscateLevel: session.sanitizer?.level || 'pii',
             symbolCount: session.sanitizer?.symbolCount || 0,
             budgets: {
@@ -2806,6 +2974,9 @@ export async function startMonitorServer({
     applianceAuth,
     approvalQueue,
     ddnsUpdater,
+    get phoneUnlock() {
+      return session?.phoneUnlock || null;
+    },
     get deception() {
       return getDeception();
     },

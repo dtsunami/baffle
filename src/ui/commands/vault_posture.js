@@ -308,7 +308,37 @@ export async function handleVaultAndPostureCommand(cmdLower, rest, argStr, deps)
       if (sub === 'unlock') {
         const pass = argStr.replace(/^unlock\s+/i, '');
         if (!pass) {
-          push({ role: 'error', text: 'Usage: /vault unlock <passphrase>' });
+          push({ role: 'error', text: 'Usage: /vault unlock <passphrase> | /vault unlock phone' });
+          return true;
+        }
+        if (pass.toLowerCase() === 'phone') {
+          const { startPhoneUnlock, completePhoneUnlock } = await import('../../vault/phone_unlock.js');
+          const { startPocketServer } = await import('../../server/pocket_server.js');
+          const { encodeQrMatrix, renderQrUnicodeHalfBlocks } = await import('../../channels/modem/fountain_qr.js');
+          const srv = await startPocketServer({ phoneUnlock: session.phoneUnlock });
+          const ch = startPhoneUnlock(session, { baseUrl: srv.url, source: 'tui' });
+          const qr = encodeQrMatrix(ch.qrPayload);
+          push({
+            role: 'system',
+            text: [
+              '📱 Phone unlock — scan with Baffle Pocket (Vault tab → Scan Unlock QR), then Face ID / Touch ID / passcode:',
+              '',
+              renderQrUnicodeHalfBlocks(qr, { quiet: 2, ansiHighContrast: true }),
+              '',
+              `Challenge ${ch.id} expires in ${Math.round(ch.ttlMs / 1000)}s · Pocket: ${srv.url}`,
+            ].join('\n'),
+          });
+          try {
+            const info = await completePhoneUnlock(session, ch.id);
+            push({
+              role: 'system',
+              text: `✓ Phone-unlocked ${info.kdf} vault (${info.count} @vault:* secrets in RAM · reveal/admin until ${new Date(session.adminUntil).toLocaleTimeString()})`,
+            });
+          } catch (err) {
+            push({ role: 'error', text: `✗ Phone unlock failed: ${err.message}` });
+          } finally {
+            await srv.close().catch(() => {});
+          }
           return true;
         }
         const info = await session.vault.unlock(pass);
@@ -373,11 +403,13 @@ export async function handleVaultAndPostureCommand(cmdLower, rest, argStr, deps)
         return true;
       }
       if (sub === 'wipe' || sub === 'lock') {
+        const { clearReveal } = await import('../../vault/phone_unlock.js');
+        clearReveal(session);
         session.vault.wipe();
         push({ role: 'system', text: '✓ Wiped unlocked master key and secrets from RAM.' });
         return true;
       }
-      push({ role: 'info', text: 'Usage: /vault <unlock <pass> | set <slug> <val> | list | lock>' });
+      push({ role: 'info', text: 'Usage: /vault <unlock <pass> | unlock phone | set <slug> <val> | list | lock>' });
       return true;
     }
 

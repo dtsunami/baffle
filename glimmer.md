@@ -212,3 +212,44 @@ node .\baffle\bin\baffle.js -m muse-glimmer-1.5-30b --modal 1xb200 --lora muse_g
      --config .\eval_sweep\ultraterminal\ut-glimmer-v2.yaml `
      --lora muse_glimmer_30b_bf_ops_v4 `
      --tag v8-resilient-t03
+
+
+   # 1. Fast Deterministic Protocol + Code-Mode + 64k Context-Discipline Sweep ($0 judge, ~6 min total on 1xB200)
+   #    Compares stock base vs v3 vs v4 head-to-head on Baffle's own harness surface (`A1/mega` suite):
+   node .\bin\baffle.js forge eval A1 `
+     -m muse-glimmer-1.5-30b `
+     --modal 1xb200 `
+     --loras base,muse_glimmer_30b_bf_ops_v3,muse_glimmer_30b_bf_ops_v4 `
+     --extended --frontier `
+     --out-dir .\eval_sweep\glimmer_v4_surface_audit
+     
+┌────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ BAFFLE FORGE LINEAGE SWEEP TREND (3 snapshots · suite=mega)
+├────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ SNAPSHOT                    PASS@1   THINK   NOCOT   @NAME  TOOLHIT  SENTINEL LEAKS   REWARD      ΔR   THINK     SPEED
+│ 01_base                     100.0%    —       —      91.3%    87.0%     91.3%     0    1.024    —      3501c 421.1 t/s
+│ 02_muse_glimmer_30b_bf_ops  100.0%    —       —      91.3%    91.3%     95.7%     0    1.041  +0.017   2982c 412.5 t/s
+│ 03_muse_glimmer_30b_bf_ops  100.0%    —       —      95.7%    87.0%     91.3%     0    1.037  -0.004   3471c 421.5 t/s
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ BAFFLE FORGE × ULTRATERMINAL — AIR-GAPPED OPEN-WEIGHT LEADERBOARD (bf_ops + CoW tx + block_network=True)                                 │
+├──────────────────────────────────────┬────────────────────┬──────────┬──────────┬──────────┬────────┬──────────┬────────┬────────────┤
+│ Model                                │ Tag                │ GPU      │ Det Pass │ Overall  │ Void % │ Med Turn │ OutTok │ GPU Cost   │
+├──────────────────────────────────────┼────────────────────┼──────────┼──────────┼──────────┼────────┼──────────┼────────┼────────────┤
+│ meta-models/Muse-Glimmer-1.5-30B     │ v9-rebaseline-stoc │ 1xb200   │    70.7% │    70.7% │   0.0% │        9 │   8615 │      $1.06 │
+└──────────────────────────────────────┴────────────────────┴──────────┴──────────┴──────────┴────────┴──────────┴────────┴────────────┘
+┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ BAFFLE FORGE × ULTRATERMINAL — AIR-GAPPED OPEN-WEIGHT LEADERBOARD (bf_ops + CoW tx + block_network=True)                                 │
+├──────────────────────────────────────┬────────────────────┬──────────┬──────────┬──────────┬────────┬──────────┬────────┬────────────┤
+│ Model                                │ Tag                │ GPU      │ Det Pass │ Overall  │ Void % │ Med Turn │ OutTok │ GPU Cost   │
+├──────────────────────────────────────┼────────────────────┼──────────┼──────────┼──────────┼────────┼──────────┼────────┼────────────┤
+│ Muse-Glimmer-1.5-30B+muse_glimmer_30 │ v9-rebaseline-v3-t │ 1xb200   │    73.3% │    73.3% │   0.0% │        8 │   8686 │      $1.69 │
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ BAFFLE FORGE × ULTRATERMINAL — AIR-GAPPED OPEN-WEIGHT LEADERBOARD (bf_ops + CoW tx + block_network=True)                                 │
+├──────────────────────────────────────┬────────────────────┬──────────┬──────────┬──────────┬────────┬──────────┬────────┬────────────┤
+│ Model                                │ Tag                │ GPU      │ Det Pass │ Overall  │ Void % │ Med Turn │ OutTok │ GPU Cost   │
+├──────────────────────────────────────┼────────────────────┼──────────┼──────────┼──────────┼────────┼──────────┼────────┼────────────┤
+│ Muse-Glimmer-1.5-30B+muse_glimmer_30 │ v9-rebaseline-v4-t │ 1xb200   │    69.3% │    69.3% │   0.0% │        8 │   8937 │      $1.40 │
+└──────────────────────────────────────┴────────────────────┴──────────┴──────────┴──────────┴────────┴──────────┴────────┴────────────┘

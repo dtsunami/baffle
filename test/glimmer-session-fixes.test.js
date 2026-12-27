@@ -407,3 +407,185 @@ describe('Fix 4: Harness-resilience normalizations (inline lift, tx regex unesca
     expect(nativeWithSidecar.sftRow.logprobs_sidecar).toEqual(fakeSidecar);
   });
 });
+
+describe('Fix 5: Glimmer v5/v6 marginality mix builder, trainer SFT marginality/reject-masking & DFlash offline assets', () => {
+  it('stratifies marginal UT wins, folds BATCH REJECTED turns, compacts >88KB middle obs preserving final prose stop, and validates Python trainer marginality', async () => {
+    const { spawnSync } = await import('node:child_process');
+    const {
+      buildGlimmerV5Mix,
+      compactTrajectoryPreservingTail,
+      foldZeroMutationRejectedTurns,
+      repairOddSentinelBackslashes,
+    } = await import('../scripts/build_glimmer_v5_mix.js');
+    const { parseForgeTrainArgs } = await import('../src/forge/client.js');
+    const { parseForgeDflashArgs } = await import('../src/forge/dflash.js');
+    const { parseForgeRolloutArgs } = await import('../src/forge/rollout.js');
+
+    const mgRolloutCfg = parseForgeRolloutArgs(['-m', 'muse-glimmer-1.5-30b']);
+    expect(mgRolloutCfg.replayRatio).toBe(0);
+    expect(parseForgeRolloutArgs(['-m', 'muse-glimmer-1.5-30b', '--replay-ratio', '0.2']).replayRatio).toBe(0.2);
+
+    const badLine = `{"source":"ultraterminal:t_marginal","messages":[{"role":"user","content":"path\\${SYM}EMAIL_01"},{"role":"assistant","content":"bad_try"},{"role":"user","content":"BATCH REJECTED — nothing was applied. Fix and resubmit."},{"role":"assistant","content":"fixed_done"}]}`;
+    expect(() => JSON.parse(badLine)).toThrow();
+    const fixedLine = repairOddSentinelBackslashes(badLine);
+    const folded = foldZeroMutationRejectedTurns(JSON.parse(fixedLine));
+    expect(folded.foldedPairs).toBe(1);
+    expect(folded.messages.map((m) => m.content)).toEqual([`path\\${SYM}EMAIL_01`, 'fixed_done']);
+
+    // Tail-preserving middle `bf_results` compaction keeps final conclusion intact
+    const bigObs = `Results of your bf_ops batch:\n\n${TICK}bf_results\n[0] read: a.py lines 1-400 of 400\n${'x = 1234567890\n'.repeat(2500)}\n${TICK}`;
+    const longMsgs = [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'goal' },
+      { role: 'assistant', content: `${TICK}bf_ops\n{"ops":[{"op":"read","path":"a.py"}]}\n${TICK}` },
+      { role: 'user', content: bigObs },
+      { role: 'assistant', content: `${TICK}bf_ops\n{"ops":[{"op":"read","path":"b.py"}]}\n${TICK}` },
+      { role: 'user', content: bigObs },
+      { role: 'assistant', content: `${TICK}bf_ops\n{"ops":[{"op":"write","path":"out.txt","text":"ok"}]}\n${TICK}` },
+      { role: 'user', content: `${TICK}bf_results\n[0] write: out.txt\n${TICK}` },
+      { role: 'assistant', content: 'All done and verified.' },
+    ];
+    const comp = compactTrajectoryPreservingTail(longMsgs, 45_000);
+    expect(comp.compacted).toBe(true);
+    expect(comp.fits).toBe(true);
+    expect(comp.messages.at(-1).content).toBe('All done and verified.');
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bf-glimmer-v5-mix-'));
+    try {
+      const fakeHome = path.join(tmp, 'home');
+      const fakeForge = path.join(fakeHome, 'forge_data');
+      const fakeRoot = path.join(tmp, 'repo');
+      const fakeUt = path.join(fakeRoot, 'eval_sweep', 'ultraterminal');
+      const fakeBaseRun = path.join(
+        fakeUt,
+        'runs',
+        'det75_probe-glimmer-hardfull-t03_muse-glimmer-1.5-30b',
+      );
+      fs.mkdirSync(fakeForge, { recursive: true });
+      fs.mkdirSync(fakeBaseRun, { recursive: true });
+
+      fs.writeFileSync(path.join(fakeUt, 'ut_det_75.jsonl'), '{"task_id":"heldout_001"}\n', 'utf8');
+      fs.writeFileSync(
+        path.join(fakeBaseRun, 'summary.json'),
+        JSON.stringify({
+          tasks: [
+            { taskId: 't_marginal', stratum: 'termgrade', passed: false },
+            { taskId: 't_easy_short', stratum: 'termgrade', passed: true },
+            { taskId: 't_easy_long', stratum: 'termgrade', passed: true },
+          ],
+        }),
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(fakeForge, 'sft_onpolicy_rft.jsonl'),
+        '{"source":"rollout:r1","dialect":"bf_ops","tags":["anti-repetition"],"messages":[{"role":"user","content":"u1"},{"role":"assistant","content":"a1"}]}\n',
+        'utf8',
+      );
+      const longEasyMsgs = [
+        { role: 'user', content: 'u' },
+        ...Array.from({ length: 12 }, (_, i) => [
+          { role: 'assistant', content: `step_${i}` },
+          { role: 'user', content: `obs_${i}` },
+        ]).flat(),
+        { role: 'assistant', content: 'done' },
+      ];
+      fs.writeFileSync(
+        path.join(fakeUt, 'ut_sft_hardfull_v3_winners.jsonl'),
+        [
+          badLine,
+          '{"source":"ultraterminal:t_easy_short","messages":[{"role":"user","content":"u2"},{"role":"assistant","content":"a2"}]}',
+          JSON.stringify({ source: 'ultraterminal:t_easy_long', messages: longEasyMsgs }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      fs.writeFileSync(path.join(fakeUt, 'ut_sft_trajectories.jsonl'), '', 'utf8');
+
+      const res = buildGlimmerV5Mix({
+        baffleRoot: fakeRoot,
+        forgeDataDir: fakeForge,
+        maxEasyUtTurns: 10,
+        quiet: true,
+      });
+      expect(res.rftCount).toBe(1);
+      expect(res.marginalUtCount).toBe(1);
+      expect(res.breadthReserveCount).toBe(1);
+      expect(res.totalEasySkipped).toBe(1); // 13-turn already-solved `t_easy_long` dropped by marginality filter!
+      expect(res.totalFoldedRejectedPairs).toBe(1);
+      expect(res.totalRows).toBe(3);
+
+      const trCfg = parseForgeTrainArgs(['-m', 'muse-glimmer-1.5-30b'], { home: fakeHome });
+      expect(trCfg.sftFile).toBe(path.join(fakeForge, 'sft_glimmer_v5_branch.jsonl'));
+      const dfCfg = parseForgeDflashArgs(['train', '-m', 'muse-glimmer-1.5-30b'], { home: fakeHome });
+      expect(dfCfg.sftFile).toBe(path.join(fakeForge, 'sft_glimmer_v5_branch.jsonl'));
+
+      // Held-out det75 leak fails closed
+      fs.appendFileSync(
+        path.join(fakeUt, 'ut_sft_trajectories.jsonl'),
+        '{"source":"ultraterminal:heldout_001","messages":[{"role":"user","content":"leak"},{"role":"assistant","content":"leak"}]}\n',
+        'utf8',
+      );
+      expect(() =>
+        buildGlimmerV5Mix({ baffleRoot: fakeRoot, forgeDataDir: fakeForge, quiet: true }),
+      ).toThrow(/Held-out det75 contamination detected/);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+
+    // Verify Python `forge_trainer.py` marginality, `BATCH REJECTED` turn detector, and tail-preserving compactor
+    const venvPy =
+      process.platform === 'win32'
+        ? path.join(REPO_ROOT, '.venv', 'Scripts', 'python.exe')
+        : path.join(REPO_ROOT, '.venv', 'bin', 'python');
+    const pyBin = fs.existsSync(venvPy) ? venvPy : process.platform === 'win32' ? 'python' : 'python3';
+    const pyRes = spawnSync(
+      pyBin,
+      [
+        '-c',
+        [
+          'import ast, pathlib, sys',
+          'sys.path.insert(0, ".")',
+          'ast.parse(pathlib.Path("baffle_modal/forge_trainer.py").read_text(encoding="utf-8"))',
+          'from baffle_modal.forge_trainer import (',
+          '    _compact_sft_messages_to_fit_context,',
+          '    _compute_sft_row_marginal_weight,',
+          '    _compute_weighted_marginal_sft_loss,',
+          '    _find_rejected_assistant_turn_indices,',
+          ')',
+          'row_bad = {"messages": [',
+          '    {"role": "user", "content": "start"},',
+          '    {"role": "assistant", "content": "bad_op"},',
+          '    {"role": "user", "content": "BATCH REJECTED — nothing was applied"},',
+          '    {"role": "assistant", "content": "good_op"},',
+          '    {"role": "user", "content": "```bf_results\\n[0] write: ok\\n```"},',
+          '    {"role": "assistant", "content": "Done."},',
+          ']}',
+          'bad_idx = _find_rejected_assistant_turn_indices(row_bad)',
+          'assert bad_idx == {0}, bad_idx',
+          'w_multi = _compute_sft_row_marginal_weight({"tags": ["breadth-reserve"], "messages": [{"role": "assistant", "content": "a"}] * 9}, needs_final_only=False)',
+          'w_marg1 = _compute_sft_row_marginal_weight({"tags": ["marginal-win"], "messages": [{"role": "assistant", "content": "a"}]}, needs_final_only=False)',
+          'assert w_marg1 > w_multi * 3.0, (w_marg1, w_multi)',
+          'big_obs = "```bf_results\\n[0] read: f.py\\n" + ("line\\n" * 6000) + "```"',
+          'long_m = [{"role": "system", "content": "s"}, {"role": "user", "content": "g"}, {"role": "assistant", "content": "a1"}, {"role": "user", "content": big_obs}, {"role": "assistant", "content": "a2"}, {"role": "user", "content": "ok"}, {"role": "assistant", "content": "final_stop"}]',
+          'cm, did_c, fits = _compact_sft_messages_to_fit_context(long_m, max_seq_length=8192)',
+          'assert did_c is True and fits is True and cm[-1]["content"] == "final_stop"',
+          'try:',
+          '    import torch',
+          '    easy_l = torch.tensor(0.05, requires_grad=True)',
+          '    hard_l = torch.tensor(0.95, requires_grad=True)',
+          '    adj_easy = _compute_weighted_marginal_sft_loss(easy_l, row_weight=0.5, min_ce_margin=0.18)',
+          '    adj_hard = _compute_weighted_marginal_sft_loss(hard_l, row_weight=1.25, min_ce_margin=0.18)',
+          '    assert float(adj_easy) < 0.01 and float(adj_hard) > 1.0, (float(adj_easy), float(adj_hard))',
+          'except ImportError:',
+          '    pass',
+          'print("TRAINER_MARGINALITY_OK")',
+        ].join('\n'),
+      ],
+      { cwd: REPO_ROOT, encoding: 'utf8', windowsHide: true },
+    );
+    expect(pyRes.status).toBe(0);
+    expect(pyRes.stdout).toContain('TRAINER_MARGINALITY_OK');
+
+    const dflashPy = fs.readFileSync(path.join(REPO_ROOT, 'baffle_modal', 'forge_dflash.py'), 'utf8');
+    expect(dflashPy).toContain('shutil.copy2(aux_f, out_dir / aux_f.name)');
+  });
+});

@@ -163,6 +163,7 @@ export function parseForgeDflashArgs(argv = [], { home = resolveBaffleHome() } =
     path.join(dataDir, 'sft_trajectories.jsonl'),
   ];
   let sftFile = defaultSftCandidates.find((p) => fs.existsSync(p)) || defaultSftCandidates[0];
+  let explicitSftFile = false;
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -181,7 +182,10 @@ export function parseForgeDflashArgs(argv = [], { home = resolveBaffleHome() } =
       explicitDraftRepo = true;
     } else if (a === '--draft-ckpt' || a === '--draft-checkpoint') draftCheckpoint = argv[++i] || '';
     else if (a === '--out-name') outName = argv[++i] || '';
-    else if (a === '--sft-file') sftFile = argv[++i] || sftFile;
+    else if (a === '--sft-file') {
+      sftFile = argv[++i] || sftFile;
+      explicitSftFile = true;
+    }
     else if (a === '--gpu' || a === '--modal') {
       gpu = argv[++i] || gpu;
       explicitGpu = true;
@@ -216,6 +220,16 @@ export function parseForgeDflashArgs(argv = [], { home = resolveBaffleHome() } =
     }
     if (!explicitLora) {
       lora = modelSpec.defaultAdapter || '';
+    }
+    if (!explicitSftFile && modelSpec.family === 'muse_glimmer') {
+      const mgDflashCandidates = [
+        path.join(dataDir, 'sft_glimmer_v5_branch.jsonl'),
+        path.join(dataDir, 'sft_glimmer_v2_mix.jsonl'),
+        path.join(dataDir, 'sft_onpolicy_rft.jsonl'),
+        path.join(process.cwd(), 'eval_sweep', 'ultraterminal', 'ut_sft_hardfull_v3_winners.jsonl'),
+      ];
+      const foundMgDf = mgDflashCandidates.find((p) => fs.existsSync(p) && fs.statSync(p).size > 0);
+      if (foundMgDf) sftFile = foundMgDf;
     }
   }
   const defaultOutSlug =

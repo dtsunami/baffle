@@ -24,6 +24,7 @@ import {
   formatTotpCodeDisplay,
 } from '/shared/totp.js';
 import jsQR from '/shared/jsqr.js';
+import { sealToP256PublicKeyBrowser, parseUnlockQrPayload } from '/shared/phone_unlock.js';
 
 // Evict stale v6..v10 Service Workers if WebKit's `swcd` daemon cannot update (e.g. before Root CA
 // trust is enabled), then register the offline-forever Service Worker in Secure Contexts.
@@ -456,6 +457,98 @@ if (hasNativeSecureEnclaveBridge()) {
     });
   }
 }
+
+// ── Rig phone unlock: scan 10s challenge QR → Face ID/passcode → sealed POST ──
+let unlockScanStream = null;
+let unlockScanRaf = null;
+let unlockScanBusy = false;
+
+function stopUnlockScan() {
+  if (unlockScanRaf) cancelAnimationFrame(unlockScanRaf);
+  unlockScanRaf = null;
+  if (unlockScanStream) {
+    unlockScanStream.getTracks().forEach((t) => t.stop());
+    unlockScanStream = null;
+  }
+  const v = document.getElementById('unlockQrVideo');
+  if (v) v.style.display = 'none';
+  const stopBtn = document.getElementById('btnStopUnlockScan');
+  if (stopBtn) stopBtn.style.display = 'none';
+}
+
+async function submitUnlockChallenge(challenge) {
+  const statusEl = document.getElementById('unlockScanStatus');
+  const setStatus = (msg) => { if (statusEl) { statusEl.style.display = 'block'; statusEl.textContent = msg; } };
+  let passphrase = '';
+  if (hasNativeSecureEnclaveBridge()) {
+    setStatus('🔐 Face ID / Touch ID / passcode…');
+    const res = await callSecureEnclaveBridge('unwrap');
+    if (!res?.ok || !res.passphrase) {
+      setStatus(`✗ ${res?.error || 'Authentication cancelled'}`);
+      return;
+    }
+    passphrase = res.passphrase;
+  } else {
+    const typed = prompt('Enter rig vault passphrase (PWA fallback — native app uses Face ID/passcode):');
+    if (!typed) { setStatus('✗ Cancelled'); return; }
+    passphrase = typed;
+  }
+  setStatus('🔒 Sealing passphrase to rig…');
+  const envelope = await sealToP256PublicKeyBrowser(passphrase, challenge.pub);
+  passphrase = '';
+  try {
+    const r = await fetch(challenge.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ envelope }),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok || !data.ok) {
+      setStatus(`✗ ${data.error || 'Unlock failed — challenge may have expired'}`);
+      return;
+    }
+    setStatus('✓ Rig vault unlocked (reveal/admin window active)');
+    log('✓ Rig vault unlocked via phone challenge');
+  } catch (err) {
+    setStatus(`✗ ${err.message}`);
+  }
+}
+
+document.getElementById('btnScanUnlockQr')?.addEventListener('click', async () => {
+  const videoEl = document.getElementById('unlockQrVideo');
+  const statusEl = document.getElementById('unlockScanStatus');
+  const stopBtn = document.getElementById('btnStopUnlockScan');
+  try {
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error('Camera API unavailable — open over HTTPS.');
+    unlockScanStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 960 } },
+    });
+    videoEl.srcObject = unlockScanStream;
+    videoEl.style.display = 'block';
+    if (stopBtn) stopBtn.style.display = 'inline-flex';
+    await videoEl.play();
+    const tick = async () => {
+      if (!unlockScanStream) return;
+      if (!unlockScanBusy && videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
+        unlockScanBusy = true;
+        try {
+          const raw = decodeSourceWithJsQr(videoEl, videoEl.videoWidth, videoEl.videoHeight, true);
+          const challenge = raw ? parseUnlockQrPayload(raw) : null;
+          if (challenge) {
+            stopUnlockScan();
+            await submitUnlockChallenge(challenge);
+            return;
+          }
+        } catch { /* next frame */ } finally { unlockScanBusy = false; }
+      }
+      if (unlockScanStream) unlockScanRaf = requestAnimationFrame(tick);
+    };
+    unlockScanRaf = requestAnimationFrame(tick);
+  } catch (err) {
+    if (statusEl) { statusEl.style.display = 'block'; statusEl.textContent = `Camera error: ${err.message}`; }
+  }
+});
+document.getElementById('btnStopUnlockScan')?.addEventListener('click', stopUnlockScan);
 
 document.getElementById('btnSaveSecret').addEventListener('click', async () => {
   const slug = document.getElementById('newSlug').value.trim().replace(/^@vault:/, '');

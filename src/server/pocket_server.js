@@ -81,6 +81,7 @@ export function startPocketServer({
   preferHttps,
   persistCa,
   smsInbox = null,
+  phoneUnlock = null,
 } = {}) {
   /** @type {Map<string, Uint8Array>} ticketId -> AEAD-encrypted sync bundle */
   const couplerDrops = new Map();
@@ -99,6 +100,7 @@ export function startPocketServer({
     ['/shared/rs_fec.js', path.join(MODEM_DIR, 'rs_fec.js')],
     ['/shared/fountain_qr.js', path.join(MODEM_DIR, 'fountain_qr.js')],
     ['/shared/totp.js', path.resolve(HERE, '..', 'baffle', 'totp.js')],
+    ['/shared/phone_unlock.js', path.resolve(HERE, '..', 'vault', 'phone_unlock.js')],
     ['/shared/dsp_crc.js', null],
     ['/shared/jsqr.js', null],
   ]);
@@ -337,6 +339,40 @@ export function startPocketServer({
       return;
     }
 
+    // ── Phone Unlock status/submit (broker attached by TUI/GUI; waiting side completes unlock) ──
+    const phoneUnlockMatch = /^\/api\/vault\/phone-unlock\/([A-Za-z0-9_-]+)(?:\/(submit))?$/.exec(pathname);
+    if (phoneUnlockMatch) {
+      const [, id, action] = phoneUnlockMatch;
+      if (req.method === 'GET' && !action) {
+        const ch = phoneUnlock?.getChallenge(id);
+        if (!ch) {
+          res.writeHead(404, { ...corsHeaders, 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'Challenge not found or expired' }));
+          return;
+        }
+        res.writeHead(200, { ...corsHeaders, 'content-type': 'application/json', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ ok: true, ...ch }));
+        return;
+      }
+      if (req.method === 'POST' && action === 'submit') {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          let body = {};
+          try { body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}; } catch { body = {}; }
+          const r = phoneUnlock?.submitUnlock(id, body.envelope || body);
+          if (!r?.ok) {
+            res.writeHead(400, { ...corsHeaders, 'content-type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: r?.error || 'Invalid or expired unlock challenge' }));
+            return;
+          }
+          res.writeHead(200, { ...corsHeaders, 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+        });
+        return;
+      }
+    }
+
     // Sentinel-scrubbed SIM-swap-proof 2FA SMS OTP feed for Baffle Pocket iPhone `2FA` tab
     if (pathname === '/api/sms-2fa' && req.method === 'GET') {
       const messages = smsInbox ? smsInbox.list({ limit: 20 }) : [];
@@ -421,9 +457,17 @@ export function startPocketServer({
         return;
       }
       const file = sharedModules.get(pathname);
-      const src = fs
-        .readFileSync(file, 'utf8')
-        .replace(/from\s+['"]\.\/dsp_wasm\.js['"]/g, "from './dsp_crc.js'");
+      let src = fs.readFileSync(file, 'utf8');
+      if (pathname === '/shared/phone_unlock.js') {
+        src = src
+          .replace(/import crypto from 'node:crypto';/, '')
+          .replace(/export function generateP256Keypair[\s\S]*?export async function sealToP256PublicKeyBrowser/, 'export async function sealToP256PublicKeyBrowser')
+          .replace(/export function sealToP256PublicKey[\s\S]*?export function openP256Sealed/, 'export function openP256Sealed')
+          .replace(/export function openP256Sealed[\s\S]*?export class PhoneUnlockBroker/, 'export class PhoneUnlockBroker')
+          .replace(/export class PhoneUnlockBroker[\s\S]*?export function buildUnlockQrPayload/, 'export function buildUnlockQrPayload')
+          .replace(/export function startPhoneUnlock[\s\S]*$/, '');
+      }
+      src = src.replace(/from\s+['"]\.\/dsp_wasm\.js['"]/g, "from './dsp_crc.js'");
       res.writeHead(200, { 'content-type': MIME['.js'], 'cache-control': 'no-cache' });
       res.end(src);
       return;
@@ -589,6 +633,9 @@ export function startPocketServer({
         },
         hasDrop(id) {
           return couplerDrops.has(id);
+        },
+        get phoneUnlock() {
+          return phoneUnlock;
         },
         stageDrop(id, encryptedBytes) {
           couplerDrops.set(id, new Uint8Array(encryptedBytes));

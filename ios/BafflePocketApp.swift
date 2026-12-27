@@ -3,7 +3,7 @@
  *
  * Wraps the offline `ui/pocket/` bundle in a native `WKWebView` while adding:
  *   1. Hardware-backed Apple Secure Enclave (`kSecAttrTokenIDSecureEnclave`) ECDSA/ECIES P-256 +
- *      FaceID (`LAContext` + `.biometryCurrentSet`) vault passphrase sealing & unwrapping via
+ *      Face ID / Touch ID / device passcode (`LAContext` + `.deviceOwnerAuthentication`) vault passphrase sealing & unwrapping via
  *      `window.webkit.messageHandlers.baffleSecureEnclave`.
  *   2. `AVAudioSession.Mode.measurement` (zero Apple Voice Isolation / AGC / high-pass DSP!) for
  *      maximum DSSS / CSS acoustic spread-spectrum SNR.
@@ -60,7 +60,7 @@ final class PocketSecureEnclaveVault {
         guard let access = SecAccessControlCreateWithFlags(
             kCFAllocatorDefault,
             kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-            [.privateKeyUsage, .biometryCurrentSet],
+            [.privateKeyUsage, .userPresence],
             &accessErr
         ) else {
             throw SecureEnclaveError.unavailable(
@@ -117,7 +117,7 @@ final class PocketSecureEnclaveVault {
         }
         let ctx = LAContext()
         ctx.localizedReason = "Unlock Baffle Pocket Vault"
-        ctx.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: ctx.localizedReason) { ok, authErr in
+        ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: ctx.localizedReason) { ok, authErr in
             if !ok {
                 completion(.failure(authErr ?? SecureEnclaveError.unavailable("Face ID authentication cancelled")))
                 return

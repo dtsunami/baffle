@@ -365,6 +365,12 @@ export class Vault {
     return [...this.#entries.keys()].sort();
   }
 
+  /** Sorted [slug, value] pairs (unlocked only) for timed reveal/admin views. */
+  entries() {
+    if (!this.unlocked) return [];
+    return [...this.#entries.entries()].sort(([a], [b]) => a.localeCompare(b));
+  }
+
   /**
    * Return `[slug, secretValue]` pairs sorted longest-secret-first so `sanitizer.js`
    * can scrub any accidental literal secret occurrences into `@vault:<slug>`.
