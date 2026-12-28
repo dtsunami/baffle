@@ -30,6 +30,7 @@
     "test:watch": "vitest",
     "start": "node ./bin/baffle.js",
     "pocket": "node ./bin/baffle.js --pocket",
+    "ios:stage": "node ./scripts/stage-ios-pocket.js",
     "bench:modal": "node ./src/baffle/modal_bench_cli.js"
   },
   "dependencies": {

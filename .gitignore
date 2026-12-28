@@ -12,3 +12,8 @@ coverage/
 *.wav
 *.pcm
 *.bak
+ios/PocketBundle/
+ios/BafflePocket.xcodeproj/
+ios/build/
+ios/DerivedData/
+*.xcuserdata/

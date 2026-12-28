@@ -1,21 +1,22 @@
-/**
- * Optional Native SwiftUI + Secure Enclave / FaceID Companion Shell (`ios/BafflePocketApp.swift`).
- *
- * Wraps the offline `ui/pocket/` bundle in a native `WKWebView` while adding:
- *   1. Hardware-backed Apple Secure Enclave (`kSecAttrTokenIDSecureEnclave`) ECDSA/ECIES P-256 +
- *      Face ID / Touch ID / device passcode (`LAContext` + `.deviceOwnerAuthentication`) vault passphrase sealing & unwrapping via
- *      `window.webkit.messageHandlers.baffleSecureEnclave`.
- *   2. `AVAudioSession.Mode.measurement` (zero Apple Voice Isolation / AGC / high-pass DSP!) for
- *      maximum DSSS / CSS acoustic spread-spectrum SNR.
- *
- * Note: You do NOT need Xcode or a $99 Apple Developer account to use Baffle Pocket —
- * `baffle --pocket` (or `/sync pocket`) installs the full offline PWA straight to iOS Home Screen!
- * This file is ready if you build locally via Xcode free personal signing.
- */
+// Optional Native SwiftUI + Secure Enclave / FaceID Companion Shell (`ios/BafflePocketApp.swift`).
+//
+// Wraps the offline `PocketBundle/` (`src/ui/pocket/` + `/shared/...`) in a native `WKWebView` served
+// over an in-process `127.0.0.1` loopback socket (`window.isSecureContext === true` for WebCrypto,
+// IndexedDB persistence, ES modules, Camera QR, and Raw Mic) while adding:
+//   1. Hardware-backed Apple Secure Enclave (`kSecAttrTokenIDSecureEnclave`) ECDSA/ECIES P-256 +
+//      Face ID / Touch ID / device passcode (`LAContext` + `.deviceOwnerAuthentication`) vault passphrase sealing & unwrapping via
+//      `window.webkit.messageHandlers.baffleSecureEnclave`.
+//   2. `AVAudioSession.Mode.measurement` (zero Apple Voice Isolation / AGC / high-pass DSP!) for
+//      maximum DSSS / CSS acoustic spread-spectrum SNR.
+//
+// Quick build on macOS:
+//   cd baffle && npm run ios:stage && open ios/BafflePocket.xcodeproj
 import SwiftUI
+import UIKit
 import WebKit
 import AVFoundation
 import LocalAuthentication
+import Network
 import Security
 
 enum SecureEnclaveError: LocalizedError {
@@ -68,6 +69,16 @@ final class PocketSecureEnclaveVault {
             )
         }
 
+        #if targetEnvironment(simulator)
+        let attrs: [String: Any] = [
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeySizeInBits as String: 256,
+            kSecPrivateKeyAttrs as String: [
+                kSecAttrIsPermanent as String: true,
+                kSecAttrApplicationTag as String: keyTag,
+            ],
+        ]
+        #else
         let attrs: [String: Any] = [
             kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
             kSecAttrKeySizeInBits as String: 256,
@@ -79,6 +90,7 @@ final class PocketSecureEnclaveVault {
                 kSecAttrAccessControl as String: access,
             ],
         ]
+        #endif
         var createErr: Unmanaged<CFError>?
         guard let privKey = SecKeyCreateRandomKey(attrs as CFDictionary, &createErr) else {
             throw SecureEnclaveError.unavailable(
@@ -153,9 +165,148 @@ final class PocketSecureEnclaveVault {
     }
 }
 
+/// Ephemeral in-process `127.0.0.1` HTTP static server for `PocketBundle/`.
+/// Gives `WKWebView` a persistent Potentially Trustworthy Origin (`http://127.0.0.1:45958`)
+/// so `window.isSecureContext`, WebCrypto (`crypto.subtle`), `IndexedDB`, ES Modules (`/shared/*`),
+/// Camera QR, and Raw Mic work 100% offline with Airplane Mode ON!
+final class PocketLoopbackServer {
+    static let shared = PocketLoopbackServer()
+    private let queue = DispatchQueue(label: "sovereign.baffle.pocket.loopback")
+    private var listener: NWListener?
+    private(set) var port: UInt16 = 0
+    private var readyCallbacks: [(URL) -> Void] = []
+
+    private var bundleRoot: URL? {
+        if let base = Bundle.main.resourceURL {
+            for folder in ["PocketBundle", "pocket"] {
+                let dir = base.appendingPathComponent(folder)
+                if FileManager.default.fileExists(atPath: dir.appendingPathComponent("index.html").path) {
+                    return dir
+                }
+            }
+            if FileManager.default.fileExists(atPath: base.appendingPathComponent("index.html").path) {
+                return base
+            }
+        }
+        return nil
+    }
+
+    func ensureStarted(completion: @escaping (URL) -> Void) {
+        queue.async {
+            if self.port != 0, let url = URL(string: "http://127.0.0.1:\(self.port)/index.html") {
+                DispatchQueue.main.async { completion(url) }
+                return
+            }
+            self.readyCallbacks.append(completion)
+            if self.listener != nil { return }
+            self.startListener(preferredPort: 45958)
+        }
+    }
+
+    private func startListener(preferredPort: UInt16) {
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        if let nwPort = NWEndpoint.Port(rawValue: preferredPort) {
+            params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: nwPort)
+        }
+        guard let l = try? NWListener(using: params) else {
+            if preferredPort != 0 { startListener(preferredPort: 0) }
+            return
+        }
+        self.listener = l
+        l.newConnectionHandler = { [weak self] conn in
+            self?.handleConnection(conn)
+        }
+        l.stateUpdateHandler = { [weak self] state in
+            guard let self = self else { return }
+            switch state {
+            case .ready:
+                if let actualPort = l.port?.rawValue {
+                    self.port = actualPort
+                    let url = URL(string: "http://127.0.0.1:\(actualPort)/index.html")!
+                    let cbs = self.readyCallbacks
+                    self.readyCallbacks.removeAll()
+                    DispatchQueue.main.async { cbs.forEach { $0(url) } }
+                }
+            case .failed:
+                l.cancel()
+                self.listener = nil
+                if preferredPort != 0 {
+                    self.startListener(preferredPort: 0)
+                }
+            default:
+                break
+            }
+        }
+        l.start(queue: queue)
+    }
+
+    private func handleConnection(_ conn: NWConnection) {
+        conn.start(queue: queue)
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, _, _ in
+            guard let self = self,
+                  let data = data,
+                  let reqText = String(data: data, encoding: .utf8),
+                  let firstLine = reqText.split(separator: "\r\n", maxSplits: 1).first else {
+                conn.cancel()
+                return
+            }
+            let parts = firstLine.split(separator: " ")
+            let rawTarget = parts.count >= 2 ? String(parts[1]) : "/"
+            let pathname = rawTarget.split(separator: "?", maxSplits: 1).first.map(String.init) ?? "/"
+
+            if pathname.hasPrefix("/api/") {
+                let body = Data("{\"ok\":true,\"native\":true}".utf8)
+                self.sendResponse(conn, status: "200 OK", mime: "application/json; charset=utf-8", body: body)
+                return
+            }
+
+            guard let root = self.bundleRoot else {
+                self.sendResponse(conn, status: "500 Internal Server Error", mime: "text/plain; charset=utf-8", body: Data("PocketBundle missing".utf8))
+                return
+            }
+
+            let rel = pathname == "/" ? "index.html" : String(pathname.drop(while: { $0 == "/" }))
+            let rootStd = root.standardizedFileURL
+            let target = rootStd.appendingPathComponent(rel).standardizedFileURL
+            guard target.path.hasPrefix(rootStd.path + "/") || target.path == rootStd.path,
+                  let fileBytes = try? Data(contentsOf: target) else {
+                self.sendResponse(conn, status: "404 Not Found", mime: "text/plain; charset=utf-8", body: Data("Not Found".utf8))
+                return
+            }
+
+            let mime: String
+            switch target.pathExtension.lowercased() {
+            case "html": mime = "text/html; charset=utf-8"
+            case "js", "mjs": mime = "text/javascript; charset=utf-8"
+            case "css": mime = "text/css; charset=utf-8"
+            case "svg": mime = "image/svg+xml"
+            case "json": mime = "application/json; charset=utf-8"
+            default: mime = "application/octet-stream"
+            }
+            self.sendResponse(conn, status: "200 OK", mime: mime, body: fileBytes)
+        }
+    }
+
+    private func sendResponse(_ conn: NWConnection, status: String, mime: String, body: Data) {
+        let header =
+            "HTTP/1.1 \(status)\r\n" +
+            "Content-Type: \(mime)\r\n" +
+            "Content-Length: \(body.count)\r\n" +
+            "Cache-Control: no-cache\r\n" +
+            "Access-Control-Allow-Origin: *\r\n" +
+            "Connection: close\r\n\r\n"
+        var packet = Data(header.utf8)
+        packet.append(body)
+        conn.send(content: packet, completion: .contentProcessed { _ in
+            conn.cancel()
+        })
+    }
+}
+
 /// Bridges `window.webkit.messageHandlers.baffleSecureEnclave.postMessage({ id, op, passphrase? })`
 /// back to `window.__baffleSeResolve(id, payload)` inside the offline Pocket WebView.
-final class SecureEnclaveBridgeCoordinator: NSObject, WKScriptMessageHandler {
+final class SecureEnclaveBridgeCoordinator: NSObject, WKScriptMessageHandler, WKUIDelegate {
     weak var webView: WKWebView?
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -195,6 +346,61 @@ final class SecureEnclaveBridgeCoordinator: NSObject, WKScriptMessageHandler {
         }
     }
 
+    @available(iOS 15.0, *)
+    func webView(
+        _ webView: WKWebView,
+        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        type: WKMediaCaptureType,
+        decisionHandler: @escaping (WKPermissionDecision) -> Void
+    ) {
+        if origin.host == "127.0.0.1" || origin.host == "localhost" {
+            decisionHandler(.grant)
+        } else {
+            decisionHandler(.prompt)
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping () -> Void
+    ) {
+        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
+              let root = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController else {
+            completionHandler()
+            return
+        }
+        let alert = UIAlertController(title: "Baffle Pocket", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler() })
+        root.present(alert, animated: true)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptTextInputPanelWithPrompt prompt: String,
+        defaultText: String?,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (String?) -> Void
+    ) {
+        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
+              let root = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController else {
+            completionHandler(nil)
+            return
+        }
+        let alert = UIAlertController(title: "Baffle Pocket", message: prompt, preferredStyle: .alert)
+        alert.addTextField { tf in
+            tf.text = defaultText
+            tf.isSecureTextEntry = prompt.localizedCaseInsensitiveContains("passphrase")
+        }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(nil) })
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
+            completionHandler(alert.textFields?.first?.text)
+        })
+        root.present(alert, animated: true)
+    }
+
     private func reply(_ reqId: String, _ payload: [String: Any]) {
         guard let data = try? JSONSerialization.data(withJSONObject: payload),
               let json = String(data: data, encoding: .utf8),
@@ -220,12 +426,14 @@ struct BafflePocketApp: App {
         }
     }
 
-    /// Put iPhone microphone into `.measurement` mode so iOS disables AGC, Voice Isolation, and high-pass filtering!
+    /// Put iPhone microphone into `.measurement` mode off the main thread so iOS disables AGC/Voice Isolation without stalling UI boot.
     private func configureRawMeasurementAudio() {
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetooth])
-        try? session.setPreferredSampleRate(16_000)
-        try? session.setActive(true)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetooth])
+            try? session.setPreferredSampleRate(16_000)
+            try? session.setActive(true)
+        }
     }
 }
 
@@ -240,9 +448,13 @@ struct PocketWebContainer: UIViewRepresentable {
         cfg.mediaTypesRequiringUserActionForPlayback = []
         cfg.userContentController.add(context.coordinator, name: "baffleSecureEnclave")
         let webView = WKWebView(frame: .zero, configuration: cfg)
+        webView.uiDelegate = context.coordinator
+        webView.isOpaque = false
+        webView.backgroundColor = UIColor(red: 7/255, green: 11/255, blue: 16/255, alpha: 1)
         context.coordinator.webView = webView
-        if let indexURL = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "pocket") {
-            webView.loadFileURL(indexURL, allowingReadAccessTo: indexURL.deletingLastPathComponent())
+
+        PocketLoopbackServer.shared.ensureStarted { indexURL in
+            webView.load(URLRequest(url: indexURL))
         }
         return webView
     }

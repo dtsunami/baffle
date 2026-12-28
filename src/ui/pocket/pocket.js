@@ -496,12 +496,26 @@ async function submitUnlockChallenge(challenge) {
   setStatus('🔒 Sealing passphrase to rig…');
   const envelope = await sealToP256PublicKeyBrowser(passphrase, challenge.pub);
   passphrase = '';
-  try {
-    const r = await fetch(challenge.url, {
+  const postEnvelope = (targetUrl) =>
+    fetch(targetUrl, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ envelope }),
     });
+  try {
+    let r;
+    try {
+      r = await postEnvelope(challenge.url);
+    } catch (netErr) {
+      // `pocket_server.js` multiplexes HTTPS + HTTP on the same port, and `envelope` is already E2EE
+      // sealed to `challenge.pub` (P-256 ECDH + HKDF-SHA256 + AES-256-GCM). If the native iOS app has
+      // not installed the rig's self-signed Root CA yet, fall back cleanly to HTTP on the same port.
+      if (hasNativeSecureEnclaveBridge() && /^https:\/\//i.test(challenge.url)) {
+        r = await postEnvelope(challenge.url.replace(/^https:\/\//i, 'http://'));
+      } else {
+        throw netErr;
+      }
+    }
     const data = await r.json().catch(() => ({}));
     if (!r.ok || !data.ok) {
       setStatus(`✗ ${data.error || 'Unlock failed — challenge may have expired'}`);

@@ -1111,11 +1111,14 @@ export async function startMonitorServer({
         pathname === '/api/web/user/role_permissions' ||
         pathname === '/api/web/permissions/all';
 
+      const isPhoneUnlockPublicRoute = /^\/api\/vault\/phone-unlock\/[A-Za-z0-9_-]+(?:\/submit)?$/.test(pathname);
+
       if (req.method === 'OPTIONS') {
-        if (isTrapRoute) {
+        if (isTrapRoute || isPhoneUnlockPublicRoute) {
           res.setHeader('access-control-allow-origin', '*');
           res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
           res.setHeader('access-control-allow-headers', 'content-type, authorization, mcp-session-id, mcp-protocol-version');
+          res.setHeader('access-control-allow-private-network', 'true');
           res.writeHead(204);
           res.end();
           return;
@@ -1132,6 +1135,7 @@ export async function startMonitorServer({
 
       // Block cross-origin browser mutations (`Origin` mismatch) on non-trap routes
       const isExternalWebhookOrCluster =
+        isPhoneUnlockPublicRoute ||
         pathname === '/api/deception/ingest' ||
         pathname === '/api/deception/heartbeat' ||
         pathname === '/api/sip/sms/webhook';
@@ -1474,7 +1478,13 @@ export async function startMonitorServer({
           return;
         }
         const body = await readJsonBody(req).catch(() => ({}));
-        const baseUrl = `http://${req.headers.host || '127.0.0.1'}`;
+        const rawHostHdr = String(req.headers.host || '127.0.0.1');
+        const isWildcardBind = host === '0.0.0.0' || host === '::';
+        const resolvedQrHost =
+          isWildcardBind && /^(?:127\.0\.0\.1|localhost)(?::|$)/i.test(rawHostHdr)
+            ? `${detectLanIpv4()}:${server.address()?.port || port}`
+            : rawHostHdr;
+        const baseUrl = `http://${resolvedQrHost}`;
         const ch = startPhoneUnlock(session, {
           baseUrl,
           source: 'gui',
@@ -1489,14 +1499,19 @@ export async function startMonitorServer({
       const phoneUnlockMatch = /^\/api\/vault\/phone-unlock\/([A-Za-z0-9_-]+)(?:\/(submit|complete))?$/.exec(pathname);
       if (phoneUnlockMatch) {
         const [, id, action] = phoneUnlockMatch;
+        const unlockCors = {
+          'content-type': MIME['.json'],
+          'access-control-allow-origin': '*',
+          'access-control-allow-private-network': 'true',
+        };
         if (req.method === 'GET' && !action) {
           const ch = session?.phoneUnlock?.getChallenge(id);
           if (!ch) {
-            res.writeHead(404, { 'content-type': MIME['.json'] });
+            res.writeHead(404, unlockCors);
             res.end(JSON.stringify({ ok: false, error: 'Challenge not found or expired' }));
             return;
           }
-          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.writeHead(200, unlockCors);
           res.end(JSON.stringify({ ok: true, ...ch }));
           return;
         }
@@ -1504,16 +1519,16 @@ export async function startMonitorServer({
           const body = await readJsonBody(req).catch(() => ({}));
           const r = session?.phoneUnlock?.submitUnlock(id, body.envelope || body);
           if (!r?.ok) {
-            res.writeHead(400, { 'content-type': MIME['.json'] });
+            res.writeHead(400, unlockCors);
             res.end(JSON.stringify({ ok: false, error: r?.error || 'Invalid or expired unlock challenge' }));
             return;
           }
           try {
             const info = await completePhoneUnlock(session, id);
-            res.writeHead(200, { 'content-type': MIME['.json'] });
+            res.writeHead(200, unlockCors);
             res.end(JSON.stringify({ ok: true, vaultUnlocked: true, count: info.count, revealUntil: session.revealUntil, adminUntil: session.adminUntil }));
           } catch (err) {
-            res.writeHead(400, { 'content-type': MIME['.json'] });
+            res.writeHead(400, unlockCors);
             res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
           }
           return;
