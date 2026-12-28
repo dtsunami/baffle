@@ -152,7 +152,7 @@ describe('Item 3: SnapshotE2eeWorker 5-Route FastAPI Parity & --gpu-snapshot Wir
           'assert src.count("create_e2ee_fastapi_app(") >= 3, "Both workers must use create_e2ee_fastapi_app"',
           'from baffle_modal.ephemeral_vllm import E2EE_REQUIRED_ROUTES, create_e2ee_fastapi_app, build_post_restore_ephemeral_keypair',
           'from baffle_modal.model_specs import get_model_family_spec',
-          'assert set(E2EE_REQUIRED_ROUTES) == {"/e2ee/heartbeat", "/e2ee/telemetry", "/e2ee/abort", "/e2ee/shutdown", "/e2ee/chat/stream"}',
+          'assert set(E2EE_REQUIRED_ROUTES) == {"/e2ee/heartbeat", "/e2ee/telemetry", "/e2ee/abort", "/e2ee/shutdown", "/e2ee/chat/stream", "/e2ee/spec_control"}',
           'try:',
           '    import fastapi',
           '    _, _, unseal = build_post_restore_ephemeral_keypair()',

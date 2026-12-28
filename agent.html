@@ -27,7 +27,15 @@
   }
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); }
-  .shell { display: grid; grid-template-rows: auto auto 1fr auto; height: 100vh; overflow: hidden; }
+  .shell { display: grid; grid-template-rows: auto auto auto 1fr auto; grid-template-columns: 48px 280px 1fr; grid-template-areas: "header header header" "toolbar toolbar toolbar" "banner banner banner" "rail sidebar main" "footer footer footer"; height: 100vh; overflow: hidden; }
+  .shell { transition: grid-template-columns 180ms ease; }
+  .shell.no-sidebar { grid-template-columns: 48px 0 1fr; }
+  .shell.no-sidebar #sidebar { visibility: hidden; opacity: 0; pointer-events: none; }
+  header { grid-area: header; }
+  .toolbar { grid-area: toolbar; }
+  .modal-banner { grid-area: banner; }
+  main { grid-area: main; min-height: 0; }
+  footer { grid-area: footer; }
 
   header {
     background: rgba(10, 16, 30, 0.95);
@@ -294,14 +302,28 @@
   .think-hdr { display: flex; justify-content: space-between; align-items: center; color: #d8b4fe; cursor: pointer; }
   .think-body { margin-top: 7px; max-height: 220px; overflow-y: auto; white-space: pre-wrap; color: var(--muted); }
 
-  .approval-card {
+  /* ── Global approval overlay: fixed above every pane (files/perf/context/…) ── */
+  .approval-overlay {
+    position: fixed; inset: 0; z-index: 200;
+    display: none; align-items: flex-start; justify-content: center;
+    padding: 48px 16px 16px; overflow-y: auto;
+    background: rgba(3, 6, 12, 0.55);
+    backdrop-filter: blur(2px); -webkit-backdrop-filter: blur(2px);
+  }
+  .approval-overlay.open { display: flex; }
+  .approval-overlay .approval-card {
+    width: min(680px, 100%);
     border: 1px solid var(--amber);
-    background: rgba(245, 158, 11, 0.1);
+    background: var(--panel);
     border-radius: 10px;
     padding: 12px 15px;
     margin-bottom: 12px;
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55);
+    animation: approval-pop 160ms ease;
   }
+  @keyframes approval-pop { from { transform: translateY(-6px); opacity: 0; } to { transform: none; opacity: 1; } }
   .approval-card pre { background: #060912; padding: 8px 10px; border-radius: 6px; font-family: var(--mono); font-size: 12px; overflow-x: auto; }
+  .approval-card input[type="text"] { background: #060912; color: var(--text); border: 1px solid var(--border); border-radius: 6px; font-family: var(--mono); font-size: 12px; }
 
   footer {
     border-top: 1px solid var(--border);
@@ -391,13 +413,114 @@
   th, td { text-align: left; padding: 7px 9px; border-bottom: 1px solid var(--border); }
   th { color: var(--muted); font-weight: 600; }
   canvas#tps-canvas { width: 100%; height: 200px; background: #050811; border: 1px solid var(--border); border-radius: 8px; }
+  .badge { display: inline-flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 11px; padding: 3px 9px; border-radius: 99px; border: 1px solid var(--border); color: var(--muted); }
+  .badge.live { color: var(--green); border-color: rgba(34, 197, 94, 0.45); background: rgba(34, 197, 94, 0.1); }
+  .badge.offline { color: var(--amber); border-color: rgba(245, 158, 11, 0.4); background: rgba(245, 158, 11, 0.08); }
+  .log-feed { background: #050811; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; font-family: var(--mono); font-size: 11.5px; line-height: 1.55; max-height: 260px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; }
+  .log-feed .err { color: #fca5a5; }
+  .log-feed .ok { color: #86efac; }
+  .log-feed .dim { color: #5b6f96; }
+  .engine-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; margin-bottom: 10px; }
+
+  /* ── Modal / vLLM state banner (transparent overlay, always visible) ── */
+  .modal-banner {
+    position: relative; z-index: 60;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+    padding: 8px 18px;
+    transition: padding 180ms ease, background 180ms ease;
+    background: rgba(7, 11, 20, 0.72);
+    backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+    font-family: var(--mono); font-size: 12px;
+  }
+  .modal-banner[data-state="spawning"] { border-bottom-color: rgba(245, 158, 11, 0.55); background: rgba(245, 158, 11, 0.08); }
+  .modal-banner[data-state="ready"] { border-bottom-color: rgba(34, 197, 94, 0.5); background: rgba(34, 197, 94, 0.07); }
+  .modal-banner[data-state="error"] { border-bottom-color: rgba(239, 68, 68, 0.55); background: rgba(239, 68, 68, 0.08); }
+  .modal-banner[data-state="stopped"] { border-bottom-color: rgba(142, 163, 200, 0.35); }
+  .modal-banner .mb-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; background: var(--muted); }
+  .modal-banner[data-state="spawning"] .mb-dot { background: var(--amber); animation: mb-pulse 1s ease-in-out infinite; }
+  .modal-banner[data-state="ready"] .mb-dot { background: var(--green); box-shadow: 0 0 8px rgba(34, 197, 94, 0.8); }
+  .modal-banner[data-state="error"] .mb-dot { background: var(--red); }
+  @keyframes mb-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+  .modal-banner .mb-title { font-weight: 700; letter-spacing: 0.02em; }
+  .modal-banner[data-state="spawning"] .mb-title { color: #fcd34d; }
+  .modal-banner[data-state="ready"] .mb-title { color: #86efac; }
+  .modal-banner[data-state="error"] .mb-title { color: #fca5a5; }
+  .modal-banner .mb-meta { color: var(--muted); }
+  .modal-banner .mb-cost { color: var(--cyan); font-weight: 600; }
+  .modal-banner .mb-cost.over { color: #fca5a5; }
+  .modal-banner .mb-queue { color: #fcd34d; font-weight: 600; }
+  .modal-banner .mb-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-left: auto; align-items: center; }
+  .modal-banner .mb-actions button { padding: 4px 10px; font-size: 11.5px; }
+  .modal-banner .mb-actions input[type="number"] { width: 74px; padding: 3px 6px; font-size: 11.5px; }
+  .modal-banner .mb-log {
+    flex-basis: 100%; max-height: 110px; overflow-y: auto;
+    background: rgba(5, 8, 17, 0.85); border: 1px solid var(--border); border-radius: 7px;
+    padding: 7px 10px; font-size: 11px; line-height: 1.5; color: #9fb4d8;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .modal-banner .mb-log .err { color: #fca5a5; }
+  .modal-banner .mb-log .ok { color: #86efac; }
+  .modal-banner .mb-log .dim { color: #5b6f96; }
+  .activity-rail { grid-area: rail; background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; align-items: center; padding: 8px 0; gap: 4px; }
+  .rail-btn { width: 38px; height: 38px; font-size: 18px; background: transparent; border: none; border-left: 2px solid transparent; border-radius: 0; color: var(--muted); }
+  .rail-btn:hover { color: var(--text); }
+  .rail-btn.active { color: var(--cyan); border-left-color: var(--cyan); background: rgba(56, 189, 248, 0.12); }
+  .rail-spacer { flex: 1; }
+  #btn-rail-collapse { transition: transform 180ms ease; }
+  .shell.no-sidebar #btn-rail-collapse { transform: rotate(180deg); }
+  #sidebar { grid-area: sidebar; background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; transition: opacity 180ms ease, visibility 180ms; }
+  .side-head { display: flex; justify-content: space-between; align-items: center; padding: 10px 12px; border-bottom: 1px solid var(--border); font-family: var(--mono); font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+  #side-body { overflow-y: auto; padding: 10px 12px; flex: 1; }
+  .side-sec-hdr { font-family: var(--mono); font-size: 11px; font-weight: 700; color: var(--cyan); margin: 10px 0 6px; text-transform: uppercase; letter-spacing: 0.04em; }
+  .side-sec-hdr:first-child { margin-top: 0; }
+  .tree-row { font-family: var(--mono); font-size: 12px; padding: 3px 6px; border-radius: 5px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tree-row:hover { background: var(--panel-2); }
+  .tree-row.active { background: rgba(56, 189, 248, 0.14); color: var(--cyan); }
+  .tree-crumbs { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-bottom: 6px; display: flex; gap: 6px; align-items: center; }
+  .tree-crumbs button { padding: 2px 7px; font-size: 11px; }
+  .side-row { font-family: var(--mono); font-size: 11.5px; padding: 5px 6px; border-radius: 5px; cursor: pointer; }
+  .side-row:hover { background: var(--panel-2); }
+  .side-row .dim { color: var(--muted); }
+  .settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
+  .settings-grid h4 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  .settings-grid label { display: block; margin-bottom: 8px; font-size: 12.5px; }
+  .col-toggles { display: flex; flex-wrap: wrap; gap: 6px 14px; }
+  .col-toggles label { margin: 0; }
+  .sess-table-wrap { overflow-x: auto; }
+  tr.sess-live td { background: rgba(34, 197, 94, 0.06); }
+  .side-section a.side-row { text-decoration: none; color: var(--text); display: block; }
+  .side-section { display: none; }
+  .side-section.active { display: block; }
+  .side-section.active:first-child .side-sec-hdr { margin-top: 0; }
+  .current-card { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px; font-family: var(--mono); font-size: 11.5px; line-height: 1.6; }
+  .current-card .live-dot { color: var(--green); }
+  .side-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .side-actions button { padding: 4px 9px; font-size: 11.5px; }
+  .outline-row { font-family: var(--mono); font-size: 11.5px; padding: 5px 6px; border-radius: 5px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .outline-row:hover, .outline-row.active { background: rgba(56, 189, 248, 0.14); color: var(--cyan); }
+  .outline-row .dim { color: var(--muted); }
+  .msg.flash { outline: 2px solid var(--cyan); outline-offset: 2px; }
+  .side-cat-row { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
+  .side-cat-row button { padding: 3px 8px; font-size: 11px; }
+  .side-cat-row button.active { border-color: var(--cyan); color: var(--cyan); background: rgba(56, 189, 248, 0.12); }
+  .side-row.live { border-left: 2px solid var(--green); }
+  #chat-search { width: 100%; margin-bottom: 8px; }
+  .editor-tabs { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 10px; }
+  .editor-tab { font-family: var(--mono); font-size: 12px; padding: 5px 10px; border-radius: 7px 7px 0 0; border: 1px solid var(--border); background: var(--panel-2); color: var(--muted); cursor: pointer; }
+  .editor-tab.active { color: var(--cyan); border-color: var(--cyan); background: var(--panel); }
+  .file-preview { background: #050811; border: 1px solid var(--border); border-radius: 8px; padding: 14px; font-family: var(--mono); font-size: 12.5px; line-height: 1.55; max-height: calc(100vh - 320px); overflow: auto; white-space: pre; color: #cbd5e1; margin: 0; }
+  .modal-banner.collapsed .mb-meta, .modal-banner.collapsed .mb-cost, .modal-banner.collapsed .mb-queue { display: none; }
+  .modal-banner.collapsed .mb-actions > *:not(#mb-toggle) { display: none; }
+  .modal-banner.collapsed { padding: 4px 18px; }
+  .modal-banner.collapsed .mb-log { display: none !important; }
 </style>
 </head>
 <body>
 <div class="shell">
   <header>
     <div class="brand">
-      <h1>🛡️ Baffle Agent Workbench</h1>
+      <h1 id="brand-toggle-sidebar" style="cursor:pointer;user-select:none;" title="Click to toggle navigation sidebar (Ctrl+B)">🛡️ Baffle Agent Workbench</h1>
       <button class="pill tab-name-btn" id="btn-tab-name" title="Click to name this session &amp; browser/TUI tab (baffle-&lt;session name&gt;)">
         <span>🏷️</span><span id="lbl-tab-name">baffle</span>
       </button>
@@ -407,10 +530,7 @@
         <button id="btn-tab-name-cancel" style="padding:3px 8px;font-size:11px;">✕</button>
       </span>
       <span class="pill ok" id="pill-conn">SSE connecting…</span>
-      <span class="pill cyan" id="pill-route">router/model</span>
-      <span class="pill warn" id="pill-vault">🔒 vault</span>
-      <button class="pill" id="btn-phone-unlock" title="Unlock vault via phone (Face ID / passcode, 10s challenge)">📱 Unlock</button>
-      <span class="pill" id="pill-reveal" style="display:none">👁 reveal <span id="lbl-reveal-countdown"></span></span>
+      <!-- route / vault / obf pills live in the Settings pane -->
       <div id="phone-unlock-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.75);z-index:9999;align-items:center;justify-content:center">
         <div style="background:var(--panel,#111827);border:1px solid var(--border,#374151);border-radius:12px;padding:20px;max-width:420px;text-align:center">
           <h3 style="margin:0 0 8px">📱 Phone Unlock</h3>
@@ -420,61 +540,144 @@
           <button id="btn-phone-unlock-cancel" style="margin-top:12px">Cancel</button>
         </div>
       </div>
-      <span class="pill purple" id="pill-obf">obf:pii (0 @sym)</span>
+      <!-- obf pill lives in the Settings pane -->
     </div>
-    <nav class="studio-nav">
-      <a href="agent.html" class="active">🤖 Agent</a>
-      <a href="app.html">🏠 Home Shield</a>
-      <a href="serve.html">① Serve</a>
-      <a href="lab.html">② Lab</a>
-      <a href="forge.html">③ Forge</a>
-      <a href="sip.html">④ SIP</a>
-      <a href="template.html">⑤ Templates</a>
-    </nav>
+    <!-- studio nav moved to the sidebar -->
   </header>
 
   <div class="toolbar">
     <div class="tabs">
+      <button class="tab-btn" data-tab="files">📁 Files</button>
       <button class="tab-btn active" data-tab="chat">💬 Transcript</button>
       <button class="tab-btn" data-tab="perf">⚡ Throughput (<span id="lbl-tps-mini">0.0</span> tok/s)</button>
       <button class="tab-btn" data-tab="context">🧠 Context (<span id="lbl-ctx-pct">0%</span>)</button>
+      <button class="tab-btn" data-tab="monitor">📡 Live Monitor (<span id="lbl-mon-state">detached</span>)</button>
       <button class="tab-btn" data-tab="artifacts">📎 Artifacts (<span id="lbl-art-cnt">0</span>)</button>
       <button class="tab-btn" data-tab="tx">🧩 Code Mode tx &amp; $sh</button>
+      <button class="tab-btn" data-tab="sessions">🗂 Sessions</button>
+      <button class="tab-btn" data-tab="settings">⚙ Settings</button>
     </div>
 
-    <div class="controls">
-      <label>Think:
-        <select id="sel-think">
-          <option value="auto">auto</option>
-          <option value="0">off</option>
-          <option value="512">512</option>
-          <option value="1024">1k</option>
-          <option value="2048">2k</option>
-          <option value="4096">4k</option>
-          <option value="8192">8k</option>
-          <option value="16384">16k</option>
-          <option value="32768">32k</option>
-        </select>
-      </label>
-      <label>Out:
-        <select id="sel-out">
-          <option value="4096">4k</option>
-          <option value="8192">8k</option>
-          <option value="16384" selected>16k</option>
-          <option value="32768">32k</option>
-          <option value="65536">64k</option>
-        </select>
-      </label>
-      <button class="warn" id="btn-act-now" title="Cut active &lt;think&gt; stream in-place &amp; act immediately (Alt+A)">⚡ Act Now</button>
-      <button id="btn-nudge" title="Nudge model to act or continue (works mid-turn or when idle · Alt+N)">↻ Nudge</button>
-      <div class="ctx-bar-wrap">
-        <div class="ctx-bar"><div class="ctx-bar-fill" id="ctx-bar-fill" style="width:0%"></div></div>
-        <span id="ctx-bar-label">0 / 200k</span>
-      </div>
-    </div>
+    <!-- Think/Out budgets, Act Now, Nudge and the context bar live in the Settings pane -->
   </div>
 
+  <div class="modal-banner collapsed" id="modal-banner" data-state="stopped" role="status" aria-live="polite">
+    <span class="mb-dot" id="mb-dot"></span>
+    <span class="mb-title" id="mb-title">Modal · detached</span>
+    <span class="mb-meta" id="mb-meta"></span>
+    <span class="mb-cost" id="mb-cost"></span>
+    <span class="mb-queue" id="mb-queue" style="display:none"></span>
+    <span class="mb-actions">
+      <button class="primary" id="mb-btn-spawn" title="Spawn the ephemeral E2EE Modal worker">▶ Spawn</button>
+      <button class="danger" id="mb-btn-kill" style="display:none" title="Destroy the Modal worker">⏹ Kill</button>
+      <label title="Session cost cap (USD) — worker despawns when reached">cap $
+        <input type="number" id="mb-cap" min="0" step="0.5" placeholder="—" />
+      </label>
+      <label title="Idle timeout (seconds) — worker despawns after this long without activity">idle
+        <input type="number" id="mb-idle" min="30" step="30" placeholder="300" />
+      </label>
+      <button id="mb-btn-apply" title="Apply cost cap / idle timeout">Apply</button>
+      <button id="mb-toggle" title="Collapse / expand Modal banner" aria-expanded="false" aria-controls="modal-banner">▾</button>
+      <button id="mb-btn-log" title="Toggle live spawn log">📜 Log</button>
+    </span>
+    <div class="mb-log" id="mb-log" style="display:none"><span class="dim">No container logs yet.</span></div>
+  </div>
+
+  <nav class="activity-rail" aria-label="Views">
+    <button class="rail-btn" data-view="files" title="Explorer — workspace files (Ctrl+B sidebar)">📁</button>
+    <button class="rail-btn active" data-view="chat" title="Transcript">💬</button>
+    <button class="rail-btn" data-view="sessions" title="Sessions">🗂</button>
+    <button class="rail-btn" data-view="perf" title="Throughput">⚡</button>
+    <button class="rail-btn" data-view="context" title="Context">🧠</button>
+    <button class="rail-btn" data-view="monitor" title="Live Monitor">📡</button>
+    <button class="rail-btn" data-view="artifacts" title="Artifacts">📎</button>
+    <button class="rail-btn" data-view="tx" title="Code Mode tx">🧩</button>
+    <div class="rail-spacer"></div>
+    <button class="rail-btn" id="btn-rail-collapse" title="Toggle sidebar (Ctrl+B)" aria-expanded="true" aria-controls="sidebar">◀</button>
+    <button class="rail-btn" id="btn-rail-settings" data-view="settings" title="Settings (Manage)">⚙</button>
+  </nav>
+  <aside id="sidebar">
+    <div class="side-head"><span id="side-title">Transcript</span><button id="btn-side-collapse" title="Collapse sidebar (Ctrl+B)" aria-expanded="true" aria-controls="sidebar">«</button></div>
+    <div id="side-body">
+      <div class="side-section" data-side="studio">
+        <div class="side-sec-hdr">🧭 Studio</div>
+        <div style="display:flex;flex-direction:column;gap:4px;">
+          <a class="side-row" href="agent.html">🤖 Agent</a>
+          <a class="side-row" href="app.html">🏠 Home Shield</a>
+          <a class="side-row" href="serve.html">① Serve</a>
+          <a class="side-row" href="monitor.html">📡 Live Monitor</a>
+          <a class="side-row" href="lab.html">② Lab</a>
+          <a class="side-row" href="forge.html">③ Forge</a>
+          <a class="side-row" href="sip.html">④ SIP</a>
+          <a class="side-row" href="template.html">⑤ Templates</a>
+        </div>
+      </div>
+      <div class="side-section" data-side="current">
+        <div class="side-sec-hdr">● Current Session</div>
+        <div class="current-card" id="side-current">—</div>
+        <div class="side-actions">
+          <button data-side-action="sessions">🗂 All sessions</button>
+          <button data-side-action="name">🏷 Name</button>
+          <button data-side-action="settings">⚙ Settings</button>
+        </div>
+      </div>
+      <div class="side-section" data-side="chat">
+        <div class="side-sec-hdr">💬 Transcript</div>
+        <input type="text" id="chat-search" placeholder="Filter messages…" />
+        <div class="side-cat-row">
+          <button data-side-cat="all" class="active">All</button>
+          <button data-side-cat="messages">Messages</button>
+          <button data-side-cat="pastes">Pastes</button>
+          <button data-side-cat="ops">Ops</button>
+          <button data-side-cat="system">System</button>
+        </div>
+        <div id="chat-outline"><span style="color:var(--muted);font-size:12px;">No messages yet.</span></div>
+      </div>
+      <div class="side-section" data-side="files">
+        <div class="side-sec-hdr">📁 Explorer <span id="side-ws" style="color:var(--muted);text-transform:none;"></span></div>
+        <div id="file-tree"><span style="color:var(--muted);font-size:12px;">Loading…</span></div>
+      </div>
+      <div class="side-section" data-side="sessions">
+        <div class="side-sec-hdr">🗂 Sessions</div>
+        <div id="session-list"><span style="color:var(--muted);font-size:12px;">No sessions yet.</span></div>
+      </div>
+      <div class="side-section" data-side="perf">
+        <div class="side-sec-hdr">⚡ Throughput</div>
+        <div id="side-perf" style="font-family:var(--mono);font-size:12px;color:var(--muted);">—</div>
+      </div>
+      <div class="side-section" data-side="context">
+        <div class="side-sec-hdr">🧠 Context</div>
+        <div id="side-context" style="font-family:var(--mono);font-size:12px;color:var(--muted);">—</div>
+      </div>
+      <div class="side-section" data-side="monitor">
+        <div class="side-sec-hdr">📡 Monitor</div>
+        <div id="side-monitor" style="font-family:var(--mono);font-size:12px;color:var(--muted);">—</div>
+      </div>
+      <div class="side-section" data-side="artifacts">
+        <div class="side-sec-hdr">📎 Artifacts</div>
+        <div id="side-artifacts" style="font-family:var(--mono);font-size:12px;color:var(--muted);">—</div>
+      </div>
+      <div class="side-section" data-side="tx">
+        <div class="side-sec-hdr">🧩 tx</div>
+        <div id="side-tx" style="font-family:var(--mono);font-size:12px;color:var(--muted);">—</div>
+      </div>
+      <div class="side-section" data-side="settings">
+        <div class="side-sec-hdr">⚙ Settings</div>
+        <div style="display:flex;flex-direction:column;gap:4px;">
+          <button class="side-row" data-side-action="settings">⚙ Open Settings pane</button>
+          <button class="side-row" data-side-action="sessions">🗂 Sessions columns</button>
+          <button class="side-row" data-side-action="toggle-sidebar">◀ Toggle sidebar (Ctrl+B)</button>
+        </div>
+        <p style="font-size:11.5px;color:var(--muted);margin:8px 0 0;">Budgets, context bar, vault and appearance live in the Settings pane.</p>
+      </div>
+    </div>
+  </aside>
   <main id="main-scroll">
+        <section class="pane" id="pane-files">
+      <div class="editor-tabs" id="editor-tabs"></div>
+      <pre id="file-preview" class="file-preview">(select a file in the Explorer sidebar)</pre>
+    </section>
+
     <section class="pane active" id="pane-chat">
       <div class="filter-bar" id="transcript-filters">
         <div class="filter-chips">
@@ -486,7 +689,6 @@
         </div>
         <span style="font-family:var(--mono);font-size:11px;color:var(--muted);">Multi-line pastes store as redacted <code>[paste #N]</code> segments</span>
       </div>
-      <div id="approvals-mount"></div>
       <div id="chat-stream"></div>
       <div id="live-think-mount"></div>
       <div id="live-text-mount"></div>
@@ -602,6 +804,170 @@
         <pre id="tx-output" style="margin-top:10px;background:#050811;border:1px solid var(--border);border-radius:7px;padding:10px;font-family:var(--mono);font-size:12px;min-height:48px;">(output appears here &amp; mirrors into transcript)</pre>
       </div>
     </section>
+
+    <section class="pane" id="pane-monitor">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <h3 style="margin:0;">📡 Live Modal Worker &amp; vLLM Engine</h3>
+          <span class="badge offline" id="mon-worker-badge">Waiting for live worker</span>
+        </div>
+        <p style="font-size:12.5px;color:var(--muted);margin:8px 0 12px;">Same telemetry as <code>monitor.html</code> — streamed over the shared <code>/api/monitor/stream</code> SSE feed and the <code>/api/agent/state</code> poll. Sampling meta-params live in the Throughput pane; engine flags are boot-time only in vLLM V1 and stage for the next <code>/modal spawn</code>.</p>
+        <div class="kpi-row">
+          <div class="kpi"><div class="lbl">Gen Tok/s (window)</div><div class="val" id="mon-gen-tps">—</div></div>
+          <div class="kpi"><div class="lbl">Prompt Tok/s</div><div class="val" id="mon-prompt-tps">—</div></div>
+          <div class="kpi"><div class="lbl">KV Cache</div><div class="val" id="mon-kv">—</div></div>
+          <div class="kpi"><div class="lbl">Prefix Hit</div><div class="val" id="mon-prefix">—</div></div>
+          <div class="kpi"><div class="lbl">GPU SM</div><div class="val" id="mon-gpu">—</div></div>
+          <div class="kpi"><div class="lbl">VRAM</div><div class="val" id="mon-vram">—</div></div>
+          <div class="kpi"><div class="lbl">Active Seqs</div><div class="val" id="mon-reqs">—</div></div>
+        </div>
+        <div id="mon-worker-meta" style="font-family:var(--mono);font-size:11.8px;color:var(--muted);">No worker attached — launch <code>baffle --modal</code> or <code>/modal spawn</code>.</div>
+      </div>
+
+      <div class="card">
+        <h3>⚙ Engine Params (staged for next spawn)</h3>
+        <div class="engine-grid">
+          <label style="background:var(--panel-2);padding:8px 10px;border-radius:8px;border:1px solid var(--border);">
+            <div style="display:flex;justify-content:space-between;"><span>GPU Memory Utilization</span><b id="mon-lbl-util" style="color:var(--cyan);">auto</b></div>
+            <input type="range" id="mon-util" min="0.50" max="0.99" step="0.01" value="0.92" style="width:100%;margin-top:4px;" />
+          </label>
+          <label style="background:var(--panel-2);padding:8px 10px;border-radius:8px;border:1px solid var(--border);">
+            <div style="display:flex;justify-content:space-between;"><span>Max Num Seqs</span><b id="mon-lbl-seqs" style="color:var(--cyan);">auto</b></div>
+            <input type="range" id="mon-seqs" min="1" max="128" step="1" value="16" style="width:100%;margin-top:4px;" />
+          </label>
+          <label style="background:var(--panel-2);padding:8px 10px;border-radius:8px;border:1px solid var(--border);">
+            <div style="display:flex;justify-content:space-between;"><span>Max Num Batched Tokens</span><b id="mon-lbl-batched" style="color:var(--cyan);">auto</b></div>
+            <input type="range" id="mon-batched" min="256" max="8192" step="256" value="2048" style="width:100%;margin-top:4px;" />
+          </label>
+          <label style="background:var(--panel-2);padding:8px 10px;border-radius:8px;border:1px solid var(--border);">
+            <div style="display:flex;justify-content:space-between;"><span>Max Model Len</span><b id="mon-lbl-ctx" style="color:var(--cyan);">auto</b></div>
+            <input type="range" id="mon-ctx" min="8192" max="1048576" step="16384" value="65536" style="width:100%;margin-top:4px;" />
+          </label>
+          <label style="background:var(--panel-2);padding:8px 10px;border-radius:8px;border:1px solid var(--border);">
+            <div style="display:flex;justify-content:space-between;"><span>KV Cache Dtype</span><b id="mon-lbl-kvdt" style="color:var(--cyan);">auto</b></div>
+            <select id="mon-kvdt" style="width:100%;margin-top:5px;">
+              <option value="">auto</option>
+              <option value="fp8">fp8</option>
+              <option value="fp8_e4m3">fp8_e4m3</option>
+              <option value="bf16">bf16</option>
+              <option value="float16">float16</option>
+            </select>
+          </label>
+          <label style="background:var(--panel-2);padding:8px 10px;border-radius:8px;border:1px solid var(--border);">
+            <div style="display:flex;justify-content:space-between;"><span>Flags</span></div>
+            <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;margin-top:6px;">
+              <label><input type="checkbox" id="mon-prefix-on" checked /> prefix caching</label>
+              <label><input type="checkbox" id="mon-eager" /> enforce eager</label>
+            </div>
+          </label>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <button type="button" class="primary" id="mon-apply-engine">Stage Engine Params</button>
+          <span style="font-size:12px;color:var(--muted)" id="mon-engine-status">engine params apply on next spawn</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>📜 Modal Log Feed</h3>
+        <div class="log-feed" id="mon-log-feed"><span class="dim">No container logs yet — spawn a worker with `baffle --modal` or `/modal spawn`.</span></div>
+      </div>
+
+      <div class="card">
+        <h3>🧪 Forge Jobs (<span id="mon-forge-count">0</span>)</h3>
+        <table>
+          <thead><tr><th>Job</th><th>Adapter</th><th>Base Model</th><th>GPU</th><th>SFT Steps</th><th>SFT Loss</th><th>DPO Steps</th><th>DPO Margin</th><th>Probe</th><th>Cost</th></tr></thead>
+          <tbody id="mon-forge-rows"></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h3>🗂 Recent Sessions</h3>
+        <table>
+          <thead><tr><th>Session</th><th>Name</th><th>Provider / Model</th><th>Turns</th><th>Updated</th></tr></thead>
+          <tbody id="mon-sessions-rows"></tbody>
+        </table>
+      </div>
+    </section>
+    <section class="pane" id="pane-sessions">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+          <h3 style="margin:0;">🗂 Sessions <span id="sess-count" style="color:var(--muted);font-size:12px;"></span></h3>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+            <input type="text" id="sess-search" placeholder="Filter sessions…" style="width:200px;" />
+            <select id="sess-sort">
+              <option value="updated">Updated ↓</option>
+              <option value="turns">Turns ↓</option>
+              <option value="ops">Ops ↓</option>
+              <option value="avgTps">Avg tk/s ↓</option>
+              <option value="name">Name A–Z</option>
+            </select>
+          </div>
+        </div>
+        <p style="font-size:12.5px;color:var(--muted);margin:8px 0 12px;">Persisted sessions from <code>~/.baffle/sessions</code> — turns, ops, tk/s and context are rolled up from each <code>transcript.jsonl</code>. Toggle columns in Settings.</p>
+        <div class="sess-table-wrap"><table><thead id="sess-thead"></thead><tbody id="sess-rows"></tbody></table></div>
+      </div>
+    </section>
+
+    <section class="pane" id="pane-settings">
+      <div class="card">
+        <h3>⚙ Settings</h3>
+        <div class="settings-grid">
+          <div>
+            <h4>Budgets</h4>
+            <label>Think:
+              <select id="sel-think">
+                <option value="auto">auto</option>
+                <option value="0">off</option>
+                <option value="512">512</option>
+                <option value="1024">1k</option>
+                <option value="2048">2k</option>
+                <option value="4096">4k</option>
+                <option value="8192">8k</option>
+                <option value="16384">16k</option>
+                <option value="32768">32k</option>
+              </select>
+            </label>
+            <label>Out:
+              <select id="sel-out">
+                <option value="4096">4k</option>
+                <option value="8192">8k</option>
+                <option value="16384" selected>16k</option>
+                <option value="32768">32k</option>
+                <option value="65536">64k</option>
+              </select>
+            </label>
+            <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap;">
+              <button class="warn" id="btn-act-now" title="Cut active &lt;think&gt; stream in-place &amp; act immediately (Alt+A)">⚡ Act Now</button>
+              <button id="btn-nudge" title="Nudge model to act or continue (works mid-turn or when idle · Alt+N)">↻ Nudge</button>
+            </div>
+          </div>
+          <div>
+            <h4>Context</h4>
+            <div class="ctx-bar-wrap">
+              <div class="ctx-bar"><div class="ctx-bar-fill" id="ctx-bar-fill" style="width:0%"></div></div>
+              <span id="ctx-bar-label">0 / 200k</span>
+            </div>
+          </div>
+          <div>
+            <h4>Session &amp; Vault</h4>
+            <span class="pill cyan" id="pill-route">router/model</span>
+            <span class="pill warn" id="pill-vault">🔒 vault</span>
+            <span class="pill purple" id="pill-obf">obf:pii (0 @sym)</span>
+            <span class="pill" id="pill-reveal" style="display:none">👁 reveal <span id="lbl-reveal-countdown"></span></span>
+            <button class="pill" id="btn-phone-unlock" title="Unlock vault via phone (Face ID / passcode, 10s challenge)">📱 Unlock</button>
+          </div>
+          <div>
+            <h4>Appearance</h4>
+            <label><input type="checkbox" id="chk-compact-banner" checked /> Compact Modal banner</label>
+            <label><input type="checkbox" id="chk-sidebar-collapsed" /> Collapse sidebar on load</label>
+          </div>
+          <div style="grid-column:1/-1;">
+            <h4>Sessions table columns</h4>
+            <div id="sess-col-toggles" class="col-toggles"></div>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <footer>
@@ -627,6 +993,9 @@
     </div>
   </footer>
 </div>
+
+  <!-- Global approval overlay: fixed above every pane (files/perf/context/…) -->
+  <div class="approval-overlay" id="approvals-mount" role="alertdialog" aria-modal="true" aria-hidden="true" aria-label="Irreversible op approval required"></div>
 
 <script>
 (() => {
@@ -698,8 +1067,7 @@
     clearInterval(phoneUnlockPoll);
     $('phone-unlock-modal').style.display = 'none';
   });
-  const escHtml = (s) => String(s ?? '')
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const escHtml = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
   function applySessionTitle(name, explicitTabTitle) {
     currentSessionName = String(name || '').replace(/^baffle-/i, '').trim();
@@ -794,6 +1162,7 @@
 
     stream.appendChild(div);
     updateCategoryCountsAndVisibility();
+    if (typeof renderChatOutline === 'function') renderChatOutline();
     const main = $('main-scroll');
     main.scrollTop = main.scrollHeight;
   }
@@ -876,7 +1245,8 @@
 
   function renderApprovals(list = []) {
     const mount = $('approvals-mount');
-    if (!list.length) { mount.innerHTML = ''; return; }
+    if (!mount) return;
+    if (!list.length) { mount.innerHTML = ''; mount.classList.remove('open'); mount.setAttribute('aria-hidden', 'true'); return; }
     mount.innerHTML = list.map((req) => {
       const op = req.hydratedPreview || req.op || {};
       const isShell = (req.op?.op || op.op) === 'shell';
@@ -886,12 +1256,16 @@
           ? `<input type="text" id="edit-cmd-${escHtml(req.id)}" value="${escHtml(op.cmd || '')}" style="width:100%;margin-bottom:8px;padding:7px;" />`
           : `<pre>${escHtml(JSON.stringify(op, null, 2))}</pre>`}
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button class="ok" onclick="window.__approveOp('${escHtml(req.id)}', true, false)">✓ Approve &amp; Run</button>
-          <button class="warn" onclick="window.__approveOp('${escHtml(req.id)}', true, true)">⚡ Approve + Enable YOLO</button>
-          <button class="danger" onclick="window.__approveOp('${escHtml(req.id)}', false, false)">✗ Deny</button>
+          <button class="ok" data-approve="1" data-allow="1" data-yolo="0">✓ Approve &amp; Run</button>
+          <button class="warn" data-approve="1" data-allow="1" data-yolo="1">⚡ Approve + Enable YOLO</button>
+          <button class="danger" data-approve="1" data-allow="0" data-yolo="0">✗ Deny</button>
         </div>
       </div>`;
     }).join('');
+    const wasOpen = mount.classList.contains('open');
+    mount.classList.add('open');
+    mount.setAttribute('aria-hidden', 'false');
+    if (!wasOpen) { const firstBtn = mount.querySelector('[data-approve]'); if (firstBtn) firstBtn.focus({ preventScroll: true }); }
   }
 
   window.__approveOp = async (id, allow, enableYolo) => {
@@ -999,6 +1373,8 @@
       if (typeof syncSpecDeckFromState === 'function') {
         syncSpecDeckFromState(st.modal, st.specParams, st.specSummary, st.specTrend, st.specMarkers);
       }
+      if (typeof monSyncFromState === 'function') monSyncFromState(st);
+      if (typeof mbRender === 'function') mbRender(st.modal, st.modalQueue);
       drawThroughputCanvas(snap.buckets || []);
 
       if (st.throughput?.session) {
@@ -1019,8 +1395,8 @@
           <td>${seg.tokens}</td>
           <td style="max-width:460px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${highlightSentinelsHtml(escHtml(seg.preview))}</td>
           <td>
-            <button onclick="window.__ctxAct('pin', ${seg.index}, ${!seg.pinned})">${seg.pinned ? 'Unpin' : 'Pin'}</button>
-            <button class="danger" onclick="window.__ctxAct('drop', ${seg.index})">Drop</button>
+            <button data-ctx-act="pin" data-index="${seg.index}" data-pinned="${!seg.pinned}">${seg.pinned ? 'Unpin' : 'Pin'}</button>
+            <button class="danger" data-ctx-act="drop" data-index="${seg.index}">Drop</button>
           </td>
         </tr>`
       ).join('') || '<tr><td colspan="6" style="color:var(--muted)">Conversation is empty.</td></tr>';
@@ -1032,8 +1408,8 @@
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px;">
             <strong style="font-family:var(--mono);">#${a.n} [${escHtml(a.lang)}] · ${a.lines} lines (${a.bytes} B)</strong>
             <div style="display:flex;gap:6px;">
-              <button onclick="window.__copyArt(${a.n})">📋 Copy</button>
-              <button class="primary" onclick="window.__saveArt(${a.n}, '${escHtml(a.suggestedPath)}')">💾 Save</button>
+              <button data-art-act="copy" data-n="${a.n}">📋 Copy</button>
+              <button class="primary" data-art-act="save" data-n="${a.n}" data-path="${escHtml(a.suggestedPath)}">💾 Save</button>
             </div>
           </div>
           <pre style="margin:0;max-height:220px;overflow:auto;background:#050811;padding:10px;border-radius:7px;font-family:var(--mono);font-size:12px;">${escHtml(a.text)}</pre>
@@ -1042,6 +1418,8 @@
 
       $('tx-state-keys').textContent = `txState keys: ${(st.txStateKeys || []).join(', ') || '(none)'}`;
       renderApprovals(st.approvals || []);
+      if (typeof renderSidebar === 'function') renderSidebar(st);
+      if (typeof renderSessionsTable === 'function') renderSessionsTable(st.monitor?.recentSessions || []);
     } catch { /* ignore transient poll errors */ }
   }
 
@@ -1078,13 +1456,18 @@
   });
 
   // Transcript category filter chips (`all` | `messages` | `pastes` | `ops` | `system`)
+  function setCategory(cat) {
+    activeCategory = cat || 'all';
+    document.querySelectorAll('.filter-chip').forEach((c) => c.classList.toggle('active', c.dataset.cat === activeCategory));
+    document.querySelectorAll('[data-side-cat]').forEach((b) => b.classList.toggle('active', b.dataset.sideCat === activeCategory));
+    updateCategoryCountsAndVisibility();
+    if (typeof renderChatOutline === 'function') renderChatOutline();
+  }
   document.querySelectorAll('.filter-chip').forEach((chip) => {
-    chip.onclick = () => {
-      document.querySelectorAll('.filter-chip').forEach((c) => c.classList.remove('active'));
-      chip.classList.add('active');
-      activeCategory = chip.dataset.cat || 'all';
-      updateCategoryCountsAndVisibility();
-    };
+    chip.onclick = () => setCategory(chip.dataset.cat);
+  });
+  document.querySelectorAll('[data-side-cat]').forEach((btn) => {
+    btn.onclick = () => { switchView('chat'); setCategory(btn.dataset.sideCat); };
   });
 
   window.__ctxAct = async (action, index, pinned) => {
@@ -1107,15 +1490,385 @@
     $('hud-status').textContent = r.ok ? `✓ Saved artifact #${n} → ${r.saved.path}` : `✗ ${r.error}`;
   };
 
+  // Delegated click handlers for server/model-rendered lists (approvals, context rows,
+  // artifacts). Data flows through `data-*` attributes + `dataset` (entity-decoded by the
+  // parser) instead of inline event-handler attributes embedding a JS string literal —
+  // HTML entity decoding happens before JS parsing in inline handlers, so no escaping
+  // scheme can make a JS string literal inside an attribute safe. `escHtml` (5-char)
+  // covers the attribute context.
+  $('approvals-mount')?.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-approve]');
+    if (!btn) return;
+    const card = btn.closest('[data-aid]');
+    if (!card) return;
+    window.__approveOp(card.dataset.aid, btn.dataset.allow === '1', btn.dataset.yolo === '1');
+  });
+  $('ctx-rows')?.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-ctx-act]');
+    if (!btn) return;
+    const index = Number(btn.dataset.index);
+    if (btn.dataset.ctxAct === 'pin') window.__ctxAct('pin', index, btn.dataset.pinned === 'true');
+    else window.__ctxAct(btn.dataset.ctxAct, index);
+  });
+  $('artifacts-list')?.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-art-act]');
+    if (!btn) return;
+    const n = Number(btn.dataset.n);
+    if (btn.dataset.artAct === 'copy') window.__copyArt(n);
+    else if (btn.dataset.artAct === 'save') window.__saveArt(n, btn.dataset.path);
+  });
+
+  // ── VS Code-style workbench: activity rail, collapsible sidebar, file explorer, per-view favicons ──
+  const VIEW_META = {
+    files: { title: 'Files', icon: '📁', color: '%23f59e0b' },
+    chat: { title: 'Transcript', icon: '💬', color: '%2338bdf8' },
+    perf: { title: 'Throughput', icon: '⚡', color: '%2322c55e' },
+    context: { title: 'Context', icon: '🧠', color: '%23a855f7' },
+    monitor: { title: 'Live Monitor', icon: '📡', color: '%232dd4bf' },
+    artifacts: { title: 'Artifacts', icon: '📎', color: '%23f472b6' },
+    tx: { title: 'Code Mode tx', icon: '🧩', color: '%23fb923c' },
+    sessions: { title: 'Sessions', icon: '🗂', color: '%23f472b6' },
+    settings: { title: 'Settings', icon: '⚙', color: '%238ea3c8' },
+  };
+  let currentView = 'chat';
+  let currentDir = '';
+  let openTabs = [];
+  let activeFile = null;
+
+  function setViewFavicon(view) {
+    const meta = VIEW_META[view] || VIEW_META.chat;
+    const svg = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%23070b14'/><rect x='1.5' y='1.5' width='61' height='61' rx='12.5' fill='none' stroke='${meta.color}' stroke-width='2'/><text x='32' y='43' font-size='30' text-anchor='middle'>${meta.icon}</text></svg>`;
+    let link = document.querySelector('link[data-view-favicon]');
+    if (!link) {
+      link = document.createElement('link');
+      link.rel = 'icon';
+      link.type = 'image/svg+xml';
+      link.setAttribute('data-view-favicon', '1');
+      document.head.appendChild(link);
+    }
+    link.href = 'data:image/svg+xml,' + encodeURIComponent(svg);
+  }
+
+  const SIDE_MAP = {
+    files: ['files'],
+    chat: ['current', 'chat'],
+    sessions: ['sessions'],
+    perf: ['perf'],
+    context: ['context'],
+    monitor: ['monitor'],
+    artifacts: ['artifacts'],
+    tx: ['tx'],
+    settings: ['settings', 'studio'],
+  };
+  function applySideView(view) {
+    const wanted = SIDE_MAP[view] || ['current', 'chat'];
+    document.querySelectorAll('.side-section').forEach((sec) => {
+      sec.classList.toggle('active', wanted.includes(sec.dataset.side));
+    });
+  }
+  function switchView(view) {
+    if (!VIEW_META[view]) return;
+    currentView = view;
+    document.querySelectorAll('.rail-btn[data-view]').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
+    document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === view));
+    document.querySelectorAll('.pane').forEach((p) => p.classList.toggle('active', p.id === `pane-${view}`));
+    const titleEl = $('side-title');
+    if (titleEl) titleEl.textContent = VIEW_META[view].title;
+    applySideView(view);
+    setViewFavicon(view);
+    refreshState();
+    if (view === 'monitor' && typeof monRefresh === 'function') monRefresh();
+  }
+
   document.querySelectorAll('.tab-btn').forEach((btn) => {
+    btn.onclick = () => switchView(btn.dataset.tab);
+  });
+
+  function setSidebarCollapsed(collapsed, persist = true) {
+    const shell = document.querySelector('.shell');
+    if (!shell) return;
+    shell.classList.toggle('no-sidebar', Boolean(collapsed));
+    for (const id of ['btn-rail-collapse', 'btn-side-collapse']) {
+      const btn = $(id);
+      if (btn) btn.setAttribute('aria-expanded', String(!collapsed));
+    }
+    const chk = $('chk-sidebar-collapsed');
+    if (chk) chk.checked = Boolean(collapsed);
+    if (persist) {
+      try {
+        const prefs = JSON.parse(localStorage.getItem('baffle-ui-prefs-v1') || '{}') || {};
+        prefs.sidebarCollapsed = Boolean(collapsed);
+        localStorage.setItem('baffle-ui-prefs-v1', JSON.stringify(prefs));
+      } catch { /* storage unavailable */ }
+    }
+  }
+  function toggleSidebar() {
+    setSidebarCollapsed(!document.querySelector('.shell')?.classList.contains('no-sidebar'));
+  }
+
+  document.querySelectorAll('.rail-btn[data-view]').forEach((btn) => {
     btn.onclick = () => {
-      document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
-      document.querySelectorAll('.pane').forEach((p) => p.classList.remove('active'));
-      btn.classList.add('active');
-      $(`pane-${btn.dataset.tab}`).classList.add('active');
-      refreshState();
+      const view = btn.dataset.view;
+      const isCollapsed = Boolean(document.querySelector('.shell')?.classList.contains('no-sidebar'));
+      if (view === currentView) {
+        setSidebarCollapsed(!isCollapsed);
+        return;
+      }
+      if (isCollapsed) setSidebarCollapsed(false);
+      switchView(view);
     };
   });
+  $('btn-rail-collapse')?.addEventListener('click', toggleSidebar);
+  $('btn-side-collapse')?.addEventListener('click', toggleSidebar);
+  $('brand-toggle-sidebar')?.addEventListener('click', toggleSidebar);
+  document.addEventListener('keydown', (e) => {
+    if (e.ctrlKey && !e.shiftKey && !e.altKey && (e.key === 'b' || e.key === 'B')) {
+      e.preventDefault();
+      toggleSidebar();
+    }
+  });
+
+  async function loadDir(dir) {
+    currentDir = dir || '';
+    const tree = $('file-tree');
+    if (!tree) return;
+    tree.innerHTML = '<span style="color:var(--muted);font-size:12px;">Loading…</span>';
+    try {
+      const r = await fetch(`/api/agent/files?path=${encodeURIComponent(currentDir)}`).then((x) => x.json());
+      if (!r.ok) {
+        tree.innerHTML = `<span style="color:#fca5a5;font-size:12px;">${escHtml(r.error || 'Failed to list directory')}</span>`;
+        return;
+      }
+      const parts = currentDir ? currentDir.split('/') : [];
+      let crumbs = `<div class="tree-crumbs"><button data-dir="">root</button>`;
+      let acc = '';
+      for (const p of parts) {
+        acc = acc ? `${acc}/${p}` : p;
+        crumbs += `<span>›</span><button data-dir="${escHtml(acc)}">${escHtml(p)}</button>`;
+      }
+      crumbs += '</div>';
+      const rows = (r.entries || []).map((e) => {
+        const relPath = currentDir ? `${currentDir}/${e.name}` : e.name;
+        return `<div class="tree-row${activeFile === relPath ? ' active' : ''}" data-path="${escHtml(relPath)}" data-type="${e.type}">${e.type === 'dir' ? '📁' : '📄'} ${escHtml(e.name)}${e.type === 'file' ? ` <span style="color:var(--muted);font-size:10.5px;">${e.size} B</span>` : ''}</div>`;
+      }).join('');
+      tree.innerHTML = crumbs + (rows || '<span style="color:var(--muted);font-size:12px;">(empty)</span>');
+    } catch (err) {
+      tree.innerHTML = `<span style="color:#fca5a5;font-size:12px;">${escHtml(String(err?.message || err))}</span>`;
+    }
+  }
+
+  function renderEditorTabs() {
+    const wrap = $('editor-tabs');
+    if (!wrap) return;
+    wrap.innerHTML = openTabs.map((t) =>
+      `<button class="editor-tab${t.path === activeFile ? ' active' : ''}" data-tab-path="${escHtml(t.path)}">${escHtml(t.path.split('/').pop())}</button>`,
+    ).join('');
+  }
+
+  async function openFile(p) {
+    activeFile = p;
+    const preview = $('file-preview');
+    if (preview) preview.textContent = `Loading ${p}…`;
+    try {
+      const r = await fetch(`/api/agent/files?path=${encodeURIComponent(p)}`).then((x) => x.json());
+      if (!r.ok) {
+        if (preview) preview.textContent = r.error || 'Failed to load file';
+        return;
+      }
+      const existing = openTabs.find((t) => t.path === p);
+      if (existing) existing.text = r.text;
+      else openTabs.push({ path: p, text: r.text });
+      if (preview) preview.textContent = r.text;
+      renderEditorTabs();
+      switchView('files');
+    } catch (err) {
+      if (preview) preview.textContent = String(err?.message || err);
+    }
+  }
+
+  $('file-tree')?.addEventListener('click', (ev) => {
+    const crumb = ev.target.closest('[data-dir]');
+    if (crumb) { loadDir(crumb.dataset.dir); return; }
+    const row = ev.target.closest('[data-path]');
+    if (!row) return;
+    if (row.dataset.type === 'dir') loadDir(row.dataset.path);
+    else openFile(row.dataset.path);
+  });
+  $('editor-tabs')?.addEventListener('click', (ev) => {
+    const tab = ev.target.closest('[data-tab-path]');
+    if (!tab) return;
+    const t = openTabs.find((x) => x.path === tab.dataset.tabPath);
+    if (t) {
+      activeFile = t.path;
+      const preview = $('file-preview');
+      if (preview) preview.textContent = t.text;
+      renderEditorTabs();
+    }
+  });
+
+  function renderSidebar(st) {
+    if (!st) return;
+    if (st.workspace && $('side-ws')) $('side-ws').textContent = `· ${st.workspace}`;
+    const sessions = st.monitor?.recentSessions || [];
+    const live = sessions.find((s) => s.id === st.sessionId) || null;
+    const sl = $('session-list');
+    if (sl) {
+      sl.innerHTML = sessions.length ? sessions.slice(0, 12).map((s) =>
+        `<div class="side-row${s.id === st.sessionId ? ' live' : ''}" data-session="${escHtml(s.id || '')}" title="${escHtml(s.id || '')}">${s.id === st.sessionId ? '● ' : ''}${escHtml(s.name || s.id || '—')} <span class="dim">${s.turns ?? '—'} turns · ${s.ops ?? '—'} ops${s.avgTps != null ? ' · ' + Number(s.avgTps).toFixed(1) + ' tk/s' : ''} · ${escHtml(String(s.updatedAt || s.endedAt || s.startedAt || '').slice(0, 10))}</span></div>`,
+      ).join('') : '<span style="color:var(--muted);font-size:12px;">No sessions yet.</span>';
+    }
+    if ($('side-current')) {
+      const snap = st.throughput?.snapshot || {};
+      $('side-current').innerHTML =
+        `<span class="live-dot">●</span> ${escHtml(st.sessionId || '—')}<br/>` +
+        `${escHtml(st.sessionName || '(unnamed)')} · ${escHtml(st.provider || '')}/${escHtml(st.model || '')}<br/>` +
+        `${live?.turns ?? '—'} turns · ${live?.ops ?? '—'} ops · ${snap.avgTps != null ? Number(snap.avgTps).toFixed(1) : '—'} tk/s<br/>` +
+        `${st.context?.totalTokens ?? 0} / ${st.context?.windowTokens ?? 0} tokens (${Math.round(st.context?.usagePct || 0)}%)`;
+    }
+    if ($('side-perf')) {
+      const snap = st.throughput?.snapshot || {};
+      $('side-perf').innerHTML =
+        `cur ${Number(snap.currentTps || 0).toFixed(1)} · avg ${Number(snap.avgTps || 0).toFixed(1)} · peak ${Number(snap.peakTps || 0).toFixed(1)} tk/s<br/>` +
+        `ttft ${snap.ttftMs != null ? Math.round(snap.ttftMs) + 'ms' : '—'} · turn ${snap.turn ?? '—'}`;
+    }
+    if ($('side-artifacts')) {
+      const arts = st.artifacts || [];
+      $('side-artifacts').innerHTML = arts.length
+        ? arts.slice(-8).reverse().map((a) => `<div class="side-row" data-art-n="${a.n}">#${a.n} [${escHtml(a.lang)}] · ${a.lines} lines</div>`).join('')
+        : 'No artifacts yet.';
+    }
+    if ($('side-context')) {
+      $('side-context').innerHTML = `${st.context?.totalTokens ?? 0} / ${st.context?.windowTokens ?? 0} tokens (${Math.round(st.context?.usagePct || 0)}%)<br/>${(st.context?.segments || []).length} segments · ${st.symbolCount ?? 0} @sym`;
+    }
+    if ($('side-monitor')) {
+      const m = st.modal || {};
+      $('side-monitor').innerHTML = `${escHtml(m.state || 'detached')}${m.gpu ? ' · ' + escHtml(String(m.gpu).toUpperCase()) : ''}${m.model ? '<br/>' + escHtml(m.model) : ''}${m.sessionCostUsd != null ? '<br/>$' + Number(m.sessionCostUsd).toFixed(3) : ''}`;
+    }
+    if ($('side-tx')) {
+      $('side-tx').textContent = `state keys: ${(st.txStateKeys || []).join(', ') || '(none)'}`;
+    }
+    if (typeof renderChatOutline === 'function') renderChatOutline();
+  }
+
+  // ── Sessions view (column-toggleable rollup) + Settings prefs ──
+  const SESSION_COLUMNS = [
+    { key: 'id', label: 'Session', get: function (s) { return s.id || s.sessionId || '—'; } },
+    { key: 'name', label: 'Name', get: function (s) { return s.name || ''; } },
+    { key: 'provider', label: 'Provider / Model', get: function (s) { return (s.provider || '') + (s.model ? ' / ' + s.model : ''); } },
+    { key: 'turns', label: 'Turns', get: function (s) { return s.turns != null ? s.turns : '—'; } },
+    { key: 'ops', label: 'Ops', get: function (s) { return s.ops != null ? s.ops : '—'; } },
+    { key: 'outTokens', label: 'Out Tok', get: function (s) { return fmtNum(s.outTokens); } },
+    { key: 'inTokens', label: 'Context (last)', get: function (s) { return fmtNum(s.inTokens); } },
+    { key: 'avgTps', label: 'Avg tk/s', get: function (s) { return s.avgTps != null ? Number(s.avgTps).toFixed(1) : '—'; } },
+    { key: 'peakTps', label: 'Peak tk/s', get: function (s) { return s.peakTps != null ? Number(s.peakTps).toFixed(0) : '—'; } },
+    { key: 'avgTtftMs', label: 'Avg TTFT', get: function (s) { return s.avgTtftMs != null ? Math.round(s.avgTtftMs) + 'ms' : '—'; } },
+    { key: 'durationMs', label: 'Model Time', get: function (s) { return s.durationMs ? fmtDur(s.durationMs) : '—'; } },
+    { key: 'updatedAt', label: 'Updated', get: function (s) { return fmtDate(s.updatedAt || s.endedAt || s.startedAt); } },
+    { key: 'ended', label: 'Status', get: function (s) { return s.live ? '● live' : (s.endedAt ? 'ended' : 'open'); } },
+  ];
+  const SESSION_COL_DEFAULTS = ['id', 'name', 'provider', 'turns', 'ops', 'avgTps', 'inTokens', 'updatedAt'];
+  let lastSessions = [];
+  function loadSessionCols() { try { const v = JSON.parse(localStorage.getItem('baffle-sessions-columns-v1') || 'null'); if (Array.isArray(v) && v.length) return v; } catch (e) {} return SESSION_COL_DEFAULTS.slice(); }
+  let sessionColVisible = loadSessionCols();
+  function saveSessionCols() { try { localStorage.setItem('baffle-sessions-columns-v1', JSON.stringify(sessionColVisible)); } catch (e) {} }
+  function fmtNum(n) { return n == null || n === '' ? '—' : Number(n).toLocaleString(); }
+  function fmtDur(ms) { return ms >= 60000 ? (ms / 60000).toFixed(1) + 'm' : Math.round(ms / 1000) + 's'; }
+  function fmtDate(v) { return v ? String(v).slice(0, 19).replace('T', ' ') : '—'; }
+  function renderSessionsTable(sessions) {
+    if (Array.isArray(sessions)) lastSessions = sessions;
+    const head = $('sess-thead'); const body = $('sess-rows'); if (!head || !body) return;
+    const cols = SESSION_COLUMNS.filter(function (c) { return sessionColVisible.indexOf(c.key) >= 0; });
+    head.innerHTML = '<tr>' + cols.map(function (c) { return '<th>' + escHtml(c.label) + '</th>'; }).join('') + '</tr>';
+    const q = ($('sess-search') ? $('sess-search').value : '').trim().toLowerCase();
+    const sort = $('sess-sort') ? $('sess-sort').value : 'updated';
+    let rows = lastSessions.slice();
+    if (q) rows = rows.filter(function (s) { return [s.id, s.name, s.provider, s.model].join(' ').toLowerCase().indexOf(q) >= 0; });
+    const num = function (v) { return typeof v === 'number' ? v : -1; };
+    rows.sort(function (a, b) {
+      if (sort === 'turns') return num(b.turns) - num(a.turns);
+      if (sort === 'ops') return num(b.ops) - num(a.ops);
+      if (sort === 'avgTps') return num(b.avgTps) - num(a.avgTps);
+      if (sort === 'name') return String(a.name || a.id || '').localeCompare(String(b.name || b.id || ''));
+      return String(b.updatedAt || b.endedAt || b.startedAt || '').localeCompare(String(a.updatedAt || a.endedAt || a.startedAt || ''));
+    });
+    if ($('sess-count')) $('sess-count').textContent = String(rows.length) + ' / ' + String(lastSessions.length);
+    body.innerHTML = rows.length ? rows.map(function (s) {
+      return '<tr' + (s.live ? ' class="sess-live"' : '') + '>' + cols.map(function (c) { return '<td>' + escHtml(String(c.get(s))) + (c.key === 'id' && s.live ? ' <span class="badge live">live</span>' : '') + '</td>'; }).join('') + '</tr>';
+    }).join('') : '<tr><td colspan="' + Math.max(1, cols.length) + '" style="color:var(--muted)">No sessions match.</td></tr>';
+  }
+  function renderChatOutline() {
+    const box = $('chat-outline'); if (!box) return;
+    const nodes = Array.from(document.querySelectorAll('#chat-stream .msg'));
+    const q = ($('chat-search') ? $('chat-search').value : '').trim().toLowerCase();
+    const rows = nodes.map((n, i) => ({ n, i })).filter(({ n }) => {
+      if (activeCategory !== 'all' && (n.dataset.cat || 'system') !== activeCategory) return false;
+      if (q && !n.textContent.toLowerCase().includes(q)) return false;
+      return true;
+    });
+    box.innerHTML = rows.length ? rows.map(({ n, i }) => {
+      const label = n.classList.contains('user') ? 'operator' : n.classList.contains('assistant') ? 'baffle' : (n.dataset.cat || 'system');
+      const snippet = n.textContent.replace(/\s+/g, ' ').trim().slice(0, 64);
+      return `<div class="outline-row" data-msg-index="${i}" title="${escHtml(snippet)}">${escHtml(label)} <span class="dim">${escHtml(snippet)}</span></div>`;
+    }).join('') : '<span style="color:var(--muted);font-size:12px;">No messages match.</span>';
+  }
+  function jumpToMsg(index) {
+    const nodes = Array.from(document.querySelectorAll('#chat-stream .msg'));
+    const target = nodes[index]; if (!target) return;
+    if (target.classList.contains('hidden-by-filter')) setCategory('all');
+    if (currentView !== 'chat') switchView('chat');
+    target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    target.classList.add('flash');
+    setTimeout(() => target.classList.remove('flash'), 1600);
+    document.querySelectorAll('.outline-row').forEach((r) => r.classList.toggle('active', Number(r.dataset.msgIndex) === index));
+  }
+  $('chat-outline')?.addEventListener('click', (ev) => {
+    const row = ev.target.closest('[data-msg-index]'); if (!row) return;
+    jumpToMsg(Number(row.dataset.msgIndex));
+  });
+  $('chat-search')?.addEventListener('input', () => renderChatOutline());
+  $('side-body')?.addEventListener('click', (ev) => {
+    const act = ev.target.closest('[data-side-action]');
+    if (act) {
+      if (act.dataset.sideAction === 'sessions') switchView('sessions');
+      else if (act.dataset.sideAction === 'settings') switchView('settings');
+      else if (act.dataset.sideAction === 'name') { switchView('chat'); $('btn-tab-name')?.click(); }
+      else if (act.dataset.sideAction === 'toggle-sidebar') toggleSidebar();
+      return;
+    }
+    const art = ev.target.closest('[data-art-n]');
+    if (art) { switchView('artifacts'); return; }
+    const sess = ev.target.closest('[data-session]');
+    if (sess) {
+      if (sess.dataset.session === lastState?.sessionId) switchView('chat');
+      else switchView('sessions');
+    }
+  });
+  function buildSessionColToggles() {
+    const wrap = $('sess-col-toggles'); if (!wrap) return;
+    wrap.innerHTML = SESSION_COLUMNS.map(function (c) {
+      return '<label><input type="checkbox" data-col="' + c.key + '"' + (sessionColVisible.indexOf(c.key) >= 0 ? ' checked' : '') + ' /> ' + escHtml(c.label) + '</label>';
+    }).join('');
+    wrap.addEventListener('change', function (ev) {
+      const cb = ev.target.closest('[data-col]'); if (!cb) return;
+      if (cb.checked) { if (sessionColVisible.indexOf(cb.dataset.col) < 0) sessionColVisible.push(cb.dataset.col); }
+      else sessionColVisible = sessionColVisible.filter(function (k) { return k !== cb.dataset.col; });
+      saveSessionCols(); renderSessionsTable();
+    });
+  }
+  buildSessionColToggles();
+  $('sess-search')?.addEventListener('input', function () { renderSessionsTable(); });
+  $('sess-sort')?.addEventListener('change', function () { renderSessionsTable(); });
+  function loadUiPrefs() { try { return JSON.parse(localStorage.getItem('baffle-ui-prefs-v1') || '{}') || {}; } catch (e) { return {}; } }
+  function saveUiPrefs(p) { try { localStorage.setItem('baffle-ui-prefs-v1', JSON.stringify(p)); } catch (e) {} }
+  const uiPrefs = loadUiPrefs();
+  setSidebarCollapsed(Boolean(uiPrefs.sidebarCollapsed), false);
+  if ($('chk-compact-banner')) $('chk-compact-banner').checked = uiPrefs.compactBanner !== false;
+  $('chk-sidebar-collapsed')?.addEventListener('change', function (ev) { uiPrefs.sidebarCollapsed = ev.target.checked; saveUiPrefs(uiPrefs); setSidebarCollapsed(ev.target.checked, false); });
+  $('chk-compact-banner')?.addEventListener('change', function (ev) { uiPrefs.compactBanner = ev.target.checked; saveUiPrefs(uiPrefs); setModalBannerCollapsed(ev.target.checked); });
+
+  if (typeof applySideView === 'function') applySideView('chat');
+  loadDir('');
+  setViewFavicon('chat');
 
   document.querySelectorAll('.mode-pill').forEach((btn) => {
     btn.onclick = () => {
@@ -1212,6 +1965,13 @@
       }
       try {
         const r = await api('/api/agent/send', { text });
+        if (r.queued) {
+          setBusySpinner(false);
+          $('hud-status').textContent = `⏳ Queued (${r.queueLength || 1} waiting for Modal spawn)…`;
+          appendMsg('system', `⏳ Modal is spawning — message queued (${r.queueLength || 1} in queue). It will send automatically when the worker is ready.`, 'queued');
+          mbQueue = [...mbQueue, { text, queuedAt: Date.now() }];
+          mbRender(mbModal, mbQueue);
+        }
         if (r.tabTitle) applySessionTitle(r.sessionName || '', r.tabTitle);
         if (r.commandOutput !== undefined) {
           if (r.commandOutput) appendMsg('system', r.commandOutput, 'slash');
@@ -1355,6 +2115,27 @@
       });
       if (specTrendHistory.length > 90) specTrendHistory.shift();
       renderSpecReadoutAndChart(d);
+      if (typeof monRenderEngine === 'function') monRenderEngine(d, lastState?.modal);
+    } else if (d.event === 'hello') {
+      if (d.modal) mbRender(d.modal, d.modalQueue);
+      if (!monLogSeeded && Array.isArray(d.modalLogs)) {
+        for (const l of d.modalLogs) monAppendLog(l.line);
+        monLogSeeded = true;
+      }
+      if (Array.isArray(d.specTrend) && d.specTrend.length > specTrendHistory.length) specTrendHistory = d.specTrend.slice(-90);
+      if (Array.isArray(d.specMarkers) && d.specMarkers.length >= specMarkersHistory.length) specMarkersHistory = d.specMarkers.slice(-24);
+      if (typeof monRenderEngine === 'function') monRenderEngine(d.modal?.lastHw || {}, d.modal);
+    } else if (d.event === 'modal_state') {
+      mbRender(d.modal, mbQueue);
+      if (d.state === 'ready') { mbQueue = []; mbRender(d.modal, []); }
+      refreshState();
+    } else if (d.event === 'modal_queue') {
+      mbQueue = Array.isArray(d.items) ? d.items : [];
+      mbRender(mbModal, mbQueue);
+    } else if (d.event === 'modal_log') {
+      monAppendLog(d.line);
+    } else if (d.event === 'engine_params_updated') {
+      monSyncEngine(d.engineParams, d.maxModelLen);
     } else if (d.event === 'spec_regime_changed') {
       if (d.marker) {
         specMarkersHistory.push({ ...d.marker, trendIndex: specTrendHistory.length });
@@ -1532,6 +2313,363 @@
       $('hud-status').textContent = `⚡ Applied speculation preset: ${r.marker?.label || 'updated'}`;
     }
   };
+
+  // ── Live Monitor subpane (integrated `monitor.html` telemetry) ──
+  // Reuses the shared /api/monitor/stream SSE feed + /api/agent/state poll — no second
+  // connection. All server/model data renders via escHtml / textContent (never raw
+  // innerHTML interpolation of untrusted values).
+  let monLogLines = [];
+  let monLogSeeded = false;
+  let monEngineDebounce = null;
+
+  // ── Modal banner state (browser-cached log ring shared with the Monitor pane) ──
+  let mbModal = null;
+  let mbQueue = [];
+  let mbLogOpen = false;
+  let mbLastState = '';
+  let mbCostTimer = null;
+  let mbEditingCap = false;
+  let mbEditingIdle = false;
+  const MB_LOG_KEY = 'baffle-modal-banner-log-v1';
+  try {
+    const cached = JSON.parse(localStorage.getItem(MB_LOG_KEY) || '[]');
+    if (Array.isArray(cached)) monLogLines = cached.slice(-200);
+  } catch { /* storage unavailable */ }
+  function mbPersistLog() {
+    try { localStorage.setItem(MB_LOG_KEY, JSON.stringify(monLogLines.slice(-200))); } catch { /* ignore */ }
+  }
+  function mbFmtClock(sec) {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const m = Math.floor(s / 60);
+    const h = Math.floor(m / 60);
+    return h > 0 ? `${h}:${String(m % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}` : `${m}:${String(s % 60).padStart(2, '0')}`;
+  }
+  function mbFmtUsd(v) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return '—';
+    return n < 0.01 ? `$${n.toFixed(4)}` : `$${n.toFixed(3)}`;
+  }
+  function mbRenderLog() {
+    const el = $('mb-log');
+    if (!el) return;
+    if (!monLogLines.length) {
+      el.innerHTML = '<span class="dim">No container logs yet.</span>';
+      return;
+    }
+    el.innerHTML = monLogLines.slice(-60).map((l) =>
+      `<div${l.cls ? ` class="${l.cls}"` : ''}>${escHtml(l.line)}</div>`,
+    ).join('');
+    el.scrollTop = el.scrollHeight;
+  }
+  function mbRender(modal, queue) {
+    if (modal) mbModal = modal;
+    if (Array.isArray(queue)) mbQueue = queue;
+    const m = mbModal || {};
+    const state = m.state || 'detached';
+    const banner = $('modal-banner');
+    if (!banner) return;
+    banner.dataset.state = state;
+    const title = $('mb-title');
+    if (title) {
+      title.textContent =
+        state === 'spawning' ? `⏳ Modal · SPAWNING ${String(m.gpu || '').toUpperCase()}`
+        : state === 'ready' ? `● Modal · LIVE ${String(m.gpu || '').toUpperCase()}`
+        : state === 'error' ? `✗ Modal · ERROR`
+        : m.despawnReason === 'idle' ? `○ Modal · despawned (idle)`
+        : m.despawnReason === 'cost-cap' ? `○ Modal · despawned (cost cap)`
+        : `○ Modal · ${state}`;
+    }
+    const meta = $('mb-meta');
+    if (meta) {
+      const parts = [];
+      if (m.model) parts.push(m.model);
+      if (m.speculative) parts.push(`⚡${m.speculative}`);
+      if (state === 'spawning') parts.push(`elapsed ${mbFmtClock(m.spawnElapsedSec)}`);
+      if (state === 'ready') parts.push(`uptime ${mbFmtClock(m.uptimeSec)}`);
+      if (state === 'ready' && m.idleKillSec) parts.push(`idle ${m.idleSec ?? 0}s/${m.idleKillSec}s`);
+      if (m.lastError) parts.push(String(m.lastError).slice(0, 120));
+      meta.textContent = parts.join(' · ');
+    }
+    const cost = $('mb-cost');
+    if (cost) {
+      const capTxt = m.costCapUsd ? ` / cap ${mbFmtUsd(m.costCapUsd)}` : '';
+      cost.textContent = (m.sessionCostUsd != null || m.hourlyUsd)
+        ? `${mbFmtUsd(m.sessionCostUsd || 0)}${capTxt}${m.hourlyUsd ? ` · $${m.hourlyUsd}/hr` : ''}`
+        : '';
+      cost.classList.toggle('over', Boolean(m.costCapHit));
+    }
+    const q = $('mb-queue');
+    if (q) {
+      if (state === 'spawning' && mbQueue.length) {
+        q.style.display = '';
+        q.textContent = `⏳ ${mbQueue.length} message(s) queued — will send when Modal is ready`;
+      } else if (state === 'spawning') {
+        q.style.display = '';
+        q.textContent = '⏳ Messages typed now will be queued until Modal is ready';
+      } else {
+        q.style.display = 'none';
+      }
+    }
+    const spawnBtn = $('mb-btn-spawn');
+    if (spawnBtn) {
+      spawnBtn.style.display = state === 'ready' || state === 'spawning' ? 'none' : '';
+      spawnBtn.textContent = m.canRelaunch && (m.despawnReason === 'idle' || m.despawnReason === 'cost-cap') ? '↻ Relaunch' : '▶ Spawn';
+    }
+    const killBtn = $('mb-btn-kill');
+    if (killBtn) killBtn.style.display = state === 'ready' || state === 'spawning' ? '' : 'none';
+    if (!mbEditingCap && $('mb-cap')) $('mb-cap').value = m.costCapUsd != null ? String(m.costCapUsd) : '';
+    if (!mbEditingIdle && $('mb-idle')) $('mb-idle').value = m.idleKillSec != null ? String(m.idleKillSec) : '';
+    if (state !== mbLastState) {
+      mbLastState = state;
+      if (state === 'spawning' && !mbLogOpen) {
+        mbLogOpen = true;
+        const logEl = $('mb-log');
+        if (logEl) logEl.style.display = '';
+      }
+      if (state === 'ready' && mbQueue.length) {
+        setTimeout(() => { if (mbModal?.state === 'ready') mbRender(mbModal, []); }, 1500);
+      }
+    }
+    mbRenderLog();
+  }
+  function mbTick() {
+    if (!mbModal || (mbModal.state !== 'spawning' && mbModal.state !== 'ready')) return;
+    const m = { ...mbModal };
+    if (m.state === 'spawning') m.spawnElapsedSec = (m.spawnElapsedSec || 0) + 1;
+    if (m.state === 'ready') {
+      m.uptimeSec = (m.uptimeSec || 0) + 1;
+      m.idleSec = (m.idleSec || 0) + 1;
+      if (m.hourlyUsd) m.sessionCostUsd = Number((((m.uptimeSec + (m.spawnElapsedSec || 0)) / 3600) * m.hourlyUsd).toFixed(4));
+    }
+    mbRender(m, mbQueue);
+  }
+  mbCostTimer = setInterval(mbTick, 1000);
+  $('mb-btn-spawn')?.addEventListener('click', async () => {
+    const body = {};
+    const cap = Number($('mb-cap')?.value);
+    const idle = Number($('mb-idle')?.value);
+    if (Number.isFinite(cap) && cap > 0) body.costCapUsd = cap;
+    if (Number.isFinite(idle) && idle > 0) body.idleKillSec = idle;
+    const r = await api('/api/modal/spawn', body);
+    if (r.modal) mbRender(r.modal, mbQueue);
+    refreshState();
+  });
+  $('mb-btn-kill')?.addEventListener('click', async () => {
+    const r = await api('/api/modal/kill', {});
+    if (r.modal) mbRender(r.modal, mbQueue);
+    refreshState();
+  });
+  $('mb-btn-apply')?.addEventListener('click', async () => {
+    const body = {};
+    const cap = Number($('mb-cap')?.value);
+    const idle = Number($('mb-idle')?.value);
+    if (Number.isFinite(cap) && cap > 0) body.costCapUsd = cap;
+    if (Number.isFinite(idle) && idle > 0) body.idleKillSec = idle;
+    const r = await api('/api/modal/config', body);
+    if (r.modal) mbRender(r.modal, mbQueue);
+    refreshState();
+  });
+  $('mb-cap')?.addEventListener('input', () => { mbEditingCap = true; });
+  $('mb-cap')?.addEventListener('change', () => { mbEditingCap = false; });
+  $('mb-idle')?.addEventListener('input', () => { mbEditingIdle = true; });
+  $('mb-idle')?.addEventListener('change', () => { mbEditingIdle = false; });
+  function setModalBannerCollapsed(collapsed, persist = true) {
+    const b = $('modal-banner');
+    if (!b) return;
+    b.classList.toggle('collapsed', Boolean(collapsed));
+    const t = $('mb-toggle');
+    if (t) {
+      t.textContent = collapsed ? '▸' : '▾';
+      t.setAttribute('aria-expanded', String(!collapsed));
+    }
+    const chk = $('chk-compact-banner');
+    if (chk) chk.checked = Boolean(collapsed);
+    if (persist) {
+      try { localStorage.setItem('baffle-modal-banner-collapsed', collapsed ? '1' : '0'); } catch { /* ignore */ }
+    }
+  }
+  function toggleModalBanner() { setModalBannerCollapsed(!$('modal-banner')?.classList.contains('collapsed')); }
+  $('mb-toggle')?.addEventListener('click', toggleModalBanner);
+  // Default collapsed unless explicitly expanded; honour uiPrefs.compactBanner when present.
+  try {
+    const stored = localStorage.getItem('baffle-modal-banner-collapsed');
+    const prefs = JSON.parse(localStorage.getItem('baffle-ui-prefs-v1') || '{}') || {};
+    setModalBannerCollapsed(stored === '0' ? false : prefs.compactBanner !== false, false);
+  } catch { setModalBannerCollapsed(true, false); }
+  $('mb-btn-log')?.addEventListener('click', () => {
+    mbLogOpen = !mbLogOpen;
+    if (mbLogOpen && $('modal-banner')?.classList.contains('collapsed')) setModalBannerCollapsed(false);
+    const el = $('mb-log');
+    if (el) el.style.display = mbLogOpen ? '' : 'none';
+    if (mbLogOpen) mbRenderLog();
+  });
+
+  function monAppendLog(line) {
+    if (!line) return;
+    monLogLines.push({
+      line: String(line),
+      cls: /Error|FATAL/i.test(line) ? 'err' : /BAFFLE_MODAL_READY|ready/i.test(line) ? 'ok' : '',
+    });
+    if (monLogLines.length > 200) monLogLines.splice(0, monLogLines.length - 200);
+    mbPersistLog();
+    mbRenderLog();
+    const feed = $('mon-log-feed');
+    if (!feed) return;
+    feed.innerHTML = monLogLines.slice(-80).map((l) =>
+      `<div${l.cls ? ` class="${l.cls}"` : ''}>${escHtml(l.line)}</div>`,
+    ).join('');
+    feed.scrollTop = feed.scrollHeight;
+  }
+
+  function monRenderEngine(hw = {}, modal = null) {
+    const badge = $('mon-worker-badge');
+    const stateLbl = $('lbl-mon-state');
+    if (badge && modal) {
+      if (modal.state === 'ready') {
+        badge.className = 'badge live';
+        badge.textContent = `● ${String(modal.gpu || 'GPU').toUpperCase()} · ${modal.model || ''}${modal.speculative ? ` · ⚡${modal.speculative}` : ''}`;
+        if (stateLbl) stateLbl.textContent = String(modal.gpu || 'gpu').toLowerCase();
+      } else {
+        badge.className = 'badge offline';
+        badge.textContent = `○ Worker ${modal.state || 'detached'}`;
+        if (stateLbl) stateLbl.textContent = modal.state || 'detached';
+      }
+    }
+    const gen = hw?.genWindowTokPerSec ?? hw?.specRegimeTokPerSec;
+    if ($('mon-gen-tps')) $('mon-gen-tps').textContent = gen ? `${gen} tok/s` : '—';
+    if ($('mon-prompt-tps')) $('mon-prompt-tps').textContent = hw?.promptWindowTokPerSec ? `${hw.promptWindowTokPerSec} tok/s` : '—';
+    if ($('mon-kv')) $('mon-kv').textContent = hw?.kvUsagePct != null ? `${hw.kvUsagePct}%` : '—';
+    if ($('mon-prefix')) $('mon-prefix').textContent = hw?.prefixHitPct != null ? `${hw.prefixHitPct}%` : '—';
+    if ($('mon-gpu')) $('mon-gpu').textContent = hw?.smUtilPct != null ? `${hw.smUtilPct}% SM` : '—';
+    if ($('mon-vram')) $('mon-vram').textContent = hw?.vramUsedGiB != null ? `${hw.vramUsedGiB}/${hw.vramTotalGiB} GiB` : '—';
+    if ($('mon-reqs')) $('mon-reqs').textContent = `${hw?.runningReqs ?? 0} run / ${hw?.waitingReqs ?? 0} wait`;
+    if ($('mon-worker-meta') && modal) {
+      $('mon-worker-meta').textContent = modal.state === 'ready'
+        ? `${modal.gpu || 'gpu'} · ${modal.model || ''} · ${modal.speculative || 'AR (no drafter)'} · ${hw?.preemptions ?? 0} preemptions · HBM ${hw?.hbmBwUtilPct ?? '—'}% · ${hw?.powerW ?? '—'} W`
+        : `Worker ${modal.state || 'detached'} — launch baffle --modal or /modal spawn.`;
+    }
+  }
+
+  function monSyncEngine(ep, maxModelLen) {
+    if (!ep) return;
+    const setR = (id, lblId, val, fmt) => {
+      const el = $(id);
+      const lb = $(lblId);
+      if (el && val != null) el.value = String(val);
+      if (lb && val != null) lb.textContent = fmt(val);
+    };
+    setR('mon-util', 'mon-lbl-util', ep.gpuMemoryUtilization, (v) => Number(v).toFixed(2));
+    setR('mon-seqs', 'mon-lbl-seqs', ep.maxNumSeqs, (v) => String(v));
+    setR('mon-batched', 'mon-lbl-batched', ep.maxNumBatchedTokens, (v) => String(v));
+    setR('mon-ctx', 'mon-lbl-ctx', maxModelLen, (v) => Number(v).toLocaleString());
+    const kv = $('mon-kvdt');
+    if (kv) kv.value = ep.kvCacheDtype || '';
+    if ($('mon-lbl-kvdt')) $('mon-lbl-kvdt').textContent = ep.kvCacheDtype || 'auto';
+    const po = $('mon-prefix-on');
+    if (po) po.checked = ep.enablePrefixCaching !== false;
+    const eg = $('mon-eager');
+    if (eg) eg.checked = Boolean(ep.enforceEager);
+  }
+
+  async function monPushEngine() {
+    const body = {
+      gpuMemoryUtilization: Number($('mon-util').value),
+      maxNumSeqs: Number($('mon-seqs').value),
+      maxNumBatchedTokens: Number($('mon-batched').value),
+      kvCacheDtype: $('mon-kvdt').value || null,
+      enablePrefixCaching: $('mon-prefix-on').checked,
+      enforceEager: $('mon-eager').checked,
+      maxModelLen: Number($('mon-ctx').value),
+    };
+    try {
+      const r = await api('/api/modal/engine', body);
+      if ($('mon-engine-status')) {
+        $('mon-engine-status').textContent = r.ok
+          ? (r.pending ? 'staged — applies on next /modal spawn' : 'applied')
+          : (r.error || 'engine update failed');
+      }
+    } catch { /* offline */ }
+  }
+
+  function monRenderForge(jobs = []) {
+    if ($('mon-forge-count')) $('mon-forge-count').textContent = String(jobs.length);
+    const tb = $('mon-forge-rows');
+    if (!tb) return;
+    tb.innerHTML = jobs.length ? jobs.map((j) => `<tr>
+      <td>${escHtml(j.jobId || '—')}</td>
+      <td>${escHtml(j.adapterName || '—')}</td>
+      <td>${escHtml(j.baseModel || '—')}</td>
+      <td>${escHtml(j.gpu || '—')}</td>
+      <td>${j.sftSteps ?? 0}</td>
+      <td>${j.sftLoss != null ? Number(j.sftLoss).toFixed(4) : '—'}</td>
+      <td>${j.dpoSteps ?? 0}</td>
+      <td>${j.dpoMargin != null ? Number(j.dpoMargin).toFixed(3) : '—'}</td>
+      <td>${j.probeOk == null ? '—' : j.probeOk ? '✓' : '✗'}</td>
+      <td>${j.costUsd != null ? `$${Number(j.costUsd).toFixed(2)}` : '—'}</td>
+    </tr>`).join('') : '<tr><td colspan="10" style="color:var(--muted)">No Forge jobs yet — run `baffle forge` or /forge.</td></tr>';
+  }
+
+  function monRenderSessions(sessions = []) {
+    const tb = $('mon-sessions-rows');
+    if (!tb) return;
+    tb.innerHTML = sessions.length ? sessions.map((s) => `<tr>
+      <td>${escHtml(s.id || s.sessionId || '—')}</td>
+      <td>${escHtml(s.name || '')}</td>
+      <td>${escHtml(s.provider || s.router?.name || '')}${s.model || s.router?.model ? ` / ${escHtml(s.model || s.router?.model)}` : ''}</td>
+      <td>${s.turns ?? '—'}</td>
+      <td>${escHtml(String(s.updatedAt || s.createdAt || '').slice(0, 19).replace('T', ' '))}</td>
+    </tr>`).join('') : '<tr><td colspan="5" style="color:var(--muted)">No persisted sessions yet.</td></tr>';
+  }
+
+  function monSyncFromState(st) {
+    if (!st) return;
+    if (st.monitor) {
+      if (!monLogSeeded && Array.isArray(st.monitor.modalLogs)) {
+        for (const l of st.monitor.modalLogs) monAppendLog(l.line);
+        monLogSeeded = true;
+      }
+      monRenderForge(st.monitor.forgeJobs || []);
+      monRenderSessions(st.monitor.recentSessions || []);
+    }
+    monSyncEngine(st.modal?.engineParams, st.modal?.maxModelLen);
+    monRenderEngine(st.specSummary || {}, st.modal);
+    mbRender(st.modal, st.modalQueue);
+  }
+
+  async function monRefresh() {
+    try {
+      const st = await api('/api/monitor/status');
+      if (!st.ok) return;
+      if (!monLogSeeded && Array.isArray(st.modalLogs)) {
+        for (const l of st.modalLogs) monAppendLog(l.line);
+        monLogSeeded = true;
+      }
+      monRenderForge(st.forgeJobs || []);
+      monRenderSessions(st.recentSessions || []);
+      monSyncEngine(st.modal?.engineParams, st.modal?.maxModelLen);
+      monRenderEngine(st.specSummary || {}, st.modal);
+      mbRender(st.modal, st.modalQueue);
+    } catch { /* offline */ }
+  }
+
+  [['mon-util', 'mon-lbl-util', (v) => Number(v).toFixed(2)],
+   ['mon-seqs', 'mon-lbl-seqs', (v) => String(v)],
+   ['mon-batched', 'mon-lbl-batched', (v) => String(v)],
+   ['mon-ctx', 'mon-lbl-ctx', (v) => Number(v).toLocaleString()]].forEach(([rid, lid, fmt]) => {
+    const el = $(rid);
+    if (el) el.addEventListener('input', () => {
+      $(lid).textContent = fmt(el.value);
+      clearTimeout(monEngineDebounce);
+      monEngineDebounce = setTimeout(monPushEngine, 250);
+    });
+  });
+  $('mon-kvdt')?.addEventListener('change', () => {
+    $('mon-lbl-kvdt').textContent = $('mon-kvdt').value || 'auto';
+    monPushEngine();
+  });
+  $('mon-prefix-on')?.addEventListener('change', monPushEngine);
+  $('mon-eager')?.addEventListener('change', monPushEngine);
+  $('mon-apply-engine')?.addEventListener('click', monPushEngine);
 
   refreshState();
 })();

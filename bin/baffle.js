@@ -48,7 +48,7 @@ OPTIONS
       --no-web-auth        disable Web GUI access key on loopback 127.0.0.1 (refused on non-loopback hosts)
       --open               auto-open Agent Web Workbench in default browser (implies --web)
       --copy-url           copy Agent Web Workbench URL (with ?key=...) to clipboard on launch (implies --web)
-      --port <port>        serve Baffle Agent GUI, Studio & Telemetry Monitor (/agent.html, /serve.html, /lab.html, /forge.html)
+      --port <port>        serve Baffle Agent GUI, Studio & Telemetry Monitor (/agent.html, /serve.html, /monitor.html, /lab.html, /forge.html)
       --host <addr>        bind address for --web / --port server (default: 127.0.0.1)
       --pocket             start ephemeral LAN server + QR for offline iPhone PWA install
       --name <name>        name session & terminal/browser tab as baffle-<name> (also /name <name>)
@@ -2646,7 +2646,7 @@ async function main() {
           home: resolveBaffleHome(),
         });
         process.stderr.write(
-          `[ut-bench] ⚡ Live Speculation & Acceptance-Length GUI -> ${utMonSrv.serveAuthUrl || utMonSrv.serveUrl}\n`,
+          `[ut-bench] 📡 Live Modal Telemetry GUI -> ${utMonSrv.monitorAuthUrl || utMonSrv.monitorUrl}\n`,
         );
       }
 

@@ -416,7 +416,7 @@ MODEL & HARNESS OPTIONS
       --self-test               run $0-GPU UT-PC-3 Harbor air-gap & No-Op/Oracle calibration gate
       --export-manifests        export UltraTerminal JSONL manifests and exit
       --dry-run                 print resolved JSON config and exit
-      --port <port>             serve live Speculation Meta-Params & Acceptance-Length GUI (/serve.html, /agent.html, /lab.html)
+      --port <port>             serve live Modal Telemetry GUI (/monitor.html, /agent.html, /lab.html)
       --web                     shortcut for --port 45960
       --plain, --no-tui         disable Ink TUI (--tui to force-enable)
       --json                    print JSON summary to stdout

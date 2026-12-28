@@ -1,0 +1,938 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23070b14'/%3E%3Crect x='1.5' y='1.5' width='61' height='61' rx='12.5' fill='none' stroke='%23203052' stroke-width='1.5'/%3E%3Cpath d='M16 20h32v8H16zm0 16h22v8H16z' fill='%2338bdf8'/%3E%3Ccircle cx='46' cy='40' r='5' fill='%2322c55e'/%3E%3C/svg%3E" />
+<title>Baffle Monitor — Live Modal Telemetry &amp; Speculation Control</title>
+<style>
+  :root {
+    --bg: #070b14;
+    --panel: #0e1526;
+    --panel-2: #131d33;
+    --panel-3: #1a2744;
+    --border: #203052;
+    --text: #e6eefc;
+    --muted: #8ea3c8;
+    --cyan: #38bdf8;
+    --teal: #2dd4bf;
+    --purple: #a855f7;
+    --amber: #f59e0b;
+    --green: #22c55e;
+    --red: #ef4444;
+    --mono: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
+    --sans: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: radial-gradient(circle at 15% 0%, #101c38 0%, var(--bg) 55%);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.5;
+    padding-bottom: 56px;
+  }
+  header {
+    border-bottom: 1px solid var(--border);
+    background: rgba(10, 16, 30, 0.9);
+    backdrop-filter: blur(12px);
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    padding: 13px 24px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .brand { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+  h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -0.01em; }
+  .badge {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid rgba(56, 189, 248, 0.4);
+    background: rgba(56, 189, 248, 0.12);
+    color: var(--cyan);
+  }
+  .badge.live { border-color: rgba(34, 197, 94, 0.5); background: rgba(34, 197, 94, 0.14); color: #86efac; }
+  .badge.offline { border-color: rgba(142, 163, 200, 0.35); background: rgba(142, 163, 200, 0.1); color: var(--muted); }
+  nav { display: flex; flex-wrap: wrap; gap: 8px; }
+  nav a {
+    color: var(--muted);
+    text-decoration: none;
+    font-size: 12.5px;
+    padding: 6px 12px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    transition: 0.15s;
+  }
+  nav a:hover { color: var(--text); border-color: var(--cyan); }
+  nav a.current { border-color: var(--cyan); color: var(--cyan); background: rgba(56, 189, 248, 0.12); font-weight: 600; }
+  main {
+    max-width: 1460px;
+    margin: 0 auto;
+    padding: 20px 22px 0;
+    display: grid;
+    grid-template-columns: 1.15fr 0.85fr;
+    gap: 20px;
+    align-items: start;
+  }
+  @media (max-width: 1140px) { main { grid-template-columns: 1fr; } }
+  .card {
+    background: linear-gradient(180deg, rgba(19, 29, 51, 0.88), rgba(13, 20, 36, 0.97));
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 18px 20px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.32);
+    margin-bottom: 18px;
+  }
+  .card h2 { margin: 0 0 4px; font-size: 16.5px; }
+  .sub { color: var(--muted); font-size: 12.5px; margin: 0 0 14px; }
+  .knob-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px 16px;
+  }
+  @media (max-width: 680px) { .knob-grid { grid-template-columns: 1fr; } }
+  .ctrl label {
+    display: flex;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+  .ctrl label b { font-family: var(--mono); color: var(--cyan); font-size: 11.5px; }
+  select, input[type="text"], input[type="number"], button {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px 10px;
+    font-family: var(--sans);
+    font-size: 12.5px;
+    width: 100%;
+    transition: 0.14s;
+  }
+  button { width: auto; cursor: pointer; }
+  button:hover, select:hover, input:hover { border-color: var(--cyan); }
+  button.primary { background: rgba(56, 189, 248, 0.18); border-color: var(--cyan); color: var(--cyan); font-weight: 600; }
+  input[type="range"] { width: 100%; accent-color: var(--cyan); cursor: pointer; }
+  .chk-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    margin-top: 12px;
+  }
+  @media (max-width: 680px) { .chk-row { grid-template-columns: 1fr 1fr; } }
+  .chk-pill {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px 9px;
+    font-size: 12px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .chk-pill input { width: auto; accent-color: var(--cyan); margin: 0; }
+  .chk-pill.on { border-color: rgba(56, 189, 248, 0.55); background: rgba(56, 189, 248, 0.1); color: #e0f2fe; }
+  .preset-bar { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 14px; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 14px; }
+  .tile {
+    background: rgba(7, 11, 20, 0.72);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+  }
+  .tile .k { font-size: 10.8px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+  .tile .v { font-family: var(--mono); font-size: 18px; font-weight: 700; color: var(--cyan); margin-top: 2px; }
+  .tile .d { font-size: 11.3px; color: var(--muted); margin-top: 2px; }
+  canvas { width: 100%; background: #060a13; border: 1px solid #1a2846; border-radius: 10px; display: block; }
+  .cmd-block {
+    background: #050811;
+    border: 1px solid #1e2f52;
+    border-radius: 10px;
+    padding: 12px 14px;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: #bae6fd;
+    white-space: pre-wrap;
+    word-break: break-word;
+    line-height: 1.58;
+    position: relative;
+    margin-bottom: 12px;
+  }
+  .cmd-hdr {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 5px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .mono { font-family: var(--mono); }
+  .log-feed {
+    background: #050811;
+    border: 1px solid #1e2f52;
+    border-radius: 10px;
+    padding: 10px 12px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    line-height: 1.55;
+    color: #9fb4d8;
+    height: 240px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .log-feed .err { color: #fca5a5; }
+  .log-feed .ok { color: #86efac; }
+  .log-feed .dim { color: #5b6f96; }
+  .engine-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 16px; margin-bottom: 10px; }
+  @media (max-width: 680px) { .engine-grid { grid-template-columns: 1fr; } }
+  code { font-family: var(--mono); font-size: 0.92em; background: rgba(56,189,248,0.1); color: #bae6fd; padding: 1px 5px; border-radius: 4px; }
+
+  /* ── Modal / vLLM state banner (transparent overlay, always visible) ── */
+  .modal-banner {
+    position: sticky; top: 0; z-index: 60;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+    padding: 8px 24px;
+    background: rgba(7, 11, 20, 0.72);
+    backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+    font-family: var(--mono); font-size: 12px;
+  }
+  .modal-banner[data-state="spawning"] { border-bottom-color: rgba(245, 158, 11, 0.55); background: rgba(245, 158, 11, 0.08); }
+  .modal-banner[data-state="ready"] { border-bottom-color: rgba(34, 197, 94, 0.5); background: rgba(34, 197, 94, 0.07); }
+  .modal-banner[data-state="error"] { border-bottom-color: rgba(239, 68, 68, 0.55); background: rgba(239, 68, 68, 0.08); }
+  .modal-banner .mb-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; background: var(--muted); }
+  .modal-banner[data-state="spawning"] .mb-dot { background: var(--amber); animation: mb-pulse 1s ease-in-out infinite; }
+  .modal-banner[data-state="ready"] .mb-dot { background: var(--green); box-shadow: 0 0 8px rgba(34, 197, 94, 0.8); }
+  .modal-banner[data-state="error"] .mb-dot { background: var(--red); }
+  @keyframes mb-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+  .modal-banner .mb-title { font-weight: 700; letter-spacing: 0.02em; }
+  .modal-banner[data-state="spawning"] .mb-title { color: #fcd34d; }
+  .modal-banner[data-state="ready"] .mb-title { color: #86efac; }
+  .modal-banner[data-state="error"] .mb-title { color: #fca5a5; }
+  .modal-banner .mb-meta { color: var(--muted); }
+  .modal-banner .mb-cost { color: var(--cyan); font-weight: 600; }
+  .modal-banner .mb-cost.over { color: #fca5a5; }
+  .modal-banner .mb-queue { color: #fcd34d; font-weight: 600; }
+  .modal-banner .mb-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-left: auto; align-items: center; }
+  .modal-banner .mb-actions button { padding: 4px 10px; font-size: 11.5px; width: auto; }
+  .modal-banner .mb-actions input[type="number"] { width: 74px; padding: 3px 6px; font-size: 11.5px; }
+  .modal-banner .mb-log {
+    flex-basis: 100%; max-height: 110px; overflow-y: auto;
+    background: rgba(5, 8, 17, 0.85); border: 1px solid var(--border); border-radius: 7px;
+    padding: 7px 10px; font-size: 11px; line-height: 1.5; color: #9fb4d8;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .modal-banner .mb-log .err { color: #fca5a5; }
+  .modal-banner .mb-log .ok { color: #86efac; }
+  .modal-banner .mb-log .dim { color: #5b6f96; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <h1>📡 Baffle Monitor — Live Modal Telemetry</h1>
+    <span class="badge">Live Worker · E2EE /e2ee/telemetry</span>
+    <span class="badge offline" id="mon-badge">Waiting for live worker (`baffle --port`)</span>
+  </div>
+  <nav>
+    <a href="agent.html">🤖 Agent GUI</a>
+    <a href="app.html">🏠 Home App</a>
+    <a href="serve.html">① Serve Configurator</a>
+    <a href="monitor.html" class="current">📡 Live Monitor</a>
+    <a href="lab.html">② Theory &amp; Hardware Replay Lab</a>
+    <a href="forge.html">③ Forge LoRA Workbench</a>
+    <a href="sip.html">④ SIP Shield &amp; Switchboard</a>
+    <a href="template.html">⑤ Chat Templates</a>
+  </nav>
+</header>
+
+<div class="modal-banner" id="modal-banner" data-state="stopped" role="status" aria-live="polite">
+  <span class="mb-dot" id="mb-dot"></span>
+  <span class="mb-title" id="mb-title">Modal · detached</span>
+  <span class="mb-meta" id="mb-meta"></span>
+  <span class="mb-cost" id="mb-cost"></span>
+  <span class="mb-queue" id="mb-queue" style="display:none"></span>
+  <span class="mb-actions">
+    <button class="primary" id="mb-btn-spawn" title="Spawn the ephemeral E2EE Modal worker">▶ Spawn</button>
+    <button class="danger" id="mb-btn-kill" style="display:none" title="Destroy the Modal worker">⏹ Kill</button>
+    <label title="Session cost cap (USD) — worker despawns when reached">cap $
+      <input type="number" id="mb-cap" min="0" step="0.5" placeholder="—" />
+    </label>
+    <label title="Idle timeout (seconds) — worker despawns after this long without activity">idle
+      <input type="number" id="mb-idle" min="30" step="30" placeholder="300" />
+    </label>
+    <button id="mb-btn-apply" title="Apply cost cap / idle timeout">Apply</button>
+    <button id="mb-btn-log" title="Toggle live spawn log">📜 Log</button>
+  </span>
+  <div class="mb-log" id="mb-log" style="display:none"><span class="dim">No container logs yet.</span></div>
+</div>
+
+<main style="grid-template-columns:1fr;max-width:1100px;">
+  <div>
+    <div class="card" id="live-spec-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <h2 style="margin:0;">⚡ Live Speculation Meta-Params &amp; Acceptance-Length Monitor</h2>
+        <span class="badge offline" id="live-spec-badge">Waiting for live worker</span>
+      </div>
+      <p class="sub" style="margin-top:6px;">
+        Tweak sampling/speculation meta-params in real time during <code>ut-bench --web</code> or <code>baffle --modal --web</code> and watch sliding-window accepted tokens/verify (<code>E[L]</code>) respond immediately over E2EE.
+      </p>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
+        <button type="button" class="live-preset-btn" data-sp='{"temperature":0,"topK":1,"topP":1,"minP":0}'>Greedy T=0</button>
+        <button type="button" class="primary live-preset-btn" data-sp='{"temperature":0.3,"topK":64,"topP":0.95,"minP":0}'>DFlash Peak (T=0.3 · K=64)</button>
+        <button type="button" class="live-preset-btn" data-sp='{"temperature":0.6,"topK":64,"topP":0.95}'>Rollout (T=0.6)</button>
+        <button type="button" class="live-preset-btn" data-sp='{"temperature":1.0,"topP":1.0,"minP":0.005,"topK":-1}'>NemoChonk (T=1.0 · minP=0.005)</button>
+        <button type="button" class="live-preset-btn" data-sp='{"resetBaseline":true}'>⟳ Zero Regime</button>
+        <button type="button" class="live-preset-btn" data-sp='{"clearAll":true}'>↺ Defaults</button>
+      </div>
+      <div class="knob-grid" style="margin-bottom:10px;">
+        <div class="ctrl">
+          <label>Live Temperature <b id="lv-lbl-temp">0.30</b></label>
+          <input type="range" id="lv-temp" min="0" max="1.5" step="0.05" value="0.30" />
+        </div>
+        <div class="ctrl">
+          <label>Live Top-K (<code>0 = full vocab</code>) <b id="lv-lbl-topk">64</b></label>
+          <input type="range" id="lv-topk" min="0" max="128" step="1" value="64" />
+        </div>
+        <div class="ctrl">
+          <label>Live Top-P <b id="lv-lbl-topp">0.95</b></label>
+          <input type="range" id="lv-topp" min="0.10" max="1.00" step="0.02" value="0.95" />
+        </div>
+        <div class="ctrl">
+          <label>Live Min-P <b id="lv-lbl-minp">0.000</b></label>
+          <input type="range" id="lv-minp" min="0" max="0.20" step="0.005" value="0" />
+        </div>
+        <div class="ctrl">
+          <label>Presence Penalty <b id="lv-lbl-pp">0.00</b></label>
+          <input type="range" id="lv-pp" min="0" max="1.5" step="0.05" value="0" />
+        </div>
+        <div class="ctrl">
+          <label>Repetition Penalty <b id="lv-lbl-rep">1.00</b></label>
+          <input type="range" id="lv-rep" min="0.80" max="1.40" step="0.02" value="1.00" />
+        </div>
+      </div>
+        <div class="ctrl">
+          <label>Typical-P <b id="lv-lbl-typ">1.00</b></label>
+          <input type="range" id="lv-typ" min="0.10" max="1.00" step="0.02" value="1.00" />
+        </div>
+        <div class="ctrl">
+          <label>Reasoning Effort <b id="lv-lbl-eff">auto</b></label>
+          <select id="lv-effort">
+            <option value="auto">auto (model default)</option>
+            <option value="none">none (:nocot)</option>
+            <option value="low">low</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+            <option value="xhigh">xhigh</option>
+            <option value="minimal">minimal</option>
+          </select>
+        </div>
+      <div class="kpi-grid" style="margin-bottom:10px;">
+        <div class="tile">
+          <div class="k">Window E[L] (~12s)</div>
+          <div class="v" id="lv-win-len">—</div>
+          <div class="d" id="lv-win-rate">waiting for decode…</div>
+        </div>
+        <div class="tile">
+          <div class="k">Post-Tweak Regime E[L]</div>
+          <div class="v" id="lv-reg-len">—</div>
+          <div class="d" id="lv-reg-sub">resets on slider move</div>
+        </div>
+        <div class="tile">
+          <div class="k">GPU Gen &amp; Active Seqs</div>
+          <div class="v" id="lv-tps">—</div>
+          <div class="d" id="lv-reqs">cumulative E[L]: —</div>
+        </div>
+      </div>
+      <canvas id="cv-spec-trend" width="600" height="135"></canvas>
+    </div>
+
+    <div class="card" id="live-vllm-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <h2 style="margin:0;">📡 Live vLLM Engine &amp; Modal Log Feed</h2>
+        <span class="badge offline" id="live-vllm-badge">Waiting for live worker</span>
+      </div>
+      <p class="sub" style="margin-top:6px;">
+        Same feed as the TUI overlay (<code>Ctrl+L</code> / <code>Ctrl+V</code>), streamed over SSE from
+        <code>/api/monitor/stream</code>. Engine flags are boot-time only in vLLM V1 — edits stage for the next
+        <code>/modal spawn</code>; sampling meta-params apply live over E2EE.
+      </p>
+      <div class="kpi-grid">
+        <div class="tile">
+          <div class="k">Gen Tok/s (window)</div>
+          <div class="v" id="lv-gen-tps">—</div>
+          <div class="d" id="lv-prompt-tps">prompt — tok/s</div>
+        </div>
+        <div class="tile">
+          <div class="k">KV Cache / Prefix</div>
+          <div class="v" id="lv-kv">—</div>
+          <div class="d" id="lv-prefix">prefix hit —</div>
+        </div>
+        <div class="tile">
+          <div class="k">GPU / VRAM</div>
+          <div class="v" id="lv-gpu">—</div>
+          <div class="d" id="lv-vram">—</div>
+        </div>
+      </div>
+      <div class="engine-grid">
+        <div class="ctrl">
+          <label>GPU Memory Utilization <b id="lv-lbl-util">auto</b></label>
+          <input type="range" id="lv-util" min="0.50" max="0.99" step="0.01" value="0.92" />
+        </div>
+        <div class="ctrl">
+          <label>Max Num Seqs <b id="lv-lbl-seqs">auto</b></label>
+          <input type="range" id="lv-seqs" min="1" max="128" step="1" value="16" />
+        </div>
+        <div class="ctrl">
+          <label>Max Num Batched Tokens <b id="lv-lbl-batched">auto</b></label>
+          <input type="range" id="lv-batched" min="256" max="8192" step="256" value="2048" />
+        </div>
+        <div class="ctrl">
+          <label>KV Cache Dtype <b id="lv-lbl-kvdt">auto</b></label>
+          <select id="lv-kvdt">
+            <option value="">auto</option>
+            <option value="fp8">fp8</option>
+            <option value="fp8_e4m3">fp8_e4m3</option>
+            <option value="bf16">bf16</option>
+            <option value="float16">float16</option>
+          </select>
+        </div>
+        <div class="ctrl">
+          <label>Max Model Len <b id="lv-lbl-ctx">auto</b></label>
+          <input type="range" id="lv-ctx" min="8192" max="1048576" step="16384" value="65536" />
+        </div>
+        <div class="ctrl">
+          <label>Flags</label>
+          <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;">
+            <label><input type="checkbox" id="lv-prefix-on" checked /> prefix caching</label>
+            <label><input type="checkbox" id="lv-eager" /> enforce eager</label>
+          </div>
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px;">
+        <button type="button" class="primary" id="lv-apply-engine">Stage Engine Params</button>
+        <span style="font-size:12px;color:var(--muted)" id="lv-engine-status">engine params apply on next spawn</span>
+      </div>
+      <div class="log-feed" id="live-log-feed"><span class="dim">No container logs yet — spawn a worker with `baffle --modal` or `/modal spawn`.</span></div>
+    </div>
+
+  </div>
+</main>
+
+<script>
+
+let lvTrend = [];
+let lvMarkers = [];
+let lvSliderLockUntil = 0;
+let lvDebounce = null;
+let lvSseStarted = false;
+
+// ── Modal banner state (browser-cached log ring shared with agent.html) ──
+let mbModal = null;
+let mbQueue = [];
+let mbLogOpen = false;
+let mbLastState = '';
+let mbEditingCap = false;
+let mbEditingIdle = false;
+const MB_LOG_KEY = 'baffle-modal-banner-log-v1';
+try {
+  const cached = JSON.parse(localStorage.getItem(MB_LOG_KEY) || '[]');
+  if (Array.isArray(cached)) lvLogLines = cached.slice(-200);
+} catch { /* storage unavailable */ }
+function mbPersistLog() {
+  try { localStorage.setItem(MB_LOG_KEY, JSON.stringify(lvLogLines.slice(-200))); } catch { /* ignore */ }
+}
+function mbFmtClock(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const m = Math.floor(s / 60);
+  const h = Math.floor(m / 60);
+  return h > 0 ? `${h}:${String(m % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}` : `${m}:${String(s % 60).padStart(2, '0')}`;
+}
+function mbFmtUsd(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return '—';
+  return n < 0.01 ? `$${n.toFixed(4)}` : `$${n.toFixed(3)}`;
+}
+function mbRenderLog() {
+  const el = document.getElementById('mb-log');
+  if (!el) return;
+  if (!lvLogLines.length) {
+    el.innerHTML = '<span class="dim">No container logs yet.</span>';
+    return;
+  }
+  el.innerHTML = lvLogLines.slice(-60).map((l) =>
+    `<div${l.cls ? ` class="${l.cls}"` : ''}>${String(l.line).replace(/&/g, '&amp;').replace(/</g, '&lt;')}</div>`,
+  ).join('');
+  el.scrollTop = el.scrollHeight;
+}
+function mbRender(modal, queue) {
+  if (modal) mbModal = modal;
+  if (Array.isArray(queue)) mbQueue = queue;
+  const m = mbModal || {};
+  const state = m.state || 'detached';
+  const banner = document.getElementById('modal-banner');
+  if (!banner) return;
+  banner.dataset.state = state;
+  const title = document.getElementById('mb-title');
+  if (title) {
+    title.textContent =
+      state === 'spawning' ? `⏳ Modal · SPAWNING ${String(m.gpu || '').toUpperCase()}`
+      : state === 'ready' ? `● Modal · LIVE ${String(m.gpu || '').toUpperCase()}`
+      : state === 'error' ? `✗ Modal · ERROR`
+      : m.despawnReason === 'idle' ? `○ Modal · despawned (idle)`
+      : m.despawnReason === 'cost-cap' ? `○ Modal · despawned (cost cap)`
+      : `○ Modal · ${state}`;
+  }
+  const meta = document.getElementById('mb-meta');
+  if (meta) {
+    const parts = [];
+    if (m.model) parts.push(m.model);
+    if (m.speculative) parts.push(`⚡${m.speculative}`);
+    if (state === 'spawning') parts.push(`elapsed ${mbFmtClock(m.spawnElapsedSec)}`);
+    if (state === 'ready') parts.push(`uptime ${mbFmtClock(m.uptimeSec)}`);
+    if (state === 'ready' && m.idleKillSec) parts.push(`idle ${m.idleSec ?? 0}s/${m.idleKillSec}s`);
+    if (m.lastError) parts.push(String(m.lastError).slice(0, 120));
+    meta.textContent = parts.join(' · ');
+  }
+  const cost = document.getElementById('mb-cost');
+  if (cost) {
+    const capTxt = m.costCapUsd ? ` / cap ${mbFmtUsd(m.costCapUsd)}` : '';
+    cost.textContent = (m.sessionCostUsd != null || m.hourlyUsd)
+      ? `${mbFmtUsd(m.sessionCostUsd || 0)}${capTxt}${m.hourlyUsd ? ` · $${m.hourlyUsd}/hr` : ''}`
+      : '';
+    cost.classList.toggle('over', Boolean(m.costCapHit));
+  }
+  const q = document.getElementById('mb-queue');
+  if (q) {
+    if (state === 'spawning' && mbQueue.length) {
+      q.style.display = '';
+      q.textContent = `⏳ ${mbQueue.length} message(s) queued — will send when Modal is ready`;
+    } else if (state === 'spawning') {
+      q.style.display = '';
+      q.textContent = '⏳ Messages typed now will be queued until Modal is ready';
+    } else {
+      q.style.display = 'none';
+    }
+  }
+  const spawnBtn = document.getElementById('mb-btn-spawn');
+  if (spawnBtn) {
+    spawnBtn.style.display = state === 'ready' || state === 'spawning' ? 'none' : '';
+    spawnBtn.textContent = m.canRelaunch && (m.despawnReason === 'idle' || m.despawnReason === 'cost-cap') ? '↻ Relaunch' : '▶ Spawn';
+  }
+  const killBtn = document.getElementById('mb-btn-kill');
+  if (killBtn) killBtn.style.display = state === 'ready' || state === 'spawning' ? '' : 'none';
+  if (!mbEditingCap) { const c = document.getElementById('mb-cap'); if (c) c.value = m.costCapUsd != null ? String(m.costCapUsd) : ''; }
+  if (!mbEditingIdle) { const i = document.getElementById('mb-idle'); if (i) i.value = m.idleKillSec != null ? String(m.idleKillSec) : ''; }
+  if (state !== mbLastState) {
+    mbLastState = state;
+    if (state === 'spawning' && !mbLogOpen) {
+      mbLogOpen = true;
+      const logEl = document.getElementById('mb-log');
+      if (logEl) logEl.style.display = '';
+    }
+  }
+  mbRenderLog();
+}
+function mbTick() {
+  if (!mbModal || (mbModal.state !== 'spawning' && mbModal.state !== 'ready')) return;
+  const m = { ...mbModal };
+  if (m.state === 'spawning') m.spawnElapsedSec = (m.spawnElapsedSec || 0) + 1;
+  if (m.state === 'ready') {
+    m.uptimeSec = (m.uptimeSec || 0) + 1;
+    m.idleSec = (m.idleSec || 0) + 1;
+    if (m.hourlyUsd) m.sessionCostUsd = Number((((m.uptimeSec + (m.spawnElapsedSec || 0)) / 3600) * m.hourlyUsd).toFixed(4));
+  }
+  mbRender(m, mbQueue);
+}
+setInterval(mbTick, 1000);
+async function mbApi(url, body) {
+  const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) });
+  return res.json();
+}
+document.getElementById('mb-btn-spawn')?.addEventListener('click', async () => {
+  const body = {};
+  const cap = Number(document.getElementById('mb-cap')?.value);
+  const idle = Number(document.getElementById('mb-idle')?.value);
+  if (Number.isFinite(cap) && cap > 0) body.costCapUsd = cap;
+  if (Number.isFinite(idle) && idle > 0) body.idleKillSec = idle;
+  const r = await mbApi('/api/modal/spawn', body);
+  if (r.modal) mbRender(r.modal, mbQueue);
+});
+document.getElementById('mb-btn-kill')?.addEventListener('click', async () => {
+  const r = await mbApi('/api/modal/kill', {});
+  if (r.modal) mbRender(r.modal, mbQueue);
+});
+document.getElementById('mb-btn-apply')?.addEventListener('click', async () => {
+  const body = {};
+  const cap = Number(document.getElementById('mb-cap')?.value);
+  const idle = Number(document.getElementById('mb-idle')?.value);
+  if (Number.isFinite(cap) && cap > 0) body.costCapUsd = cap;
+  if (Number.isFinite(idle) && idle > 0) body.idleKillSec = idle;
+  const r = await mbApi('/api/modal/config', body);
+  if (r.modal) mbRender(r.modal, mbQueue);
+});
+document.getElementById('mb-cap')?.addEventListener('input', () => { mbEditingCap = true; });
+document.getElementById('mb-cap')?.addEventListener('change', () => { mbEditingCap = false; });
+document.getElementById('mb-idle')?.addEventListener('input', () => { mbEditingIdle = true; });
+document.getElementById('mb-idle')?.addEventListener('change', () => { mbEditingIdle = false; });
+document.getElementById('mb-btn-log')?.addEventListener('click', () => {
+  mbLogOpen = !mbLogOpen;
+  const el = document.getElementById('mb-log');
+  if (el) el.style.display = mbLogOpen ? '' : 'none';
+  if (mbLogOpen) mbRenderLog();
+});
+let lvLogLines = [];
+let lvEngineDebounce = null;
+
+function lvAppendLog(line, cls) {
+  if (!line) return;
+  lvLogLines.push({ line, cls: cls || (/Error|FATAL/i.test(line) ? 'err' : /BAFFLE_MODAL_READY|ready/i.test(line) ? 'ok' : '') });
+  if (lvLogLines.length > 200) lvLogLines.splice(0, lvLogLines.length - 200);
+  mbPersistLog();
+  mbRenderLog();
+  const feed = document.getElementById('live-log-feed');
+  if (!feed) return;
+  feed.innerHTML = lvLogLines.slice(-80).map((l) => `<div${l.cls ? ` class="${l.cls}"` : ''}>${l.line.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</div>`).join('');
+  feed.scrollTop = feed.scrollHeight;
+}
+
+function lvSyncEngine(ep, maxModelLen) {
+  if (!ep) return;
+  const setR = (id, lblId, val, fmt) => {
+    const el = document.getElementById(id);
+    const lb = document.getElementById(lblId);
+    if (el && val != null) el.value = String(val);
+    if (lb) lb.textContent = fmt(val);
+  };
+  setR('lv-util', 'lv-lbl-util', ep.gpuMemoryUtilization, (v) => (v == null ? 'auto' : Number(v).toFixed(2)));
+  setR('lv-seqs', 'lv-lbl-seqs', ep.maxNumSeqs, (v) => (v == null ? 'auto' : String(v)));
+  setR('lv-batched', 'lv-lbl-batched', ep.maxNumBatchedTokens, (v) => (v == null ? 'auto' : String(v)));
+  setR('lv-ctx', 'lv-lbl-ctx', maxModelLen, (v) => (v == null ? 'auto' : Number(v).toLocaleString()));
+  const kv = document.getElementById('lv-kvdt');
+  if (kv) kv.value = ep.kvCacheDtype || '';
+  const po = document.getElementById('lv-prefix-on');
+  if (po) po.checked = ep.enablePrefixCaching !== false;
+  const eg = document.getElementById('lv-eager');
+  if (eg) eg.checked = Boolean(ep.enforceEager);
+}
+
+async function lvPushEngine() {
+  const body = {
+    gpuMemoryUtilization: Number(document.getElementById('lv-util').value),
+    maxNumSeqs: Number(document.getElementById('lv-seqs').value),
+    maxNumBatchedTokens: Number(document.getElementById('lv-batched').value),
+    kvCacheDtype: document.getElementById('lv-kvdt').value || null,
+    enablePrefixCaching: document.getElementById('lv-prefix-on').checked,
+    enforceEager: document.getElementById('lv-eager').checked,
+    maxModelLen: Number(document.getElementById('lv-ctx').value),
+  };
+  try {
+    const res = await fetch('/api/modal/engine', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const r = await res.json();
+    const st = document.getElementById('lv-engine-status');
+    if (st) st.textContent = r.ok ? (r.pending ? 'staged — applies on next /modal spawn' : 'applied') : (r.error || 'engine update failed');
+  } catch { /* offline */ }
+}
+
+function lvSyncSliders(sp, force = false) {
+  if (!sp?.effective || (!force && Date.now() < lvSliderLockUntil)) return;
+  const eff = sp.effective;
+  const setR = (id, lblId, val, fmt) => {
+    const el = document.getElementById(id);
+    const lb = document.getElementById(lblId);
+    if (el && val != null) el.value = String(val);
+    if (lb && val != null) lb.textContent = fmt(val);
+  };
+  setR('lv-temp', 'lv-lbl-temp', eff.temperature, (v) => Number(v).toFixed(2));
+  const kUi = eff.topK == null || eff.topK <= 0 ? 0 : eff.topK;
+  setR('lv-topk', 'lv-lbl-topk', kUi, (v) => (Number(v) <= 0 ? 'full' : String(v)));
+  setR('lv-topp', 'lv-lbl-topp', eff.topP, (v) => Number(v).toFixed(2));
+  setR('lv-minp', 'lv-lbl-minp', eff.minP, (v) => Number(v).toFixed(3));
+  setR('lv-pp', 'lv-lbl-pp', eff.presencePenalty, (v) => Number(v).toFixed(2));
+  setR('lv-rep', 'lv-lbl-rep', eff.repetitionPenalty ?? 1.0, (v) => Number(v).toFixed(2));
+  setR('lv-typ', 'lv-lbl-typ', eff.typicalP, (v) => Number(v).toFixed(2));
+  const effEl = document.getElementById('lv-effort');
+  if (effEl && eff.reasoningEffort != null) effEl.value = eff.reasoningEffort;
+  const effLb = document.getElementById('lv-lbl-eff');
+  if (effLb && eff.reasoningEffort != null) effLb.textContent = eff.reasoningEffort;
+}
+
+function lvRenderEngine(hw = {}, modal = null) {
+  const b = document.getElementById('live-vllm-badge');
+  if (b && modal) {
+    if (modal.state === 'ready') {
+      b.className = 'badge live';
+      b.textContent = `● ${String(modal.gpu || 'GPU').toUpperCase()} · ${modal.model || ''}${modal.speculative ? ` · ⚡${modal.speculative}` : ''}`;
+    } else {
+      b.className = 'badge offline';
+      b.textContent = `○ Worker ${modal.state || 'detached'}`;
+    }
+  }
+  const gen = hw?.genWindowTokPerSec ?? hw?.specRegimeTokPerSec;
+  document.getElementById('lv-gen-tps').textContent = gen ? `${gen} tok/s` : '—';
+  document.getElementById('lv-prompt-tps').textContent = `prompt ${hw?.promptWindowTokPerSec ? `${hw.promptWindowTokPerSec} tok/s` : '—'} · ${hw?.runningReqs ?? 0} run / ${hw?.waitingReqs ?? 0} wait`;
+  document.getElementById('lv-kv').textContent = hw?.kvUsagePct != null ? `${hw.kvUsagePct}%` : '—';
+  document.getElementById('lv-prefix').textContent = `prefix hit ${hw?.prefixHitPct != null ? `${hw.prefixHitPct}%` : '—'} · ${hw?.preemptions ?? 0} preempt`;
+  document.getElementById('lv-gpu').textContent = hw?.smUtilPct != null ? `${hw.smUtilPct}% SM` : '—';
+  document.getElementById('lv-vram').textContent = hw?.vramUsedGiB != null ? `${hw.vramUsedGiB}/${hw.vramTotalGiB} GiB · HBM ${hw.hbmBwUtilPct ?? '—'}% · ${hw.powerW ?? '—'} W` : '—';
+}
+
+function lvRenderMetricsAndChart(hw = {}, modal = null) {
+  lvRenderEngine(hw, modal);
+  const b = document.getElementById('live-spec-badge');
+  if (b && modal) {
+    if (modal.state === 'ready') {
+      b.className = 'badge live';
+      b.textContent = `● ${String(modal.gpu || 'GPU').toUpperCase()} · ${modal.speculative || 'AR'}`;
+    } else {
+      b.className = 'badge offline';
+      b.textContent = `○ Worker ${modal.state || 'detached'}`;
+    }
+  }
+  const wLen = hw?.specWindowAcceptLen ?? hw?.specMeanAcceptLen;
+  const wRate = hw?.specWindowAcceptRate ?? hw?.specAcceptRate;
+  const rLen = hw?.specRegimeAcceptLen;
+  const rRate = hw?.specRegimeAcceptRate;
+  const cLen = hw?.specMeanAcceptLen;
+  const tps = hw?.genWindowTokPerSec ?? hw?.specRegimeTokPerSec;
+
+  document.getElementById('lv-win-len').textContent = wLen != null ? `${Number(wLen).toFixed(2)} tok` : '—';
+  document.getElementById('lv-win-rate').textContent =
+    wRate != null ? `${((wRate > 1 ? wRate : wRate * 100)).toFixed(1)}% draft accept` : 'waiting for decode…';
+  document.getElementById('lv-reg-len').textContent = rLen != null ? `${Number(rLen).toFixed(2)} tok` : '—';
+  document.getElementById('lv-reg-sub').textContent =
+    rRate != null ? `${((rRate > 1 ? rRate : rRate * 100)).toFixed(1)}% accept (${hw?.specRegimeDraftSteps || 0} drafts)` : 'resets on slider move';
+  document.getElementById('lv-tps').textContent = tps ? `${tps} tok/s` : `${hw?.runningReqs ?? 0} active`;
+  document.getElementById('lv-reqs').textContent =
+    `reqs: ${hw?.runningReqs ?? 0} · cum E[L]: ${cLen != null ? Number(cLen).toFixed(2) : '—'}`;
+  lvRenderEngine(hw, modal);
+
+  const cv = document.getElementById('cv-spec-trend');
+  if (!cv) return;
+  const ctx = cv.getContext('2d');
+  const W = cv.width, H = cv.height;
+  ctx.clearRect(0, 0, W, H);
+  const pts = lvTrend.filter((p) => p.winAcceptLen != null || p.cumAcceptLen != null);
+  if (!pts.length) {
+    ctx.fillStyle = '#8ea3c8';
+    ctx.font = '11.5px monospace';
+    ctx.fillText('Live E[L] trend appears automatically once speculative decode steps stream…', 16, H / 2);
+    return;
+  }
+  const maxY = Math.max(4, ...pts.map((p) => Math.max(p.winAcceptLen || 1, p.cumAcceptLen || 1) + 1));
+  const padL = 36, padR = 12, padT = 14, padB = 18;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const xAt = (i) => padL + (pts.length <= 1 ? plotW / 2 : (i / (pts.length - 1)) * plotW);
+  const yAt = (v) => padT + plotH - ((Math.max(1, Math.min(maxY, v)) - 1) / Math.max(1, maxY - 1)) * plotH;
+
+  ctx.strokeStyle = 'rgba(142,163,200,0.16)';
+  ctx.lineWidth = 1;
+  [1, Math.round(maxY / 2), Math.round(maxY)].forEach((gv) => {
+    const y = yAt(gv);
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+    ctx.fillStyle = '#8ea3c8'; ctx.font = '10px monospace';
+    ctx.fillText(`${gv}x`, 4, y + 3);
+  });
+
+  // Dashed cumulative E[L]
+  ctx.strokeStyle = 'rgba(142,163,200,0.55)';
+  ctx.setLineDash([4, 4]);
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  pts.forEach((p, i) => {
+    const v = p.cumAcceptLen ?? p.winAcceptLen ?? 1;
+    if (i === 0) ctx.moveTo(xAt(i), yAt(v)); else ctx.lineTo(xAt(i), yAt(v));
+  });
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Solid sliding-window E[L]
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 2.3;
+  ctx.beginPath();
+  pts.forEach((p, i) => {
+    const v = p.winAcceptLen ?? p.cumAcceptLen ?? 1;
+    if (i === 0) ctx.moveTo(xAt(i), yAt(v)); else ctx.lineTo(xAt(i), yAt(v));
+  });
+  ctx.stroke();
+
+  // Amber regime-tweak markers
+  lvMarkers.forEach((mk) => {
+    const idx = Math.max(0, Math.min(pts.length - 1, (mk.trendIndex || pts.length) - 1));
+    const mx = xAt(idx);
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.moveTo(mx, padT); ctx.lineTo(mx, H - padB); ctx.stroke();
+    ctx.fillStyle = '#fcd34d'; ctx.font = '9.5px monospace';
+    ctx.fillText(String(mk.label || '').slice(0, 20), Math.min(W - 125, mx + 3), padT + 9);
+  });
+}
+
+async function lvPushSpec(payload) {
+  try {
+    const res = await fetch('/api/modal/spec', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const r = await res.json();
+    if (r.ok) {
+      if (r.specParams) lvSyncSliders(r.specParams, Boolean(payload.clearAll || payload.temperature !== undefined && Object.keys(payload).length <= 4));
+      if (Array.isArray(r.trend) && r.trend.length) lvTrend = r.trend;
+      if (Array.isArray(r.markers)) lvMarkers = r.markers;
+      lvRenderMetricsAndChart(r.hw || {});
+    }
+  } catch { /* ignore offline */ }
+}
+
+function initLiveSpecMonitor(st) {
+  if (Array.isArray(st.specTrend)) lvTrend = st.specTrend.slice(-90);
+  if (Array.isArray(st.specMarkers)) lvMarkers = st.specMarkers.slice(-24);
+  if (st.specParams) lvSyncSliders(st.specParams, true);
+  lvRenderMetricsAndChart(st.specSummary || st.modal?.lastHw || {}, st.modal);
+
+  if (lvSseStarted) return;
+  lvSseStarted = true;
+
+  const schedulePush = () => {
+    lvSliderLockUntil = Date.now() + 1800;
+    const rawK = Number(document.getElementById('lv-topk').value);
+    const body = {
+      temperature: Number(document.getElementById('lv-temp').value),
+      topK: rawK <= 0 ? -1 : rawK,
+      topP: Number(document.getElementById('lv-topp').value),
+      minP: Number(document.getElementById('lv-minp').value),
+      presencePenalty: Number(document.getElementById('lv-pp').value),
+      repetitionPenalty: Number(document.getElementById('lv-rep').value),
+      typicalP: Number(document.getElementById('lv-typ').value),
+      reasoningEffort: document.getElementById('lv-effort')?.value || 'auto',
+    };
+    clearTimeout(lvDebounce);
+    lvDebounce = setTimeout(() => lvPushSpec(body), 180);
+  };
+
+  [['lv-temp', 'lv-lbl-temp', (v) => Number(v).toFixed(2)],
+   ['lv-topk', 'lv-lbl-topk', (v) => (Number(v) <= 0 ? 'full' : String(v))],
+   ['lv-topp', 'lv-lbl-topp', (v) => Number(v).toFixed(2)],
+   ['lv-minp', 'lv-lbl-minp', (v) => Number(v).toFixed(3)],
+   ['lv-pp', 'lv-lbl-pp', (v) => Number(v).toFixed(2)],
+   ['lv-rep', 'lv-lbl-rep', (v) => Number(v).toFixed(2)],
+   ['lv-typ', 'lv-lbl-typ', (v) => Number(v).toFixed(2)]].forEach(([id, lid, fmt]) => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.addEventListener('input', () => {
+        document.getElementById(lid).textContent = fmt(el.value);
+        schedulePush();
+      });
+    }
+  });
+
+  const effSel = document.getElementById('lv-effort');
+  if (effSel) effSel.addEventListener('change', () => { const lb = document.getElementById('lv-lbl-eff'); if (lb) lb.textContent = effSel.value; lvPushSpec({ reasoningEffort: effSel.value }); });
+
+  document.querySelectorAll('.live-preset-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      try {
+        const pl = JSON.parse(btn.getAttribute('data-sp'));
+        lvSliderLockUntil = 0;
+        lvPushSpec(pl);
+      } catch {}
+    });
+  });
+
+  try {
+    const es = new EventSource('/api/monitor/stream');
+    es.onmessage = (msg) => {
+      try {
+        const ev = JSON.parse(msg.data);
+        if (ev.event === 'hw_telemetry') {
+          lvTrend.push({
+            ts: Date.now(),
+            winAcceptLen: ev.specWindowAcceptLen ?? ev.specMeanAcceptLen ?? null,
+            cumAcceptLen: ev.specMeanAcceptLen ?? null,
+          });
+          if (lvTrend.length > 90) lvTrend.shift();
+          lvRenderMetricsAndChart(ev, { state: 'ready', gpu: ev.gpu || 'gpu', speculative: document.getElementById('live-spec-badge')?.textContent?.split('·')[1]?.trim() || 'spec' });
+        } else if (ev.event === 'modal_state') {
+          mbRender(ev.modal, mbQueue);
+          if (ev.state === 'ready') { mbQueue = []; mbRender(ev.modal, []); }
+        } else if (ev.event === 'modal_queue') {
+          mbQueue = Array.isArray(ev.items) ? ev.items : [];
+          mbRender(mbModal, mbQueue);
+        } else if (ev.event === 'modal_log') {
+          lvAppendLog(ev.line);
+        } else if (ev.event === 'engine_params_updated') {
+          lvSyncEngine(ev.engineParams, ev.maxModelLen);
+        } else if (ev.event === 'spec_regime_changed') {
+          if (ev.marker) {
+            lvMarkers.push({ ...ev.marker, trendIndex: lvTrend.length });
+            if (lvMarkers.length > 24) lvMarkers.shift();
+          }
+          if (ev.specParams) lvSyncSliders(ev.specParams, true);
+          lvRenderMetricsAndChart(ev.hw || {});
+        }
+      } catch {}
+    };
+  } catch {}
+}
+
+// Monitor-only probe: fetch live status, seed trend/logs, bind engine controls once.
+(async function probeLocalMonitor() {
+  if (location.protocol === 'file:') return;
+  try {
+    const stRes = await fetch('/api/monitor/status');
+    if (!stRes.ok) return;
+    const st = await stRes.json();
+    mbRender(st.modal, st.modalQueue);
+    const badge = document.getElementById('mon-badge');
+    if (badge) {
+      badge.className = 'badge live';
+      const m = st.modal || {};
+      if (m.state === 'ready') {
+        const specTxt = m.speculative
+          ? ` · spec=${m.speculative}${m.lastHw?.specAcceptRate != null ? ` (${(m.lastHw.specAcceptRate * 100).toFixed(1)}% accept)` : ''}`
+          : '';
+        badge.textContent = `● Live Modal: ${String(m.gpu || '').toUpperCase()} (${m.model || ''})${specTxt}`;
+      } else {
+        badge.textContent = `● Monitor Connected (${location.host})`;
+      }
+    }
+    initLiveSpecMonitor(st);
+    if (Array.isArray(st.modalLogs)) st.modalLogs.forEach((l) => lvAppendLog(l.line));
+    if (st.modal?.engineParams) lvSyncEngine(st.modal.engineParams, st.modal.maxModelLen);
+    ['lv-util', 'lv-seqs', 'lv-batched', 'lv-ctx'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.addEventListener('input', () => {
+        const lb = document.getElementById('lv-lbl-' + id.slice(3));
+        if (lb) lb.textContent = id === 'lv-util' ? Number(el.value).toFixed(2) : id === 'lv-ctx' ? Number(el.value).toLocaleString() : el.value;
+        clearTimeout(lvEngineDebounce);
+        lvEngineDebounce = setTimeout(lvPushEngine, 250);
+      });
+    });
+    ['lv-kvdt', 'lv-prefix-on', 'lv-eager'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.addEventListener('change', lvPushEngine);
+    });
+    const applyBtn = document.getElementById('lv-apply-engine');
+    if (applyBtn) applyBtn.addEventListener('click', lvPushEngine);
+  } catch { /* offline */ }
+})();
+</script>
+</body>
+</html>

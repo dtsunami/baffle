@@ -253,3 +253,64 @@ node .\baffle\bin\baffle.js -m muse-glimmer-1.5-30b --modal 1xb200 --lora muse_g
 ├──────────────────────────────────────┼────────────────────┼──────────┼──────────┼──────────┼────────┼──────────┼────────┼────────────┤
 │ Muse-Glimmer-1.5-30B+muse_glimmer_30 │ v9-rebaseline-v4-t │ 1xb200   │    69.3% │    69.3% │   0.0% │        8 │   8937 │      $1.40 │
 └──────────────────────────────────────┴────────────────────┴──────────┴──────────┴──────────┴────────┴──────────┴────────┴────────────┘
+
+┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ BAFFLE FORGE × ULTRATERMINAL — AIR-GAPPED OPEN-WEIGHT LEADERBOARD (bf_ops + CoW tx + block_network=True)                                 │
+├──────────────────────────────────────┬────────────────────┬──────────┬──────────┬──────────┬────────┬──────────┬────────┬────────────┤
+│ Model                                │ Tag                │ GPU      │ Det Pass │ Overall  │ Void % │ Med Turn │ OutTok │ GPU Cost   │
+├──────────────────────────────────────┼────────────────────┼──────────┼──────────┼──────────┼────────┼──────────┼────────┼────────────┤
+│ Muse-Glimmer-1.5-30B+muse_glimmer_30 │ v11-marginal-v6-t0 │ 1xb200   │    66.7% │    66.7% │   0.0% │        8 │   8038 │      $1.29 │
+└──────────────────────────────────────┴────────────────────┴──────────┴──────────┴──────────┴────────┴──────────┴────────┴────────────┘
+
+   node .\bin\baffle.js -m muse-glimmer-1.5-30b --modal 1xb200 --lora muse_glimmer_30b_bf_ops_v3 --web --open --name glimmerv3-trial0
+
+ Done — full Modal UX polish shipped and verified (35/35 tests pass).
+
+ What changed
+
+ - Transparent sticky banner in both agent.html and monitor.html (below the header, above all panes): pulsing amber ⏳ SPAWNING, green ● LIVE, red ✗ ERROR, or ○ despawned 
+ (idle|cost cap), with GPU, model, spec-decode, elapsed/uptime, and idle countdown.
+ - Spawning no longer sticks: the manager now emits modal_state on spawn → ready → stopped/error, forwarded over SSE. The banner clears on ready and the log auto-opens during
+ spawn.
+ - Live spawn logs, browser-cached: one shared 200-line ring persisted to localStorage (baffle-modal-banner-log-v1), shared by the banner and the Monitor pane — switching
+ views no longer re-pulls or thrashes.
+ - Typing during spawn is allowed and queued: server-side queue in monitor_server.js holds messages while spawning, broadcasts modal_queue, and flushes them in order on ready.
+  The composer shows a queued confirmation; the banner shows the queue count.
+ - Cost, cap, idle, relaunch: session cost accrues from spawn start using the existing Forge hourly tables (UT_GPU_HOURLY_USD / forge_trainer.py GPU_HOURLY_USD) — no new
+ pricing. Banner shows $ spent / cap · $/hr. Cost-cap and idle-kill despawn the worker; the button becomes ↻ Relaunch when despawned.
+ - Server: POST /api/modal/spawn|kill|config, modalQueue in /api/agent/state, /api/monitor/status, and SSE hello; modal_state/modal_queue events.
+ - Tests: new test/modal-banner.test.js (6 tests) covering banner markup, cost/idle lifecycle, modal_state transitions, and queueing.
+
+ ── powershell 
+   # Run the GUI with a live Modal worker
+   cd G:\dfstar\baffle
+   node ./bin/baffle.js --modal 1xb200 -m inkling-2-mini --port 45960
+
+   # Verify the banner work
+   npx vitest run test/modal-banner.test.js test/agent-monitor-pane.test.js test/monitor-server.test.js test/modal-flow-tui.test.js test/agent-html-escaping.test.js
+
+   # Optional: preset cost cap / idle timeout before spawning
+   $env:BAFFLE_MODAL_COST_CAP_USD = "5"
+   $env:BAFFLE_MODAL_IDLE_KILL_SEC = "300"
+   node ./bin/baffle.js --modal 1xb200 -m inkling-2-mini --port 45960
+ last turn #74: 243.5 tok/s (peak 275, low 239) · 663 tok in 3.2s · ttft 0.45s  ▃▇█▁                                                                        Ctrl+T or /tps plot
+
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ 📡 Live Modal Engine Stream · 1XB200 · meta-models/Muse-Glimmer-1.5-30B · ⚡dflash(k=15)                                                      Ctrl+L hide/show · /modal logs │
+│ (APIServer pid=24) INFO 12-28 19:02:31 [metrics.py:136] SpecDecoding metrics: Mean acceptance length: 4.05, Accepted throughput: 44.79 tokens/s, Drafted throughput: 220.46… │
+│ (APIServer pid=24) INFO 12-28 19:02:41 [loggers.py:347] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 48.1 tokens/s, Running: 0 reqs, Waiting… │
+│ (APIServer pid=24) INFO 12-28 19:02:41 [metrics.py:136] SpecDecoding metrics: Mean acceptance length: 4.02, Accepted throughput: 36.20 tokens/s, Drafted throughput: 179.99… │
+│ (APIServer pid=24) INFO 12-28 19:02:51 [loggers.py:347] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting:… │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+ baffle❯  
+
+ 🔒vault · baffle-glimmerv3-modal-mon2 · obf:pii(102 @sym) · tx · YOLO · modal-e2ee(1xb200)/meta-models/Muse-Glimmer-1.5-30B [E2EE:1Xthink:auto out:64k ██░░░░░░░░ 208k/1M (21…
+ 74t 99ops · 244 tok/s · ⚡spec:20%(3.92t/p) · 1 art · web:http://127.0.0.1:45960/agent.html🔒    Ctrl+G $sh · Ctrl+X tx · Ctrl+T tps · Ctrl+K ctx · Ctrl+A art · Alt+↑/↓ think
+
+
+node .\bin\baffle.js -m muse-glimmer-1.5-30b --modal 1xb200 --lora muse_glimmer_30b_bf_ops_v3 --web --open --name glimmerv3-trial1
+
+
+ baffle --idle-kill 600 -m muse-glimmer-1.5-30b --modal 1xb200 --lora muse_glimmer_30b_bf_ops_v3 --web --open --name glimmerv3-vscode-sidebar3
+

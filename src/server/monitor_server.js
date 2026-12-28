@@ -3,7 +3,8 @@
  *
  * Responsibilities:
  *   1. Serves the 3 static engineering workbenches with zero build step:
- *        - `/serve.html` (and `/`) : Modal Launchpad, All-Knobs Configurator & CLI Synthesizer
+ *        - `/serve.html` (and `/`) : Modal Launchpad, All-Knobs Configurator & CLI Synthesizer (static, no live worker)
+ *        - `/monitor.html`         : Live Modal telemetry — speculation meta-params, engine params & log feed (SSE + /api/modal/*)
  *        - `/lab.html`             : Multi-Pane Inference Theory, Constraining Wall Sim & Hardware Replay
  *        - `/forge.html`           : Looped-MoE LoRA SFT + 5-Way DPO Trajectory & Architecture Workbench
  *   2. Streams live session events, token-level ITL ticks, E2EE Modal hardware `/metrics` + `nvidia-smi`
@@ -73,6 +74,50 @@ const MIME = {
   '.jsonl': 'application/x-ndjson; charset=utf-8',
   '.svg': 'image/svg+xml',
 };
+
+const sessionStatsCache = new Map();
+function enrichSessionStats(home, sessions, liveId) {
+  return (sessions || []).map(function (s) {
+    const base = Object.assign({}, s);
+    delete base.dir;
+    if (!s.dir) return base;
+    let st;
+    try { st = fs.statSync(path.join(s.dir, 'transcript.jsonl')); } catch { return base; }
+    const cached = sessionStatsCache.get(s.dir);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return Object.assign({}, base, cached.stats);
+    const stats = { turns: 0, ops: 0, outTokens: null, inTokens: null, avgTps: null, peakTps: null, avgTtftMs: null, durationMs: 0, updatedAt: s.endedAt || s.startedAt || null };
+    let tpsSum = 0, tpsN = 0, ttftSum = 0, ttftN = 0, outSum = 0, outN = 0;
+    try {
+      const lines = fs.readFileSync(path.join(s.dir, 'transcript.jsonl'), 'utf8').split(/\r?\n/).filter(Boolean);
+      for (const line of lines) {
+        let ev; try { ev = JSON.parse(line); } catch { continue; }
+        if (ev.ts) stats.updatedAt = ev.ts;
+        if (ev.type === 'assistant') {
+          stats.turns++;
+          if (typeof ev.ttftMs === 'number') { ttftSum += ev.ttftMs; ttftN++; }
+          if (typeof ev.durationMs === 'number') stats.durationMs += ev.durationMs;
+          if (typeof ev.tps === 'number' && ev.tps > 0) { tpsSum += ev.tps; tpsN++; if (stats.peakTps == null || ev.tps > stats.peakTps) stats.peakTps = ev.tps; }
+          const u = ev.usage || {};
+          const ctxIn = u.contextIn || u.in;
+          if (typeof ctxIn === 'number') stats.inTokens = ctxIn;
+          if (typeof u.out === 'number') { outSum += u.out; outN++; }
+          else if (typeof ev.tps === 'number' && typeof ev.durationMs === 'number') { outSum += Math.round(ev.tps * Math.max(0.02, (ev.durationMs - (ev.ttftMs || 0)) / 1000)); outN++; }
+        } else if (ev.type === 'ops-result') {
+          stats.ops += Array.isArray(ev.results) ? ev.results.length : 0;
+        } else if (ev.type === 'operator-tx' || ev.type === 'agent-tx' || ev.type === 'operator-shell') {
+          stats.ops += 1;
+        }
+      }
+    } catch { /* skip unreadable transcript */ }
+    if (tpsN) stats.avgTps = +(tpsSum / tpsN).toFixed(1);
+    if (ttftN) stats.avgTtftMs = Math.round(ttftSum / ttftN);
+    if (outN) stats.outTokens = outSum;
+    stats.ended = Boolean(s.endedAt);
+    stats.live = Boolean(liveId && s.id === liveId);
+    sessionStatsCache.set(s.dir, { mtimeMs: st.mtimeMs, size: st.size, stats: stats });
+    return Object.assign({}, base, stats);
+  });
+}
 
 async function openTelemetryDb(home) {
   try {
@@ -520,6 +565,38 @@ export async function startMonitorServer({
   };
   let pollTimer = null;
   let unsubModal = null;
+  // ── Modal spawn queue: operator messages typed while a Modal worker is
+  // spawning are held server-side and flushed in order once `ready` fires.
+  const spawnQueue = [];
+  let spawnQueueFlushing = false;
+  const enqueueSpawnMessage = (text) => {
+    spawnQueue.push({ text, queuedAt: Date.now() });
+    broadcast({ event: 'modal_queue', queued: spawnQueue.length, items: spawnQueue.map((q) => ({ text: q.text, queuedAt: q.queuedAt })) });
+    return spawnQueue.length;
+  };
+  const flushSpawnQueue = async () => {
+    if (spawnQueueFlushing || !session || !session.modalManager?.isReady?.()) return;
+    spawnQueueFlushing = true;
+    try {
+      while (spawnQueue.length && session.modalManager.isReady()) {
+        const item = spawnQueue.shift();
+        broadcast({ event: 'modal_queue', queued: spawnQueue.length, items: spawnQueue.map((q) => ({ text: q.text, queuedAt: q.queuedAt })) });
+        const consumed = session.pastes && typeof session.pastes.consume === 'function'
+          ? session.pastes.consume(item.text, { sanitizer: session.sanitizer })
+          : { text: item.text, pastes: [] };
+        const cleanDisplay = session.sanitizer
+          ? session.sanitizer.hydrate(session.sanitizer.scrub(consumed.text), { includeVault: false })
+          : consumed.text;
+        broadcast({ event: 'agent_user', text: cleanDisplay, kind: 'queued' });
+        session.webEvents?.emit('transcript', { role: 'user', text: `[web queued] ${cleanDisplay}` });
+        await session.agent.run(consumed.text, { pastes: consumed.pastes }).catch((err) => {
+          broadcast({ event: 'agent_error', message: String(err?.message || err) });
+        });
+      }
+    } finally {
+      spawnQueueFlushing = false;
+    }
+  };
   let externalModalManager = null;
   let externalAttachedUrl = '';
   let unsubExternalModal = null;
@@ -883,6 +960,11 @@ export async function startMonitorServer({
         recordModalLog(ev.line);
         return;
       }
+      if (ev.event === 'modal_state') {
+        broadcast({ event: 'modal_state', state: ev.state, reason: ev.reason || null, modal: ev.modal || sess.modalManager.status() });
+        if (ev.state === 'ready') flushSpawnQueue();
+        return;
+      }
       if (ev.event === 'hw_telemetry') {
         recordSpecTelemetryTick(ev, 'poll');
       } else if (ev.event === 'turn_complete' && ev.hw) {
@@ -968,6 +1050,10 @@ export async function startMonitorServer({
         unsubExternalModal = externalModalManager.onTelemetry((ev) => {
           if (ev.event === 'modal_log') {
             recordModalLog(ev.line, true);
+            return;
+          }
+          if (ev.event === 'modal_state') {
+            broadcast({ event: 'modal_state', state: ev.state, reason: ev.reason || null, modal: ev.modal || externalModalManager.status(), externalWorker: true });
             return;
           }
           if (ev.event === 'hw_telemetry') {
@@ -1102,6 +1188,8 @@ export async function startMonitorServer({
     ['/app.html', path.join(REPO_ROOT, 'app.html')],
     ['/serve', path.join(REPO_ROOT, 'serve.html')],
     ['/serve.html', path.join(REPO_ROOT, 'serve.html')],
+    ['/monitor', path.join(REPO_ROOT, 'monitor.html')],
+    ['/monitor.html', path.join(REPO_ROOT, 'monitor.html')],
     ['/lab', path.join(REPO_ROOT, 'lab.html')],
     ['/lab.html', path.join(REPO_ROOT, 'lab.html')],
     ['/inference.html', path.join(REPO_ROOT, 'lab.html')],
@@ -1679,6 +1767,7 @@ export async function startMonitorServer({
           event: 'hello',
           sessionActive: Boolean(session),
           modal: liveMgr?.status?.() || { state: 'detached' },
+          modalQueue: spawnQueue.map((q) => ({ text: q.text, queuedAt: q.queuedAt })),
           specTrend: specTrendRing.slice(-60),
           specMarkers: specRegimeMarkers.slice(-20),
           modalLogs: modalLogRing.slice(-40),
@@ -1716,13 +1805,14 @@ export async function startMonitorServer({
               }
             : null,
           modal: modalStatus,
+          modalQueue: spawnQueue.map((q) => ({ text: q.text, queuedAt: q.queuedAt })),
           specSummary: modalStatus.lastHw || null,
           specParams: modalStatus.specParams || null,
           specTrend: specTrendRing.slice(-60),
           specMarkers: specRegimeMarkers.slice(-20),
           modalLogs: modalLogRing.slice(-40),
           forgeJobs: jobs.slice(0, 12).map(({ dir: _d, ...rest }) => rest),
-          recentSessions: sessions.map(({ dir: _d, ...rest }) => rest),
+          recentSessions: enrichSessionStats(home, sessions, session?.id),
         };
         res.writeHead(200, { 'content-type': MIME['.json'] });
         res.end(JSON.stringify(body));
@@ -1810,6 +1900,74 @@ export async function startMonitorServer({
             markers: specRegimeMarkers.slice(-24),
           }),
         );
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/modal/spawn') {
+        if (!session?.modalManager) {
+          res.writeHead(400, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'No active session' }));
+          return;
+        }
+        const body = await readJsonBody(req);
+        const mgr = session.modalManager;
+        if (mgr.state === 'spawning') {
+          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: true, spawning: true, modal: mgr.status() }));
+          return;
+        }
+        if (mgr.isReady()) {
+          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: true, alreadyReady: true, modal: mgr.status() }));
+          return;
+        }
+        const spawnOpts = {};
+        if (body.gpu) spawnOpts.gpu = body.gpu;
+        if (body.model) spawnOpts.model = body.model;
+        if (body.lora) spawnOpts.lora = body.lora;
+        if (body.idleKillSec !== undefined) spawnOpts.idleKillSec = body.idleKillSec;
+        if (body.costCapUsd !== undefined) spawnOpts.costCapUsd = body.costCapUsd;
+        if (body.maxModelLen !== undefined) spawnOpts.maxModelLen = body.maxModelLen;
+        mgr.spawn(spawnOpts).catch((err) => {
+          if (spawnQueue.length) {
+            spawnQueue.length = 0;
+            broadcast({ event: 'modal_queue', queued: 0, items: [] });
+          }
+          broadcast({ event: 'modal_state', state: 'error', reason: String(err?.message || err), modal: mgr.status() });
+        });
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, spawning: true, modal: mgr.status() }));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/modal/kill') {
+        if (!session?.modalManager) {
+          res.writeHead(400, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'No active session' }));
+          return;
+        }
+        if (spawnQueue.length) {
+          spawnQueue.length = 0;
+          broadcast({ event: 'modal_queue', queued: 0, items: [] });
+        }
+        const td = await session.modalManager.kill();
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, timings: td, modal: session.modalManager.status() }));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/modal/config') {
+        if (!session?.modalManager) {
+          res.writeHead(400, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'No active session' }));
+          return;
+        }
+        const body = await readJsonBody(req);
+        const mgr = session.modalManager;
+        if (body.costCapUsd !== undefined) mgr.setCostCapUsd(body.costCapUsd);
+        if (body.idleKillSec !== undefined) mgr.setIdleKillSec(body.idleKillSec);
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, modal: mgr.status() }));
         return;
       }
 
@@ -2640,6 +2798,7 @@ export async function startMonitorServer({
           JSON.stringify({
             ok: true,
             sessionId: session.id,
+            workspace: session.sandbox?.writeRoot || null,
             sessionName,
             tabTitle,
             busy: Boolean(session.agent?.busy),
@@ -2658,6 +2817,7 @@ export async function startMonitorServer({
               maxTokens: mSt.maxTokensOverride ?? session.cfg?.maxTokens ?? 16384,
             },
             modal: mSt,
+            modalQueue: spawnQueue.map((q) => ({ text: q.text, queuedAt: q.queuedAt })),
             specSummary: mSt.lastHw || null,
             specParams: mSt.specParams || null,
             specTrend: specTrendRing.slice(-90),
@@ -2685,6 +2845,12 @@ export async function startMonitorServer({
               suggestedPath: suggestName(a),
             })),
             txStateKeys: session.agent?.txSnapshot ? session.agent.txSnapshot().stateKeys : [],
+            monitor: {
+              modalLogs: modalLogRing.slice(-40),
+              forgeJobs: listForgeJobs(home).slice(0, 12).map(({ dir: _d, ...rest }) => rest),
+              recentSessions: enrichSessionStats(home, listBaffleSessions(home).slice(0, 15), session.id),
+              sqliteEnabled: Boolean(db),
+            },
             approvals: [...webApprovals.values()].map(({ id, op, hydratedPreview }) => ({
               id,
               op,
@@ -2781,6 +2947,12 @@ export async function startMonitorServer({
               tabTitle: session.tabTitle || 'baffle',
             }),
           );
+          return;
+        }
+        if (session.modalManager?.state === 'spawning') {
+          const queued = enqueueSpawnMessage(text);
+          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: true, queued: true, queueLength: queued }));
           return;
         }
         if (session.agent.busy) {
@@ -2957,6 +3129,68 @@ export async function startMonitorServer({
         return;
       }
 
+      // ── VS Code-style workspace file browser (sandbox-jailed, .bfignore-aware) ──
+      if (req.method === 'GET' && pathname === '/api/agent/files') {
+        if (!session?.sandbox) {
+          res.writeHead(400, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'No active session' }));
+          return;
+        }
+        const q = u.searchParams.get('path') || '';
+        let abs;
+        try {
+          abs = session.sandbox.resolveForRead(q || '.', { allowIgnored: false });
+        } catch (err) {
+          res.writeHead(400, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+          return;
+        }
+        if (!fs.existsSync(abs)) {
+          res.writeHead(404, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'Not found: ' + session.sandbox.rel(abs) }));
+          return;
+        }
+        const st = fs.statSync(abs);
+        if (st.isFile()) {
+          if (st.size > 512 * 1024) {
+            res.writeHead(413, { 'content-type': MIME['.json'] });
+            res.end(JSON.stringify({ ok: false, error: 'File too large to preview (>512 KiB)' }));
+            return;
+          }
+          const text = fs.readFileSync(abs, 'utf8');
+          if (text.includes('\0')) {
+            res.writeHead(415, { 'content-type': MIME['.json'] });
+            res.end(JSON.stringify({ ok: false, error: 'Binary file — preview not available' }));
+            return;
+          }
+          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: true, path: session.sandbox.rel(abs), name: path.basename(abs), size: st.size, text }));
+          return;
+        }
+        if (!st.isDirectory()) {
+          res.writeHead(400, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'Not a file or directory' }));
+          return;
+        }
+        const entries = [];
+        for (const ent of fs.readdirSync(abs, { withFileTypes: true })) {
+          const childAbs = path.join(abs, ent.name);
+          if (session.sandbox.isIgnored(childAbs)) continue;
+          let size = 0;
+          let mtime = 0;
+          try {
+            const cs = fs.statSync(childAbs);
+            size = cs.size;
+            mtime = cs.mtimeMs;
+          } catch { /* unreadable entry */ }
+          entries.push({ name: ent.name, type: ent.isDirectory() ? 'dir' : 'file', size, mtime });
+        }
+        entries.sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === 'dir' ? -1 : 1));
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, path: session.sandbox.rel(abs), entries }));
+        return;
+      }
+
       const pageFile = staticPages.get(pathname);
       if (req.method === 'GET' && pageFile && fs.existsSync(pageFile)) {
         if (webAuthEnabled && !isAuthed) {
@@ -3043,6 +3277,7 @@ export async function startMonitorServer({
     agentUrl: `${url}/agent.html`,
     appUrl: `${url}/app.html`,
     serveUrl: `${url}/serve.html`,
+    monitorUrl: `${url}/monitor.html`,
     labUrl: `${url}/lab.html`,
     forgeUrl: `${url}/forge.html`,
     sipUrl: `${url}/sip.html`,
@@ -3052,6 +3287,9 @@ export async function startMonitorServer({
     },
     get serveAuthUrl() {
       return withKey('/serve.html');
+    },
+    get monitorAuthUrl() {
+      return withKey('/monitor.html');
     },
     get labAuthUrl() {
       return withKey('/lab.html');

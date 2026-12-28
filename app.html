@@ -500,7 +500,7 @@
     <!-- 3. CENTER WORKBENCH & JUPYTER CELL CANVAS -->
     <section class="main-stage">
       <div class="topbar">
-        <div class="breadcrumb" id="topbar-title">
+        <div class="breadcrumb" id="topbar-title" style="cursor:pointer;user-select:none;" title="Click to toggle navigation sidebar (Ctrl+B)">
           <span>🛡️ Baffle Home Shield</span>
         </div>
         <div style="display:flex;align-items:center;gap:8px;">
@@ -794,6 +794,12 @@ sudo bash ./scripts/install-pi-appliance.sh --port 8080 --with-chromium</pre>
                 <p class="desc" style="margin:0;">Configure 1×B300 / 2×B200 vLLM open-weight workers (`Ripple-65B`, `Inkling-2`, `Ergo`).</p>
               </div>
             </a>
+            <a href="monitor.html" style="text-decoration:none;color:inherit;">
+              <div class="panel-card" style="margin:0;border-color:rgba(34,197,94,0.45);">
+                <h2>📡 Live Modal Telemetry Monitor (`/monitor.html`)</h2>
+                <p class="desc" style="margin:0;">Live E2EE GPU telemetry, speculation meta-params, engine params &amp; container logs.</p>
+              </div>
+            </a>
             <a href="lab.html" style="text-decoration:none;color:inherit;">
               <div class="panel-card" style="margin:0;">
                 <h2>② Inference Theory &amp; Silicon Replay Lab (`/lab.html`)</h2>
@@ -978,17 +984,28 @@ async function api(url, body = null) {
   return data;
 }
 
-// Activity Rail Navigation
+// Activity Rail Navigation & Collapsible Sidebar
+let appSidebarCollapsed = false;
+function applyAppSidebarVisibility() {
+  const showSidebar = S.view === 'inbox' && !appSidebarCollapsed;
+  document.getElementById('sidebar').style.display = showSidebar && window.innerWidth > 920 ? 'flex' : (showSidebar ? '' : 'none');
+  document.getElementById('workspace').classList.toggle('no-sidebar', !showSidebar);
+}
+function toggleAppSidebar() {
+  if (S.view !== 'inbox') return;
+  appSidebarCollapsed = !appSidebarCollapsed;
+  applyAppSidebarVisibility();
+}
+
 function switchView(view) {
+  if (!view) return;
   S.view = view;
-  document.querySelectorAll('.rail-btn').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
+  document.querySelectorAll('.rail-btn[data-view]').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
   for (const v of ['inbox', 'errands', 'shield', 'pi', 'devtools']) {
     const el = document.getElementById('view-' + v);
     if (el) el.style.display = v === view ? 'block' : 'none';
   }
-  const showSidebar = view === 'inbox';
-  document.getElementById('sidebar').style.display = showSidebar && window.innerWidth > 920 ? 'flex' : (showSidebar ? '' : 'none');
-  document.getElementById('workspace').classList.toggle('no-sidebar', !showSidebar);
+  applyAppSidebarVisibility();
   document.getElementById('composer-bar').style.display = view === 'inbox' ? 'flex' : 'none';
   const titles = {
     inbox: '📥 Inbox · Calls, Alerts & Jupyter Agent Cells',
@@ -1000,8 +1017,23 @@ function switchView(view) {
   document.getElementById('topbar-title').textContent = titles[view] || 'Baffle';
 }
 
-document.querySelectorAll('.rail-btn').forEach((btn) => {
-  btn.addEventListener('click', () => switchView(btn.dataset.view));
+document.querySelectorAll('.rail-btn[data-view]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const view = btn.dataset.view;
+    if (view === S.view && view === 'inbox') {
+      toggleAppSidebar();
+      return;
+    }
+    if (view === 'inbox' && appSidebarCollapsed) appSidebarCollapsed = false;
+    switchView(view);
+  });
+});
+document.getElementById('topbar-title')?.addEventListener('click', toggleAppSidebar);
+document.addEventListener('keydown', (e) => {
+  if (e.ctrlKey && !e.shiftKey && !e.altKey && (e.key === 'b' || e.key === 'B')) {
+    e.preventDefault();
+    toggleAppSidebar();
+  }
 });
 
 document.getElementById('btn-pair-qr').addEventListener('click', () => switchView('pi'));

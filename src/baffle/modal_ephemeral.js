@@ -189,6 +189,68 @@ export {
   resolveHfModelId,
 };
 
+/**
+ * Modal GPU hourly burn rates (USD/hr) — reuses the existing Forge cost tables
+ * (`src/forge/ultraterminal.js` `UT_GPU_HOURLY_USD` + `baffle_modal/forge_trainer.py`
+ * `GPU_HOURLY_USD`). No new pricing is invented here; unknown presets fall back to
+ * the UltraTerminal default (`7.49`).
+ */
+export const MODAL_GPU_HOURLY_USD = {
+  'rtx-pro-6000': 3.39,
+  '1xh100': 3.95,
+  '1xh200': 4.54,
+  '1xb200': 7.49,
+  '1xb300': 8.99,
+  '2xh100': 7.9,
+  '2xh200': 9.08,
+  '2xb200': 14.98,
+  '2xb300': 17.98,
+  '4xh100': 15.8,
+  '4xh200': 18.16,
+  '4xb200': 29.96,
+  '4xb300': 35.96,
+  '8xh100': 31.6,
+  '8xh200': 36.32,
+  '8xb200': 59.92,
+  '8xb300': 71.92,
+  l40s: 1.99,
+  'a100-80gb': 2.69,
+  a100: 2.19,
+};
+
+const MODAL_SINGLE_GPU_HOURLY_USD = {
+  'rtx-pro-6000': 3.39,
+  h100: 3.95,
+  h200: 4.54,
+  b200: 7.49,
+  b300: 8.99,
+  l40s: 1.99,
+  'a100-80gb': 2.69,
+  a100: 2.19,
+  a10: 0.99,
+  l4: 0.74,
+  t4: 0.54,
+};
+
+export function modalHourlyUsdForGpu(gpuOrConfig) {
+  if (gpuOrConfig && typeof gpuOrConfig === 'object') {
+    const byPreset = modalHourlyUsdForGpu(gpuOrConfig.gpu);
+    if (byPreset !== 7.49 || MODAL_GPU_HOURLY_USD[String(gpuOrConfig.gpu || '').toLowerCase()] !== undefined) return byPreset;
+    return modalHourlyUsdForGpu(gpuOrConfig.modalSpec);
+  }
+  const k = String(gpuOrConfig || '').trim().toLowerCase();
+  if (!k) return 7.49;
+  if (MODAL_GPU_HOURLY_USD[k] !== undefined) return MODAL_GPU_HOURLY_USD[k];
+  if (k.includes(':')) {
+    const [base, countRaw] = k.split(':');
+    const count = Number(countRaw) || 1;
+    const single = MODAL_SINGLE_GPU_HOURLY_USD[base];
+    if (single !== undefined) return Number((single * count).toFixed(2));
+  }
+  if (MODAL_SINGLE_GPU_HOURLY_USD[k] !== undefined) return MODAL_SINGLE_GPU_HOURLY_USD[k];
+  return 7.49;
+}
+
 export function normalizeGpuPreset(raw = '4xh100') {
   const k = String(raw || '4xh100').trim().toLowerCase();
   if (MODAL_GPU_CONFIGS[k]) return MODAL_GPU_CONFIGS[k];
@@ -707,6 +769,8 @@ export class ModalEphemeralManager {
     defaultModel = 'deepseek-v4.1-flash-1017',
     defaultGpu = '4xh100',
     idleKillSec = 300,
+    costCapUsd = undefined,
+    idleWatchMs = 5000,
     vault = null,
     modalCommand = null,
     modalArgsPrefix = null,
@@ -715,6 +779,22 @@ export class ModalEphemeralManager {
     this.model = resolveHfModelId(defaultModel);
     this.gpuConfig = normalizeGpuPreset(defaultGpu);
     this.idleKillSec = idleKillSec;
+    const rawCap = costCapUsd !== undefined ? costCapUsd : process.env.BAFFLE_MODAL_COST_CAP_USD;
+    const parsedCap = Number(rawCap);
+    this.costCapUsd = Number.isFinite(parsedCap) && parsedCap > 0 ? parsedCap : null;
+    this.idleWatchMs = Number.isFinite(Number(idleWatchMs)) && Number(idleWatchMs) > 0 ? Number(idleWatchMs) : 5000;
+    this.costCapHit = false;
+    this.costCapReason = null;
+    this.despawnReason = null;
+    this.lastActivityAt = null;
+    this.activeTurns = 0;
+    this.idleTimer = null;
+    this._idleKillFired = false;
+    this._costCapFired = false;
+    this._billableEndAt = null;
+    this._lastStateKey = null;
+    this._lastCostTickAt = 0;
+    this._lastCostTickUsd = 0;
     this.vault = vault;
     this.modalCommand = modalCommand;
     this.modalArgsPrefix = modalArgsPrefix; // Overrideable in lifecycle spinup/teardown unit tests!
@@ -782,6 +862,110 @@ export class ModalEphemeralManager {
     return this.state === 'ready' && Boolean(this.workerUrl && this.workerPubKey);
   }
 
+  /** Hourly burn rate (USD/hr) for the currently configured GPU preset. */
+  hourlyUsd() {
+    return modalHourlyUsdForGpu(this.gpuConfig);
+  }
+
+  /** Billable window start: spawn start (spawning) or ready time (ready). */
+  _billableStartAt() {
+    return this.spawnStartedAt || this.startedAt || null;
+  }
+
+  /**
+   * Session cost accrued from the billable window (spawn start → now, or → billable end
+   * once despawned). Uses the existing Forge hourly tables; no new pricing.
+   */
+  sessionCostUsd() {
+    const start = this._billableStartAt();
+    if (!start) return 0;
+    const end = this._billableEndAt || Date.now();
+    const secs = Math.max(0, (end - start) / 1000);
+    return Number(((secs / 3600) * this.hourlyUsd()).toFixed(4));
+  }
+
+  /** Seconds since the last operator activity (turn / spawn). */
+  idleSec() {
+    if (this.activeTurns > 0) return 0;
+    if (!this.lastActivityAt) return 0;
+    return Math.max(0, Math.floor((Date.now() - this.lastActivityAt) / 1000));
+  }
+
+  /** Mark operator activity — resets the idle watchdog and refreshes cost ticks. */
+  noteActivity() {
+    this.lastActivityAt = Date.now();
+    this._idleKillFired = false;
+    this._checkCostCap();
+  }
+
+  /** Set / clear the session cost cap (USD). Returns the effective cap. */
+  setCostCapUsd(value) {
+    const n = Number(value);
+    this.costCapUsd = Number.isFinite(n) && n > 0 ? n : null;
+    if (this.costCapUsd === null) {
+      this.costCapHit = false;
+      this.costCapReason = null;
+      this._costCapFired = false;
+    }
+    this._checkCostCap();
+    return this.costCapUsd;
+  }
+
+  /** Set the idle-kill timeout (seconds). Returns the effective value. */
+  setIdleKillSec(value) {
+    const n = Number(value);
+    if (Number.isFinite(n) && n > 0) {
+      this.idleKillSec = Math.trunc(n);
+      if (this.state === 'ready' && this.proc) this._startIdleWatchdog();
+    }
+    return this.idleKillSec;
+  }
+
+  _checkCostCap() {
+    if (this._costCapFired || !this.costCapUsd || this.state !== 'ready') return;
+    if (this.sessionCostUsd() >= this.costCapUsd) {
+      this._costCapFired = true;
+      this.costCapHit = true;
+      this.costCapReason = `cost cap $${this.costCapUsd.toFixed(2)} reached`;
+      this.despawnReason = 'cost-cap';
+      this.#emitTelemetry({ event: 'modal_state', state: 'ready', reason: 'cost-cap', modal: this.status() });
+      this.kill().catch(() => {});
+    }
+  }
+
+  _startIdleWatchdog() {
+    this._stopIdleWatchdog();
+    this.idleTimer = setInterval(() => {
+      if (this.state !== 'ready') return;
+      this._checkCostCap();
+      if (this._idleKillFired || this._costCapFired || this.activeTurns > 0) return;
+      if (!Number.isFinite(this.idleKillSec) || this.idleKillSec <= 0) return;
+      if (!this.lastActivityAt) return;
+      if (this.idleSec() >= this.idleKillSec) {
+        this._idleKillFired = true;
+        this.despawnReason = 'idle';
+        this.#emitTelemetry({ event: 'modal_state', state: 'ready', reason: 'idle', modal: this.status() });
+        this.kill().catch(() => {});
+      }
+    }, this.idleWatchMs);
+    this.idleTimer.unref?.();
+  }
+
+  _stopIdleWatchdog() {
+    if (this.idleTimer) {
+      clearInterval(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  /** Emit a `modal_state` event whenever the coarse state / despawn reason changes. */
+  _emitStateIfChanged() {
+    const key = `${this.state}|${this.despawnReason || ''}|${this.costCapHit ? 'cap' : ''}`;
+    if (key === this._lastStateKey) return;
+    this._lastStateKey = key;
+    this.#emitTelemetry({ event: 'modal_state', state: this.state, reason: this.despawnReason || null, modal: this.status() });
+  }
+
   status() {
     return {
       state: this.state,
@@ -805,6 +989,15 @@ export class ModalEphemeralManager {
           : 0,
       uptimeSec: this.startedAt ? Math.round((Date.now() - this.startedAt) / 1000) : 0,
       idleKillSec: this.idleKillSec,
+      idleSec: this.idleSec(),
+      lastActivityAt: this.lastActivityAt,
+      hourlyUsd: this.hourlyUsd(),
+      sessionCostUsd: this.sessionCostUsd(),
+      costCapUsd: this.costCapUsd,
+      costCapHit: Boolean(this.costCapHit),
+      costCapReason: this.costCapReason,
+      despawnReason: this.despawnReason,
+      canRelaunch: this.state === 'stopped' || this.state === 'error',
       stoppedUnexpectedly: Boolean(this.stoppedUnexpectedly),
       timings: { ...this.timings },
       thinkBudgetTokens: this.thinkBudgetTokens,
@@ -1154,6 +1347,8 @@ export class ModalEphemeralManager {
     if (typeof maxModelLen === 'number' && maxModelLen > 0) this.maxModelLen = maxModelLen;
     this.startedAt = Date.now();
     this.state = 'ready';
+    this.noteActivity();
+    this._emitStateIfChanged();
   }
 
   /**
@@ -1178,6 +1373,8 @@ export class ModalEphemeralManager {
     disableSpeculative = undefined,
     gpuSnapshot = undefined,
     engineParams = undefined,
+    idleKillSec = undefined,
+    costCapUsd = undefined,
     stallTimeoutMs = 900_000, // 15 min without ANY log progress = stalled; resets on active HF/vLLM progress!
     maxWallMs = 3_600_000, // 60 min absolute ceiling for huge 400B+ cold downloads
     onLog,
@@ -1190,6 +1387,8 @@ export class ModalEphemeralManager {
       if (!gpu) this.gpuConfig = normalizeGpuPreset(defaultGpuForModel(this.model));
     }
     if (gpu) this.gpuConfig = normalizeGpuPreset(gpu);
+    if (idleKillSec !== undefined) this.setIdleKillSec(idleKillSec);
+    if (costCapUsd !== undefined) this.setCostCapUsd(costCapUsd);
     // Preserve any pre-configured `activeLora` (e.g. from `--lora` CLI flag) when `spawn()` is
     // called without an explicit `lora` override, and auto-prefer our fine-tuned Inkling-2
     // `bf_ops` checkpoint (`inkling2_26b_bf_ops_v1` if present on Volume) unless `'none'`/'base' is passed!
@@ -1235,6 +1434,15 @@ export class ModalEphemeralManager {
     this.stoppedUnexpectedly = false;
     this._killing = false;
     this.spawnStartedAt = Date.now();
+    this._billableEndAt = null;
+    this.costCapHit = false;
+    this.costCapReason = null;
+    this.despawnReason = null;
+    this._idleKillFired = false;
+    this._costCapFired = false;
+    this._lastStateKey = null;
+    this.noteActivity();
+    this._emitStateIfChanged();
     this.speculative = null;
     this.gpuSnapshotActive = false;
     this.lastError = null;
@@ -1396,6 +1604,9 @@ export class ModalEphemeralManager {
             if (info.lora !== undefined) this.activeLora = info.lora || null;
             this.startedAt = Date.now();
             this.state = 'ready';
+            this.noteActivity();
+            this._startIdleWatchdog();
+            this._emitStateIfChanged();
             if (!this.modalCommand) {
               writeActiveModalWorkerFile({
                 url: this.workerUrl,
@@ -1476,7 +1687,10 @@ export class ModalEphemeralManager {
         if (wasReady && !this._killing) {
           this.stoppedUnexpectedly = true;
         }
+        this._billableEndAt = Date.now();
+        this._stopIdleWatchdog();
         this.state = 'stopped';
+        this._emitStateIfChanged();
         if (wasSpawning) {
           reject(new Error(`Modal sandbox exited before ready (code ${code})`));
         }
@@ -1493,6 +1707,7 @@ export class ModalEphemeralManager {
     this.#stopHeartbeats();
     this.heartbeatTimer = setInterval(async () => {
       if (!this.isReady()) return;
+      this._checkCostCap();
       try {
         const hb = await sealToPublicKey(
           JSON.stringify({ op: 'heartbeat', ts: Date.now() }),
@@ -1612,7 +1827,10 @@ export class ModalEphemeralManager {
     this.startedAt = null;
     this.stoppedUnexpectedly = false;
     this._killing = false;
+    this._billableEndAt = Date.now();
+    this._stopIdleWatchdog();
     this.state = 'stopped';
+    this._emitStateIfChanged();
 
     const teardownTotalMs = Math.max(1, Math.round(performance.now() - tKill0));
     this.timings = {
@@ -1759,6 +1977,8 @@ export class ModalEphemeralManager {
         if (!self.isReady()) {
           throw new Error('Modal E2EE worker is not running — spawn Modal cluster first');
         }
+        self.activeTurns++;
+        self.noteActivity();
         const replyKey = crypto.randomBytes(32);
         const boostId = `bst-${crypto.randomBytes(8).toString('hex')}`;
         const boostAc = new AbortController();
@@ -1911,6 +2131,8 @@ export class ModalEphemeralManager {
             }
           }
         } finally {
+          self.activeTurns = Math.max(0, self.activeTurns - 1);
+          self.noteActivity();
           signal?.removeEventListener('abort', onOuterAbort);
           replyKey.fill(0);
         }
@@ -1928,6 +2150,8 @@ export class ModalEphemeralManager {
         if (!self.isReady()) {
           throw new Error('Modal E2EE worker is not running — run `/modal spawn 4xh100` or `/modal spawn 4xb200` first');
         }
+        self.activeTurns++;
+        self.noteActivity();
         const modelSpec = getModelSpec(self.model);
         const effReasoning =
           reasoningEffort ||
@@ -2481,6 +2705,8 @@ export class ModalEphemeralManager {
         }
         yield { t: 'stop', reason: curRes.stopReason };
         } finally {
+          self.activeTurns = Math.max(0, self.activeTurns - 1);
+          self.noteActivity();
           if (self.activeStreamCtrl === turnCtrl) self.activeStreamCtrl = null;
         }
       },
