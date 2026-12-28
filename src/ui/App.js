@@ -48,6 +48,7 @@ import { ThinkingBox } from './ThinkingBox.js';
 import { StatusBar } from './StatusBar.js';
 import { ApprovalPane } from './ApprovalPane.js';
 import { ThroughputPane } from './ThroughputPane.js';
+import { VllmMonitorPane } from './VllmMonitorPane.js';
 import { ContextPane } from './ContextPane.js';
 import { ArtifactPane } from './ArtifactPane.js';
 import { ModelPane, KeyPane, EnvPane } from './ConfigPanes.js';
@@ -76,7 +77,7 @@ export { SLASH_COMMANDS, completeSlashCommand };
 const h = React.createElement;
 
 /** Ctrl keys intercepted as TUI mode/pane toggles rather than text editing actions. */
-const COMPOSER_RESERVED_CTRL = new Set(['x', 'g', 't', 'k', 'o']);
+const COMPOSER_RESERVED_CTRL = new Set(['x', 'g', 't', 'k', 'o', 'v']);
 
 let nextId = 1;
 
@@ -241,7 +242,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
   const [busy, setBusy] = useState(false);
   const [shellMode, setShellMode] = useState(false);
   const [txMode, setTxMode] = useState(false);
-  const [activePane, setActivePane] = useState(null); // 'tps' | 'context' | 'artifacts' | 'tx' | 'sip' | 'model' | 'keys' | 'env' | null
+  const [activePane, setActivePane] = useState(null); // 'tps' | 'vllm' | 'context' | 'artifacts' | 'tx' | 'sip' | 'model' | 'keys' | 'env' | null
   const [approval, setApproval] = useState(null);
   const [boostGrid, setBoostGrid] = useState(null);
   const [boostTilePage, setBoostTilePage] = useState(0);
@@ -527,6 +528,10 @@ export function App({ session, initialInput, modalAutoSpawn }) {
       setApproval(req);
     };
 
+    const onApprovalResolved = ({ id } = {}) => {
+      setApproval((prev) => (prev && prev.id === id ? null : prev));
+    };
+
     const onBoostProgress = (bev) => {
       if (bev?.type === 'boost-wave-start') setBoostTilePage(0);
       if (bev?.ttftMs != null || bev?.tokPerSec) {
@@ -601,6 +606,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
     agent.on('tx-applied', onTxApplied);
     agent.on('prompts-applied', onPromptsApplied);
     agent.on('approval-request', onApproval);
+    agent.on('approval-resolved', onApprovalResolved);
     agent.on('boost-progress', onBoostProgress);
     agent.on('boost-complete', onBoostComplete);
     agent.on('boost-select-request', onBoostSelectReq);
@@ -626,6 +632,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
       agent.off('tx-applied', onTxApplied);
       agent.off('prompts-applied', onPromptsApplied);
       agent.off('approval-request', onApproval);
+      agent.off('approval-resolved', onApprovalResolved);
       agent.off('boost-progress', onBoostProgress);
       agent.off('boost-complete', onBoostComplete);
       agent.off('boost-select-request', onBoostSelectReq);
@@ -787,6 +794,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           openTxPane: () => setActivePane('tx'),
           openSipPane: () => setActivePane('sip'),
           openThroughputPane: () => setActivePane('tps'),
+          openVllmPane: () => setActivePane('vllm'),
           openContextPane: () => setActivePane('context'),
           openArtifactPane: () => setActivePane('artifacts'),
           openModelPane: () => setActivePane('model'),
@@ -956,6 +964,8 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           setShellMode((m) => !m);
         } else if (effect.key === 't') {
           setActivePane((p) => (p === 'tps' ? null : 'tps'));
+        } else if (effect.key === 'v') {
+          setActivePane((p) => (p === 'vllm' ? null : 'vllm'));
         } else if (effect.key === 'k') {
           setActivePane((p) => (p === 'context' ? null : 'context'));
         } else if (effect.key === 'o') {
@@ -1193,6 +1203,15 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           session,
           width: stdout?.columns || 96,
           onClose: () => setActivePane(null),
+        })
+      : null,
+
+    activePane === 'vllm'
+      ? h(VllmMonitorPane, {
+          session,
+          width: stdout?.columns || 96,
+          onClose: () => setActivePane(null),
+          onNotice: (msg) => push({ role: 'system', text: `  ${msg}` }),
         })
       : null,
 

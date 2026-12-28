@@ -414,6 +414,7 @@ export class BaffleAgent extends EventEmitter {
     /** Chronological session log of both agent and operator `tx` REPL executions. */
     this.txHistory = [];
     this.nextTxSeq = 1;
+    this.nextApprovalId = 1;
     /** Staged system prompt rebuild when `/tx on|off` is toggled while a turn is in flight. */
     this.pendingSystemPrompt = null;
     this.txState =
@@ -1632,6 +1633,7 @@ export class BaffleAgent extends EventEmitter {
                 this.flight?.mark('ops:running', { turn: turnNumber, resumedAfterApproval: true });
               });
             }
+            const approvalId = `apr_${this.nextApprovalId++}`;
             return new Promise((resolve) => {
               let settled = false;
               const finish = (decision) => {
@@ -1639,11 +1641,12 @@ export class BaffleAgent extends EventEmitter {
                 settled = true;
                 signal.removeEventListener('abort', onAbort);
                 this.flight?.mark('ops:running', { turn: turnNumber, resumedAfterApproval: true });
+                this.emit('approval-resolved', { id: approvalId, allow: Boolean(decision?.allow) });
                 resolve(decision);
               };
               const onAbort = () => finish({ allow: false, reason: 'cancelled by operator' });
               signal.addEventListener('abort', onAbort, { once: true });
-              this.emit('approval-request', { ...req, respond: finish });
+              this.emit('approval-request', { ...req, id: approvalId, respond: finish });
             });
           },
         });

@@ -1537,6 +1537,12 @@ def build_vllm_serve_cmd(
     enable_protocol_logits: bool = False,
     chatml_template_path: Path = Path("/tmp/sovereign_chatml.jinja"),
     write_template_file: bool = True,
+    gpu_memory_utilization: str | None = None,
+    max_num_seqs: int | None = None,
+    max_num_batched_tokens: int | None = None,
+    kv_cache_dtype: str | None = None,
+    enable_prefix_caching: bool = True,
+    enforce_eager: bool = False,
 ) -> list[str]:
     """Build the canonical `vllm serve` command for both `interactive` and `batch` modes."""
     is_inkling = is_inkling_repo(model_repo)
@@ -1569,6 +1575,11 @@ def build_vllm_serve_cmd(
             eff_max_seqs = "32"
         else:
             eff_max_seqs = "16"
+
+    if gpu_memory_utilization is not None and str(gpu_memory_utilization).strip():
+        eff_gpu_util = str(gpu_memory_utilization).strip()
+    if max_num_seqs is not None and int(max_num_seqs) > 0:
+        eff_max_seqs = str(int(max_num_seqs))
 
     load_strategy_flags = (
         []
@@ -1610,11 +1621,20 @@ def build_vllm_serve_cmd(
         # `vllm >= 0.35` (`Mistral5-NemoChonk-Preview` & `vllm-openai:qwen4`) removed `--disable-flashinfer-autotune`
         # and `--disable-log-requests` (`enable_flashinfer_autotune` & `enable_log_requests` default to `False`).
         *([] if is_vllm_035_plus else ["--disable-flashinfer-autotune"]),
-        "--enable-prefix-caching",
+        *([] if not enable_prefix_caching else ["--enable-prefix-caching"]),
         *([] if is_vllm_035_plus else ["--disable-log-requests"]),
         "--disable-uvicorn-access-log",
-        *(["--kv-cache-dtype", "fp8"] if (fp8_kv and not is_qwen4) else []),
+        *(
+            ["--kv-cache-dtype", str(kv_cache_dtype)]
+            if kv_cache_dtype and not is_qwen4
+            else (["--kv-cache-dtype", "fp8"] if (fp8_kv and not is_qwen4) else [])
+        ),
     ]
+
+    if max_num_batched_tokens and int(max_num_batched_tokens) > 0:
+        cmd += ["--max-num-batched-tokens", str(int(max_num_batched_tokens))]
+    if enforce_eager and cpu_offload_gb == 0:
+        cmd += ["--enforce-eager"]
 
     if is_nemochonk:
         # NemoChonk ships consolidated safetensors + `params.json` + `tekken.json` (v15) with NO HF `config.json`.

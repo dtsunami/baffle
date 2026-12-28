@@ -532,6 +532,63 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
         deps.toggleModalLogs?.();
         return true;
       }
+      if (sub === 'spec') {
+        const mgr = session.modalManager;
+        if (!mgr?.isReady?.()) {
+          push({ role: 'error', text: 'No Modal worker running — spawn one first (`/modal spawn 1xb200 <model>`).' });
+          return true;
+        }
+        const updates = {};
+        const num = (v) => (v === undefined || v === '' ? undefined : Number(v));
+        for (let i = 1; i < rest.length; i++) {
+          const [k, v] = String(rest[i]).split('=');
+          if (k === 'temp' || k === 'temperature') updates.temperature = num(v);
+          else if (k === 'top_p' || k === 'topP') updates.topP = num(v);
+          else if (k === 'top_k' || k === 'topK') updates.topK = num(v);
+          else if (k === 'min_p' || k === 'minP') updates.minP = num(v);
+          else if (k === 'typical_p' || k === 'typicalP') updates.typicalP = num(v);
+          else if (k === 'presence_penalty' || k === 'presencePenalty') updates.presencePenalty = num(v);
+          else if (k === 'repetition_penalty' || k === 'repetitionPenalty') updates.repetitionPenalty = num(v);
+          else if (k === 'effort' || k === 'reasoning_effort' || k === 'reasoningEffort') updates.reasoningEffort = v;
+          else if (k === 'reset' || k === 'resetBaseline') updates.resetBaseline = true;
+          else if (k === 'clear' || k === 'clearAll') updates.clearAll = true;
+        }
+        if (!Object.keys(updates).length) {
+          push({ role: 'info', text: 'Usage: /modal spec temp=0.3 top_k=64 top_p=0.95 min_p=0 effort=high | reset | clear' });
+          return true;
+        }
+        const ack = await mgr.updateSpecControl(updates);
+        push({
+          role: 'system',
+          text: `⚡ spec_control ${ack.remoteApplied ? 'applied live (E2EE)' : 'local only'} · seq=${ack.specParams?.seq ?? '?'} · eff=${JSON.stringify(ack.specParams?.effective || {})}`,
+        });
+        return true;
+      }
+      if (sub === 'engine') {
+        const mgr = session.modalManager;
+        const updates = {};
+        const num = (v) => (v === undefined || v === '' ? undefined : Number(v));
+        for (let i = 1; i < rest.length; i++) {
+          const [k, v] = String(rest[i]).split('=');
+          if (k === 'util' || k === 'gpu_memory_utilization') updates.gpuMemoryUtilization = num(v);
+          else if (k === 'seqs' || k === 'max_num_seqs') updates.maxNumSeqs = num(v);
+          else if (k === 'batched' || k === 'max_num_batched_tokens') updates.maxNumBatchedTokens = num(v);
+          else if (k === 'kv' || k === 'kv_cache_dtype') updates.kvCacheDtype = v === 'auto' ? null : v;
+          else if (k === 'prefix' || k === 'enable_prefix_caching') updates.enablePrefixCaching = v !== '0' && v !== 'false';
+          else if (k === 'eager' || k === 'enforce_eager') updates.enforceEager = v !== '0' && v !== 'false';
+          else if (k === 'ctx' || k === 'max_model_len') updates.maxModelLen = num(v);
+        }
+        if (!Object.keys(updates).length) {
+          push({ role: 'info', text: 'Usage: /modal engine util=0.95 seqs=32 batched=2048 kv=fp8 prefix=1 eager=0 ctx=131072 (staged for next spawn)' });
+          return true;
+        }
+        const r = mgr.updateEngineParams(updates);
+        push({
+          role: 'system',
+          text: `⚙ engine params ${r.pending ? 'staged — apply on next /modal spawn' : 'applied'} · ${JSON.stringify(r.engineParams)}`,
+        });
+        return true;
+      }
       if (sub === 'spawn' || sub === 'up') {
         const { MODAL_GPU_CONFIGS, defaultGpuForModel, getModelSpec, resolveHfModelId } = await import(
           '../../baffle/modal_ephemeral.js'
@@ -641,6 +698,24 @@ export async function handleModelForgeModalCommand(cmdLower, rest, deps) {
           role: 'system',
           text: `✓ Destroyed ephemeral Modal GPU cluster & wiped X25519 keys in ${td.teardownTotalMs}ms (RPC ${td.shutdownRpcMs}ms + exit ${td.procExitMs}ms).`,
         });
+        return true;
+      }
+      if (sub === 'status') {
+        const st = session.modalManager.status();
+        const hw = st.lastHw || {};
+        const lines = [
+          `Modal ${st.state} · ${st.gpuLabel || st.gpu} (TP=${st.tensorParallel}) · ${st.model}${st.lora ? ` · ${st.servingMerged ? 'merged' : 'lora'}=${st.lora}` : ''}${st.speculative ? ` · ⚡${st.speculative}` : ''}`,
+          `  ctx ${st.maxModelLen} · uptime ${st.uptimeSec}s · idle-kill ${st.idleKillSec}s${st.workerPubKeyFp ? ` · fp=${st.workerPubKeyFp}` : ''}`,
+          `  engine ${JSON.stringify(st.engineParams || {})}`,
+          `  sampling ${JSON.stringify(st.specParams?.effective || {})}`,
+        ];
+        if (hw && Object.keys(hw).length) {
+          lines.push(
+            `  hw gen ${hw.genWindowTokPerSec ?? '—'} tok/s · prompt ${hw.promptWindowTokPerSec ?? '—'} tok/s · KV ${hw.kvUsagePct ?? '—'}% · prefix ${hw.prefixHitPct ?? '—'}% · ${hw.runningReqs ?? 0} run/${hw.waitingReqs ?? 0} wait`,
+            `  spec accept ${hw.specWindowAcceptRate != null ? `${(hw.specWindowAcceptRate * 100).toFixed(1)}%` : '—'} (window) · ${hw.specAcceptRate != null ? `${(hw.specAcceptRate * 100).toFixed(1)}%` : '—'} (cum) · E[L] ${hw.specWindowAcceptLen ?? '—'} · SM ${hw.smUtilPct ?? '—'}% · HBM ${hw.hbmBwUtilPct ?? '—'}% · ${hw.vramUsedGiB ?? '—'}/${hw.vramTotalGiB ?? '—'} GiB`,
+          );
+        }
+        push({ role: 'system', text: lines.join('\n') });
         return true;
       }
       push({ role: 'system', text: JSON.stringify(session.modalManager.status(), null, 2) });

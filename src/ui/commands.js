@@ -47,6 +47,7 @@ export const BAFFLE_HELP = `Baffle Slash Commands
   /think <off|1k..32k|auto> · /act · /nudge live <think> budget (Alt+↑/↓), act-now cut (Alt+A) & nudge
   /artifacts · /copy [n] · /save   inspect, clipboard-copy or save fenced code blocks (Ctrl+A opens pane)
   /context · /compact · /tps       interactive context manager (Ctrl+K), compact & tok/s chart (Ctrl+T)
+  /vllm · /modal spec|engine       live Modal vLLM monitor (Ctrl+V): tok/s, TTFT, spec acceptance, params & logs
   /name <session-name>             name session & terminal/browser tab as baffle-<session-name> (or /name clear)
   /web [status|copy|open|rotate]   start/inspect Agent Web GUI, copy ?key= URL, or rotate ephemeral key
   /sessions · /stream [n] · /yolo  recent sessions, Turn-N <think> stream reader & auto-approve toggle

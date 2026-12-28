@@ -629,6 +629,22 @@ export async function handleVaultAndPostureCommand(cmdLower, rest, argStr, deps)
       return true;
     }
 
+    case '/vllm': {
+      if (deps.openVllmPane) {
+        deps.openVllmPane();
+        return true;
+      }
+      const st = session.modalManager?.status?.() || {};
+      push({
+        role: 'system',
+        text:
+          `vLLM ${st.state || 'detached'} · ${st.gpu || '?'} · ${st.model || '?'}${st.speculative ? ` · ⚡${st.speculative}` : ''}\n` +
+          `  ctx ${st.maxModelLen || '?'} · engine ${JSON.stringify(st.engineParams || {})}\n` +
+          `  hw ${JSON.stringify(st.lastHw || {})}`,
+      });
+      return true;
+    }
+
     case '/artifacts': {
       if (deps.openArtifactPane) {
         deps.openArtifactPane();

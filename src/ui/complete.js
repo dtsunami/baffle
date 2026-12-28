@@ -31,6 +31,7 @@ export const SLASH_COMMANDS = [
   { cmd: '/context', desc: 'interactive context manager & paste inspector', subs: ['pane', 'drop-pastes'] },
   { cmd: '/compact', desc: 'manual context compaction trigger' },
   { cmd: '/tps', desc: 'interactive TTFT, tok/s & context trend pane', subs: ['pane', 'table'] },
+  { cmd: '/vllm', desc: 'live Modal vLLM monitor: tok/s, TTFT, spec acceptance, params & logs', subs: ['pane', 'engine', 'spec', 'params', 'logs'] },
   { cmd: '/artifacts', desc: 'inspect, copy or save fenced code artifacts' },
   { cmd: '/copy', desc: 'copy artifact #N (or latest) to clipboard' },
   { cmd: '/save', desc: 'save artifact #N to a sandbox path' },
@@ -69,7 +70,7 @@ export const SLASH_COMMANDS = [
     subs: ['status', 'personas', 'plant', 'test', 'tarpit', 'sessions', 'replay', 'cluster', 'unlock'],
   },
   { cmd: '/model', desc: 'switch model, pair, effort, or teardown', subs: ['pair', 'unpair', 'effort', 'teardown'] },
-  { cmd: '/modal', desc: 'ephemeral E2EE Modal GPU cluster', subs: ['spawn', 'up', 'status', 'logs', 'bench', 'hf-token', 'kill', 'down', 'teardown'] },
+  { cmd: '/modal', desc: 'ephemeral E2EE Modal GPU cluster', subs: ['spawn', 'up', 'status', 'logs', 'bench', 'hf-token', 'spec', 'engine', 'kill', 'down', 'teardown'] },
   { cmd: '/forge', desc: 'sovereign LoRA SFT/cDPO & eval', subs: ['profiles', 'dataset', 'cache', 'inspect', 'train', 'resume', 'merge', 'studio', 'jobs', 'diag', 'ctl', 'eval'] },
   {
     cmd: '/sip',

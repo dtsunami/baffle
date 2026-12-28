@@ -282,7 +282,46 @@ describe('Python vllm_runtime.py + ephemeral_vllm.py + forge_distill.py parity',
           'err_vllm = "This model\'s maximum context length is 65536 tokens and your request has 59120 input tokens (12288 > 65536 - 59120)."',
           'assert clamp_max_tokens_from_400(err_vllm) == 65536 - 59120 - 64',
           'assert clamp_max_tokens_from_400("unrelated error") is None',
-          'print("VLLM_RUNTIME_PARITY_OK")',
+          '# 6. Live-staged vLLM engine params flow through build_vllm_serve_cmd (boot-time flags)',
+          'ds_sp = get_model_family_spec("deepseek-v4.1-flash")',
+          'eng_cmd = build_vllm_serve_cmd(',
+          '    local_model_dir=\"/cache/hf/deepseek\",',
+          '    model_repo=\"deepseek-ai/DeepSeek-V4.1-Flash-1214\",',
+          '    family_spec=ds_sp,',
+          '    tp_size=4,',
+          '    ctx_len=65536,',
+          '    mode=\"interactive\",',
+          '    chosen_reasoning_parser=\"ergo\",',
+          '    write_template_file=False,',
+          '    gpu_memory_utilization=\"0.95\",',
+          '    max_num_seqs=32,',
+          '    max_num_batched_tokens=2048,',
+          '    kv_cache_dtype=\"fp8\",',
+          '    enable_prefix_caching=False,',
+          '    enforce_eager=True,',
+          ')',
+          'assert eng_cmd[eng_cmd.index(\"--gpu-memory-utilization\") + 1] == \"0.95\"',
+          'assert eng_cmd[eng_cmd.index(\"--max-num-seqs\") + 1] == \"32\"',
+          'assert eng_cmd[eng_cmd.index(\"--max-num-batched-tokens\") + 1] == \"2048\"',
+          'assert eng_cmd[eng_cmd.index(\"--kv-cache-dtype\") + 1] == \"fp8\"',
+          'assert \"--enable-prefix-caching\" not in eng_cmd',
+          'assert \"--enforce-eager\" in eng_cmd',
+          'plain_cmd = build_vllm_serve_cmd(',
+          '    local_model_dir=\"/cache/hf/deepseek\",',
+          '    model_repo=\"deepseek-ai/DeepSeek-V4.1-Flash-1214\",',
+          '    family_spec=ds_sp,',
+          '    tp_size=4,',
+          '    ctx_len=65536,',
+          '    mode=\"interactive\",',
+          '    chosen_reasoning_parser=\"ergo\",',
+          '    write_template_file=False,',
+          ')',
+          'assert \"--enable-prefix-caching\" in plain_cmd and \"--enforce-eager\" not in plain_cmd',
+          'assert \"--max-num-batched-tokens\" not in plain_cmd',
+          'ephem_src2 = pathlib.Path(\"baffle_modal/ephemeral_vllm.py\").read_text(encoding=\"utf-8\")',
+          'assert \"/e2ee/spec_control\" in ephem_src2 and \"promptWindowTokPerSec\" in ephem_src2',
+          'assert ephem_src2.count(\"gpu_memory_utilization=gpu_memory_utilization\") >= 5',
+          'print(\"VLLM_RUNTIME_PARITY_OK\")',
         ].join('\n'),
       ],
       { cwd: REPO_ROOT, encoding: 'utf8', windowsHide: true },
@@ -293,6 +332,141 @@ describe('Python vllm_runtime.py + ephemeral_vllm.py + forge_distill.py parity',
       throw new Error(`Python parity check failed:\nSTDOUT:\n${probe.stdout}\nSTDERR:\n${probe.stderr}`);
     }
     expect(probe.stdout).toContain('VLLM_RUNTIME_PARITY_OK');
+  });
+});
+
+describe('Live vLLM Monitor: engine params, telemetry & log ring', () => {
+  it('stages engine params, clamps values, and reports pending while a worker is ready', () => {
+    const mgr = new ModalEphemeralManager({ defaultModel: 'muse-glimmer-1.5-30b', defaultGpu: '1xb200' });
+    expect(mgr.getEngineParams()).toEqual({
+      gpuMemoryUtilization: null,
+      maxNumSeqs: null,
+      maxNumBatchedTokens: null,
+      kvCacheDtype: null,
+      enablePrefixCaching: true,
+      enforceEager: false,
+    });
+    const r1 = mgr.updateEngineParams({ gpuMemoryUtilization: 1.5, maxNumSeqs: 32, kvCacheDtype: 'fp8', maxModelLen: 131072 });
+    expect(r1.ok).toBe(true);
+    expect(r1.applied).toBe(true);
+    expect(r1.pending).toBe(false);
+    expect(mgr.getEngineParams().gpuMemoryUtilization).toBe(0.99);
+    expect(mgr.getEngineParams().maxNumSeqs).toBe(32);
+    expect(mgr.getEngineParams().kvCacheDtype).toBe('fp8');
+    expect(mgr.configuredMaxModelLen).toBe(131072);
+    mgr.attachEndpoint({
+      url: 'http://127.0.0.1:9',
+      pubkeyBase64: Buffer.alloc(32, 7).toString('base64'),
+      model: 'meta-models/Muse-Glimmer-1.5-30B',
+      gpu: '1xb200',
+    });
+    const r2 = mgr.updateEngineParams({ maxNumSeqs: 64 });
+    expect(r2.pending).toBe(true);
+    expect(r2.applied).toBe(false);
+    expect(mgr.status().engineParams.maxNumSeqs).toBe(64);
+    expect(mgr.status().recentLogs).toEqual([]);
+  });
+
+  it('sampleHardwareTelemetry decrypts /e2ee/telemetry, caches lastHw, and emits hw_telemetry', async () => {
+    const workerKeys = await generateX25519Keypair();
+    const hwSnap = {
+      ts: 123.5,
+      model: 'meta-models/Muse-Glimmer-1.5-30B',
+      tp: 1,
+      kvUsagePct: 42.5,
+      prefixHitPct: 71.2,
+      runningReqs: 1,
+      waitingReqs: 0,
+      preemptions: 0,
+      specDraftSteps: 120,
+      specDraftTokens: 1800,
+      specAcceptedTokens: 1350,
+      specAcceptRate: 0.75,
+      specMeanAcceptLen: 12.25,
+      specWindowAcceptRate: 0.8,
+      specWindowAcceptLen: 13.0,
+      specRegimeAcceptRate: 0.78,
+      specRegimeAcceptLen: 12.6,
+      genWindowTokPerSec: 640.5,
+      promptWindowTokPerSec: 1200.0,
+      smUtilPct: 88.0,
+      hbmBwUtilPct: 61.0,
+      vramUsedGiB: 61.2,
+      vramTotalGiB: 178.4,
+      powerW: 812.0,
+      specOverrides: { seq: 3, temperature: 0.3 },
+    };
+    const srv = http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const sealed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const pt = await openSealed(sealed, workerKeys.publicKey, workerKeys.privateKey);
+      const inner = JSON.parse(pt.toString('utf8'));
+      const rk = Buffer.from(inner.replyKey, 'base64');
+      const box = await aeadEncrypt(JSON.stringify(hwSnap), rk, 'baffle-telemetry:0');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ seq: 0, ...box }));
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const port = srv.address().port;
+    try {
+      const mgr = new ModalEphemeralManager({ defaultModel: 'muse-glimmer-1.5-30b', defaultGpu: '1xb200' });
+      mgr.attachEndpoint({
+        url: `http://127.0.0.1:${port}`,
+        pubkeyBase64: workerKeys.publicKey.toString('base64'),
+        model: 'meta-models/Muse-Glimmer-1.5-30B',
+        gpu: '1xb200',
+      });
+      const seen = [];
+      mgr.onTelemetry((ev) => seen.push(ev));
+      const snap = await mgr.sampleHardwareTelemetry();
+      expect(snap).toMatchObject({ event: 'hw_telemetry', kvUsagePct: 42.5, specAcceptRate: 0.75, genWindowTokPerSec: 640.5 });
+      expect(mgr.lastHw).toMatchObject({ specWindowAcceptLen: 13.0, promptWindowTokPerSec: 1200.0 });
+      expect(seen.some((e) => e.event === 'hw_telemetry')).toBe(true);
+    } finally {
+      await new Promise((r) => srv.close(r));
+    }
+  });
+
+  it('updateSpecControl posts sealed /e2ee/spec_control and adopts the ack hw snapshot', async () => {
+    const workerKeys = await generateX25519Keypair();
+    let received = null;
+    const srv = http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const sealed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const pt = await openSealed(sealed, workerKeys.publicKey, workerKeys.privateKey);
+      received = JSON.parse(pt.toString('utf8'));
+      const rk = Buffer.from(received.replyKey, 'base64');
+      const ack = {
+        ok: true,
+        specOverrides: { seq: 4, temperature: 0.3, top_k: 64 },
+        hw: { ts: 124.0, specAcceptRate: 0.76, genWindowTokPerSec: 655.0 },
+      };
+      const box = await aeadEncrypt(JSON.stringify(ack), rk, 'baffle-spec-ctl:0');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ seq: 0, ...box }));
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const port = srv.address().port;
+    try {
+      const mgr = new ModalEphemeralManager({ defaultModel: 'muse-glimmer-1.5-30b', defaultGpu: '1xb200' });
+      mgr.attachEndpoint({
+        url: `http://127.0.0.1:${port}`,
+        pubkeyBase64: workerKeys.publicKey.toString('base64'),
+        model: 'meta-models/Muse-Glimmer-1.5-30B',
+        gpu: '1xb200',
+      });
+      const ack = await mgr.updateSpecControl({ temperature: 0.3, topK: 64 });
+      expect(received.op).toBe('spec_control');
+      expect(received.updates).toMatchObject({ temperature: 0.3, topK: 64 });
+      expect(ack.remoteApplied).toBe(true);
+      expect(ack.specParams.effective.temperature).toBe(0.3);
+      expect(ack.specParams.effective.topK).toBe(64);
+      expect(mgr.lastHw).toMatchObject({ specAcceptRate: 0.76 });
+    } finally {
+      await new Promise((r) => srv.close(r));
+    }
   });
 });
 

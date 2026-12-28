@@ -754,6 +754,8 @@ export class ModalEphemeralManager {
     this.lastHw = null;
     this.maxModelLen = defaultMaxModelLenForConfig(this.model, this.gpuConfig.gpu);
     this.configuredMaxModelLen = null;
+    this.engineParams = { gpuMemoryUtilization: null, maxNumSeqs: null, maxNumBatchedTokens: null, kvCacheDtype: null, enablePrefixCaching: true, enforceEager: false };
+    this.logRing = [];
     this.state = 'stopped'; // 'stopped' | 'spawning' | 'ready' | 'error'
     this.stoppedUnexpectedly = false;
     this._killing = false;
@@ -808,6 +810,8 @@ export class ModalEphemeralManager {
       thinkBudgetTokens: this.thinkBudgetTokens,
       maxTokensOverride: this.maxTokensOverride,
       specParams: this.getSpecParams(),
+      engineParams: this.getEngineParams(),
+      recentLogs: this.logRing.slice(-40),
       presets: Object.keys(MODAL_GPU_CONFIGS),
       lastError: this.lastError,
     };
@@ -861,6 +865,59 @@ export class ModalEphemeralManager {
         reasoningEffort: effEffort,
       },
     };
+  }
+
+  getEngineParams() {
+    return { ...this.engineParams };
+  }
+
+  /**
+   * Stage live vLLM engine params for the NEXT spawn (engine flags are boot-time only in vLLM V1).
+   * Returns { ok, applied, pending } — `applied` is true only when no worker is running.
+   */
+  updateEngineParams(updates = {}) {
+    const num = (v, lo, hi) => {
+      if (v === null || v === undefined || v === '' || v === 'auto' || v === 'default') return null;
+      const n = Number(v);
+      return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : undefined;
+    };
+    const set = (key, val) => {
+      if (val !== undefined && this.engineParams[key] !== val) {
+        this.engineParams[key] = val;
+        return true;
+      }
+      return false;
+    };
+    let changed = false;
+    if ('gpuMemoryUtilization' in updates || 'gpu_memory_utilization' in updates)
+      changed = set('gpuMemoryUtilization', num(updates.gpuMemoryUtilization ?? updates.gpu_memory_utilization, 0.5, 0.99)) || changed;
+    if ('maxNumSeqs' in updates || 'max_num_seqs' in updates)
+      changed = set('maxNumSeqs', num(updates.maxNumSeqs ?? updates.max_num_seqs, 1, 512)) || changed;
+    if ('maxNumBatchedTokens' in updates || 'max_num_batched_tokens' in updates)
+      changed = set('maxNumBatchedTokens', num(updates.maxNumBatchedTokens ?? updates.max_num_batched_tokens, 256, 65536)) || changed;
+    if ('kvCacheDtype' in updates || 'kv_cache_dtype' in updates) {
+      const v = updates.kvCacheDtype ?? updates.kv_cache_dtype;
+      changed = set('kvCacheDtype', v === null || v === '' || v === 'auto' || v === 'default' ? null : String(v).trim()) || changed;
+    }
+    if ('enablePrefixCaching' in updates || 'enable_prefix_caching' in updates)
+      changed = set('enablePrefixCaching', Boolean(updates.enablePrefixCaching ?? updates.enable_prefix_caching)) || changed;
+    if ('enforceEager' in updates || 'enforce_eager' in updates)
+      changed = set('enforceEager', Boolean(updates.enforceEager ?? updates.enforce_eager)) || changed;
+    if ('maxModelLen' in updates || 'max_model_len' in updates) {
+      const v = num(updates.maxModelLen ?? updates.max_model_len, 4096, 2097152);
+      if (v !== undefined) {
+        this.configuredMaxModelLen = v;
+        changed = true;
+      }
+    }
+    const ev = {
+      event: 'engine_params_updated',
+      engineParams: this.getEngineParams(),
+      maxModelLen: this.configuredMaxModelLen,
+      pending: this.isReady() || this.state === 'spawning',
+    };
+    this.#emitTelemetry(ev);
+    return { ok: true, changed, applied: !ev.pending, pending: ev.pending, engineParams: this.getEngineParams() };
   }
 
   #applyLocalSpecUpdates(updates = {}) {
@@ -1120,6 +1177,7 @@ export class ModalEphemeralManager {
     maxModelLen = undefined,
     disableSpeculative = undefined,
     gpuSnapshot = undefined,
+    engineParams = undefined,
     stallTimeoutMs = 900_000, // 15 min without ANY log progress = stalled; resets on active HF/vLLM progress!
     maxWallMs = 3_600_000, // 60 min absolute ceiling for huge 400B+ cold downloads
     onLog,
@@ -1168,6 +1226,7 @@ export class ModalEphemeralManager {
           );
     this.gpuSnapshot = effGpuSnapshot;
 
+    if (engineParams && typeof engineParams === 'object') this.updateEngineParams(engineParams);
     const tWall0 = performance.now();
     let tGpuStart = tWall0;
     let coldPrepMs = 0;
@@ -1198,6 +1257,12 @@ export class ModalEphemeralManager {
         ...(this.loopPasses > 0 ? ['--loop-passes', String(this.loopPasses)] : []),
         ...(effDisableSpec ? ['--disable-speculative'] : []),
         ...(effGpuSnapshot ? ['--gpu-snapshot'] : []),
+        ...(this.engineParams.gpuMemoryUtilization ? ['--gpu-memory-utilization', String(this.engineParams.gpuMemoryUtilization)] : []),
+        ...(this.engineParams.maxNumSeqs ? ['--max-num-seqs', String(Math.trunc(this.engineParams.maxNumSeqs))] : []),
+        ...(this.engineParams.maxNumBatchedTokens ? ['--max-num-batched-tokens', String(Math.trunc(this.engineParams.maxNumBatchedTokens))] : []),
+        ...(this.engineParams.kvCacheDtype ? ['--kv-cache-dtype', this.engineParams.kvCacheDtype] : []),
+        ...(this.engineParams.enablePrefixCaching === false ? ['--no-prefix-caching'] : []),
+        ...(this.engineParams.enforceEager ? ['--enforce-eager'] : []),
       ];
       const runner = this.modalCommand
         ? { cmd: this.modalCommand, prefixArgs: this.modalArgsPrefix || ['run', MODAL_SCRIPT] }
@@ -1283,6 +1348,12 @@ export class ModalEphemeralManager {
         bumpProgressWatchdog();
         captureAppId(line);
         noteFatal(line);
+        const clean = String(line || '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').replace(/\r/g, '').trim();
+        if (clean && !clean.includes('DeprecationWarning') && !clean.includes('WindowsSelectorEventLoopPolicy') && !/^[│┌┐└┘├┤─\s]+$/.test(clean)) {
+          this.logRing.push({ ts: Date.now(), line: clean });
+          if (this.logRing.length > 200) this.logRing.splice(0, this.logRing.length - 200);
+          this.#emitTelemetry({ event: 'modal_log', line: clean });
+        }
         onLog?.(line);
         const g = /^BAFFLE_MODAL_GPU_SPINUP_START\s+(\{.+\})$/.exec(line.trim());
         if (g) {
@@ -1369,6 +1440,12 @@ export class ModalEphemeralManager {
         for (const l of chunk.split(/\r?\n/).filter(Boolean)) {
           captureAppId(l);
           noteFatal(l);
+          const clean = String(l || '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').replace(/\r/g, '').trim();
+          if (clean && !clean.includes('DeprecationWarning') && !clean.includes('WindowsSelectorEventLoopPolicy') && !/^[│┌┐└┘├┤─\s]+$/.test(clean)) {
+            this.logRing.push({ ts: Date.now(), line: clean });
+            if (this.logRing.length > 200) this.logRing.splice(0, this.logRing.length - 200);
+            this.#emitTelemetry({ event: 'modal_log', line: clean });
+          }
           onLog?.(l);
         }
       });

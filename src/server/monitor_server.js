@@ -510,6 +510,14 @@ export async function startMonitorServer({
   const recentRing = [];
   const specTrendRing = [];
   const specRegimeMarkers = [];
+  const modalLogRing = [];
+
+  const recordModalLog = (line, external = false) => {
+    if (!line || typeof line !== 'string') return;
+    modalLogRing.push({ ts: Date.now(), line });
+    if (modalLogRing.length > 200) modalLogRing.splice(0, modalLogRing.length - 200);
+    broadcast({ event: 'modal_log', line, externalWorker: Boolean(external) });
+  };
   let pollTimer = null;
   let unsubModal = null;
   let externalModalManager = null;
@@ -797,18 +805,29 @@ export async function startMonitorServer({
           });
         };
         const onApprovalReq = (req) => {
-          const id = `wap_${nextWebApprovalId++}`;
+          const id = req.id || `wap_${nextWebApprovalId++}`;
           webApprovals.set(id, {
             id,
             op: req.op,
             hydratedPreview: req.hydratedPreview || req.op,
             respond: (decision) => {
-              webApprovals.delete(id);
-              broadcast({ event: 'agent_approvals_updated' });
-              req.respond?.(decision);
+              // Settlement cleanup + broadcast happens in onApprovalResolved
+              // (emitted by the harness loop's single finish() resolver), so
+              // TUI and GUI both clear on whichever surface answers first.
+              if (typeof req.respond === 'function') {
+                req.respond(decision);
+              } else {
+                webApprovals.delete(id);
+                broadcast({ event: 'agent_approvals_updated' });
+              }
             },
           });
           broadcast({ event: 'agent_approval', id, op: req.hydratedPreview || req.op });
+        };
+        const onApprovalResolved = ({ id } = {}) => {
+          if (id && webApprovals.delete(id)) {
+            broadcast({ event: 'agent_approvals_updated' });
+          }
         };
         const onErr = ({ message }) => broadcast({ event: 'agent_error', message: hyd(message) });
         const onDone = () => broadcast({ event: 'agent_done' });
@@ -826,6 +845,7 @@ export async function startMonitorServer({
         ag.on('turn-preempted', onTurnPreempted);
         ag.on('tx-applied', onTxApplied);
         ag.on('approval-request', onApprovalReq);
+        ag.on('approval-resolved', onApprovalResolved);
         ag.on('error', onErr);
         ag.on('done', onDone);
         ag.on('cancelled', onCancel);
@@ -842,6 +862,7 @@ export async function startMonitorServer({
           ag.off('turn-preempted', onTurnPreempted);
           ag.off('tx-applied', onTxApplied);
           ag.off('approval-request', onApprovalReq);
+          ag.off('approval-resolved', onApprovalResolved);
           ag.off('error', onErr);
           ag.off('done', onDone);
           ag.off('cancelled', onCancel);
@@ -858,6 +879,10 @@ export async function startMonitorServer({
     if (typeof sess?.modalManager?.onTelemetry !== 'function') return;
     unsubModal?.();
     unsubModal = sess.modalManager.onTelemetry((ev) => {
+      if (ev.event === 'modal_log') {
+        recordModalLog(ev.line);
+        return;
+      }
       if (ev.event === 'hw_telemetry') {
         recordSpecTelemetryTick(ev, 'poll');
       } else if (ev.event === 'turn_complete' && ev.hw) {
@@ -941,6 +966,10 @@ export async function startMonitorServer({
         });
         externalAttachedUrl = discovered.url;
         unsubExternalModal = externalModalManager.onTelemetry((ev) => {
+          if (ev.event === 'modal_log') {
+            recordModalLog(ev.line, true);
+            return;
+          }
           if (ev.event === 'hw_telemetry') {
             recordSpecTelemetryTick(ev, 'external-poll');
           }
@@ -1652,6 +1681,7 @@ export async function startMonitorServer({
           modal: liveMgr?.status?.() || { state: 'detached' },
           specTrend: specTrendRing.slice(-60),
           specMarkers: specRegimeMarkers.slice(-20),
+          modalLogs: modalLogRing.slice(-40),
           forgeJobsCount: listForgeJobs(home).length,
         };
         res.write(`data: ${JSON.stringify(hello)}\n\n`);
@@ -1690,6 +1720,7 @@ export async function startMonitorServer({
           specParams: modalStatus.specParams || null,
           specTrend: specTrendRing.slice(-60),
           specMarkers: specRegimeMarkers.slice(-20),
+          modalLogs: modalLogRing.slice(-40),
           forgeJobs: jobs.slice(0, 12).map(({ dir: _d, ...rest }) => rest),
           recentSessions: sessions.map(({ dir: _d, ...rest }) => rest),
         };
@@ -1779,6 +1810,54 @@ export async function startMonitorServer({
             markers: specRegimeMarkers.slice(-24),
           }),
         );
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/modal/logs') {
+        const liveMgr = resolveLiveModalManager();
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            logs: modalLogRing.slice(-100),
+            modal: liveMgr?.status?.() || { state: 'detached' },
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/modal/engine') {
+        const liveMgr = resolveLiveModalManager();
+        const mSt = liveMgr?.status?.() || { state: 'detached' };
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            attached: Boolean(liveMgr?.isReady?.()),
+            engineParams: mSt.engineParams || null,
+            maxModelLen: mSt.maxModelLen || null,
+            modal: mSt,
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/modal/engine') {
+        const body = await readJsonBody(req);
+        const liveMgr = resolveLiveModalManager();
+        if (!liveMgr) {
+          res.writeHead(404, { 'content-type': MIME['.json'] });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              error: 'No active Modal worker or Baffle session found — launch `baffle --modal` first.',
+            }),
+          );
+          return;
+        }
+        const result = liveMgr.updateEngineParams(body);
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(JSON.stringify({ ok: true, ...result }));
         return;
       }
 

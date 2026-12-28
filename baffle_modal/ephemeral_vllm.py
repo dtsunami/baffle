@@ -282,6 +282,12 @@ def _run_ephemeral_worker_impl(
     lora_name: str = "",
     loop_passes: int = 0,
     disable_speculative: bool = False,
+    gpu_memory_utilization: str = "",
+    max_num_seqs: int = 0,
+    max_num_batched_tokens: int = 0,
+    kv_cache_dtype: str = "",
+    enable_prefix_caching: bool = True,
+    enforce_eager: bool = False,
 ) -> None:
     import httpx
     import uvicorn
@@ -426,6 +432,12 @@ def _run_ephemeral_worker_impl(
             fp8_kv=fp8_kv,
             total_cluster_vram_gib=total_cluster_vram_gib,
             enable_protocol_logits=protocol_logits,
+            gpu_memory_utilization=gpu_memory_utilization or None,
+            max_num_seqs=max_num_seqs or None,
+            max_num_batched_tokens=max_num_batched_tokens or None,
+            kv_cache_dtype=kv_cache_dtype or None,
+            enable_prefix_caching=enable_prefix_caching,
+            enforce_eager=enforce_eager,
         )
         if load_format == "sharded_state" and "--load-format" not in cmd:
             # Remove prefetch flags incompatible with pre-sliced sharded_state loader
@@ -637,9 +649,28 @@ def run_ephemeral_worker(
     lora_name: str = "",
     loop_passes: int = 0,
     disable_speculative: bool = False,
+    gpu_memory_utilization: str = "",
+    max_num_seqs: int = 0,
+    max_num_batched_tokens: int = 0,
+    kv_cache_dtype: str = "",
+    enable_prefix_caching: bool = True,
+    enforce_eager: bool = False,
 ) -> None:
     _run_ephemeral_worker_impl(
-        model_repo, tp_size, max_model_len, idle_kill_sec, hf_token, lora_name, loop_passes, disable_speculative
+        model_repo,
+        tp_size,
+        max_model_len,
+        idle_kill_sec,
+        hf_token,
+        lora_name,
+        loop_passes,
+        disable_speculative,
+        gpu_memory_utilization=gpu_memory_utilization,
+        max_num_seqs=max_num_seqs,
+        max_num_batched_tokens=max_num_batched_tokens,
+        kv_cache_dtype=kv_cache_dtype,
+        enable_prefix_caching=enable_prefix_caching,
+        enforce_eager=enforce_eager,
     )
 
 
@@ -694,9 +725,28 @@ def run_ephemeral_worker_ergo(
     lora_name: str = "",
     loop_passes: int = 0,
     disable_speculative: bool = False,
+    gpu_memory_utilization: str = "",
+    max_num_seqs: int = 0,
+    max_num_batched_tokens: int = 0,
+    kv_cache_dtype: str = "",
+    enable_prefix_caching: bool = True,
+    enforce_eager: bool = False,
 ) -> None:
     _run_ephemeral_worker_impl(
-        model_repo, tp_size, max_model_len, idle_kill_sec, hf_token, lora_name, loop_passes, disable_speculative
+        model_repo,
+        tp_size,
+        max_model_len,
+        idle_kill_sec,
+        hf_token,
+        lora_name,
+        loop_passes,
+        disable_speculative,
+        gpu_memory_utilization=gpu_memory_utilization,
+        max_num_seqs=max_num_seqs,
+        max_num_batched_tokens=max_num_batched_tokens,
+        kv_cache_dtype=kv_cache_dtype,
+        enable_prefix_caching=enable_prefix_caching,
+        enforce_eager=enforce_eager,
     )
 
 
@@ -794,9 +844,28 @@ def run_ephemeral_worker_nemochonk(
     lora_name: str = "",
     loop_passes: int = 0,
     disable_speculative: bool = False,
+    gpu_memory_utilization: str = "",
+    max_num_seqs: int = 0,
+    max_num_batched_tokens: int = 0,
+    kv_cache_dtype: str = "",
+    enable_prefix_caching: bool = True,
+    enforce_eager: bool = False,
 ) -> None:
     _run_ephemeral_worker_impl(
-        model_repo, tp_size, max_model_len, idle_kill_sec, hf_token, lora_name, loop_passes, disable_speculative
+        model_repo,
+        tp_size,
+        max_model_len,
+        idle_kill_sec,
+        hf_token,
+        lora_name,
+        loop_passes,
+        disable_speculative,
+        gpu_memory_utilization=gpu_memory_utilization,
+        max_num_seqs=max_num_seqs,
+        max_num_batched_tokens=max_num_batched_tokens,
+        kv_cache_dtype=kv_cache_dtype,
+        enable_prefix_caching=enable_prefix_caching,
+        enforce_eager=enforce_eager,
     )
 
 
@@ -846,9 +915,28 @@ def run_ephemeral_worker_qwen4(
     lora_name: str = "",
     loop_passes: int = 0,
     disable_speculative: bool = False,
+    gpu_memory_utilization: str = "",
+    max_num_seqs: int = 0,
+    max_num_batched_tokens: int = 0,
+    kv_cache_dtype: str = "",
+    enable_prefix_caching: bool = True,
+    enforce_eager: bool = False,
 ) -> None:
     _run_ephemeral_worker_impl(
-        model_repo, tp_size, max_model_len, idle_kill_sec, hf_token, lora_name, loop_passes, disable_speculative
+        model_repo,
+        tp_size,
+        max_model_len,
+        idle_kill_sec,
+        hf_token,
+        lora_name,
+        loop_passes,
+        disable_speculative,
+        gpu_memory_utilization=gpu_memory_utilization,
+        max_num_seqs=max_num_seqs,
+        max_num_batched_tokens=max_num_batched_tokens,
+        kv_cache_dtype=kv_cache_dtype,
+        enable_prefix_caching=enable_prefix_caching,
+        enforce_eager=enforce_eager,
     )
 
 
@@ -869,9 +957,28 @@ def run_ephemeral_worker_nightly(
     lora_name: str = "",
     loop_passes: int = 0,
     disable_speculative: bool = False,
+    gpu_memory_utilization: str = "",
+    max_num_seqs: int = 0,
+    max_num_batched_tokens: int = 0,
+    kv_cache_dtype: str = "",
+    enable_prefix_caching: bool = True,
+    enforce_eager: bool = False,
 ) -> None:
     _run_ephemeral_worker_impl(
-        model_repo, tp_size, max_model_len, idle_kill_sec, hf_token, lora_name, loop_passes, disable_speculative
+        model_repo,
+        tp_size,
+        max_model_len,
+        idle_kill_sec,
+        hf_token,
+        lora_name,
+        loop_passes,
+        disable_speculative,
+        gpu_memory_utilization=gpu_memory_utilization,
+        max_num_seqs=max_num_seqs,
+        max_num_batched_tokens=max_num_batched_tokens,
+        kv_cache_dtype=kv_cache_dtype,
+        enable_prefix_caching=enable_prefix_caching,
+        enforce_eager=enforce_eager,
     )
 
 
@@ -1205,6 +1312,7 @@ E2EE_REQUIRED_ROUTES: tuple[str, ...] = (
     "/e2ee/abort",
     "/e2ee/shutdown",
     "/e2ee/chat/stream",
+    "/e2ee/spec_control",
 )
 
 
@@ -1348,7 +1456,8 @@ def create_e2ee_fastapi_app(
                 snap["specAcceptedTokens"] = int(sd_a)
                 snap["specAcceptRate"] = round(sd_a / sd_d, 3) if sd_d > 0 else None
                 snap["specMeanAcceptLen"] = round(1.0 + (sd_a / sd_steps), 2) if sd_steps > 0 else None
-                snap["promptTokTotal"] = int(v_map.get("vllm:prompt_tokens_total", 0))
+                prompt_tot = v_map.get("vllm:prompt_tokens_total", 0.0)
+                snap["promptTokTotal"] = int(prompt_tot)
                 snap["genTokTotal"] = int(gen_tot)
 
                 with spec_lock:
@@ -1363,7 +1472,7 @@ def create_e2ee_fastapi_app(
                         spec_state["pendingBaselineReset"] = False
 
                     ring: list = spec_state["ring"]
-                    ring.append((now_mono, sd_steps, sd_d, sd_a, gen_tot))
+                    ring.append((now_mono, sd_steps, sd_d, sd_a, gen_tot, prompt_tot))
                     if len(ring) > 96:
                         del ring[: len(ring) - 96]
 
@@ -1380,6 +1489,7 @@ def create_e2ee_fastapi_app(
                     w_d = max(0.0, sd_d - ref_pt[2])
                     w_a = max(0.0, sd_a - ref_pt[3])
                     w_gen = max(0.0, gen_tot - ref_pt[4])
+                    w_prompt = max(0.0, prompt_tot - ref_pt[5]) if len(ref_pt) > 5 else 0.0
 
                     rb = spec_state["regimeBase"]
                     r_steps = max(0.0, sd_steps - rb["steps"])
@@ -1392,6 +1502,7 @@ def create_e2ee_fastapi_app(
                 snap["specWindowAcceptRate"] = round(w_a / w_d, 3) if w_d > 0 else snap["specAcceptRate"]
                 snap["specWindowAcceptLen"] = round(1.0 + (w_a / w_steps), 2) if w_steps > 0 else snap["specMeanAcceptLen"]
                 snap["genWindowTokPerSec"] = round(w_gen / w_dt, 1) if (w_gen > 0 and len(ring) >= 2) else 0.0
+                snap["promptWindowTokPerSec"] = round(w_prompt / w_dt, 1) if (w_prompt > 0 and len(ring) >= 2) else 0.0
 
                 snap["specRegimeDraftSteps"] = int(r_steps)
                 snap["specRegimeAcceptRate"] = round(r_a / r_d, 3) if r_d > 0 else None
@@ -2322,6 +2433,12 @@ def main(
     lora: str = "",
     loop_passes: int = 0,
     disable_speculative: bool = False,
+    gpu_memory_utilization: str = "",
+    max_num_seqs: int = 0,
+    max_num_batched_tokens: int = 0,
+    kv_cache_dtype: str = "",
+    no_prefix_caching: bool = False,
+    enforce_eager: bool = False,
     verify_jit_only: bool = False,
     export_sharded: bool = False,
     gpu_snapshot: bool = False,
@@ -2409,4 +2526,10 @@ def main(
         lora_name=lora,
         loop_passes=loop_passes,
         disable_speculative=no_spec,
+        gpu_memory_utilization=gpu_memory_utilization,
+        max_num_seqs=max_num_seqs,
+        max_num_batched_tokens=max_num_batched_tokens,
+        kv_cache_dtype=kv_cache_dtype,
+        enable_prefix_caching=not no_prefix_caching,
+        enforce_eager=enforce_eager,
     )

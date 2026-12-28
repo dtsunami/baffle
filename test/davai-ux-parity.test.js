@@ -95,7 +95,12 @@ describe('Davai UX parity upgrades for Baffle TUI & Agent Web GUI', () => {
       assert.equal(completeSlashCommand('/moda', 5).value, '/modal ');
 
       const sub = completeInput('/modal sp', 9, session);
-      assert.equal(sub.value, '/modal spawn ');
+      // `sp` now prefixes both `spawn` and `spec` — completion must not guess; a unique prefix resolves.
+      assert.equal(sub.value, '/modal sp');
+      const subUnique = completeInput('/modal spa', 10, session);
+      assert.equal(subUnique.value, '/modal spawn ');
+      const subSpec = completeInput('/modal spe', 10, session);
+      assert.equal(subSpec.value, '/modal spec ');
 
       const atPath = completeInput('check @sr', 9, session);
       assert.equal(atPath.value, 'check @src/');
