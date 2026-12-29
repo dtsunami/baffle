@@ -4,7 +4,6 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-<link rel="alternate icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23070b14'/%3E%3Crect x='1.5' y='1.5' width='61' height='61' rx='12.5' fill='none' stroke='%23203052' stroke-width='1.5'/%3E%3Cpath d='M32 10l18 7.5v13.5c0 12-7.6 22.5-18 26-10.4-3.5-18-14-18-26V17.5L32 10z' fill='%23111c33' stroke='%2338bdf8' stroke-width='3.5'/%3E%3Cpath d='M23 27l6 5-6 5' fill='none' stroke='%2322c55e' stroke-width='3.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M33 37h8' fill='none' stroke='%23a855f7' stroke-width='3.8' stroke-linecap='round'/%3E%3C/svg%3E" />
 <title>baffle — Baffle Agent Workbench</title>
 <style>
   :root {
@@ -115,6 +114,7 @@
   }
   .tab-btn:hover { color: var(--text); background: var(--panel-2); }
   .tab-btn.active { color: var(--cyan); border-color: rgba(56, 189, 248, 0.45); background: rgba(56, 189, 248, 0.12); }
+  .tab-btn img.tab-icon { width: 16px; height: 16px; vertical-align: -3px; margin-right: 5px; }
 
   .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
   select, input[type="text"] {
@@ -466,6 +466,7 @@
   .rail-btn { width: 38px; height: 38px; font-size: 18px; background: transparent; border: none; border-left: 2px solid transparent; border-radius: 0; color: var(--muted); }
   .rail-btn:hover { color: var(--text); }
   .rail-btn.active { color: var(--cyan); border-left-color: var(--cyan); background: rgba(56, 189, 248, 0.12); }
+  .rail-btn img.rail-icon { width: 22px; height: 22px; object-fit: contain; display: block; margin: 0 auto; }
   .rail-spacer { flex: 1; }
   #btn-rail-collapse { transition: transform 180ms ease; }
   .shell.no-sidebar #btn-rail-collapse { transform: rotate(180deg); }
@@ -481,6 +482,7 @@
   .tree-crumbs button { padding: 2px 7px; font-size: 11px; }
   .side-row { font-family: var(--mono); font-size: 11.5px; padding: 5px 6px; border-radius: 5px; cursor: pointer; }
   .side-row:hover { background: var(--panel-2); }
+  .side-row img.side-icon { width: 14px; height: 14px; vertical-align: -2px; margin-right: 5px; }
   .side-row .dim { color: var(--muted); }
   .settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
   .settings-grid h4 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
@@ -554,7 +556,7 @@
       <button class="tab-btn active" data-tab="chat">💬 Transcript</button>
       <button class="tab-btn" data-tab="perf">⚡ Throughput (<span id="lbl-tps-mini">0.0</span> tok/s)</button>
       <button class="tab-btn" data-tab="context">🧠 Context (<span id="lbl-ctx-pct">0%</span>)</button>
-      <button class="tab-btn" data-tab="monitor">Modal (<span id="lbl-mon-state">detached</span>)</button>
+      <button class="tab-btn" data-tab="monitor"><img class="tab-icon" src="/modal.svg" alt="">Modal (<span id="lbl-mon-state">detached</span>)</button>
       <button class="tab-btn" data-tab="artifacts">📎 Artifacts (<span id="lbl-art-cnt">0</span>)</button>
       <button class="tab-btn" data-tab="tx">🧩 Code Mode tx &amp; $sh</button>
       <button class="tab-btn" data-tab="sessions">🗂 Sessions</button>
@@ -593,7 +595,7 @@
     <button class="rail-btn" data-view="sessions" title="Sessions">🗂</button>
     <button class="rail-btn" data-view="perf" title="Throughput">⚡</button>
     <button class="rail-btn" data-view="context" title="Context">🧠</button>
-    <button class="rail-btn" data-view="monitor" title="Modal">📡</button>
+    <button class="rail-btn" data-view="monitor" title="Modal"><img class="rail-icon" src="/modal.svg" alt=""></button>
     <button class="rail-btn" data-view="artifacts" title="Artifacts">📎</button>
     <button class="rail-btn" data-view="tx" title="Code Mode tx">🧩</button>
     <div class="rail-spacer"></div>
@@ -609,7 +611,7 @@
           <a class="side-row" href="agent.html">🤖 Agent</a>
           <a class="side-row" href="app.html">🏠 Home Shield</a>
           <a class="side-row" href="serve.html">① Serve</a>
-          <a class="side-row" href="monitor.html">Modal</a>
+          <a class="side-row" href="monitor.html"><img class="side-icon" src="/modal.svg" alt=""> Modal</a>
           <a class="side-row" href="lab.html">② Lab</a>
           <a class="side-row" href="forge.html">③ Forge</a>
           <a class="side-row" href="sip.html">④ SIP</a>
@@ -654,7 +656,7 @@
         <div id="side-context" style="font-family:var(--mono);font-size:12px;color:var(--muted);">—</div>
       </div>
       <div class="side-section" data-side="monitor">
-        <div class="side-sec-hdr">📡 Monitor</div>
+        <div class="side-sec-hdr"><img class="side-icon" src="/modal.svg" alt=""> Modal</div>
         <div id="side-monitor" style="font-family:var(--mono);font-size:12px;color:var(--muted);">—</div>
       </div>
       <div class="side-section" data-side="artifacts">
@@ -812,7 +814,7 @@
     <section class="pane" id="pane-monitor">
       <div class="card">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-          <h3 style="margin:0;">📡 Live Modal Worker &amp; vLLM Engine</h3>
+          <h3 style="margin:0;"><img class="tab-icon" src="/modal.svg" alt=""> Live Modal Worker &amp; vLLM Engine</h3>
           <span class="badge offline" id="mon-worker-badge">Waiting for live worker</span>
         </div>
         <p style="font-size:12.5px;color:var(--muted);margin:8px 0 12px;">Same telemetry as <code>monitor.html</code> — streamed over the shared <code>/api/monitor/stream</code> SSE feed and the <code>/api/agent/state</code> poll. Sampling meta-params live in the Throughput pane; engine flags are boot-time only in vLLM V1 and stage for the next <code>/modal spawn</code>.</p>

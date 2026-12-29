@@ -68,6 +68,7 @@
     background: var(--panel);
   }
   nav a:hover { color: var(--text); border-color: var(--cyan); }
+  nav a img.nav-icon { width: 15px; height: 15px; vertical-align: -3px; margin-right: 5px; }
   nav a.current { border-color: var(--cyan); color: var(--cyan); background: rgba(56, 189, 248, 0.12); font-weight: 600; }
 
   /* MULTI-PANE WORKBENCH GRID */
@@ -213,7 +214,7 @@
   <nav>
     <a href="agent.html">🤖 Agent GUI</a>
     <a href="serve.html">① Serve Configurator</a>
-    <a href="monitor.html">Modal</a>
+    <a href="monitor.html"><img class="nav-icon" src="/modal.svg" alt=""> Modal</a>
     <a href="lab.html" class="current">② Theory &amp; Hardware Replay Lab</a>
     <a href="forge.html">③ Forge LoRA Workbench</a>
     <a href="sip.html">④ SIP Shield &amp; Switchboard</a>

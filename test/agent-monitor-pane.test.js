@@ -85,3 +85,39 @@ describe('/api/agent/state monitor payload', () => {
     }
   });
 });
+
+describe('Modal logo in navigation pane + favicon routes', () => {
+  it('shows /modal.svg in the activity rail, tab bar and Studio sidebar (no stale emoji)', () => {
+    assert.ok(HTML.includes('<button class="rail-btn" data-view="monitor" title="Modal"><img class="rail-icon" src="/modal.svg" alt=""></button>'), 'rail icon');
+    assert.ok(HTML.includes('<img class="tab-icon" src="/modal.svg" alt="">Modal'), 'tab icon');
+    assert.ok(HTML.includes('<a class="side-row" href="monitor.html"><img class="side-icon" src="/modal.svg" alt=""> Modal</a>'), 'sidebar icon');
+    assert.ok(!HTML.includes('data-view="monitor" title="Modal">📡'), 'no stale emoji rail icon');
+    assert.ok(HTML.includes('<link rel="icon" type="image/svg+xml" href="/favicon.svg" />'), 'single favicon link');
+    assert.ok(!HTML.includes('rel="alternate icon"'), 'no stale inline shield favicon');
+  });
+
+  it('serves /favicon.svg and /modal.svg as the same Modal logo bytes', async () => {
+    const iso = isolatedHome();
+    let mon = null;
+    let sess = null;
+    try {
+      const mockProvider = {
+        name: 'mock-gpu',
+        model: 'thinkingmachines/Inkling-2-Mini',
+        async *send() {
+          yield { t: 'text', delta: 'ok', itlMs: 4.1 };
+          yield { t: 'stop', reason: 'end_turn' };
+        },
+      };
+      sess = await createBaffleSession({ cwd: iso.work, fastForTests: true, providerOverride: mockProvider });
+      mon = await startMonitorServer({ host: '127.0.0.1', port: 0, home: iso.home, session: sess });
+      const logo = fs.readFileSync(path.join(HERE, '..', 'modal.svg'), 'utf8');
+      expect(await (await fetch(`${mon.url}/favicon.svg`)).text()).toBe(logo);
+      expect(await (await fetch(`${mon.url}/modal.svg`)).text()).toBe(logo);
+    } finally {
+      await mon?.close();
+      await sess?.teardown?.('test');
+      iso.dispose();
+    }
+  });
+});

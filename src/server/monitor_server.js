@@ -370,8 +370,6 @@ function isSameOriginRequest(req) {
   }
 }
 
-const BAFFLE_FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#070b14"/><rect x="1.5" y="1.5" width="61" height="61" rx="12.5" fill="none" stroke="#203052" stroke-width="1.5"/><path d="M32 10l18 7.5v13.5c0 12-7.6 22.5-18 26-10.4-3.5-18-14-18-26V17.5L32 10z" fill="#111c33" stroke="#38bdf8" stroke-width="3.5"/><path d="M23 27l6 5-6 5" fill="none" stroke="#22c55e" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M33 37h8" fill="none" stroke="#a855f7" stroke-width="3.8" stroke-linecap="round"/></svg>`;
-
 const KEY_SCRUB_BOOTSTRAP_SCRIPT = `<script>(function(){try{if(location.search&&location.search.indexOf('key=')!==-1){var u=new URL(location.href);if(u.searchParams.has('key')){u.searchParams.delete('key');history.replaceState(null,'',u.pathname+u.search+u.hash);}}}catch(e){}})();</script>`;
 
 function injectHtmlKeyScrubber(htmlText) {
@@ -1212,6 +1210,7 @@ export async function startMonitorServer({
     ['/monitor', path.join(REPO_ROOT, 'monitor.html')],
     ['/monitor.html', path.join(REPO_ROOT, 'monitor.html')],
     ['/modal.svg', path.join(REPO_ROOT, 'modal.svg')],
+    ['/favicon.svg', path.join(REPO_ROOT, 'favicon.svg')],
     ['/lab', path.join(REPO_ROOT, 'lab.html')],
     ['/lab.html', path.join(REPO_ROOT, 'lab.html')],
     ['/inference.html', path.join(REPO_ROOT, 'lab.html')],
@@ -2646,7 +2645,7 @@ export async function startMonitorServer({
         return;
       }
 
-      // Unauthenticated favicon route so browser tabs always render the Baffle shield icon (even on auth gate)
+      // Unauthenticated favicon routes so browser tabs always render the Modal logo (even on auth gate)
       if (req.method === 'GET' && pathname === '/modal.svg') {
         try {
           res.writeHead(200, { 'content-type': 'image/svg+xml', 'cache-control': 'public, max-age=86400' });
@@ -2655,11 +2654,10 @@ export async function startMonitorServer({
         return;
       }
       if (req.method === 'GET' && (pathname === '/favicon.svg' || pathname === '/favicon.ico')) {
-        res.writeHead(200, {
-          'content-type': 'image/svg+xml',
-          'cache-control': 'public, max-age=86400',
-        });
-        res.end(BAFFLE_FAVICON_SVG);
+        try {
+          res.writeHead(200, { 'content-type': 'image/svg+xml', 'cache-control': 'public, max-age=86400' });
+          res.end(fs.readFileSync(path.join(REPO_ROOT, 'favicon.svg')));
+        } catch { res.writeHead(404, { 'content-type': 'image/svg+xml' }); res.end(''); }
         return;
       }
 

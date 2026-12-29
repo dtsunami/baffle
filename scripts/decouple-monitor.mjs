@@ -119,7 +119,7 @@ const headerHtml =
   '    <a href="agent.html">🤖 Agent GUI</a>\n' +
   '    <a href="app.html">🏠 Home App</a>\n' +
   '    <a href="serve.html">① Serve Configurator</a>\n' +
-  '    <a href="monitor.html" class="current">Modal</a>\n' +
+  '    <a href="monitor.html" class="current"><img class="nav-icon" src="/modal.svg" alt=""> Modal</a>\n' +
   '    <a href="lab.html">② Theory &amp; Hardware Replay Lab</a>\n' +
   '    <a href="forge.html">③ Forge LoRA Workbench</a>\n' +
   '    <a href="sip.html">④ SIP Shield &amp; Switchboard</a>\n' +
