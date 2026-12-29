@@ -10,7 +10,7 @@ import { isolatedHome } from './helpers/tmp.js';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HTML = fs.readFileSync(path.join(HERE, '..', 'agent.html'), 'utf8');
 
-describe('agent.html Live Monitor subpane', () => {
+describe('agent.html Modal subpane', () => {
   it('ships a monitor tab + pane wired like throughput/context', () => {
     assert.ok(HTML.includes('data-tab="monitor"'));
     assert.ok(HTML.includes('id="pane-monitor"'));

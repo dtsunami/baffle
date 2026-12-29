@@ -554,7 +554,7 @@
       <button class="tab-btn active" data-tab="chat">💬 Transcript</button>
       <button class="tab-btn" data-tab="perf">⚡ Throughput (<span id="lbl-tps-mini">0.0</span> tok/s)</button>
       <button class="tab-btn" data-tab="context">🧠 Context (<span id="lbl-ctx-pct">0%</span>)</button>
-      <button class="tab-btn" data-tab="monitor">📡 Live Monitor (<span id="lbl-mon-state">detached</span>)</button>
+      <button class="tab-btn" data-tab="monitor">Modal (<span id="lbl-mon-state">detached</span>)</button>
       <button class="tab-btn" data-tab="artifacts">📎 Artifacts (<span id="lbl-art-cnt">0</span>)</button>
       <button class="tab-btn" data-tab="tx">🧩 Code Mode tx &amp; $sh</button>
       <button class="tab-btn" data-tab="sessions">🗂 Sessions</button>
@@ -593,7 +593,7 @@
     <button class="rail-btn" data-view="sessions" title="Sessions">🗂</button>
     <button class="rail-btn" data-view="perf" title="Throughput">⚡</button>
     <button class="rail-btn" data-view="context" title="Context">🧠</button>
-    <button class="rail-btn" data-view="monitor" title="Live Monitor">📡</button>
+    <button class="rail-btn" data-view="monitor" title="Modal">📡</button>
     <button class="rail-btn" data-view="artifacts" title="Artifacts">📎</button>
     <button class="rail-btn" data-view="tx" title="Code Mode tx">🧩</button>
     <div class="rail-spacer"></div>
@@ -609,7 +609,7 @@
           <a class="side-row" href="agent.html">🤖 Agent</a>
           <a class="side-row" href="app.html">🏠 Home Shield</a>
           <a class="side-row" href="serve.html">① Serve</a>
-          <a class="side-row" href="monitor.html">📡 Live Monitor</a>
+          <a class="side-row" href="monitor.html">Modal</a>
           <a class="side-row" href="lab.html">② Lab</a>
           <a class="side-row" href="forge.html">③ Forge</a>
           <a class="side-row" href="sip.html">④ SIP</a>
@@ -1535,7 +1535,7 @@
     chat: { title: 'Transcript', icon: '💬', color: '%2338bdf8' },
     perf: { title: 'Throughput', icon: '⚡', color: '%2322c55e' },
     context: { title: 'Context', icon: '🧠', color: '%23a855f7' },
-    monitor: { title: 'Live Monitor', icon: '📡', color: '%232dd4bf' },
+    monitor: { title: 'Modal', icon: '📡', color: '%232dd4bf' },
     artifacts: { title: 'Artifacts', icon: '📎', color: '%23f472b6' },
     tx: { title: 'Code Mode tx', icon: '🧩', color: '%23fb923c' },
     sessions: { title: 'Sessions', icon: '🗂', color: '%23f472b6' },
@@ -1548,6 +1548,18 @@
 
   function setViewFavicon(view) {
     const meta = VIEW_META[view] || VIEW_META.chat;
+    if (view === 'monitor') {
+      let mlink = document.querySelector('link[data-view-favicon]');
+      if (!mlink) {
+        mlink = document.createElement('link');
+        mlink.rel = 'icon';
+        mlink.type = 'image/svg+xml';
+        mlink.setAttribute('data-view-favicon', '1');
+        document.head.appendChild(mlink);
+      }
+      mlink.href = '/modal.svg';
+      return;
+    }
     const svg = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%23070b14'/><rect x='1.5' y='1.5' width='61' height='61' rx='12.5' fill='none' stroke='${meta.color}' stroke-width='2'/><text x='32' y='43' font-size='30' text-anchor='middle'>${meta.icon}</text></svg>`;
     let link = document.querySelector('link[data-view-favicon]');
     if (!link) {
@@ -2387,7 +2399,7 @@
     }
   };
 
-  // ── Live Monitor subpane (integrated `monitor.html` telemetry) ──
+  // ── Modal subpane (integrated `monitor.html` telemetry) ──
   // Reuses the shared /api/monitor/stream SSE feed + /api/agent/state poll — no second
   // connection. All server/model data renders via escHtml / textContent (never raw
   // innerHTML interpolation of untrusted values).

@@ -1211,6 +1211,7 @@ export async function startMonitorServer({
     ['/serve.html', path.join(REPO_ROOT, 'serve.html')],
     ['/monitor', path.join(REPO_ROOT, 'monitor.html')],
     ['/monitor.html', path.join(REPO_ROOT, 'monitor.html')],
+    ['/modal.svg', path.join(REPO_ROOT, 'modal.svg')],
     ['/lab', path.join(REPO_ROOT, 'lab.html')],
     ['/lab.html', path.join(REPO_ROOT, 'lab.html')],
     ['/inference.html', path.join(REPO_ROOT, 'lab.html')],
@@ -2646,6 +2647,13 @@ export async function startMonitorServer({
       }
 
       // Unauthenticated favicon route so browser tabs always render the Baffle shield icon (even on auth gate)
+      if (req.method === 'GET' && pathname === '/modal.svg') {
+        try {
+          res.writeHead(200, { 'content-type': 'image/svg+xml', 'cache-control': 'public, max-age=86400' });
+          res.end(fs.readFileSync(path.join(REPO_ROOT, 'modal.svg')));
+        } catch { res.writeHead(404, { 'content-type': 'image/svg+xml' }); res.end(''); }
+        return;
+      }
       if (req.method === 'GET' && (pathname === '/favicon.svg' || pathname === '/favicon.ico')) {
         res.writeHead(200, {
           'content-type': 'image/svg+xml',

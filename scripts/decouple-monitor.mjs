@@ -105,12 +105,13 @@ const headEnd = sv.indexOf('</head>') + 7;
 let head = sv.slice(0, headEnd);
 head = head.replace(
   '<title>Baffle Serve — Ephemeral Modal Launchpad &amp; vLLM Command Synthesizer</title>',
-  '<title>Baffle Monitor — Live Modal Telemetry &amp; Speculation Control</title>',
+  '<title>Modal — Live Modal Telemetry &amp; Speculation Control</title>',
 );
+head = head.replace(/<link rel="icon"[^>]*>/, '<link rel="icon" type="image/svg+xml" href="/modal.svg" />');
 const headerHtml =
   '<body>\n\n<header>\n' +
   '  <div class="brand">\n' +
-  '    <h1>📡 Baffle Monitor — Live Modal Telemetry</h1>\n' +
+  '    <h1>Modal — Live Modal Telemetry</h1>\n' +
   '    <span class="badge">Live Worker · E2EE /e2ee/telemetry</span>\n' +
   '    <span class="badge offline" id="mon-badge">Waiting for live worker (`baffle --port`)</span>\n' +
   '  </div>\n' +
@@ -118,7 +119,7 @@ const headerHtml =
   '    <a href="agent.html">🤖 Agent GUI</a>\n' +
   '    <a href="app.html">🏠 Home App</a>\n' +
   '    <a href="serve.html">① Serve Configurator</a>\n' +
-  '    <a href="monitor.html" class="current">📡 Live Monitor</a>\n' +
+  '    <a href="monitor.html" class="current">Modal</a>\n' +
   '    <a href="lab.html">② Theory &amp; Hardware Replay Lab</a>\n' +
   '    <a href="forge.html">③ Forge LoRA Workbench</a>\n' +
   '    <a href="sip.html">④ SIP Shield &amp; Switchboard</a>\n' +
