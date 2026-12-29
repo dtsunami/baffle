@@ -41,6 +41,21 @@ describe('Modal banner (agent.html + monitor.html)', () => {
     assert.ok(AGENT_HTML.includes("d.state === 'ready'"));
     assert.ok(AGENT_HTML.includes('mbQueue = []'));
   });
+
+  it('collapsed banner keeps accumulated cost and session time visible and is header-clickable', () => {
+    for (const html of [AGENT_HTML, MONITOR_HTML]) {
+      assert.ok(html.includes('id="mb-time"'), 'session time element');
+      assert.ok(html.includes('id="mb-toggle"'), 'collapse toggle button');
+      assert.ok(html.includes('sessionElapsedSec'), 'session elapsed rendering');
+      assert.ok(html.includes("closest('.mb-actions')"), 'header click toggles, action clicks do not');
+      const collapsedRules = html.split('\n').filter((l) => l.includes('.modal-banner.collapsed'));
+      assert.ok(collapsedRules.length > 0, 'collapsed rules exist');
+      for (const rule of collapsedRules) {
+        assert.ok(!rule.includes('.mb-cost'), `collapsed rule must not hide cost: ${rule}`);
+        assert.ok(!rule.includes('.mb-time'), `collapsed rule must not hide session time: ${rule}`);
+      }
+    }
+  });
 });
 
 describe('ModalEphemeralManager cost / idle lifecycle', () => {
@@ -65,6 +80,18 @@ describe('ModalEphemeralManager cost / idle lifecycle', () => {
     expect(mgr.setCostCapUsd(2.5)).toBe(2.5);
     expect(mgr.setIdleKillSec(60)).toBe(60);
     expect(mgr.setCostCapUsd(0)).toBeNull();
+  });
+
+  it('exposes sessionElapsedSec that freezes at despawn so the collapsed banner keeps last session time', () => {
+    const mgr = new ModalEphemeralManager({ defaultModel: 'inkling-2-mini', defaultGpu: '1xb200' });
+    expect(mgr.status().sessionElapsedSec).toBe(0);
+    mgr.spawnStartedAt = Date.now() - 90_000;
+    expect(mgr.sessionElapsedSec()).toBeGreaterThanOrEqual(89);
+    mgr._billableEndAt = Date.now();
+    const frozen = mgr.sessionElapsedSec();
+    expect(frozen).toBeGreaterThanOrEqual(89);
+    expect(mgr.sessionElapsedSec()).toBe(frozen);
+    expect(mgr.status().sessionElapsedSec).toBe(frozen);
   });
 
   it('emits modal_state on spawn and ready, and clears spawning on ready', async () => {

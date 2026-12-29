@@ -96,6 +96,9 @@ export function StatusBar({
         Text,
         { color: colors.dim, wrap: 'truncate-end' },
         `${agent.stats.turns}t ${agent.stats.ops}ops`,
+        agent.stats.autoContinues > 0
+          ? h(Text, { color: colors.warn }, ` ${glyphs.bullet} ↻${agent.stats.autoContinues}cont`)
+          : null,
         perfSnap?.tps > 0
           ? h(Text, { color: colors.accent }, ` ${glyphs.bullet} ${perfSnap.tps.toFixed(0)} tok/s`)
           : null,

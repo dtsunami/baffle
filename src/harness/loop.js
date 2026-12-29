@@ -21,6 +21,12 @@ import { isRepoPublishCommand, scanForRawSecrets } from '../baffle/leak_guard.js
 import { opBfTx, saveBaffleTxState } from './tx.js';
 import { runBoostedTurn } from './boost.js';
 import { buildBaffleSystemPrompt, buildSwaSyntaxAnchor } from './prompt.js';
+import {
+  createCompletionGateStats,
+  bumpCompletionGateStat,
+  evaluateTurnCompletionGate,
+} from './completion_gate.js';
+import { isVerificationShellCommand } from '../session/scenario_recorder.js';
 import { isTransientStreamError } from '../providers/watchdog.js';
 import { resolveMaxContextChars } from '../baffle/model_specs.js';
 
@@ -426,7 +432,14 @@ export class BaffleAgent extends EventEmitter {
       const maxSeq = this.txHistory.reduce((m, e) => Math.max(m, Number(e?.seq) || 0), 0);
       this.nextTxSeq = maxSeq + 1;
     }
-    this.stats = { turns: 0, ops: 0, inTokens: 0, outTokens: 0, cost: 0 };
+    this.stats = {
+      turns: 0,
+      ops: 0,
+      inTokens: 0,
+      outTokens: 0,
+      cost: 0,
+      ...createCompletionGateStats(),
+    };
     /** Live provider token-density calibration (`chars / promptTokenCount`) so 1M-window sessions compact on time. */
     this.tokenCalibration = {
       charsPerToken: null,
@@ -968,9 +981,17 @@ export class BaffleAgent extends EventEmitter {
 
       let repairs = 0;
       let nudges = 0;
+      let episodeAutoContinues = 0;
       let emptyThinkingRetries = 0;
       let forceDisableThinkingNext = false;
       let consecutiveReadOnlySteps = 0;
+      let episodeStepTurns = 0;
+      let episodeShellRuns = 0;
+      let dirtySinceVerify = false;
+      let verifiedByShell = false;
+      let unresolvedOpError = false;
+      let lastShellFailed = false;
+      const dirtyFilesSet = new Set();
       let lastFailedOpsSignature = '';
       let duplicateBatchBreaks = 0;
       let forcedSynthesisSent = false;
@@ -1502,27 +1523,31 @@ export class BaffleAgent extends EventEmitter {
           return;
         }
 
-        // Remove any transient `[EMPTY_THINKING_TURN]`, `[PROTOCOL_ERROR]`, or `[STALL_NUDGE]` prompt once a clean turn succeeds
+        // Remove any transient `[EMPTY_THINKING_TURN]`, `[PROTOCOL_ERROR]`, `[STALL_NUDGE]`, or `[AUTO_CONTINUE]` prompt once a clean turn succeeds
+        const isTransientNudgeText = (t) =>
+          typeof t === 'string' &&
+          (t.startsWith('[EMPTY_THINKING_TURN]') ||
+            t.startsWith('[PROTOCOL_ERROR]') ||
+            t.startsWith('[STALL_NUDGE]') ||
+            t.startsWith('[AUTO_CONTINUE]'));
         if (
           this.messages.length >= 3 &&
           this.messages[this.messages.length - 3]?.role === 'assistant' &&
           this.messages[this.messages.length - 3]?.content?.[0]?.text === '(no output)' &&
           this.messages[this.messages.length - 2]?.role === 'user' &&
-          (this.messages[this.messages.length - 2]?.content?.[0]?.text?.startsWith('[EMPTY_THINKING_TURN]') ||
-            this.messages[this.messages.length - 2]?.content?.[0]?.text?.startsWith('[STALL_NUDGE]'))
+          isTransientNudgeText(this.messages[this.messages.length - 2]?.content?.[0]?.text)
         ) {
           this.messages.splice(this.messages.length - 3, 2);
         } else if (
           this.messages.length >= 2 &&
           this.messages[this.messages.length - 2]?.role === 'user' &&
-          (this.messages[this.messages.length - 2]?.content?.[0]?.text?.startsWith('[PROTOCOL_ERROR]') ||
-            this.messages[this.messages.length - 2]?.content?.[0]?.text?.startsWith('[STALL_NUDGE]'))
+          isTransientNudgeText(this.messages[this.messages.length - 2]?.content?.[0]?.text)
         ) {
           this.messages.splice(this.messages.length - 2, 1);
         }
 
-        // No ops emitted -> check whether the model prematurely stalled (announced intent without
-        // emitting a `bf_ops` block, or emitted empty output) before treating it as done!
+        // No ops emitted -> run Solution B (terminal signal contract: `bf_ops` / `"work is complete"` /
+        // engineer artifacts) + Solution A (`CompletionSpeculator` 6-slot discrete-diffusion denoiser)!
         if (!extracted.ops) {
           if (this.pendingTx.length > 0 || this.steers.length > 0) {
             nudges = 0;
@@ -1531,12 +1556,67 @@ export class BaffleAgent extends EventEmitter {
           const stallReason = detectPrematureStall(extracted.prose || safeAssistantText, {
             afterObservation: step > 0,
           });
-          if (stallReason && nudges++ < MAX_NUDGES) {
-            const nudgeMsg =
-              `[STALL_NUDGE] Your turn ended without a \`\`\`bf_ops block (${stallReason}). ` +
-              `Emit ONE valid \`\`\`bf_ops block now to execute the step, or state your final conclusion plainly if all work is truly finished.`;
+          this.stats.speculatorChecks = (this.stats.speculatorChecks || 0) + 1;
+          const gate = evaluateTurnCompletionGate({
+            userGoal: safeInput,
+            assistantText: extracted.prose || safeAssistantText,
+            thinkingText: safeThinking,
+            stallReason,
+            stepTurns: episodeStepTurns,
+            mutatedFileCount: dirtyFilesSet.size,
+            dirtyFiles: [...dirtyFilesSet],
+            dirtySinceVerify,
+            verifiedByShell,
+            unresolvedError: unresolvedOpError,
+            lastShellFailed,
+            readOnlyTurns: consecutiveReadOnlySteps,
+            shellRunCount: episodeShellRuns,
+            forcedSynthesisSent,
+            autoContinuesUsed: Math.max(nudges, episodeAutoContinues),
+            maxAutoContinues: this.cfg?.maxAutoContinues ?? MAX_NUDGES,
+            speculator: this.completionSpeculator || null,
+          });
+
+          if (gate.shouldContinue) {
+            nudges++;
+            episodeAutoContinues++;
+            bumpCompletionGateStat(this.stats, gate.reason, { fromSpeculator: gate.fromSpeculator });
+            const nudgePrefix = stallReason ? '[STALL_NUDGE]' : '[AUTO_CONTINUE]';
+            const nudgeMsg = stallReason
+              ? `[STALL_NUDGE] Your turn ended without a \`\`\`bf_ops block (${stallReason}). ` +
+                `Emit ONE valid \`\`\`bf_ops block now to execute the step, or state your final conclusion plainly if all work is truly finished.`
+              : gate.repromptText;
+            this.scenarioRecorder?.recordAutoContinue?.({
+              turn: turnNumber,
+              reason: gate.reason,
+              fromSpeculator: gate.fromSpeculator,
+              speculation: gate.speculation,
+              rejectedStopText: safeAssistantText,
+              rejectedThinking: safeThinking,
+              stepTurns: episodeStepTurns,
+              mutatedFileCount: dirtyFilesSet.size,
+              dirtyFiles: [...dirtyFilesSet],
+              dirtySinceVerify,
+              verifiedByShell,
+              unresolvedError: unresolvedOpError || lastShellFailed,
+              promptMessages: this.messages.slice(0, -1),
+            });
+            this.logEvent?.('auto-continue', {
+              turn: turnNumber,
+              attempt: episodeAutoContinues,
+              kind: nudgePrefix,
+              reason: gate.reason,
+              fromSpeculator: gate.fromSpeculator,
+              pContinue: gate.speculation?.pContinue ?? null,
+              slots: gate.speculation?.slots || null,
+            });
             this.messages.push({ role: 'user', content: [{ type: 'text', text: nudgeMsg }] });
-            this.emit('nudge', { attempt: nudges, reason: stallReason });
+            this.emit('nudge', {
+              attempt: nudges,
+              reason: gate.reason,
+              fromSpeculator: gate.fromSpeculator,
+              pContinue: gate.speculation?.pContinue ?? null,
+            });
             continue;
           }
           this.scenarioRecorder?.finalizeEpisode?.({
@@ -1713,7 +1793,55 @@ export class BaffleAgent extends EventEmitter {
 
         const okOpsCount = outcome.results.filter((r) => r.ok).length;
         this.stats.ops += okOpsCount;
+        episodeStepTurns++;
         lastFailedOpsSignature = okOpsCount === 0 && norm.ops.length > 0 ? curOpsSig : '';
+
+        // Update episode mutation / verification / error tracking for `evaluateTurnCompletionGate`
+        let batchMutatedFiles = false;
+        let batchRanShell = false;
+        let batchShellExitOk = false;
+        let batchShellFailed = false;
+        let batchHadOpError = outcome.status === 'plan-failed' || (outcome.errors?.length || 0) > 0;
+        for (let ri = 0; ri < (outcome.results || []).length; ri++) {
+          const r = outcome.results[ri];
+          const srcOp = norm.ops[r.index ?? ri] || {};
+          if (!r.ok) {
+            if (r.op !== 'shell' || r.error !== 'denied by operator') batchHadOpError = true;
+            continue;
+          }
+          if (['write', 'replace', 'delete', 'move'].includes(r.op)) {
+            batchMutatedFiles = true;
+            const p = srcOp.to || srcOp.path || r.result?.path;
+            if (p) dirtyFilesSet.add(this.sanitizer ? this.sanitizer.scrub(String(p)) : String(p));
+          } else if (r.op === 'tx' && Array.isArray(r.result?.changes) && r.result.changes.length > 0) {
+            batchMutatedFiles = true;
+            for (const ch of r.result.changes) {
+              if (ch?.path) dirtyFilesSet.add(this.sanitizer ? this.sanitizer.scrub(String(ch.path)) : String(ch.path));
+            }
+          } else if (r.op === 'shell') {
+            batchRanShell = true;
+            episodeShellRuns++;
+            const code = Number(r.result?.exitCode ?? 0);
+            if (code === 0) {
+              batchShellExitOk = true;
+              if (isVerificationShellCommand(srcOp.cmd || r.result?.cmd || '')) {
+                verifiedByShell = true;
+              }
+            } else {
+              batchShellFailed = true;
+            }
+          }
+        }
+        if (batchMutatedFiles && !batchShellExitOk) {
+          dirtySinceVerify = true;
+        } else if (batchRanShell && batchShellExitOk) {
+          dirtySinceVerify = false;
+          lastShellFailed = false;
+        }
+        if (batchShellFailed) {
+          lastShellFailed = true;
+        }
+        unresolvedOpError = batchHadOpError;
         await this.#persistKeymap();
 
         const formatted = formatBfResults(outcome);

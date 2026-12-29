@@ -220,7 +220,9 @@ export class SessionScenarioRecorder {
     this.rootDir = path.join(sessionDir, 'scenarios');
     this.blobsDir = path.join(this.rootDir, 'blobs');
     this.episodesFile = path.join(this.rootDir, 'episodes.jsonl');
+    this.autoContinuesFile = path.join(this.rootDir, 'auto_continues.jsonl');
     fs.mkdirSync(this.blobsDir, { recursive: true });
+    this.pendingAutoContinue = null;
 
     this.episodeSeq = 0;
     /** @type {Map<string, { exists: boolean, blobSha: string|null, stat: object }>} */
@@ -630,12 +632,111 @@ export class SessionScenarioRecorder {
     };
 
     this.activeEpisode.turns.push(turnRec);
+    if (this.pendingAutoContinue) {
+      this.#flushPendingAutoContinue({
+        recoveredOpsText: this.#scrub(assistantText),
+        recoveredThinking: thinking ? this.#scrub(thinking) : '',
+        recoveredTurn: turn,
+      });
+    }
     this.pendingTurn = this.#emptyPendingTurn();
     return turnRec;
   }
 
+  /**
+   * Capture a premature-stop turn caught by `evaluateTurnCompletionGate` (`Solution A + B`) so
+   * once the model recovers on the next turn (or concludes), we persist a sentinel-scrubbed
+   * `(rejectedStopText -> recoveredOpsText)` scenario record to `scenarios/auto_continues.jsonl`!
+   */
+  recordAutoContinue({
+    turn = 0,
+    reason = '',
+    fromSpeculator = false,
+    speculation = null,
+    rejectedStopText = '',
+    rejectedThinking = '',
+    stepTurns = 0,
+    mutatedFileCount = 0,
+    dirtyFiles = [],
+    dirtySinceVerify = false,
+    verifiedByShell = false,
+    unresolvedError = false,
+    promptMessages = [],
+  } = {}) {
+    const safeStop = this.#scrub(rejectedStopText);
+    const safeThink = rejectedThinking ? this.#scrub(rejectedThinking) : '';
+    const safeMsgs = (Array.isArray(promptMessages) ? promptMessages.slice(-8) : []).map((m) => ({
+      role: m.role,
+      content: this.#scrub(
+        typeof m.content === 'string'
+          ? m.content
+          : Array.isArray(m.content)
+            ? m.content.map((p) => (typeof p === 'string' ? p : p?.text || '')).join('\n')
+            : '',
+      ),
+    }));
+    const entry = {
+      schemaVersion: 1,
+      ts: new Date().toISOString(),
+      sessionId: this.sessionId,
+      episodeId: this.activeEpisode?.episodeId || null,
+      model: this.activeEpisode?.model || '',
+      provider: this.activeEpisode?.provider || '',
+      turn,
+      reason: String(reason || 'auto_continue'),
+      fromSpeculator: Boolean(fromSpeculator),
+      pContinue: speculation?.pContinue ?? null,
+      slots: speculation?.slots || null,
+      userGoal: this.activeEpisode?.prompt || '',
+      stepTurns,
+      mutatedFileCount,
+      dirtyFiles: (Array.isArray(dirtyFiles) ? dirtyFiles : []).map((f) => this.#scrub(f)),
+      dirtySinceVerify: Boolean(dirtySinceVerify),
+      verifiedByShell: Boolean(verifiedByShell),
+      unresolvedError: Boolean(unresolvedError),
+      rejectedStopText: safeStop,
+      ...(safeThink ? { rejectedThinking: safeThink } : {}),
+      ...(safeMsgs.length ? { promptMessages: safeMsgs } : {}),
+    };
+    if (this.activeEpisode) {
+      this.activeEpisode.autoContinues = this.activeEpisode.autoContinues || [];
+      this.activeEpisode.autoContinues.push({
+        turn,
+        reason: entry.reason,
+        fromSpeculator: entry.fromSpeculator,
+        pContinue: entry.pContinue,
+      });
+    }
+    if (this.pendingAutoContinue) {
+      this.#flushPendingAutoContinue({});
+    }
+    this.pendingAutoContinue = entry;
+    return entry;
+  }
+
+  #flushPendingAutoContinue({ recoveredOpsText = '', recoveredThinking = '', recoveredTurn = null } = {}) {
+    if (!this.pendingAutoContinue) return null;
+    const rec = {
+      ...this.pendingAutoContinue,
+      ...(recoveredOpsText ? { recoveredOpsText } : {}),
+      ...(recoveredThinking ? { recoveredThinking } : {}),
+      ...(recoveredTurn !== null ? { recoveredTurn } : {}),
+    };
+    this.pendingAutoContinue = null;
+    if (!scanForRawSecrets(JSON.stringify(rec)).clean) return null;
+    try {
+      fs.appendFileSync(this.autoContinuesFile, JSON.stringify(rec) + '\n', 'utf8');
+    } catch {
+      /* non-fatal */
+    }
+    return rec;
+  }
+
   finalizeEpisode({ finalText = '', finalThinking = '', endedReason = 'done' } = {}) {
     if (!this.activeEpisode) return null;
+    if (this.pendingAutoContinue) {
+      this.#flushPendingAutoContinue({});
+    }
     const ep = this.activeEpisode;
     this.activeEpisode = null;
     this.pendingTurn = this.#emptyPendingTurn();
@@ -717,12 +818,14 @@ export class SessionScenarioRecorder {
         usedTx,
         hadBatchReject,
         verifiedByShell,
+        autoContinuesCount: Array.isArray(ep.autoContinues) ? ep.autoContinues.length : 0,
         verificationCommands: verifRuns.map((v) => ({ cmd: v.cmd, exitCode: v.exitCode })),
       },
       baseFiles: baseFilesObj,
       postFiles: postFilesObj,
       episodeDiff: episodeDiffs.join('\n'),
       turns: ep.turns,
+      ...(ep.autoContinues?.length ? { autoContinues: ep.autoContinues } : {}),
       ...(ep.operatorEvents.length ? { operatorEvents: ep.operatorEvents } : {}),
       ...(finalText ? { finalText: this.#scrub(finalText) } : {}),
       ...(finalThinking ? { finalThinking: this.#scrub(finalThinking) } : {}),

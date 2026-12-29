@@ -207,3 +207,20 @@ export {
   harvestSessionScenarios,
   replayHarvestedEpisodeToDisk,
 } from './session_harvest.js';
+export {
+  SPECULATOR_SLOTS,
+  CompletionSpeculator,
+  detectTerminalSignals,
+  featurizeCompletionState,
+  buildDefaultSpeculatorWeights,
+  trainCompletionSpeculator,
+  harvestCompletionSpeculatorDataset,
+} from './completion_speculator.js';
+export {
+  DEFAULT_MAX_AUTO_CONTINUES,
+  STRICT_SPECULATOR_THRESHOLD,
+  createCompletionGateStats,
+  bumpCompletionGateStat,
+  buildAutoContinuePrompt,
+  evaluateTurnCompletionGate,
+} from '../harness/completion_gate.js';

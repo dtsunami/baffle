@@ -236,6 +236,12 @@
   .modal-banner .mb-log .err { color: #fca5a5; }
   .modal-banner .mb-log .ok { color: #86efac; }
   .modal-banner .mb-log .dim { color: #5b6f96; }
+  .modal-banner .mb-time { color: var(--muted); font-weight: 600; white-space: nowrap; }
+  .modal-banner .mb-title, .modal-banner .mb-dot { cursor: pointer; }
+  .modal-banner.collapsed .mb-meta, .modal-banner.collapsed .mb-queue { display: none; }
+  .modal-banner.collapsed .mb-actions > *:not(#mb-toggle) { display: none; }
+  .modal-banner.collapsed { padding: 4px 24px; }
+  .modal-banner.collapsed .mb-log { display: none !important; }
 </style>
 </head>
 <body>
@@ -258,10 +264,11 @@
   </nav>
 </header>
 
-<div class="modal-banner" id="modal-banner" data-state="stopped" role="status" aria-live="polite">
+<div class="modal-banner collapsed" id="modal-banner" data-state="stopped" role="status" aria-live="polite">
   <span class="mb-dot" id="mb-dot"></span>
-  <span class="mb-title" id="mb-title">Modal · detached</span>
+  <span class="mb-title" id="mb-title" title="Click to collapse / expand Modal banner">Modal · detached</span>
   <span class="mb-meta" id="mb-meta"></span>
+  <span class="mb-time" id="mb-time"></span>
   <span class="mb-cost" id="mb-cost"></span>
   <span class="mb-queue" id="mb-queue" style="display:none"></span>
   <span class="mb-actions">
@@ -274,6 +281,7 @@
       <input type="number" id="mb-idle" min="30" step="30" placeholder="300" />
     </label>
     <button id="mb-btn-apply" title="Apply cost cap / idle timeout">Apply</button>
+    <button id="mb-toggle" title="Collapse / expand Modal banner" aria-expanded="false" aria-controls="modal-banner">▸</button>
     <button id="mb-btn-log" title="Toggle live spawn log">📜 Log</button>
   </span>
   <div class="mb-log" id="mb-log" style="display:none"><span class="dim">No container logs yet.</span></div>
@@ -506,6 +514,13 @@ function mbRender(modal, queue) {
     if (m.lastError) parts.push(String(m.lastError).slice(0, 120));
     meta.textContent = parts.join(' · ');
   }
+  const timeEl = document.getElementById('mb-time');
+  if (timeEl) {
+    const elapsed = m.sessionElapsedSec ?? (state === 'spawning' ? m.spawnElapsedSec : m.uptimeSec);
+    timeEl.textContent = elapsed > 0
+      ? (state === 'spawning' ? `⏳ ${mbFmtClock(elapsed)}` : state === 'ready' ? `⏱ ${mbFmtClock(elapsed)}` : `⏱ last session ${mbFmtClock(elapsed)}`)
+      : '';
+  }
   const cost = document.getElementById('mb-cost');
   if (cost) {
     const capTxt = m.costCapUsd ? ` / cap ${mbFmtUsd(m.costCapUsd)}` : '';
@@ -552,8 +567,11 @@ function mbTick() {
   if (m.state === 'ready') {
     m.uptimeSec = (m.uptimeSec || 0) + 1;
     m.idleSec = (m.idleSec || 0) + 1;
-    if (m.hourlyUsd) m.sessionCostUsd = Number((((m.uptimeSec + (m.spawnElapsedSec || 0)) / 3600) * m.hourlyUsd).toFixed(4));
   }
+  // Session time / cost accrue from the billable window (spawn start), not just uptime,
+  // so the 1s tick never drops the spawn phase from the accumulated cost.
+  m.sessionElapsedSec = (m.sessionElapsedSec || 0) + 1;
+  if (m.hourlyUsd) m.sessionCostUsd = Number(((m.sessionElapsedSec / 3600) * m.hourlyUsd).toFixed(4));
   mbRender(m, mbQueue);
 }
 setInterval(mbTick, 1000);
@@ -589,10 +607,37 @@ document.getElementById('mb-idle')?.addEventListener('input', () => { mbEditingI
 document.getElementById('mb-idle')?.addEventListener('change', () => { mbEditingIdle = false; });
 document.getElementById('mb-btn-log')?.addEventListener('click', () => {
   mbLogOpen = !mbLogOpen;
+  if (mbLogOpen && document.getElementById('modal-banner')?.classList.contains('collapsed')) setModalBannerCollapsed(false);
   const el = document.getElementById('mb-log');
   if (el) el.style.display = mbLogOpen ? '' : 'none';
   if (mbLogOpen) mbRenderLog();
 });
+function setModalBannerCollapsed(collapsed, persist = true) {
+  const b = document.getElementById('modal-banner');
+  if (!b) return;
+  b.classList.toggle('collapsed', Boolean(collapsed));
+  const t = document.getElementById('mb-toggle');
+  if (t) {
+    t.textContent = collapsed ? '▸' : '▾';
+    t.setAttribute('aria-expanded', String(!collapsed));
+  }
+  if (persist) {
+    try { localStorage.setItem('baffle-modal-banner-collapsed', collapsed ? '1' : '0'); } catch { /* ignore */ }
+  }
+}
+function toggleModalBanner() { setModalBannerCollapsed(!document.getElementById('modal-banner')?.classList.contains('collapsed')); }
+document.getElementById('mb-toggle')?.addEventListener('click', toggleModalBanner);
+// Clicking the banner header (dot / title / time / cost) collapses or expands it;
+// clicks inside the action controls (Spawn/Kill/cap/idle/Log) never toggle.
+// Collapsed strip always keeps accumulated cost + session time visible.
+document.getElementById('modal-banner')?.addEventListener('click', (ev) => {
+  if (ev.target.closest('.mb-actions')) return;
+  toggleModalBanner();
+});
+try {
+  const stored = localStorage.getItem('baffle-modal-banner-collapsed');
+  setModalBannerCollapsed(stored !== '0', false);
+} catch { setModalBannerCollapsed(true, false); }
 let lvLogLines = [];
 let lvEngineDebounce = null;
 

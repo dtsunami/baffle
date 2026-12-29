@@ -58,9 +58,13 @@ export function measureMessagesChars(messages = []) {
   return total;
 }
 
+const CAUSAL_REJECTION_REF_RE =
+  /\b(?:batch rejected|rejected|protocol_error|stall_nudge|not unique|didn't match|did not match|failed)\b/i;
+
 /**
  * Fold out self-contained `(assistant_bad, user_BATCH_REJECTED)` pairs that touched zero disk/container state
- * (skipping dedicated 2-turn `tx-sandbox-recovery` rows whose Turn-1 error is already masked to `-100`).
+ * ONLY when the subsequent assistant turn's `to=self` `reasoning_content` does not explicitly reference the
+ * rejection (preserving causal KV grounding while `forge_trainer.py` masks any retained rejected turn to `-100`!).
  */
 export function foldZeroMutationRejectedTurns(row) {
   const tags = Array.isArray(row?.tags) ? row.tags : [];
@@ -78,6 +82,7 @@ export function foldZeroMutationRejectedTurns(row) {
 
   const cleaned = [];
   let foldedPairs = 0;
+  let retainedForCausalMasking = 0;
   for (let i = 0; i < msgs.length; i++) {
     const cur = msgs[i];
     const nxt = msgs[i + 1];
@@ -87,13 +92,21 @@ export function foldZeroMutationRejectedTurns(row) {
       i < msgs.length - 2 &&
       ZERO_MUTATION_REJECT_MARKERS.some((mk) => String(nxt.content || '').includes(mk))
     ) {
-      foldedPairs++;
-      i++; // skip both the rejected assistant attempt and its rejection notice
-      continue;
+      const followAsst = msgs[i + 2];
+      const followCot = String(followAsst?.reasoning_content || followAsst?.reasoning || '');
+      if (followCot && CAUSAL_REJECTION_REF_RE.test(followCot)) {
+        // Keep in context so `followCot` never hallucinates a phantom rejection; `forge_trainer.py`
+        // `_find_rejected_assistant_turn_indices` masks `cur` to `labels = -100` automatically!
+        retainedForCausalMasking++;
+      } else {
+        foldedPairs++;
+        i++; // skip both the rejected assistant attempt and its rejection notice
+        continue;
+      }
     }
     cleaned.push({ ...cur });
   }
-  return { messages: cleaned, foldedPairs };
+  return { messages: cleaned, foldedPairs, retainedForCausalMasking };
 }
 
 /**
@@ -184,8 +197,10 @@ export function buildGlimmerV5Mix({
   forgeDataDir = DEFAULT_FORGE_DATA_DIR,
   outPath = path.join(forgeDataDir, 'sft_glimmer_v5_branch.jsonl'),
   maxChars = 88_000,
-  maxEasyUtTotal = 48,
-  maxEasyUtTurns = 10,
+  maxEasyUtTotal = 64,
+  maxEasyUtTurns = 12,
+  maxRftToUtRatio = 1.0,
+  maxTxShareInRft = 0.4,
   quiet = false,
 } = {}) {
   const det75Path = path.join(baffleRoot, 'eval_sweep', 'ultraterminal', 'ut_det_75.jsonl');
@@ -380,10 +395,47 @@ export function buildGlimmerV5Mix({
     if (i < easyReservePicked.length) multiPool.push(easyReservePicked[i]);
   }
 
+  // Cap 1-turn synthetic RFT volume (`maxRftToUtRatio`) and V8 `tx` share (`maxTxShareInRft`) whenever
+  // multi-turn Harbor trajectories are present so 1-turn stop/tx examples never erode multi-turn `shell` persistence
+  // (preventing the `v7-fresh` `txPct 17.3% -> 32%` & TermGrade premature-exit regression).
+  let balancedRftRows = rftRows;
+  if (multiPool.length > 0 && Number.isFinite(maxRftToUtRatio) && maxRftToUtRatio > 0) {
+    const rftCap = Math.max(1, Math.round(multiPool.length * maxRftToUtRatio));
+    const isTxRow = (row) => {
+      const tset = new Set(row.tags || []);
+      if (tset.has('tx') || tset.has('code-mode')) return true;
+      return (row.messages || []).some(
+        (m) => m.role === 'assistant' && /"op"\s*:\s*"tx"/.test(String(m.content || '')),
+      );
+    };
+    const txCap =
+      Number.isFinite(maxTxShareInRft) && maxTxShareInRft >= 0
+        ? Math.max(1, Math.floor(Math.min(rftRows.length, rftCap) * maxTxShareInRft))
+        : rftCap;
+    const nonTxRft = rftRows.filter((r) => !isTxRow(r));
+    const txRft = rftRows.filter((r) => isTxRow(r));
+    const pickedTx = txRft.slice(0, txCap);
+    const nonTxBudget = Math.max(0, rftCap - pickedTx.length);
+    const pickedNonTx = nonTxRft.slice(0, nonTxBudget);
+    const mergedRft = [];
+    const maxR = Math.max(pickedNonTx.length, pickedTx.length);
+    for (let i = 0; i < maxR && mergedRft.length < rftCap; i++) {
+      if (i < pickedNonTx.length) mergedRft.push(pickedNonTx[i]);
+      if (i < pickedTx.length && mergedRft.length < rftCap) mergedRft.push(pickedTx[i]);
+    }
+    if (mergedRft.length < Math.min(rftCap, rftRows.length)) {
+      for (const extra of txRft.slice(pickedTx.length)) {
+        if (mergedRft.length >= rftCap) break;
+        mergedRft.push(extra);
+      }
+    }
+    balancedRftRows = mergedRft;
+  }
+
   const finalObjects = [];
-  const maxAll = Math.max(rftRows.length, multiPool.length);
+  const maxAll = Math.max(balancedRftRows.length, multiPool.length);
   for (let i = 0; i < maxAll; i++) {
-    if (i < rftRows.length) finalObjects.push(rftRows[i]);
+    if (i < balancedRftRows.length) finalObjects.push(balancedRftRows[i]);
     if (i < multiPool.length) finalObjects.push(multiPool[i]);
   }
 
@@ -392,7 +444,11 @@ export function buildGlimmerV5Mix({
   fs.writeFileSync(outPath, serializedLines.length ? `${serializedLines.join('\n')}\n` : '', 'utf8');
 
   if (!quiet) {
-    console.log(`  ✓ onpolicy_rft_bf    : ${String(rftRows.length).padStart(4)} rows (1-2 turn protocol/tx/converge)`);
+    console.log(
+      `  ✓ onpolicy_rft_bf    : ${String(balancedRftRows.length).padStart(4)} rows (1-2 turn protocol/tx/converge${
+        balancedRftRows.length < rftRows.length ? `; capped from ${rftRows.length} to match UT multi-turn mass` : ''
+      })`,
+    );
     console.log(`  ✓ ut_marginal_wins   : ${String(marginalUtRows.length).padStart(4)} rows (base FAIL -> v3 PASS, w=1.25)`);
     console.log(`  ✓ ut_breadth_reserve : ${String(easyReservePicked.length).padStart(4)} rows (concise <=${maxEasyUtTurns}t anchors, w=0.60; skipped ${totalEasySkipped} redundant easy rows)`);
     console.log(
@@ -406,7 +462,7 @@ export function buildGlimmerV5Mix({
   return {
     outPath,
     totalRows: serializedLines.length,
-    rftCount: rftRows.length,
+    rftCount: balancedRftRows.length,
     marginalUtCount: marginalUtRows.length,
     breadthReserveCount: easyReservePicked.length,
     totalEasySkipped,

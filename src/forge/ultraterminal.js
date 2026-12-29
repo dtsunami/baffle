@@ -29,6 +29,7 @@ import { executeBfBatch, formatBfResults } from '../harness/executor.js';
 import { BfIgnore, Sandbox } from '../harness/sandbox.js';
 import { Journal } from '../harness/journal.js';
 import { compactMessagesInPlace, detectPrematureStall, stripResidualThinkTags } from '../harness/loop.js';
+import { evaluateTurnCompletionGate } from '../harness/completion_gate.js';
 import { runBoostedTurn } from '../harness/boost.js';
 import { defaultGpuForModel, getModelSpec, resolveHfModelId } from '../baffle/model_specs.js';
 import { discoverLocalHfToken, ModalEphemeralManager, resolveModalRunner } from '../baffle/modal_ephemeral.js';
@@ -1305,44 +1306,57 @@ export async function evaluateSingleUtTask({
         break;
       }
 
-      // Clean up transient `[EMPTY_THINKING_TURN]`, `[PROTOCOL_ERROR]`, or `[STALL_NUDGE]` prompts once a clean turn lands
+      // Clean up transient `[EMPTY_THINKING_TURN]`, `[PROTOCOL_ERROR]`, `[STALL_NUDGE]`, or `[AUTO_CONTINUE]` prompts once a clean turn lands
+      const isUtTransientNudge = (t) =>
+        typeof t === 'string' &&
+        (t.startsWith('[EMPTY_THINKING_TURN]') ||
+          t.startsWith('[PROTOCOL_ERROR]') ||
+          t.startsWith('[STALL_NUDGE]') ||
+          t.startsWith('[AUTO_CONTINUE]'));
       if (
         messages.length >= 3 &&
         messages[messages.length - 3]?.role === 'assistant' &&
         messages[messages.length - 3]?.content?.[0]?.text === '(no output)' &&
         messages[messages.length - 2]?.role === 'user' &&
-        (messages[messages.length - 2]?.content?.[0]?.text?.startsWith('[EMPTY_THINKING_TURN]') ||
-          messages[messages.length - 2]?.content?.[0]?.text?.startsWith('[STALL_NUDGE]'))
+        isUtTransientNudge(messages[messages.length - 2]?.content?.[0]?.text)
       ) {
         messages.splice(messages.length - 3, 2);
       } else if (
         messages.length >= 2 &&
         messages[messages.length - 2]?.role === 'user' &&
-        (messages[messages.length - 2]?.content?.[0]?.text?.startsWith('[PROTOCOL_ERROR]') ||
-          messages[messages.length - 2]?.content?.[0]?.text?.startsWith('[STALL_NUDGE]'))
+        isUtTransientNudge(messages[messages.length - 2]?.content?.[0]?.text)
       ) {
         messages.splice(messages.length - 2, 1);
       }
 
       if (!extracted.ops || extracted.ops.length === 0) {
-        // Mirror `BaffleAgent` (`loop.js`) + terminal-task zero-action guard:
-        //   1. Catch premature stalls ("Let me inspect...", unfenced ops, empty turn).
-        //   2. On UltraTerminal tasks, a Turn-1 reply with 0 `bf_ops` (`!executedAnyOps`) has not inspected
-        //      or modified the sandbox at all (e.g. when a 75%-budget Pass-2 continuation wrote prose instead
-        //      of `bf_ops`) — nudge up to 2 times (disabling redundant re-thinking if CoT already ran long).
-        const stallReason =
-          detectPrematureStall(extracted.prose || cleanText, { afterObservation: executedAnyOps }) ||
-          (!executedAnyOps ? 'no bf_ops executed in sandbox yet' : null);
-        if (stallReason && nudges++ < 2) {
+        const stallReason = detectPrematureStall(extracted.prose || cleanText, {
+          afterObservation: executedAnyOps,
+        });
+        const utGate = evaluateTurnCompletionGate({
+          userGoal: instruction,
+          assistantText: extracted.prose || cleanText,
+          thinkingText: turnThink,
+          stallReason,
+          stepTurns: executedAnyOps ? Math.max(1, turns - 1) : 0,
+          mutatedFileCount: dirtySinceVerify ? 1 : 0,
+          dirtySinceVerify,
+          verifiedByShell: executedAnyOps && !dirtySinceVerify,
+          autoContinuesUsed: nudges,
+          maxAutoContinues: 2,
+          requireInitialOps: !executedAnyOps,
+        });
+        if (utGate.shouldContinue && nudges++ < 2) {
           if (turnThink.length >= 30_000) forceDisableThinkingNext = true;
           messages.push({
             role: 'user',
             content: [
               {
                 type: 'text',
-                text:
-                  `[STALL_NUDGE] Your turn ended without a \`\`\`bf_ops block (${stallReason}). ` +
-                  `Emit ONE valid \`\`\`bf_ops block now to inspect/modify the container workspace, or state your final conclusion only if all required task outputs are already written.`,
+                text: stallReason
+                  ? `[STALL_NUDGE] Your turn ended without a \`\`\`bf_ops block (${stallReason}). ` +
+                    `Emit ONE valid \`\`\`bf_ops block now to inspect/modify the container workspace, or state your final conclusion only if all required task outputs are already written.`
+                  : utGate.repromptText,
               },
             ],
           });

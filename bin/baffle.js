@@ -2832,8 +2832,60 @@ async function main() {
         await utMonSrv?.close().catch(() => {});
       }
     }
+    if (sub === 'speculator' || sub === 'completion-spec') {
+      const { harvestCompletionSpeculatorDataset } = await import('../src/forge/index.js');
+      const home = resolveBaffleHome();
+      const tail = rawArgv.slice(2);
+      if (tail.includes('-h') || tail.includes('--help')) {
+        process.stdout.write(
+          `Usage: baffle forge speculator [--out-dir <dir>] [--max-sessions <n>] [--dry-run] [--json]\n\n` +
+            `Mines ~/.baffle, ~/.davai, ~/.davag, ~/.blenderbot sessions + live auto-continue scenarios + UltraTerminal\n` +
+            `trajectories to train the 6-slot DFlash-style Discrete-Diffusion CompletionSpeculator (Solution A) and\n` +
+            `export contrastive premature-stop continuation pairs (dpo_continuation_onpolicy.jsonl).\n`,
+        );
+        return 0;
+      }
+      let outDir = path.join(home, 'forge_data');
+      let maxSessions = 500;
+      let dryRun = false;
+      let asJson = false;
+      for (let i = 0; i < tail.length; i++) {
+        const a = tail[i];
+        if ((a === '--out-dir' || a === '-o') && tail[i + 1]) outDir = path.resolve(tail[++i]);
+        else if (a === '--max-sessions' && tail[i + 1]) maxSessions = Math.max(1, Number(tail[++i]) || 500);
+        else if (a === '--dry-run' || a === '-n') dryRun = true;
+        else if (a === '--json') asJson = true;
+      }
+      const rep = harvestCompletionSpeculatorDataset({
+        baffleHome: home,
+        baffleRepoRoot: process.cwd(),
+        outDir,
+        maxSessions,
+        trainWeights: true,
+        writeFiles: !dryRun,
+      });
+      const { weights: _w, ...summary } = rep;
+      if (asJson) {
+        process.stdout.write(JSON.stringify(summary, null, 2) + '\n');
+      } else {
+        process.stdout.write(
+          `✓ Baffle 6-Slot Discrete-Diffusion CompletionSpeculator (${dryRun ? 'DRY RUN' : 'TRAINED'})\n` +
+            `  Sessions scanned      : ${rep.scannedSessions} across ${rep.rootsScanned.length} root(s)\n` +
+            `  Supervision rows      : ${rep.totalSpecRows} (CONTINUE=${rep.continueCount}, DONE=${rep.doneCount})\n` +
+            `  Premature-stop signals: ${rep.operatorPushbacksFound} operator pushback(s) · ${rep.dirtyPrematureStopsFound} unverified-edit/error stops\n` +
+            `  Contrastive DPO pairs : ${rep.dpoContinuationPairs}\n` +
+            `  Denoiser eval metrics : acc=${((rep.metrics?.accuracy || 0) * 100).toFixed(1)}% · F1(continue)=${((rep.metrics?.f1Continue || 0) * 100).toFixed(1)}%\n` +
+            (rep.writtenFiles
+              ? `  Weights saved         : ${rep.writtenFiles.weightsPath}\n` +
+                `  Dataset saved         : ${rep.writtenFiles.datasetPath}\n` +
+                (rep.dpoContinuationPairs > 0 ? `  Continuation DPO      : ${rep.writtenFiles.dpoPath}\n` : '')
+              : ''),
+        );
+      }
+      return 0;
+    }
     process.stderr.write(
-      'Usage: baffle forge <profiles | template | pathclear | dflash | bench | ut-bench | dataset [outDir] | ds1214-sft | validate [files...] | distill | rollout | cache | inspect | train | resume | merge | push | quantize | eval [A0|A1] | jobs | diag>\n',
+      'Usage: baffle forge <profiles | template | pathclear | dflash | speculator | bench | ut-bench | harvest | dataset [outDir] | ds1214-sft | validate [files...] | distill | rollout | cache | inspect | train | resume | merge | push | quantize | eval [A0|A1] | jobs | diag>\n',
     );
     return 2;
   }

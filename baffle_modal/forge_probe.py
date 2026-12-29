@@ -380,7 +380,11 @@ def run_probe(
                         attention_mask=inputs.get("attention_mask"),
                         **gen_kw,
                     )
-            completion = tokenizer.decode(gen[0][inputs["input_ids"].shape[1] :], skip_special_tokens=False)
+            prompt_tok_len = int(inputs["input_ids"].shape[1])
+            gen_ids = gen[0][prompt_tok_len:].detach().cpu()
+            del gen, inputs
+            completion = tokenizer.decode(gen_ids, skip_special_tokens=False)
+            del gen_ids
             visible_body, unclosed_think = _extract_post_cot_body(
                 completion,
                 thinking_prefilled=thinking_prefilled,

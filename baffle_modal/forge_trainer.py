@@ -1147,12 +1147,35 @@ _ZERO_MUTATION_REJECT_MARKERS: tuple[str, ...] = (
     "[STALL_NUDGE]",
     "[EMPTY_THINKING_TURN]",
 )
+_OBS_OP_HEADER_RE = re.compile(r"^\[\d+\]\s+([A-Za-z0-9_.-]+)\b(.*)$")
+_ZERO_MUTATION_FAILED_OPS = frozenset({"read", "list", "grep", "glob", "replace", "tx"})
+
+
+def _is_all_failed_zero_mutation_obs(obs: str) -> bool:
+    """Return True when a `bf_results` / `da_results` observation contains >=1 op result header and EVERY
+    op in the batch was a zero-mutation failure (`read`/`list`/`grep`/`glob`/`replace`/`tx` `FAILED`),
+    so SFT masks the failed path-guess assistant turn to `-100` while retaining causal recovery context.
+    """
+    if "```bf_results" not in obs and "```da_results" not in obs:
+        return False
+    op_headers = 0
+    for raw_ln in obs.splitlines():
+        m = _OBS_OP_HEADER_RE.match(raw_ln.strip())
+        if not m:
+            continue
+        op_headers += 1
+        op_name = m.group(1).lower()
+        rest = m.group(2).strip()
+        if op_name not in _ZERO_MUTATION_FAILED_OPS or not rest.startswith("FAILED"):
+            return False
+    return op_headers > 0
 
 
 def _find_rejected_assistant_turn_indices(row: dict[str, Any]) -> set[int]:
     """Identify 0-based assistant turn indices (`0 .. K-2`, never the final winning turn `K-1`) whose
-    immediately following user observation indicates a rejected/aborted protocol or path batch
-    (`BATCH REJECTED`, `[PROTOCOL_ERROR]`, `[STALL_NUDGE]`, `[EMPTY_THINKING_TURN]`).
+    immediately following user observation indicates a rejected/aborted protocol or zero-mutation failed batch
+    (`BATCH REJECTED`, `[PROTOCOL_ERROR]`, `[STALL_NUDGE]`, `[EMPTY_THINKING_TURN]`, or 100%-failed
+    zero-mutation `read`/`list`/`grep`/`glob`/`replace`/`tx` path guesses).
 
     Masking these spans to `labels = -100` under full-episode multi-turn SFT (`native_reasoning_field=True`)
     keeps the recovery observation in KV context while ensuring zero positive gradient reinforces
@@ -1171,7 +1194,7 @@ def _find_rejected_assistant_turn_indices(row: dict[str, Any]) -> set[int]:
             nxt = raw_msgs[i + 1]
             if isinstance(nxt, dict) and nxt.get("role") == "user":
                 obs = str(nxt.get("content") or "")
-                if any(marker in obs for marker in _ZERO_MUTATION_REJECT_MARKERS):
+                if any(marker in obs for marker in _ZERO_MUTATION_REJECT_MARKERS) or _is_all_failed_zero_mutation_obs(obs):
                     bad_indices.add(asst_ord)
         asst_ord += 1
     return bad_indices
@@ -1275,13 +1298,20 @@ def _compute_weighted_marginal_sft_loss(
     *,
     row_weight: Any = None,
     min_ce_margin: float = 0.18,
+    num_items_in_batch: Any = None,
+    n_valid_micro_tokens: int | None = None,
 ) -> Any:
     """Apply smooth marginality saturation + per-row turn-mass weight to SFT cross-entropy loss.
 
-    Once a trajectory's detached mean token NLL (`raw_loss`) is already well-mastered (`<= min_ce_margin`,
-    `0.18` nats ~= `83.5%` mean token probability), `sigmoid((loss - min_ce_margin) / tau)` smoothly
-    attenuates redundant gradient push so surgical fine-tuning on RL-calibrated checkpoints focuses on
-    genuinely surprising/marginal tokens without eroding deliberative RL priors.
+    CRITICAL (`num_items_in_batch` scaling invariance):
+      Under `gradient_accumulation_steps > 1`, HF `Trainer` / TRL passes `num_items_in_batch` (total
+      supervised tokens across ALL `G` micro-batches, e.g. `~20,000`) into `orig_compute_loss`, so
+      `raw_loss` equals `(microbatch_token_nll_sum / num_items_in_batch)` rather than the micro-batch's
+      per-token mean NLL. Comparing `raw_loss` directly against `min_ce_margin = 0.18` would attenuate
+      concise 1-turn RFT rows (`~350` tokens -> `raw_loss ~= 0.01`) by 7.5x while giving 20-turn rows
+      (`~7,000` tokens -> `raw_loss ~= 0.25`) full weight! Reconstructing true per-token mean NLL
+      `det_l = raw_loss * (num_items_in_batch / n_valid_micro_tokens)` makes the marginality gate
+      strictly length- and `grad_accum`-invariant.
     """
     import torch
 
@@ -1294,12 +1324,38 @@ def _compute_weighted_marginal_sft_loss(
         loss = loss * w_val.to(dtype=loss.dtype)
 
     if min_ce_margin and min_ce_margin > 0:
-        det_l = loss.detach().float() if row_weight is None else raw_loss.detach().float()
+        det_l = raw_loss.detach().float()
+        if num_items_in_batch is not None and n_valid_micro_tokens is not None and n_valid_micro_tokens > 0:
+            n_tot = float(
+                num_items_in_batch.detach().float().item()
+                if isinstance(num_items_in_batch, torch.Tensor)
+                else num_items_in_batch
+            )
+            if n_tot > 0:
+                det_l = det_l * (n_tot / float(n_valid_micro_tokens))
         tau = max(0.06, float(min_ce_margin) * 0.5)
         gate = torch.sigmoid((det_l - float(min_ce_margin)) / tau).to(device=loss.device, dtype=loss.dtype)
         loss = loss * gate
 
     return loss
+
+
+_SFT_COLLATOR_TENSOR_KEYS = frozenset(
+    {"input_ids", "attention_mask", "labels", "token_type_ids", "position_ids"}
+)
+
+
+def _count_valid_shifted_labels(labels: Any) -> int | None:
+    """Count non-`-100` target tokens in `labels` (using causal shift `labels[..., 1:]` for 2D batches)."""
+    import torch
+
+    if not isinstance(labels, torch.Tensor) or labels.numel() == 0:
+        return None
+    shifted = labels[..., 1:] if labels.ndim >= 2 and labels.shape[-1] > 1 else labels
+    cnt = int((shifted != -100).sum().item())
+    if cnt <= 0:
+        cnt = int((labels != -100).sum().item())
+    return cnt if cnt > 0 else None
 
 
 def _install_weighted_marginal_sft_loss(
@@ -1309,14 +1365,27 @@ def _install_weighted_marginal_sft_loss(
     min_ce_margin: float = 0.18,
 ) -> dict[str, Any]:
     """Attach per-row `sft_weight` routing + smooth SFT marginality gating onto `SFTTrainer` without
-    exposing extra keys to `model(**inputs)` or Unsloth's fused cross-entropy kernel.
+    exposing extra keys to `model(**inputs)` or letting `Trainer._remove_unused_columns` strip `sft_weight`.
     """
     import torch
 
     ds = getattr(sft_trainer, "train_dataset", None)
     if ds is not None and len(row_weights) == len(ds) and hasattr(ds, "add_column"):
+        # Prune raw text/metadata columns before disabling `remove_unused_columns` so `sft_weight`
+        # survives `get_train_dataloader()` without leaking string columns into `DataCollatorForSeq2Seq`.
+        if hasattr(ds, "remove_columns"):
+            stale_cols = [
+                c for c in ds.column_names if c not in _SFT_COLLATOR_TENSOR_KEYS and c != "sft_weight"
+            ]
+            if stale_cols:
+                ds = ds.remove_columns(stale_cols)
         if "sft_weight" not in ds.column_names:
-            sft_trainer.train_dataset = ds.add_column("sft_weight", [float(w) for w in row_weights])
+            ds = ds.add_column("sft_weight", [float(w) for w in row_weights])
+        sft_trainer.train_dataset = ds
+
+    tr_args = getattr(sft_trainer, "args", None)
+    if tr_args is not None and hasattr(tr_args, "remove_unused_columns"):
+        tr_args.remove_unused_columns = False
 
     orig_collator = getattr(sft_trainer, "data_collator", None)
     if callable(orig_collator):
@@ -1324,9 +1393,15 @@ def _install_weighted_marginal_sft_loss(
             ws: list[float] = []
             clean_feats: list[dict[str, Any]] = []
             for feat in features:
-                if isinstance(feat, dict) and "sft_weight" in feat:
-                    ws.append(float(feat["sft_weight"]))
-                    clean_feats.append({k: v for k, v in feat.items() if k != "sft_weight"})
+                if isinstance(feat, dict):
+                    ws.append(float(feat.get("sft_weight", 1.0)))
+                    clean_feats.append(
+                        {
+                            k: v
+                            for k, v in feat.items()
+                            if k != "sft_weight" and not isinstance(v, str)
+                        }
+                    )
                 else:
                     ws.append(1.0)
                     clean_feats.append(feat)
@@ -1341,13 +1416,29 @@ def _install_weighted_marginal_sft_loss(
 
     def _wrapped_sft_compute_loss(model_arg: Any, inputs: Any, *args: Any, **kwargs: Any) -> Any:
         w_t = inputs.pop("_baffle_sft_weight", None) if isinstance(inputs, dict) else None
+        n_micro = _count_valid_shifted_labels(inputs.get("labels")) if isinstance(inputs, dict) else None
+        num_items = kwargs.get("num_items_in_batch")
+        if num_items is None and len(args) >= 2:
+            num_items = args[1]
         ret_out = bool(kwargs.get("return_outputs", False))
         res = orig_compute_loss(model_arg, inputs, *args, **kwargs)
         if ret_out and isinstance(res, tuple):
             raw_l, outs = res[0], res[1]
-            adj_l = _compute_weighted_marginal_sft_loss(raw_l, row_weight=w_t, min_ce_margin=min_ce_margin)
+            adj_l = _compute_weighted_marginal_sft_loss(
+                raw_l,
+                row_weight=w_t,
+                min_ce_margin=min_ce_margin,
+                num_items_in_batch=num_items,
+                n_valid_micro_tokens=n_micro,
+            )
             return (adj_l, outs, *res[2:])
-        return _compute_weighted_marginal_sft_loss(res, row_weight=w_t, min_ce_margin=min_ce_margin)
+        return _compute_weighted_marginal_sft_loss(
+            res,
+            row_weight=w_t,
+            min_ce_margin=min_ce_margin,
+            num_items_in_batch=num_items,
+            n_valid_micro_tokens=n_micro,
+        )
 
     sft_trainer.compute_loss = _wrapped_sft_compute_loss
     return {"installed": True, "rows": len(row_weights), "minCeMargin": min_ce_margin}
@@ -4026,19 +4117,22 @@ def run_lora_training(
             #     Scores are a STRUCTURAL SUBSET of `src/forge/verifier.js`, so they read optimistically
             #     high vs. `baffle forge eval`; use them for TREND, not absolute protocol accuracy.
             if probe_every > 0 and cur_step > 0 and (cur_step % probe_every == 0):
+                import gc as _gc_probe
+
                 _was_training = model.training
+                _seen_cfgs: set[int] = set()
                 _cache_holders: list[tuple[Any, bool]] = []
-                for _ch in (
-                    model,
-                    getattr(model, "model", None),
-                    getattr(model, "base_model", None),
-                    getattr(getattr(model, "base_model", None), "model", None),
-                    getattr(getattr(getattr(model, "base_model", None), "model", None), "model", None),
-                ):
-                    _cfg = getattr(_ch, "config", None) if _ch is not None else None
-                    if _cfg is not None and hasattr(_cfg, "use_cache"):
-                        _cache_holders.append((_cfg, bool(_cfg.use_cache)))
-                        _cfg.use_cache = True
+                for _mod in model.modules():
+                    _cfg = getattr(_mod, "config", None)
+                    for _sub_cfg in (
+                        _cfg,
+                        getattr(_cfg, "text_config", None) if _cfg is not None else None,
+                        getattr(_cfg, "language_config", None) if _cfg is not None else None,
+                    ):
+                        if _sub_cfg is not None and id(_sub_cfg) not in _seen_cfgs and hasattr(_sub_cfg, "use_cache"):
+                            _seen_cfgs.add(id(_sub_cfg))
+                            _cache_holders.append((_sub_cfg, bool(_sub_cfg.use_cache)))
+                            _sub_cfg.use_cache = True
                 try:
                     torch.cuda.empty_cache()
                     model.eval()
@@ -4065,10 +4159,30 @@ def run_lora_training(
                         }
                     )
                 finally:
-                    for _cfg, _prev_uc in _cache_holders:
-                        _cfg.use_cache = _prev_uc
+                    # CRITICAL: Unsloth's patched `model.generate(...)` internally invokes `FastModel.for_inference(model)`,
+                    # which disables `gradient_checkpointing` across all decoder layers and flips `use_cache=True` on nested
+                    # VLM `language_model` modules (`70.88 GiB` -> `176.73 GiB` OOM on the very next training step!).
+                    # Explicitly restore `FastModel.for_training(...)` + layer gradient checkpointing + `use_cache=False`!
                     if _was_training:
+                        if not skip_unsloth and not used_hf_peft_fallback:
+                            try:
+                                FastModel.for_training(model, use_gradient_checkpointing="unsloth")
+                            except TypeError:
+                                FastModel.for_training(model)
+                        elif used_hf_peft_fallback:
+                            _enable_activation_checkpointing_any_arch(
+                                model,
+                                use_reentrant=bool(getattr(model, "_baffle_gc_reentrant", False)),
+                            )
                         model.train()
+                        for _mod in model.modules():
+                            if hasattr(_mod, "gradient_checkpointing") and isinstance(
+                                getattr(_mod, "gradient_checkpointing"), bool
+                            ):
+                                _mod.gradient_checkpointing = True
+                    for _cfg, _prev_uc in _cache_holders:
+                        _cfg.use_cache = False if _was_training else _prev_uc
+                    _gc_probe.collect()
                     torch.cuda.empty_cache()
 
             # 2. Pre-timeout safety guard: if within 15 minutes of Modal's 24h ceiling, stop & export cleanly!

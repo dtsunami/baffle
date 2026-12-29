@@ -510,7 +510,10 @@
   .editor-tab { font-family: var(--mono); font-size: 12px; padding: 5px 10px; border-radius: 7px 7px 0 0; border: 1px solid var(--border); background: var(--panel-2); color: var(--muted); cursor: pointer; }
   .editor-tab.active { color: var(--cyan); border-color: var(--cyan); background: var(--panel); }
   .file-preview { background: #050811; border: 1px solid var(--border); border-radius: 8px; padding: 14px; font-family: var(--mono); font-size: 12.5px; line-height: 1.55; max-height: calc(100vh - 320px); overflow: auto; white-space: pre; color: #cbd5e1; margin: 0; }
-  .modal-banner.collapsed .mb-meta, .modal-banner.collapsed .mb-cost, .modal-banner.collapsed .mb-queue { display: none; }
+  .modal-banner.collapsed .mb-meta, .modal-banner.collapsed .mb-queue { display: none; }
+  /* Collapsed strip always keeps accumulated cost + session time visible. */
+  .modal-banner .mb-time { color: var(--muted); font-weight: 600; white-space: nowrap; }
+  .modal-banner .mb-title, .modal-banner .mb-dot { cursor: pointer; }
   .modal-banner.collapsed .mb-actions > *:not(#mb-toggle) { display: none; }
   .modal-banner.collapsed { padding: 4px 18px; }
   .modal-banner.collapsed .mb-log { display: none !important; }
@@ -563,8 +566,9 @@
 
   <div class="modal-banner collapsed" id="modal-banner" data-state="stopped" role="status" aria-live="polite">
     <span class="mb-dot" id="mb-dot"></span>
-    <span class="mb-title" id="mb-title">Modal · detached</span>
+    <span class="mb-title" id="mb-title" title="Click to collapse / expand Modal banner">Modal · detached</span>
     <span class="mb-meta" id="mb-meta"></span>
+    <span class="mb-time" id="mb-time"></span>
     <span class="mb-cost" id="mb-cost"></span>
     <span class="mb-queue" id="mb-queue" style="display:none"></span>
     <span class="mb-actions">
@@ -2390,6 +2394,13 @@
       if (m.lastError) parts.push(String(m.lastError).slice(0, 120));
       meta.textContent = parts.join(' · ');
     }
+    const timeEl = $('mb-time');
+    if (timeEl) {
+      const elapsed = m.sessionElapsedSec ?? (state === 'spawning' ? m.spawnElapsedSec : m.uptimeSec);
+      timeEl.textContent = elapsed > 0
+        ? (state === 'spawning' ? `⏳ ${mbFmtClock(elapsed)}` : state === 'ready' ? `⏱ ${mbFmtClock(elapsed)}` : `⏱ last session ${mbFmtClock(elapsed)}`)
+        : '';
+    }
     const cost = $('mb-cost');
     if (cost) {
       const capTxt = m.costCapUsd ? ` / cap ${mbFmtUsd(m.costCapUsd)}` : '';
@@ -2439,8 +2450,11 @@
     if (m.state === 'ready') {
       m.uptimeSec = (m.uptimeSec || 0) + 1;
       m.idleSec = (m.idleSec || 0) + 1;
-      if (m.hourlyUsd) m.sessionCostUsd = Number((((m.uptimeSec + (m.spawnElapsedSec || 0)) / 3600) * m.hourlyUsd).toFixed(4));
     }
+    // Session time / cost accrue from the billable window (spawn start), not just uptime,
+    // so the 1s tick never drops the spawn phase from the accumulated cost.
+    m.sessionElapsedSec = (m.sessionElapsedSec || 0) + 1;
+    if (m.hourlyUsd) m.sessionCostUsd = Number(((m.sessionElapsedSec / 3600) * m.hourlyUsd).toFixed(4));
     mbRender(m, mbQueue);
   }
   mbCostTimer = setInterval(mbTick, 1000);
@@ -2490,6 +2504,12 @@
   }
   function toggleModalBanner() { setModalBannerCollapsed(!$('modal-banner')?.classList.contains('collapsed')); }
   $('mb-toggle')?.addEventListener('click', toggleModalBanner);
+  // Clicking the banner header (dot / title / time / cost) collapses or expands it;
+  // clicks inside the action controls (Spawn/Kill/cap/idle/Log) never toggle.
+  $('modal-banner')?.addEventListener('click', (ev) => {
+    if (ev.target.closest('.mb-actions')) return;
+    toggleModalBanner();
+  });
   // Default collapsed unless explicitly expanded; honour uiPrefs.compactBanner when present.
   try {
     const stored = localStorage.getItem('baffle-modal-banner-collapsed');

@@ -312,5 +312,124 @@ node .\baffle\bin\baffle.js -m muse-glimmer-1.5-30b --modal 1xb200 --lora muse_g
 node .\bin\baffle.js -m muse-glimmer-1.5-30b --modal 1xb200 --lora muse_glimmer_30b_bf_ops_v3 --web --open --name glimmerv3-trial1
 
 
- baffle --idle-kill 600 -m muse-glimmer-1.5-30b --modal 1xb200 --lora muse_glimmer_30b_bf_ops_v3 --web --open --name glimmerv3-vscode-sidebar3
+baffle --idle-kill 600 -m muse-glimmer-1.5-30b --modal 1xb200 --lora muse_glimmer_30b_bf_ops_v3 --web --open --name glimmerv3-vscode-sidebar3
+
+
+
+ ── powershell 
+   Next Steps
+   cd G:\dfstar\baffle
+
+   # 1. Preflight (0 steps): verifies Reasoning strength: 512., rank-32 BF16, template
+   node .\bin\baffle.js forge train -m muse-glimmer-1.5-30b --gpu 1xb200 --adapter muse_glimmer_30b_bf_ops_v7 --inspect-only
+
+   # 2. Fresh SFT from stock base (no --from-adapter/--resume). Omit --sft-file to use
+   #    default priority: sft_glimmer_v5_branch > sft_glimmer_v2_mix > sft_onpolicy_rft* > ut_sft_trajectories
+   node .\bin\baffle.js forge train -m muse-glimmer-1.5-30b --gpu 1xb200 --adapter muse_glimmer_30b_bf_ops_v7 --cot keep --effort xhigh --steps 64 --grad-accum 8 --lr 6e-6 --no-dpo --merge
+
+   # 3. Align DFlash-2 (k=15) drafter to the new adapter
+   node .\bin\baffle.js forge dflash train -m muse-glimmer-1.5-30b --gpu 1xb200 --lora muse_glimmer_30b_bf_ops_v7 --steps 120
+
+   # 4. Gate: det75, temp 0.3, solo — must beat stock 70.7% and v3 73.3% to promote
+   node .\bin\baffle.js forge ut-bench --config .\eval_sweep\ultraterminal\ut-glimmer-v2.yaml --lora muse_glimmer_30b_bf_ops_v7 --tag v7-fresh-t03
+   📎 artifact #2 [powershell] (15 lines · Ctrl+A or /copy 2)
+
+
+
+
+
+
+
+
+
+
+
+
+(.venv) PS G:\dfstar\baffle> node .\bin\baffle.js forge harvest --dry-run
+✓ Harvested daily-driver engineering scenarios from 354 session(s)
+  Recorded episodes   : 99 (+ 23 reconstructed from legacy transcripts)
+  Rollout tasks (t0+ff): 166 -> C:\Users\lostboy\.baffle\forge_data\workstyle_scenarios.jsonl
+  Workstyle SFT rows  : 91 -> C:\Users\lostboy\.baffle\forge_data\sft_workstyle.jsonl
+  Latest scenarios    :
+    • 5a1496fe:ep-0001 [gemini-4-carbon] files=88->3 turns=28 ✓test :: hey agent I would like to retry the glimmer1.5 sft train from base RL model
+    • 5a1496fe:ep-0002 [gemini-4-carbon] files=4->3 turns=16 ✓test :: [paste #1]
+    • 5a1496fe:ep-0003 [gemini-4-carbon] files=4->0 turns=1 :: [paste #2]
+    • 5a1496fe:ep-0004 [gemini-4-carbon] files=9->0 turns=4 :: [paste #3] hmm, is there a way to improve what are we missing, I think the thing I noticed during usage was that model o
+    • 09cfce2e:ep-0001 [meta-models/Muse-Glimmer-1.5-30B+muse_glimmer_30b_bf_ops_v3] files=0->0 turns=0 :: heya agent can you check the modal banner collapse? I want to click on the main modal button and have it collapse, it sh
+    • 09cfce2e:ep-0002 [meta-models/Muse-Glimmer-1.5-30B+muse_glimmer_30b_bf_ops_v3] files=4->4 turns=14 ✓test :: continue
+    • 09cfce2e:ep-0003 [meta-models/Muse-Glimmer-1.5-30B+muse_glimmer_30b_bf_ops_v3] files=9->0 turns=9 ✓test :: heya agent can you check the baffle forge for muse glimmer? I'm wondering if we should restart training from the baselin
+    • 09cfce2e:ep-0004 [meta-models/Muse-Glimmer-1.5-30B+muse_glimmer_30b_bf_ops_v3] files=2->0 turns=13 :: ok, can you also check the v3 traces are harvested 1st?
+(.venv) PS G:\dfstar\baffle>    node .\bin\baffle.js forge ut-bench `
+>>      --config .\eval_sweep\ultraterminal\ut-glimmer-v2.yaml `
+>>      --lora muse_glimmer_30b_bf_ops_v8 `
+>>      --tag v8-specgate-t03
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ ⚡ ⠧ Baffle Forge × UltraTerminal [det75 · v8-specgate-t03] · 1 model(s) · c=24                                                            ap-ZAVi2mynBNU4liOUwei3F6 · 11:26 │
+│ Target  : 1XB200 · meta-models/Muse-Glimmer-1.5-30B+muse_glimmer_30b_bf_ops_v8                                                                                               │
+│ Phase   : sampling batch completions  [░░░░░░░░░░░░░░░░░░] 0.0 tok/s (0 active)                                                                                              │
+│ Tasks   : [██████████████████████] 75/75 (100%) · Pass@1 72.0% (54/75) · Void 0                                                                                              │
+│   ✓ PASS  task_01194_8a60e8                termgrade_heldout    r=1.00  turns=12  out=27911tok                                                                               │
+│   ✓ PASS  kaggle_notebook__gargmanish_basic-machine-learning-with-cancer__b1__d1 seta_evolve_heldout  r=1.00  turns=30  out=25151tok                                         │
+│   ✓ PASS  kaggle_notebook__prashantverma13_house-rent-prediction-in-depth-analysis-models__b1__d1 seta_evolve_heldout  r=1.00  turns=14  out=15795tok                        │
+│   ✗ FAIL  kaggle_notebook__funxexcel_p2-logistic-regression-hyperparameter-tuning__b1__d1 seta_evolve_heldout  r=0.00  turns=28  out=25365tok                                │
+│   ✓ PASS  kaggle_notebook__casper6290_lung-cancer-prediction-98__b1__d1 seta_evolve_heldout  r=1.00  turns=19  out=24908tok                                                  │
+│   ✗ FAIL  task_09851_a967f8                termgrade_heldout    r=0.00  turns=18  out=22676tok                                                                               │
+│   ✓ PASS  task_01354_7ca1ba                termgrade_heldout    r=1.00  turns=28  out=50582tok [tx]                                                                          │
+│   ✗ FAIL  kaggle_notebook__ravivarmaodugu_insclaim-eda-modeling__b1__d1 seta_evolve_heldout  r=0.00  turns=30  out=18817tok                                                  │
+│                                                                                                                                                                              │
+│ ┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐ │
+│ │ [vllm] (APIServer pid=24) INFO 12-29 03:53:21 [metrics.py:136] SpecDecoding metrics: Mean acceptance length: 3.53, Accepted throughput: 56.00 tokens/s, Drafted through… │ │
+│ │ [vllm] (APIServer pid=24) INFO 12-29 03:53:31 [loggers.py:347] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 98.6 tokens/s, Running: 0 re… │ │
+│ │ [vllm] (APIServer pid=24) INFO 12-29 03:53:31 [metrics.py:136] SpecDecoding metrics: Mean acceptance length: 3.57, Accepted throughput: 70.99 tokens/s, Drafted through… │ │
+│ │ [vllm] (APIServer pid=24) INFO 12-29 03:53:41 [loggers.py:347] Engine 000: Avg prompt throughput: 147.7 tokens/s, Avg generation throughput: 5.8 tokens/s, Running: 0 r… │ │
+│ │ [vllm] (APIServer pid=24) INFO 12-29 03:53:41 [metrics.py:136] SpecDecoding metrics: Mean acceptance length: 4.07, Accepted throughput: 4.30 tokens/s, Drafted throughp… │ │
+│ │ [vllm] (APIServer pid=24) INFO 12-29 03:53:51 [loggers.py:347] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 req… │ │
+│ └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘ │
+│ [l] Hide Modal Logs (80) · [Ctrl+C / q] Safe Teardown & Exit                                                                                                                 │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ BAFFLE FORGE × ULTRATERMINAL — AIR-GAPPED OPEN-WEIGHT LEADERBOARD (bf_ops + CoW tx + block_network=True)                                 │
+├──────────────────────────────────────┬────────────────────┬──────────┬──────────┬──────────┬────────┬──────────┬────────┬────────────┤
+│ Model                                │ Tag                │ GPU      │ Det Pass │ Overall  │ Void % │ Med Turn │ OutTok │ GPU Cost   │
+├──────────────────────────────────────┼────────────────────┼──────────┼──────────┼──────────┼────────┼──────────┼────────┼────────────┤
+│ Muse-Glimmer-1.5-30B+muse_glimmer_30 │ v8-specgate-t03    │ 1xb200   │    72.0% │    72.0% │   0.0% │        8 │   8296 │      $1.41 │
+└──────────────────────────────────────┴────────────────────┴──────────┴──────────┴──────────┴────────┴──────────┴────────┴────────────┘
+(.venv) PS G:\dfstar\baffle>    node .\bin\baffle.js forge ut-bench `
+>>      --config .\eval_sweep\ultraterminal\ut-glimmer-v2.yaml `
+>>      --lora muse_glimmer_30b_bf_ops_v3 `
+>>      --tag v3-specgate-t03
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ ⚡ ⠦ Baffle Forge × UltraTerminal [det75 · v3-specgate-t03] · 1 model(s) · c=24                                                            ap-8GYmkd45agpfqzgNNZtqkS · 10:33 │
+│ Target  : 1XB200 · meta-models/Muse-Glimmer-1.5-30B+muse_glimmer_30b_bf_ops_v3                                                                                               │
+│ Phase   : sampling batch completions  [░░░░░░░░░░░░░░░░░░] 0.0 tok/s (0 active)                                                                                              │
+│ Tasks   : [██████████████████████] 75/75 (100%) · Pass@1 76.0% (57/75) · Void 0                                                                                              │
+│   ✗ FAIL  task_13783_5a4120                termgrade_heldout    r=0.00  turns=14  out=16245tok                                                                               │
+│   ✗ FAIL  kaggle_notebook__ravivarmaodugu_insclaim-eda-modeling__b1__d1 seta_evolve_heldout  r=0.00  turns=30  out=16937tok                                                  │
+│   ✓ PASS  task_01905_c7763b                termgrade_heldout    r=1.00  turns=20  out=25273tok                                                                               │
+│   ✓ PASS  kaggle_notebook__prashantverma13_house-rent-prediction-in-depth-analysis-models__b1__d1 seta_evolve_heldout  r=1.00  turns= 8  out=16851tok                        │
+│   ✓ PASS  task_01354_7ca1ba                termgrade_heldout    r=1.00  turns=18  out=35818tok                                                                               │
+│   ✗ FAIL  task_09851_a967f8                termgrade_heldout    r=0.00  turns=22  out=23766tok                                                                               │
+│   ✗ FAIL  0001_574_1574525_qa_2            smoldataenvs_eval    r=0.00  turns=23  out=31383tok                                                                               │
+│   ✓ PASS  kaggle_notebook__gargmanish_basic-machine-learning-with-cancer__b1__d1 seta_evolve_heldout  r=1.00  turns=30  out=27029tok [tx]                                    │
+│                                                                                                                                                                              │
+│ ┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐ │
+│ │ [vllm] (APIServer pid=24) INFO 12-29 04:05:29 [metrics.py:136] SpecDecoding metrics: Mean acceptance length: 3.08, Accepted throughput: 186.59 tokens/s, Drafted throug… │ │
+│ │ [vllm] (APIServer pid=24) INFO 12-29 04:05:39 [loggers.py:347] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 39.5 tokens/s, Running: 0 re… │ │
+│ │ [vllm] (APIServer pid=24) INFO 12-29 04:05:39 [metrics.py:136] SpecDecoding metrics: Mean acceptance length: 5.00, Accepted throughput: 31.59 tokens/s, Drafted through… │ │
+│ │ [vllm] (APIServer pid=24) INFO 12-29 04:05:49 [loggers.py:347] Engine 000: Avg prompt throughput: 444.2 tokens/s, Avg generation throughput: 102.0 tokens/s, Running: 0… │ │
+│ │ [vllm] (APIServer pid=24) INFO 12-29 04:05:49 [metrics.py:136] SpecDecoding metrics: Mean acceptance length: 2.98, Accepted throughput: 67.79 tokens/s, Drafted through… │ │
+│ │ [vllm] (APIServer pid=24) INFO 12-29 04:05:59 [loggers.py:347] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 req… │ │
+│ └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘ │
+│ [l] Hide Modal Logs (80) · [Ctrl+C / q] Safe Teardown & Exit                                                                                                                 │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ BAFFLE FORGE × ULTRATERMINAL — AIR-GAPPED OPEN-WEIGHT LEADERBOARD (bf_ops + CoW tx + block_network=True)                                 │
+├──────────────────────────────────────┬────────────────────┬──────────┬──────────┬──────────┬────────┬──────────┬────────┬────────────┤
+│ Model                                │ Tag                │ GPU      │ Det Pass │ Overall  │ Void % │ Med Turn │ OutTok │ GPU Cost   │
+├──────────────────────────────────────┼────────────────────┼──────────┼──────────┼──────────┼────────┼──────────┼────────┼────────────┤
+│ Muse-Glimmer-1.5-30B+muse_glimmer_30 │ v3-specgate-t03    │ 1xb200   │    76.0% │    76.0% │   0.0% │        8 │   9260 │      $1.30 │
+└──────────────────────────────────────┴────────────────────┴──────────┴──────────┴──────────┴────────┴──────────┴────────┴────────────┘
+(.venv) PS G:\dfstar\baffle> 
 

@@ -128,6 +128,18 @@ describe.skipIf(!hasPython)('forge_probe structural scorer', () => {
   });
 });
 
+describe('in-loop probe training-mode & gradient-checkpointing restoration guard', () => {
+  it('restores FastModel.for_training + gradient_checkpointing + nested use_cache=False after model.generate()', () => {
+    const trainerSrc = fs.readFileSync(
+      path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'baffle_modal', 'forge_trainer.py'),
+      'utf8',
+    );
+    expect(trainerSrc).toContain('FastModel.for_training(model, use_gradient_checkpointing="unsloth")');
+    expect(trainerSrc).toContain('_mod.gradient_checkpointing = True');
+    expect(trainerSrc).toContain('getattr(_cfg, "language_config", None)');
+  });
+});
+
 describe('summarizeForgeTelemetry probe aggregation', () => {
   it('aggregates probe events alongside sft/dpo ticks', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'baffle-probe-'));

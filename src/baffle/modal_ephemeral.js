@@ -884,6 +884,14 @@ export class ModalEphemeralManager {
     return Number(((secs / 3600) * this.hourlyUsd()).toFixed(4));
   }
 
+  /** Billable session duration (spawn start → now, or → despawn once stopped). */
+  sessionElapsedSec() {
+    const start = this._billableStartAt();
+    if (!start) return 0;
+    const end = this._billableEndAt || Date.now();
+    return Math.max(0, Math.floor((end - start) / 1000));
+  }
+
   /** Seconds since the last operator activity (turn / spawn). */
   idleSec() {
     if (this.activeTurns > 0) return 0;
@@ -988,6 +996,7 @@ export class ModalEphemeralManager {
           ? Math.max(0, Math.floor((Date.now() - this.spawnStartedAt) / 1000))
           : 0,
       uptimeSec: this.startedAt ? Math.round((Date.now() - this.startedAt) / 1000) : 0,
+      sessionElapsedSec: this.sessionElapsedSec(),
       idleKillSec: this.idleKillSec,
       idleSec: this.idleSec(),
       lastActivityAt: this.lastActivityAt,
