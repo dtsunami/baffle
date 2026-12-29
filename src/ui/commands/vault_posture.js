@@ -35,7 +35,119 @@ export async function handleVaultAndPostureCommand(cmdLower, rest, argStr, deps)
     case '/clear': {
       session.agent.messages = [];
       session.agent.cowBeams = [];
+      session.agent.pendingAttachments = [];
       push({ role: 'system', text: 'Cleared in-memory conversation context.' });
+      return true;
+    }
+
+    case '/image': {
+      const { clipboardImage, loadImage } = await import('../../context/media.js');
+      const os = await import('node:os');
+      const caps = session.agent.activeModalities();
+      if (!caps.images) {
+        push({
+          role: 'error',
+          text:
+            `Active model "${session.router.model}" does not accept image inputs. ` +
+            `Switch to Gemini (\`/model gemini:gemini-2.5-pro\`) or Muse Glimmer 1.5 (\`/modal spawn 1xb200 muse-glimmer-1.5-30b\`).`,
+        });
+        return true;
+      }
+      const rawPath = argStr.trim().replace(/^["']|["']$/g, '');
+      const img = rawPath ? loadImage(rawPath, session.sandbox) : clipboardImage(os.tmpdir());
+      if (!img) {
+        push({
+          role: 'error',
+          text: 'No image found on clipboard — copy an image first or pass a path: /image <path/to/file.png>',
+        });
+        return true;
+      }
+      const attached = session.agent.attachMedia(img, { emitEvent: true });
+      const kb = Math.max(1, Math.round((img.bytes || 0) / 1024));
+      push({
+        role: 'system',
+        text: attached.queued
+          ? `⏳ Queued image ${img.name} (${kb}KB, ~${img.tokens} tokens) — attaches to your next steer or prompt.`
+          : `🖼 Attached image ${img.name} (${kb}KB, ~${img.tokens} tokens).`,
+      });
+      return true;
+    }
+
+    case '/video': {
+      const { isYouTubeUrl, loadVideo } = await import('../../context/media.js');
+      const caps = session.agent.activeModalities();
+      if (!caps.video) {
+        push({
+          role: 'error',
+          text:
+            `Active model "${session.router.model}" does not accept video inputs. ` +
+            `Switch to Gemini (\`/model gemini:gemini-2.5-pro\`) or Muse Glimmer 1.5 (\`/modal spawn 1xb200 muse-glimmer-1.5-30b\`).`,
+        });
+        return true;
+      }
+      const rawPath = argStr.trim().replace(/^["']|["']$/g, '');
+      if (!rawPath) {
+        push({ role: 'error', text: 'Usage: /video <path/to/clip.mp4> (or /youtube <url> [minutes])' });
+        return true;
+      }
+      if (isYouTubeUrl(rawPath)) {
+        push({ role: 'info', text: 'Tip: use `/youtube <url> [minutes]` for YouTube URLs — forwarding automatically…' });
+        return handleVaultAndPostureCommand('/youtube', [rawPath], rawPath, deps);
+      }
+      const vid = loadVideo(rawPath, session.sandbox);
+      const attached = session.agent.attachMedia(vid, { emitEvent: true });
+      const mb = ((vid.bytes || 0) / 1024 / 1024).toFixed(1);
+      push({
+        role: 'system',
+        text: attached.queued
+          ? `⏳ Queued video ${vid.name} (${mb}MB, ~${vid.tokens} tokens) — attaches to your next steer or prompt.`
+          : `🎬 Attached video ${vid.name} (${mb}MB, ~${vid.tokens} tokens).`,
+      });
+      return true;
+    }
+
+    case '/youtube': {
+      const { isYouTubeUrl, youtubeRef } = await import('../../context/media.js');
+      const caps = session.agent.activeModalities();
+      if (!caps.video) {
+        push({
+          role: 'error',
+          text:
+            `Active model "${session.router.model}" does not accept video inputs. ` +
+            `Switch to Gemini (\`/model gemini:gemini-2.5-pro\`) or Muse Glimmer 1.5 (\`/modal spawn 1xb200 muse-glimmer-1.5-30b\`).`,
+        });
+        return true;
+      }
+      const [rawUrl, minsRaw] = argStr.trim().split(/\s+/);
+      if (!rawUrl) {
+        push({ role: 'error', text: 'Usage: /youtube <url> [minutes]' });
+        return true;
+      }
+      const cleanUrl = rawUrl.replace(/^["']|["']$/g, '');
+      if (!isYouTubeUrl(cleanUrl)) {
+        push({
+          role: 'error',
+          text: `"${cleanUrl}" is not a valid YouTube URL. Use /video <path> for local video files.`,
+        });
+        return true;
+      }
+      const yt = youtubeRef(cleanUrl, { minutes: minsRaw ? Number(minsRaw) : undefined });
+      const attached = session.agent.attachMedia(yt, { emitEvent: true });
+      const transportNote = caps.nativeYouTubeUrl
+        ? 'Gemini by-reference fileUri'
+        : 'local E2EE MP4 + screened captions on turn send';
+      const durNote = yt.assumed
+        ? `~${yt.tokens.toLocaleString()} tokens, assuming ${yt.minutes}m`
+        : `~${yt.tokens.toLocaleString()} tokens for ${yt.minutes}m`;
+      const safeDisplayUrl = session.sanitizer
+        ? session.sanitizer.hydrate(session.sanitizer.scrub(yt.uri), { includeVault: false })
+        : yt.uri;
+      push({
+        role: 'system',
+        text: attached.queued
+          ? `⏳ Queued YouTube ${safeDisplayUrl} (${durNote} · ${transportNote}) — attaches to your next steer or prompt.`
+          : `📺 Attached YouTube ${safeDisplayUrl} (${durNote} · ${transportNote}).`,
+      });
       return true;
     }
 
@@ -932,6 +1044,7 @@ export async function handleVaultAndPostureCommand(cmdLower, rest, argStr, deps)
         roDirs: session.cfg.roDirs,
         provider: session.router.name,
         model: session.router.model,
+        modalities: session.agent.activeModalities(),
         contextWindowTokens: analyzeSessionContext(session).windowTokens,
         maxModelLen: session.cfg.maxModelLen ?? null,
         envProfile: session.cfg.envProfile || 'default',

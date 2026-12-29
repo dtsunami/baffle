@@ -363,6 +363,9 @@ export const SOVEREIGN_MODEL_PROFILES = {
     promptPrefillsThink: false,
     supportsEnableThinking: true,
     supportsReasoningEffort: true,
+    supportsImages: true,
+    supportsVideo: true,
+    inputModalities: ['text', 'image', 'video'],
     knowledgeCutoff: '2026-02-28',
     strengths:
       '76.0% UltraTerminal det75 ($1.47 on 1xB200, 759 tok/s w/ DFlash-2 k=15 @ temp=0.3) · 74.1% DeepSWE v1.1 · 65.0% AutomationBench · 1.3% Siren AgentDojo attack pass@5',
@@ -685,6 +688,56 @@ export function resolveContextWindowTokens({ cfg = null, router = null, modalMan
  * and honors live provider token calibration (`charsPerToken`, ~2.6–2.9 on dense code/JSON vs ~3.6 on prose)
  * so 1M-context sessions compact cleanly around ~800k tokens instead of running uncompacted into 1,000,000.
  */
+/**
+ * Determine multimodal input capabilities (`images`, `video`, `nativeYouTubeUrl`) for a
+ * `(provider, model)` route so TUI, Web GUI, and wire adapters enforce crisp capability gates.
+ */
+export function resolveModelModalities({ provider = '', model = '', modalManager = null } = {}) {
+  const prov = String(provider || '').trim().toLowerCase();
+  const effModel = String(
+    (prov.startsWith('modal-e2ee') && modalManager?.model) ? modalManager.model : model || '',
+  ).trim();
+  const lowModel = effModel.toLowerCase();
+  const spec = effModel ? getModelSpec(effModel) : null;
+
+  if (prov === 'gemini' || /^gemini-/i.test(lowModel)) {
+    return {
+      images: true,
+      video: true,
+      nativeYouTubeUrl: true,
+    };
+  }
+
+  if (spec?.supportsVideo || lowModel.includes('muse-glimmer') || lowModel.includes('glimmer-1.5')) {
+    return {
+      images: true,
+      video: true,
+      nativeYouTubeUrl: false, // Resolved locally to MP4 frames + screened captions before E2EE upload
+    };
+  }
+
+  if (
+    spec?.supportsImages ||
+    prov === 'anthropic' ||
+    prov === 'openai' ||
+    prov === 'grok' ||
+    (prov === 'openrouter' && !isSovereignOpenWeightModel(effModel)) ||
+    /claude|gpt-4|gpt-5|o1|o3|o4|grok-(?:2-vision|3|4)|gemma-(?:3|4)|vl\b|vision|pixtral|llava/i.test(lowModel)
+  ) {
+    return {
+      images: true,
+      video: false,
+      nativeYouTubeUrl: false,
+    };
+  }
+
+  return {
+    images: false,
+    video: false,
+    nativeYouTubeUrl: false,
+  };
+}
+
 export function resolveMaxContextChars({
   cfg = null,
   router = null,

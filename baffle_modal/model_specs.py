@@ -194,6 +194,10 @@ class ModelFamilySpec:
     # `1xB300` / `2xB200`, while `90` unlocks 30B+DFlash2 (`~61 GiB` combined) on `1xB200` / `1xH200` / `RTX-PRO-6000`!
     speculative_min_vram_gib: int = 180
     disable_multimodal_images: bool = False
+    # Explicit JSON `--limit-mm-per-prompt` cap for natively multimodal perception-encoder models
+    # (e.g. `Muse-Glimmer-1.5-30B` 1.8B ViT-G/14 supports both `<|patch|>` images & `<|video|>` video inputs).
+    multimodal_limits_json: str | None = None
+    freeze_vision_tower_in_lora: bool = False
     default_ctx_140g: int = 131072
     default_ctx_75g: int = 65536
     default_ctx_small: int = 32768
@@ -657,7 +661,9 @@ FAMILY_SPECS: dict[str, ModelFamilySpec] = {
         speculative_method="dflash",
         speculative_num_tokens=15,
         speculative_min_vram_gib=90,
-        disable_multimodal_images=True,
+        disable_multimodal_images=False,
+        multimodal_limits_json='{"image":8,"video":2}',
+        freeze_vision_tower_in_lora=True,
         default_ctx_140g=262144,
         default_ctx_75g=131072,
         default_ctx_small=65536,

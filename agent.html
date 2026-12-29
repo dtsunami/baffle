@@ -989,9 +989,13 @@
         <button class="mode-pill" data-mode="shell" title="Run shell command in sandbox ($sh)">$ Shell</button>
         <button class="mode-pill" data-mode="tx" title="Run Code Mode JS snippet (tx)">tx JS</button>
       </div>
-      <textarea id="composer" placeholder="Ask Baffle, paste multi-line snippets ([paste #1]), type / for commands, or prefix ! while streaming to interrupt-steer… (Enter to send, Shift+Enter newline)"></textarea>
+      <textarea id="composer" placeholder="Ask Baffle, drop/paste images or video, use @file / @youtube-url / [paste #1], type / for commands, or prefix ! to interrupt-steer…"></textarea>
+      <input type="file" id="media-file-input" accept="image/png,image/jpeg,image/gif,image/webp,video/mp4,video/webm,video/quicktime,video/mpeg,video/x-matroska" multiple style="display:none;" />
       <div style="display:flex;flex-direction:column;gap:5px;">
-        <button class="primary" id="btn-send" style="flex:1;padding:0 16px;">Send ↵</button>
+        <div style="display:flex;gap:5px;flex:1;">
+          <button id="btn-attach-media" title="Attach image or video file (or use /youtube &lt;url&gt;, /image, /video, drag-and-drop, or paste screenshot)" style="padding:0 10px;">📎</button>
+          <button class="primary" id="btn-send" style="flex:1;padding:0 16px;">Send ↵</button>
+        </div>
         <button class="danger" id="btn-cancel" style="display:none;">⏹ Cancel</button>
       </div>
     </div>
@@ -1010,6 +1014,9 @@
     ['/think auto', 'uncapped <think> reasoning budget'],
     ['/think 2k', 'cap <think> phase at 2,048 tokens'],
     ['/think off', 'disable <think> phase (act on token 1)'],
+    ['/image ', 'attach an image path (or clipboard image) for Gemini / Glimmer 1.5'],
+    ['/video ', 'attach a local video path for Gemini / Muse Glimmer 1.5'],
+    ['/youtube ', 'attach a YouTube video URL [minutes] (Gemini & Muse Glimmer 1.5)'],
     ['/act', 'cut active <think> stream & act immediately'],
     ['/nudge', 'nudge the model to act or continue (mid-turn or idle)'],
     ['/compact', 'evict older op results outside protected tail'],
@@ -1892,9 +1899,66 @@
   const comp = $('composer');
   const popup = $('slash-popup');
 
-  // Capture multi-line pastes in Prompt mode as `[paste #N]` sentinels (works identically for prompts & steers!)
+  async function uploadBrowserMediaFiles(fileList) {
+    const files = Array.from(fileList || []).filter((f) => f && /^(?:image|video)\//i.test(f.type || '') || /\.(?:png|jpe?g|gif|webp|mp4|webm|mov|mpeg|mpg|avi|mkv)$/i.test(f.name || ''));
+    if (!files.length) return false;
+    for (const file of files) {
+      $('hud-status').textContent = `📎 Uploading ${file.name} (${(file.size / 1024 / 1024).toFixed(2)} MB)…`;
+      try {
+        const dataUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(new Error(`Failed reading ${file.name}`));
+          reader.readAsDataURL(file);
+        });
+        const r = await api('/api/agent/media', {
+          name: file.name,
+          mediaType: file.type || '',
+          dataBase64: dataUrl,
+        });
+        if (!r.ok) {
+          appendMsg('error', r.error || `Failed to attach ${file.name}`);
+          $('hud-status').textContent = `✗ ${r.error || 'Media attachment rejected'}`;
+        } else {
+          $('hud-status').textContent = `✓ Attached ${r.name} (~${(r.tokens || 0).toLocaleString()} tok)${r.queued ? ' — queued for next turn' : ''}`;
+          refreshState();
+        }
+      } catch (err) {
+        appendMsg('error', String(err?.message || err));
+      }
+    }
+    return true;
+  }
+
+  $('btn-attach-media').onclick = () => $('media-file-input')?.click();
+  $('media-file-input').onchange = async (ev) => {
+    await uploadBrowserMediaFiles(ev.target.files);
+    ev.target.value = '';
+  };
+
+  comp.addEventListener('dragover', (e) => {
+    if (e.dataTransfer?.types?.includes('Files')) e.preventDefault();
+  });
+  comp.addEventListener('drop', async (e) => {
+    if (e.dataTransfer?.files?.length) {
+      e.preventDefault();
+      await uploadBrowserMediaFiles(e.dataTransfer.files);
+    }
+  });
+
+  // Capture clipboard screenshots & multi-line pastes in Prompt mode (works identically for prompts & steers!)
   comp.addEventListener('paste', async (e) => {
     if (composerMode !== 'prompt') return;
+    const items = Array.from(e.clipboardData?.items || []);
+    const mediaFiles = items
+      .filter((it) => it.kind === 'file' && /^(?:image|video)\//i.test(it.type || ''))
+      .map((it) => it.getAsFile())
+      .filter(Boolean);
+    if (mediaFiles.length > 0) {
+      e.preventDefault();
+      await uploadBrowserMediaFiles(mediaFiles);
+      return;
+    }
     const clip = e.clipboardData?.getData('text/plain') || '';
     if (!clip || clip.length <= 1 || !/[\r\n]/.test(clip.replace(/[\r\n]+$/, ''))) return;
     e.preventDefault();
@@ -2050,6 +2114,11 @@
         : '🏷️ Session tab name cleared ("baffle")';
     } else if (d.event === 'agent_paste') {
       appendMsg('paste', d.text || '', `${d.lines || 0} lines · redacted`, d);
+    } else if (d.event === 'agent_attachment') {
+      const icon = d.kind === 'youtube' ? '📺' : d.kind === 'video' ? '🎬' : '🖼';
+      appendMsg('system', `${icon} Attached ${d.label || d.name || d.kind} (~${Number(d.tokens || 0).toLocaleString()} tok)`, d.kind || 'media');
+    } else if (d.event === 'agent_attachment_warning') {
+      appendMsg('error', `⚠ ${d.message}`);
     } else if (d.event === 'agent_user') {
       appendMsg('user', d.text, d.kind || '');
     } else if (d.event === 'agent_turn_start') {

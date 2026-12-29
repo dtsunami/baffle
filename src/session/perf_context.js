@@ -46,9 +46,19 @@ export function summarizeSessionContextMeter(session) {
   const cal = agent?.tokenCalibration || null;
   const cpt = cal?.charsPerToken || null;
   let totalChars = (agent?.systemPrompt || '').length;
+  let mediaTokens = 0;
   const msgs = agent?.messages || [];
   for (let i = 0; i < msgs.length; i++) {
-    totalChars += msgs[i]?.content?.[0]?.text?.length || 0;
+    const m = msgs[i];
+    if (m?._kind === 'media') {
+      mediaTokens += Number(m._mediaTokens) || 0;
+    } else if (Array.isArray(m?.content)) {
+      for (let j = 0; j < m.content.length; j++) {
+        const p = m.content[j];
+        if (typeof p?.text === 'string') totalChars += p.text.length;
+        else if (p?.type === 'image' || p?.type === 'video') mediaTokens += Number(p.tokens) || 0;
+      }
+    }
   }
   let totalTokens;
   if (cal?.lastContextTokens && cal.lastMeasuredChars > 0) {
@@ -57,9 +67,12 @@ export function summarizeSessionContextMeter(session) {
       deltaChars >= 0
         ? estimateTokensFromChars(deltaChars, cpt)
         : -estimateTokensFromChars(-deltaChars, cpt);
-    totalTokens = Math.max(estimateTokensFromChars(totalChars, cpt), cal.lastContextTokens + deltaToks);
+    totalTokens = Math.max(
+      estimateTokensFromChars(totalChars, cpt) + mediaTokens,
+      cal.lastContextTokens + deltaToks,
+    );
   } else {
-    totalTokens = estimateTokensFromChars(totalChars, cpt);
+    totalTokens = estimateTokensFromChars(totalChars, cpt) + mediaTokens;
   }
   const windowTokens = resolveContextWindowTokens(session);
   const usagePct = windowTokens > 0 ? +((totalTokens / windowTokens) * 100).toFixed(1) : 0;
@@ -82,6 +95,7 @@ export function analyzeSessionContext(session) {
     system: { count: 1, chars: sysChars, tokens: sysTokens },
     user: { count: 0, chars: 0, tokens: 0 },
     paste: { count: 0, chars: 0, tokens: 0 },
+    media: { count: 0, chars: 0, tokens: 0 },
     assistant: { count: 0, chars: 0, tokens: 0 },
     bf_results: { count: 0, chars: 0, tokens: 0 },
     operator_tx: { count: 0, chars: 0, tokens: 0 },
@@ -89,9 +103,34 @@ export function analyzeSessionContext(session) {
 
   const segments = [];
   (agent?.messages || []).forEach((m, idx) => {
-    const txt = m.content?.[0]?.text || '';
+    if (m._kind === 'media') {
+      const mToks = Number(m._mediaTokens) || Number(m.content?.[0]?.tokens) || 0;
+      const mLabel = String(m._mediaLabel || m.content?.[0]?.name || m._mediaKind || 'media attachment');
+      buckets.media.count++;
+      buckets.media.tokens += mToks;
+      segments.push({
+        index: idx + 1,
+        role: m.role,
+        kind: 'media',
+        mediaKind: m._mediaKind || 'media',
+        chars: 0,
+        tokens: mToks,
+        pinned: Boolean(m._pinned),
+        preview: `[${mLabel}]`,
+      });
+      return;
+    }
+    const txt = Array.isArray(m.content)
+      ? m.content.map((p) => (typeof p?.text === 'string' ? p.text : '')).filter(Boolean).join('\n')
+      : '';
     const chars = txt.length;
-    const tokens = estimateTokensFromChars(chars, cpt);
+    const extraMediaToks = Array.isArray(m.content)
+      ? m.content.reduce(
+          (acc, p) => acc + (p?.type === 'image' || p?.type === 'video' ? Number(p.tokens) || 0 : 0),
+          0,
+        )
+      : 0;
+    const tokens = estimateTokensFromChars(chars, cpt) + extraMediaToks;
     const head = chars > 240 ? txt.slice(0, 240) : txt;
     let kind = m.role === 'assistant' ? 'assistant' : 'user';
     if (m.role === 'user') {
@@ -214,13 +253,24 @@ export function dropContextSegment(session, indexOneBased) {
   if (!Array.isArray(msgs) || idx < 0 || idx >= msgs.length) return { ok: false, freedTokens: 0 };
   const m = msgs[idx];
   if (m._pinned) return { ok: false, reason: 'segment is pinned', freedTokens: 0 };
+  const wasMedia = m._kind === 'media';
+  const prevMediaTokens = wasMedia ? Number(m._mediaTokens) || 0 : 0;
   const oldTxt = m.content?.[0]?.text || '';
-  const stub = `[segment #${idx + 1} (${m.role}) dropped by operator via /context]`;
-  if (oldTxt === stub) return { ok: false, reason: 'already dropped', freedTokens: 0 };
+  const stub = `[segment #${idx + 1} (${wasMedia ? m._mediaKind || 'media' : m.role}) dropped by operator via /context]`;
+  if (!wasMedia && oldTxt === stub) return { ok: false, reason: 'already dropped', freedTokens: 0 };
   const freedChars = Math.max(0, oldTxt.length - stub.length);
+  if (wasMedia) {
+    delete m._kind;
+    delete m._mediaTokens;
+    delete m._mediaBytes;
+  }
   m.content = [{ type: 'text', text: stub }];
   session?.agent?.logEvent?.('segment-dropped', { index: idx, role: m.role });
-  return { ok: true, freedChars, freedTokens: estimateTokens('x'.repeat(freedChars)) };
+  return {
+    ok: true,
+    freedChars,
+    freedTokens: prevMediaTokens > 0 ? prevMediaTokens : estimateTokens('x'.repeat(freedChars)),
+  };
 }
 
 /**

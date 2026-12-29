@@ -675,11 +675,38 @@ function renderMuseGlimmerPreview({ messages = [], kwargs = {}, addGenerationPro
   pushSeg(sysParts.join('\n\n'), 'system', false);
   pushSeg('<|eot|>', 'special', false, 'End of turn (id=200008)');
 
+  const escMuse = (val) =>
+    String(val ?? '')
+      .replace(/<\|/g, '< |')
+      .replace(/<image>/g, '< image>')
+      .replace(/<video>/g, '< video>');
+  const renderMuseBody = (content) => {
+    if (typeof content === 'string') return escMuse(content);
+    if (!Array.isArray(content)) return '';
+    return content
+      .map((part) => {
+        if (typeof part === 'string') return escMuse(part);
+        if (!part || typeof part !== 'object') return '';
+        const pt = String(part.type || '');
+        if (['image', 'input_image', 'image_url'].includes(pt)) return '<|patch|>';
+        if (['video', 'input_video', 'video_url'].includes(pt)) return '<|video|>';
+        if (['text', 'input_text', 'output_text'].includes(pt)) return escMuse(part.text || '');
+        return '';
+      })
+      .join('');
+  };
+  const rawMuseText = (content) => {
+    if (typeof content === 'string') return content;
+    if (!Array.isArray(content)) return '';
+    return content.map((p) => (typeof p === 'string' ? p : typeof p?.text === 'string' ? p.text : '')).join('');
+  };
+
   rest.forEach((m, idx) => {
-    const body = typeof m.content === 'string' ? m.content : '';
+    const body = renderMuseBody(m.content);
+    const plainTxt = rawMuseText(m.content);
     if (m.role === 'user') {
       pushSeg('<|start|>user<|message|>', 'special', false);
-      pushSeg(body, isBaffleObsText(body) ? 'observation' : 'user', false);
+      pushSeg(body, isBaffleObsText(plainTxt) ? 'observation' : 'user', false);
       if (useTail && idx === lastUserIdx) {
         const lAttr = turnLens ? ` lens="${turnLens}"` : '';
         pushSeg(
@@ -694,7 +721,7 @@ function renderMuseGlimmerPreview({ messages = [], kwargs = {}, addGenerationPro
       const supervised = !m.wo_eos;
       if (keepCot && m.reasoning_content) {
         pushSeg('<|start|>assistant to=self<|message|>', 'special', supervised);
-        pushSeg(m.reasoning_content, 'cot', supervised);
+        pushSeg(escMuse(m.reasoning_content), 'cot', supervised);
         pushSeg('<|eom|>', 'special', supervised);
       }
       pushSeg('<|start|>assistant to=user<|message|>', 'special', supervised);

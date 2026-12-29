@@ -79,6 +79,35 @@ describe('doctor: actionable states', () => {
     }
   });
 
+  it('probes yt-dlp with --version (or python -m yt_dlp --version fallback) rather than single-dash -version', async () => {
+    const iso = isolatedHome();
+    try {
+      const seen = [];
+      const strictYtDlpProbe = (name, opts = {}) => {
+        const args = opts.args || ['-version'];
+        seen.push([name, args]);
+        if (name === 'yt-dlp') return args[0] === '--version';
+        if (name === 'ffmpeg') return true;
+        return false;
+      };
+      const rep = await report(iso, { binProbe: strictYtDlpProbe });
+      const mm = byId(rep, 'multimodal');
+      expect(mm.status).toBe('ok');
+      expect(mm.detail).toContain('yt-dlp=yes');
+      expect(seen).toContainEqual(['yt-dlp', ['--version']]);
+
+      const pyFallbackRep = await report(iso, {
+        binProbe: (name, opts = {}) =>
+          (name === 'python' || name === 'python3') &&
+          Array.isArray(opts.args) &&
+          opts.args.join(' ') === '-m yt_dlp --version',
+      });
+      expect(byId(pyFallbackRep, 'multimodal').status).toBe('ok');
+    } finally {
+      iso.dispose();
+    }
+  });
+
   it('fails on a nonexistent workspace and marks the report not ok', async () => {
     const iso = isolatedHome();
     try {

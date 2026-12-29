@@ -1159,7 +1159,7 @@ def _is_all_failed_zero_mutation_obs(obs: str) -> bool:
     if "```bf_results" not in obs and "```da_results" not in obs:
         return False
     op_headers = 0
-    for raw_ln in obs.splitlines():
+    for raw_ln in obs.split("\n"):
         m = _OBS_OP_HEADER_RE.match(raw_ln.strip())
         if not m:
             continue
@@ -3769,9 +3769,11 @@ def run_lora_training(
 
             if family_spec.family == "deepseek_frontier":
                 peft_targets: str | list[str] = resolve_deepseek_v41_lora_targets(model)
-            elif getattr(family_spec, "disable_multimodal_images", False):
-                # Scope PEFT strictly to language-backbone projections (excluding ViT/vision_tower/projector modules)
-                # on VLM-wrapped checkpoints like `MuseGlimmerForConditionalGeneration` so vLLM text-only LoRA loads cleanly!
+            elif getattr(family_spec, "disable_multimodal_images", False) or getattr(
+                family_spec, "freeze_vision_tower_in_lora", False
+            ):
+                # Scope PEFT strictly to language-backbone projections (excluding frozen ViT-G/14 perception/projector modules)
+                # on VLM-wrapped checkpoints like `MuseGlimmerForConditionalGeneration` so vLLM `--enable-lora` loads cleanly!
                 allowed_leaves = set(matched_targets or QWEN_LORA_TARGETS)
                 vision_exclude = ("vision_tower", "vision_model", "visual", "multi_modal_projector", "mm_projector", "perception")
                 lang_full_names = [

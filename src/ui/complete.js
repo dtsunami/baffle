@@ -32,6 +32,9 @@ export const SLASH_COMMANDS = [
   { cmd: '/compact', desc: 'manual context compaction trigger' },
   { cmd: '/tps', desc: 'interactive TTFT, tok/s & context trend pane', subs: ['pane', 'table'] },
   { cmd: '/vllm', desc: 'live Modal vLLM monitor: tok/s, TTFT, spec acceptance, params & logs', subs: ['pane', 'engine', 'spec', 'params', 'logs'] },
+  { cmd: '/image', desc: 'attach an image file or clipboard screenshot (Gemini & Muse Glimmer 1.5)' },
+  { cmd: '/video', desc: 'attach a local video file (Gemini & Muse Glimmer 1.5)' },
+  { cmd: '/youtube', desc: 'attach a YouTube video URL [minutes] (Gemini & Muse Glimmer 1.5)' },
   { cmd: '/artifacts', desc: 'inspect, copy or save fenced code artifacts' },
   { cmd: '/copy', desc: 'copy artifact #N (or latest) to clipboard' },
   { cmd: '/save', desc: 'save artifact #N to a sandbox path' },
@@ -179,12 +182,13 @@ export function completeInput(value, cursor, session = {}, opts = {}) {
 
   const before = value.slice(0, cursor);
 
-  // `/save <n> <path>` or `/save <path>` filesystem completion
-  if (/^\/save\s+/i.test(before)) {
+  // `/save <n> <path>`, `/image <path>`, or `/video <path>` filesystem completion
+  if (/^\/(?:save|image|video)\s+/i.test(before)) {
     const tailMatch = before.match(/(\S*)$/);
     const partial = tailMatch ? tailMatch[1] : '';
     const tokenStart = cursor - partial.length;
-    if (!/^\d+$/.test(partial)) {
+    const isSaveIndex = /^\/save\s+/i.test(before) && /^\d+$/.test(partial);
+    if (!isSaveIndex) {
       const res = completePathCandidates(partial, session?.sandbox, { cwd, trailingSpace: false });
       if (res) return buildResult(value, [tokenStart, cursor], res);
     }

@@ -159,6 +159,8 @@ vllm_nightly_image = (
         "\"nvidia-cuda-nvcc>=13.0\" \"nvidia-cuda-crt>=13.0\" \"nvidia-nvvm>=13.0\" \"nvidia-cuda-cccl>=13.0\" && "
         "ln -sfn /usr/local/cuda-13.0 /usr/local/cuda"
     )
+    # Lightweight headless video/image decoding (`opencv` + `pillow`) for `Muse-Glimmer-1.5-30B` ViT-G/14 `<|video|>` & `<|patch|>` inputs
+    .run_commands("uv pip install --system \"opencv-python-headless>=4.10.0\" \"pillow>=10.0.0\"")
     .add_local_python_source("baffle_modal")
 )
 

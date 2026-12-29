@@ -55,6 +55,7 @@ import { ModelPane, KeyPane, EnvPane } from './ConfigPanes.js';
 import { HighlightedInput } from './highlight.js';
 import { renderMarkdown } from './markdown.js';
 import { stripBfOpsForDisplay } from '../harness/parser.js';
+import { extractMediaRefs } from '../context/media.js';
 import { colors, glyphs } from './theme.js';
 
 /** Coalesce streaming token deltas to ~30fps so fast SSE bursts never saturate Ink/V8 on the main thread. */
@@ -161,7 +162,14 @@ function loadResumedScrollback(session) {
       } catch {
         continue;
       }
-      if (ev.type === 'paste') {
+      if (ev.type === 'attachment') {
+        const icon = ev.kind === 'youtube' ? '📺' : ev.kind === 'video' ? '🎬' : '🖼';
+        items.push({
+          id: nextId++,
+          role: 'info',
+          text: `  ${icon} [attached ${hyd(ev.label || ev.name || ev.kind)} · ~${Number(ev.tokens || 0).toLocaleString()} tok]`,
+        });
+      } else if (ev.type === 'paste') {
         const pNum = Number(ev.n) || 1;
         const body = String(ev.redactedText ?? ev.text ?? '').replace(/^\[paste\s*#\d+\]\r?\n?/i, '');
         const pLines = Number(ev.lines) || (body ? body.split(/\r?\n/).length : 0);
@@ -573,6 +581,20 @@ export function App({ session, initialInput, modalAutoSpawn }) {
         text: entry.redactedText,
       });
     };
+    const onAttachmentCommitted = (meta) => {
+      const icon = meta.kind === 'youtube' ? '📺' : meta.kind === 'video' ? '🎬' : '🖼';
+      const label = sanitizer.hydrate(String(meta.label || meta.name || meta.kind), { includeVault: false });
+      push({
+        role: 'dim',
+        text: `  ${icon} [attached ${label} · ~${Number(meta.tokens || 0).toLocaleString()} tokens]`,
+      });
+    };
+    const onAttachmentWarning = ({ message }) => {
+      push({
+        role: 'info',
+        text: `  ⚠ ${sanitizer.hydrate(String(message || ''), { includeVault: false })}`,
+      });
+    };
     const onError = ({ message }) => {
       throughput?.endTurn();
       throughput?.endOps();
@@ -600,6 +622,8 @@ export function App({ session, initialInput, modalAutoSpawn }) {
     agent.on('turn-preempted', onTurnPreempted);
     agent.on('artifact', onArtifact);
     agent.on('paste', onPasteCommitted);
+    agent.on('attachment', onAttachmentCommitted);
+    agent.on('attachment-warning', onAttachmentWarning);
     agent.on('ops-parsed', onOpsParsed);
     agent.on('ops-result', onOpsResult);
     agent.on('tx-queued', onTxQueued);
@@ -626,6 +650,8 @@ export function App({ session, initialInput, modalAutoSpawn }) {
       agent.off('turn-preempted', onTurnPreempted);
       agent.off('artifact', onArtifact);
       agent.off('paste', onPasteCommitted);
+      agent.off('attachment', onAttachmentCommitted);
+      agent.off('attachment-warning', onAttachmentWarning);
       agent.off('ops-parsed', onOpsParsed);
       agent.off('ops-result', onOpsResult);
       agent.off('tx-queued', onTxQueued);
@@ -876,7 +902,8 @@ export function App({ session, initialInput, modalAutoSpawn }) {
         return;
       }
 
-      const scrubbed = sanitizer.scrub(promptWithSentinels);
+      const wirePreviewInput = extractMediaRefs(promptWithSentinels, session.sandbox).text;
+      const scrubbed = sanitizer.scrub(wirePreviewInput);
       push({
         role: 'user',
         text:

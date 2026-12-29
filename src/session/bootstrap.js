@@ -43,6 +43,13 @@ import { StatutoryEmailChannel } from '../channels/email/statutory.js';
 import { ManeuverEngine } from '../maneuvers/engine.js';
 import { createProviderAdapter, DEFAULT_MODELS } from '../providers/index.js';
 import { Pastes } from '../context/pastes.js';
+import {
+  clearResolvedYouTubeCache,
+  isYouTubeUrl,
+  loadImage,
+  loadVideo,
+  youtubeRef,
+} from '../context/media.js';
 import { Artifacts } from '../context/artifacts.js';
 import { ThroughputTracker } from '../ui/throughput.js';
 import { PromptHistory } from './history.js';
@@ -373,6 +380,10 @@ export async function createBaffleSession(opts = {}) {
   }
 
   const sanitizer = new SentinelSanitizer({ level: cfg.obfuscate, vault });
+  cfg.sanitizer = sanitizer;
+  if (typeof opts.youtubeResolver === 'function') {
+    cfg.youtubeResolver = opts.youtubeResolver;
+  }
   const keymap = new SessionKeymap({ sessionDir, sessionId, vault });
   const audit = new AuditChain({ sessionDir, sanitizer });
   const flight = new FlightRecorder({
@@ -468,6 +479,10 @@ export async function createBaffleSession(opts = {}) {
     defaultGpu: effModalGpu,
     vault,
   });
+  modalManager.sanitizer = sanitizer;
+  if (typeof opts.youtubeResolver === 'function') {
+    modalManager.youtubeResolver = opts.youtubeResolver;
+  }
   const overrideMaxLen =
     cfg.maxModelLen || parseMaxModelLen(opts.overrides?.BAFFLE_MAX_MODEL_LEN) || 0;
   if (Number.isInteger(overrideMaxLen) && overrideMaxLen >= 4096) {
@@ -734,7 +749,13 @@ export async function createBaffleSession(opts = {}) {
     const appendRoleMerged = (role, text, extra = null) => {
       if (!text) return;
       const prev = agent.messages[agent.messages.length - 1];
-      if (prev && prev.role === role && prev._kind !== 'paste') {
+      if (
+        prev &&
+        prev.role === role &&
+        prev._kind !== 'paste' &&
+        prev._kind !== 'media' &&
+        prev.content?.[0]?.type === 'text'
+      ) {
         prev.content[0].text = `${prev.content[0].text}\n\n${text}`;
         if (extra?._thinking) {
           prev._thinking = prev._thinking ? `${prev._thinking}\n\n${extra._thinking}` : extra._thinking;
@@ -782,6 +803,79 @@ export async function createBaffleSession(opts = {}) {
             _pasteLines: lineCount,
             content: [{ type: 'text', text: segText }],
           });
+        } else if (ev.type === 'attachment' && ev.kind) {
+          if (ev.kind === 'youtube' && ev.uri) {
+            const hydratedUri = vault.unlocked
+              ? sanitizer.hydrate(String(ev.uri), { includeVault: false })
+              : String(ev.uri);
+            let part;
+            if (isYouTubeUrl(hydratedUri)) {
+              const yt = youtubeRef(hydratedUri, {
+                minutes: ev.assumed ? undefined : Number(ev.minutes),
+              });
+              part = {
+                type: 'video',
+                kind: 'youtube',
+                uri: ev.uri,
+                videoId: yt.videoId,
+                minutes: yt.minutes,
+                assumed: yt.assumed,
+                tokens: yt.tokens,
+                name: ev.uri,
+              };
+            } else {
+              part = {
+                type: 'video',
+                kind: 'youtube',
+                uri: ev.uri,
+                minutes: Number(ev.minutes) || 10,
+                assumed: Boolean(ev.assumed),
+                tokens: Number(ev.tokens) || 177_000,
+                name: ev.uri,
+              };
+            }
+            agent.messages.push({
+              role: 'user',
+              _kind: 'media',
+              _mediaKind: 'youtube',
+              _mediaLabel: ev.label || `youtube ${ev.uri}`,
+              _mediaTokens: part.tokens,
+              _mediaBytes: 0,
+              content: [part],
+            });
+          } else if ((ev.kind === 'image' || ev.kind === 'video') && ev.sourcePath) {
+            const hydratedPath = sanitizer.hydrate(String(ev.sourcePath), { includeVault: false });
+            try {
+              const loaded =
+                ev.kind === 'image'
+                  ? loadImage(hydratedPath, sandbox)
+                  : loadVideo(hydratedPath, sandbox);
+              agent.messages.push({
+                role: 'user',
+                _kind: 'media',
+                _mediaKind: ev.kind,
+                _mediaLabel: ev.label || `${ev.kind} ${ev.name || ev.sourcePath}`,
+                _mediaTokens: loaded.tokens,
+                _mediaBytes: loaded.bytes,
+                content: [
+                  {
+                    type: ev.kind,
+                    kind: ev.kind,
+                    mediaType: loaded.mediaType,
+                    data: loaded.data,
+                    bytes: loaded.bytes,
+                    tokens: loaded.tokens,
+                    name: ev.name || ev.sourcePath,
+                  },
+                ],
+              });
+            } catch {
+              appendRoleMerged(
+                'user',
+                `[prior ${ev.kind} attachment (${ev.name || ev.sourcePath}) no longer present on disk]`,
+              );
+            }
+          }
         } else if (ev.type === 'session-name' && typeof ev.name === 'string' && !opts.name) {
           setSessionName(ev.name, { source: 'resume', silent: true });
         } else if (ev.type === 'user' && ev.text) {
@@ -927,6 +1021,8 @@ export async function createBaffleSession(opts = {}) {
     if (agent.txState) {
       for (const k of Object.keys(agent.txState)) delete agent.txState[k];
     }
+    agent.pendingAttachments = [];
+    clearResolvedYouTubeCache();
     phoneUnlock.dispose();
     sanitizer.wipe();
     vault.wipe();

@@ -850,6 +850,23 @@ export async function startMonitorServer({
             text: entry.redactedText ?? entry.text ?? '',
           });
         };
+        const onAttachment = (meta) => {
+          broadcast({
+            event: 'agent_attachment',
+            kind: meta.kind,
+            label: hyd(meta.label || meta.name || meta.kind),
+            name: hyd(meta.name || ''),
+            tokens: meta.tokens || 0,
+            bytes: meta.bytes || 0,
+            minutes: meta.minutes,
+          });
+        };
+        const onAttachmentWarning = ({ message }) => {
+          broadcast({
+            event: 'agent_attachment_warning',
+            message: hyd(message || ''),
+          });
+        };
         const onTurnEnd = ({ text, thinking, ttftMs, durationMs, tps }) => {
           if (!hasTuiListener()) {
             sess.throughput?.applyTiming({ ttftMs, durationMs });
@@ -918,6 +935,8 @@ export async function startMonitorServer({
         ag.on('ops-result', onOpsResult);
         ag.on('artifact', onArtifact);
         ag.on('paste', onPaste);
+        ag.on('attachment', onAttachment);
+        ag.on('attachment-warning', onAttachmentWarning);
         ag.on('turn-end', onTurnEnd);
         ag.on('turn-preempted', onTurnPreempted);
         ag.on('tx-applied', onTxApplied);
@@ -935,6 +954,8 @@ export async function startMonitorServer({
           ag.off('ops-result', onOpsResult);
           ag.off('artifact', onArtifact);
           ag.off('paste', onPaste);
+          ag.off('attachment', onAttachment);
+          ag.off('attachment-warning', onAttachmentWarning);
           ag.off('turn-end', onTurnEnd);
           ag.off('turn-preempted', onTurnPreempted);
           ag.off('tx-applied', onTxApplied);
@@ -2738,6 +2759,13 @@ export async function startMonitorServer({
                     text: rawBody,
                     meta: `${pLines} lines · redacted`,
                   });
+                } else if (ev.type === 'attachment') {
+                  const icon = ev.kind === 'youtube' ? '📺' : ev.kind === 'video' ? '🎬' : '🖼';
+                  transcriptItems.push({
+                    role: 'system',
+                    text: `${icon} Attached ${hyd(ev.label || ev.name || ev.kind)} (~${Number(ev.tokens || 0).toLocaleString()} tok)`,
+                    meta: ev.kind || 'media',
+                  });
                 } else if (ev.type === 'user' && ev.text) {
                   transcriptItems.push({ role: 'user', text: hyd(ev.text), meta: 'prompt' });
                 } else if (ev.type === 'steered' && ev.text) {
@@ -2805,6 +2833,8 @@ export async function startMonitorServer({
             inThinking: Boolean(session.agent?.inThinkingPhase),
             provider: session.router?.name || '',
             model: session.router?.model || '',
+            modalities: session.agent?.activeModalities ? session.agent.activeModalities() : { images: false, video: false, nativeYouTubeUrl: false },
+            pendingAttachments: (session.agent?.pendingAttachments || []).length,
             vaultUnlocked: Boolean(session.vault?.unlocked),
             revealActive,
             revealUntil: session.revealUntil || 0,
@@ -2890,6 +2920,119 @@ export async function startMonitorServer({
             sentinel: cap.sentinel,
             placeholder: cap.placeholder,
             redactedText: cap.redactedText,
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/agent/media') {
+        if (!session) {
+          res.writeHead(400, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'No active session' }));
+          return;
+        }
+        // Allow up to 28 MB JSON envelope for 18 MB base64 video / 10 MB image uploads
+        const body = await readJsonBody(req, 28 * 1024 * 1024);
+        const { buildMediaFromBase64, isYouTubeUrl, loadImage, loadVideo, youtubeRef } = await import('../context/media.js');
+        const caps = session.agent.activeModalities();
+
+        let item;
+        if (body.youtubeUrl || (body.url && isYouTubeUrl(body.url))) {
+          if (!caps.video) {
+            res.writeHead(400, { 'content-type': MIME['.json'] });
+            res.end(
+              JSON.stringify({
+                ok: false,
+                error: `Active model "${session.router.model}" does not accept video inputs — switch to Gemini or Muse Glimmer 1.5.`,
+              }),
+            );
+            return;
+          }
+          item = youtubeRef(body.youtubeUrl || body.url, {
+            minutes: body.minutes ? Number(body.minutes) : undefined,
+          });
+        } else if (body.path) {
+          const pStr = String(body.path).trim();
+          const isVid = /\.(?:mp4|mpeg|mpg|mov|avi|webm|wmv|3gp|flv|mkv)$/i.test(pStr);
+          if (isVid && !caps.video) {
+            res.writeHead(400, { 'content-type': MIME['.json'] });
+            res.end(
+              JSON.stringify({
+                ok: false,
+                error: `Active model "${session.router.model}" does not accept video inputs — switch to Gemini or Muse Glimmer 1.5.`,
+              }),
+            );
+            return;
+          }
+          if (!isVid && !caps.images) {
+            res.writeHead(400, { 'content-type': MIME['.json'] });
+            res.end(
+              JSON.stringify({
+                ok: false,
+                error: `Active model "${session.router.model}" does not accept image inputs — switch to Gemini or Muse Glimmer 1.5.`,
+              }),
+            );
+            return;
+          }
+          item = isVid ? loadVideo(pStr, session.sandbox) : loadImage(pStr, session.sandbox);
+        } else if (body.dataBase64 || body.data) {
+          item = buildMediaFromBase64({
+            name: body.name || 'attachment',
+            mediaType: body.mediaType || '',
+            dataBase64: body.dataBase64 || body.data,
+          });
+          if (item.kind === 'video' && !caps.video) {
+            res.writeHead(400, { 'content-type': MIME['.json'] });
+            res.end(
+              JSON.stringify({
+                ok: false,
+                error: `Active model "${session.router.model}" does not accept video inputs — switch to Gemini or Muse Glimmer 1.5.`,
+              }),
+            );
+            return;
+          }
+          if (item.kind === 'image' && !caps.images) {
+            res.writeHead(400, { 'content-type': MIME['.json'] });
+            res.end(
+              JSON.stringify({
+                ok: false,
+                error: `Active model "${session.router.model}" does not accept image inputs — switch to Gemini or Muse Glimmer 1.5.`,
+              }),
+            );
+            return;
+          }
+        } else {
+          res.writeHead(400, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'Supply dataBase64, youtubeUrl, or sandbox path' }));
+          return;
+        }
+
+        const attached = session.agent.attachMedia(item, { emitEvent: true });
+        const hydLabel = session.sanitizer
+          ? session.sanitizer.hydrate(
+              String(attached.attachment?.label || attached.attachment?.name || item.name),
+              { includeVault: false },
+            )
+          : String(attached.attachment?.label || item.name);
+        if (attached.queued) {
+          broadcast({
+            event: 'agent_attachment',
+            kind: item.kind,
+            label: `${hydLabel} (queued)`,
+            tokens: item.tokens,
+            queued: true,
+          });
+        }
+        res.writeHead(200, { 'content-type': MIME['.json'] });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            queued: attached.queued,
+            kind: item.kind,
+            name: hydLabel,
+            tokens: item.tokens,
+            bytes: item.bytes || 0,
+            minutes: item.minutes,
           }),
         );
         return;
@@ -2983,9 +3126,11 @@ export async function startMonitorServer({
           session.pastes && typeof session.pastes.consume === 'function'
             ? session.pastes.consume(text, { sanitizer: session.sanitizer })
             : { text, pastes: [] };
+        const { extractMediaRefs: extractWebMediaRefs } = await import('../context/media.js');
+        const extractedDisplayText = extractWebMediaRefs(consumedPrompt.text, session.sandbox).text;
         const cleanDisplay = session.sanitizer
-          ? session.sanitizer.hydrate(session.sanitizer.scrub(consumedPrompt.text), { includeVault: false })
-          : consumedPrompt.text;
+          ? session.sanitizer.hydrate(session.sanitizer.scrub(extractedDisplayText), { includeVault: false })
+          : extractedDisplayText;
         broadcast({ event: 'agent_user', text: cleanDisplay, kind: 'prompt' });
         session.webEvents?.emit('transcript', { role: 'user', text: `[web] ${cleanDisplay}` });
         session.agent.run(consumedPrompt.text, { pastes: consumedPrompt.pastes }).catch((err) => {

@@ -28,7 +28,13 @@ import {
 } from './completion_gate.js';
 import { isVerificationShellCommand } from '../session/scenario_recorder.js';
 import { isTransientStreamError } from '../providers/watchdog.js';
-import { resolveMaxContextChars } from '../baffle/model_specs.js';
+import { resolveMaxContextChars, resolveModelModalities } from '../baffle/model_specs.js';
+import {
+  extractMediaRefs,
+  loadImage,
+  loadVideo,
+  youtubeRef,
+} from '../context/media.js';
 
 const MAX_STEPS = 48;
 const MAX_REPAIRS = 2;
@@ -450,6 +456,8 @@ export class BaffleAgent extends EventEmitter {
     this.perfTurns = [];
     /** Persistent Copy-on-Write runner-up beams across Multi-Trunk KV-Forest boost steps. */
     this.cowBeams = [];
+    /** Media attachments (`/image`, `/video`, `/youtube`, or Web GUI uploads) queued before next turn/steer. */
+    this.pendingAttachments = [];
     this._activeTurnAbort = null;
     this._inThinkingPhase = false;
     this._preemptReason = null;
@@ -463,9 +471,220 @@ export class BaffleAgent extends EventEmitter {
   totalPromptChars() {
     let sum = (this.systemPrompt || '').length;
     for (const m of this.messages) {
-      sum += m?.content?.[0]?.text?.length || 0;
+      if (Array.isArray(m?.content)) {
+        for (const p of m.content) {
+          if (typeof p?.text === 'string') sum += p.text.length;
+        }
+      }
     }
     return sum;
+  }
+
+  /**
+   * Resolve multimodal capabilities (`images`, `video`, `nativeYouTubeUrl`) of the active route,
+   * including an actively spawning or ready E2EE Modal worker.
+   */
+  activeModalities() {
+    const modalMgr = this.router?.modalManager || null;
+    if (modalMgr && (modalMgr.isReady?.() || modalMgr.state === 'spawning')) {
+      return resolveModelModalities({
+        provider: 'modal-e2ee',
+        model: modalMgr.model,
+        modalManager: modalMgr,
+      });
+    }
+    const adapter = this.router?.pickAdapter ? this.router.pickAdapter({ isFollowUpStep: false }) : null;
+    return resolveModelModalities({
+      provider: adapter?.name || this.router?.name || this.cfg?.provider || '',
+      model: adapter?.model || this.router?.model || this.cfg?.model || '',
+      modalManager: modalMgr,
+    });
+  }
+
+  /**
+   * Commit structured image, local video, or YouTube attachments onto `this.messages` and
+   * log metadata-only `attachment` events (raw base64 bytes NEVER touch `transcript.jsonl`).
+   */
+  commitMediaAttachments(attachments = [], { emitEvent = true } = {}) {
+    const committed = [];
+    for (const raw of attachments) {
+      if (!raw) continue;
+      const kind = raw.kind || (raw.uri ? 'youtube' : raw.mediaType?.startsWith('video/') ? 'video' : 'image');
+      let part;
+      let label;
+      if (kind === 'youtube') {
+        const safeUri = this.sanitizer ? this.sanitizer.scrub(String(raw.uri || '')) : String(raw.uri || '');
+        label = raw.label
+          ? this.sanitizer
+            ? this.sanitizer.scrub(String(raw.label))
+            : String(raw.label)
+          : `youtube ${safeUri}`;
+        part = {
+          type: 'video',
+          kind: 'youtube',
+          uri: safeUri,
+          ...(raw.videoId ? { videoId: raw.videoId } : {}),
+          minutes: Number(raw.minutes) || 10,
+          assumed: Boolean(raw.assumed),
+          tokens: Number(raw.tokens) || 0,
+          name: safeUri,
+        };
+      } else if (kind === 'video') {
+        const safeName = this.sanitizer
+          ? this.sanitizer.scrub(String(raw.name || 'video.mp4'))
+          : String(raw.name || 'video.mp4');
+        const bytes = Number(raw.bytes) || 0;
+        const mb = (bytes / 1024 / 1024).toFixed(1);
+        label = raw.label
+          ? this.sanitizer
+            ? this.sanitizer.scrub(String(raw.label))
+            : String(raw.label)
+          : `video ${safeName} (${mb}MB)`;
+        part = {
+          type: 'video',
+          kind: 'video',
+          mediaType: raw.mediaType || 'video/mp4',
+          data: raw.data,
+          bytes,
+          tokens: Number(raw.tokens) || 0,
+          name: safeName,
+        };
+      } else {
+        const safeName = this.sanitizer
+          ? this.sanitizer.scrub(String(raw.name || 'image.png'))
+          : String(raw.name || 'image.png');
+        const bytes = Number(raw.bytes) || 0;
+        const kb = Math.max(1, Math.round(bytes / 1024));
+        label = raw.label
+          ? this.sanitizer
+            ? this.sanitizer.scrub(String(raw.label))
+            : String(raw.label)
+          : `image ${safeName} (${kb}KB)`;
+        part = {
+          type: 'image',
+          kind: 'image',
+          mediaType: raw.mediaType || 'image/png',
+          data: raw.data,
+          bytes,
+          tokens: Number(raw.tokens) || 0,
+          name: safeName,
+        };
+      }
+
+      this.messages.push({
+        role: 'user',
+        _kind: 'media',
+        _mediaKind: kind,
+        _mediaLabel: label,
+        _mediaTokens: part.tokens,
+        _mediaBytes: part.bytes || 0,
+        content: [part],
+      });
+
+      const meta = {
+        kind,
+        label,
+        name: part.name,
+        ...(part.mediaType ? { mediaType: part.mediaType } : {}),
+        ...(part.bytes ? { bytes: part.bytes } : {}),
+        ...(part.uri ? { uri: part.uri, minutes: part.minutes, assumed: part.assumed } : {}),
+        ...(raw.sourcePath
+          ? {
+              sourcePath: this.sanitizer
+                ? this.sanitizer.scrub(String(raw.sourcePath))
+                : String(raw.sourcePath),
+            }
+          : {}),
+        tokens: part.tokens,
+      };
+      this.logEvent?.('attachment', meta);
+      if (emitEvent) this.emit('attachment', meta);
+      committed.push(meta);
+    }
+    if (committed.length > 0) {
+      void this.#persistKeymap();
+    }
+    return committed;
+  }
+
+  /**
+   * Attach media immediately when idle, or queue for the next prompt / steer boundary when busy.
+   */
+  attachMedia(item, { queueOnly = false, emitEvent = true } = {}) {
+    if (!item) return { queued: false, attachment: null };
+    if (this.busy || queueOnly) {
+      this.pendingAttachments.push(item);
+      const safeName = this.sanitizer
+        ? this.sanitizer.scrub(String(item.uri || item.name || 'attachment'))
+        : String(item.uri || item.name || 'attachment');
+      const queuedMeta = {
+        kind: item.kind || (item.uri ? 'youtube' : 'image'),
+        name: safeName,
+        tokens: Number(item.tokens) || 0,
+        bytes: Number(item.bytes) || 0,
+        minutes: item.minutes,
+        assumed: item.assumed,
+        queuedCount: this.pendingAttachments.length,
+      };
+      if (emitEvent) this.emit('attachment-queued', queuedMeta);
+      return { queued: true, attachment: queuedMeta };
+    }
+    const [committed] = this.commitMediaAttachments([item], { emitEvent });
+    return { queued: false, attachment: committed || null };
+  }
+
+  #extractInlineMedia(rawText) {
+    if (!rawText || typeof rawText !== 'string' || !rawText.includes('@')) {
+      return { text: String(rawText ?? ''), media: [] };
+    }
+    const extracted = extractMediaRefs(rawText, this.sandbox);
+    const media = [];
+    if (!extracted.images.length && !extracted.videos.length && !extracted.youtube.length) {
+      return { text: extracted.text, media };
+    }
+    const caps = this.activeModalities();
+    const activeModelLabel = this.router?.model || this.cfg?.model || 'active model';
+
+    for (const imgPath of extracted.images) {
+      if (!caps.images) {
+        const msg = `${activeModelLabel} does not accept image inputs — ${imgPath} was not attached (switch to Gemini or Muse Glimmer 1.5).`;
+        this.emit('attachment-warning', { kind: 'image', ref: imgPath, message: msg });
+        continue;
+      }
+      try {
+        media.push(loadImage(imgPath, this.sandbox));
+      } catch (err) {
+        this.emit('attachment-warning', { kind: 'image', ref: imgPath, message: err.message });
+      }
+    }
+
+    for (const ytUrl of extracted.youtube) {
+      if (!caps.video) {
+        const msg = `${activeModelLabel} does not accept video inputs — ${ytUrl} was not attached (switch to Gemini or \`/modal spawn 1xb200 muse-glimmer-1.5-30b\`).`;
+        this.emit('attachment-warning', { kind: 'youtube', ref: ytUrl, message: msg });
+        continue;
+      }
+      try {
+        media.push(youtubeRef(ytUrl));
+      } catch (err) {
+        this.emit('attachment-warning', { kind: 'youtube', ref: ytUrl, message: err.message });
+      }
+    }
+
+    for (const vidPath of extracted.videos) {
+      if (!caps.video) {
+        const msg = `${activeModelLabel} does not accept video inputs — ${vidPath} was not attached (switch to Gemini or \`/modal spawn 1xb200 muse-glimmer-1.5-30b\`).`;
+        this.emit('attachment-warning', { kind: 'video', ref: vidPath, message: msg });
+        continue;
+      }
+      try {
+        media.push(loadVideo(vidPath, this.sandbox));
+      } catch (err) {
+        this.emit('attachment-warning', { kind: 'video', ref: vidPath, message: err.message });
+      }
+    }
+
+    return { text: extracted.text, media };
   }
 
   notePromptTokenUsage(contextTokens) {
@@ -514,13 +733,20 @@ export class BaffleAgent extends EventEmitter {
     return committed;
   }
 
-  steer(text, { interrupt = false, pastes = null } = {}) {
+  steer(text, { interrupt = false, pastes = null, media = null } = {}) {
     const consumed = Array.isArray(pastes)
       ? { text, pastes }
       : this.pastes && typeof this.pastes.consume === 'function'
         ? this.pastes.consume(text, { sanitizer: this.sanitizer })
         : { text, pastes: [] };
-    const scrubbed = this.sanitizer.scrub(consumed.text);
+    // Extract `@image`, `@video`, and `@<youtube-url>` BEFORE URL sentinel scrubbing!
+    const inlineMedia = this.#extractInlineMedia(consumed.text);
+    const queuedMedia = [
+      ...this.pendingAttachments.splice(0),
+      ...(Array.isArray(media) ? media : []),
+      ...inlineMedia.media,
+    ];
+    const scrubbed = this.sanitizer.scrub(inlineMedia.text);
     const normPastes = (consumed.pastes || []).map((p) => {
       const redactedText = this.sanitizer
         ? this.sanitizer.scrub(String(p.redactedText ?? p.text ?? ''))
@@ -537,15 +763,15 @@ export class BaffleAgent extends EventEmitter {
       this.emit('paste', entry);
       return entry;
     });
-    if (normPastes.length > 0) void this.#persistKeymap();
-    this.steers.push({ text: scrubbed, pastes: normPastes });
+    if (normPastes.length > 0 || queuedMedia.length > 0) void this.#persistKeymap();
+    this.steers.push({ text: scrubbed, pastes: normPastes, media: queuedMedia });
     const preempted = Boolean(interrupt && this.busy && this._activeTurnAbort);
-    this.emit('steer-queued', { text: scrubbed, pastes: normPastes, interrupt: preempted });
+    this.emit('steer-queued', { text: scrubbed, pastes: normPastes, mediaCount: queuedMedia.length, interrupt: preempted });
     if (preempted) {
       this._preemptReason = 'steer';
       this._activeTurnAbort.abort();
     }
-    return { queued: true, preempted, text: scrubbed, pastes: normPastes };
+    return { queued: true, preempted, text: scrubbed, pastes: normPastes, mediaCount: queuedMedia.length };
   }
 
   /**
@@ -794,7 +1020,13 @@ export class BaffleAgent extends EventEmitter {
   #appendUserMessage(text) {
     if (!text) return;
     const prev = this.messages[this.messages.length - 1];
-    if (prev && prev.role === 'user' && prev._kind !== 'paste') {
+    if (
+      prev &&
+      prev.role === 'user' &&
+      prev._kind !== 'paste' &&
+      prev._kind !== 'media' &&
+      prev.content?.[0]?.type === 'text'
+    ) {
       prev.content[0].text = `${prev.content[0].text}\n\n${text}`;
     } else {
       this.messages.push({ role: 'user', content: [{ type: 'text', text }] });
@@ -964,7 +1196,18 @@ export class BaffleAgent extends EventEmitter {
       if (consumed.pastes.length > 0) {
         this.commitPastes(consumed.pastes, { emitEvent: !opts.suppressPasteEmit });
       }
-      const safeInput = this.sanitizer.scrub(consumed.text);
+      // Extract inline `@image`, `@video`, and `@<youtube-url>` refs BEFORE `sanitizer.scrub()`
+      // tokenizes external URLs into `@sym:URL_*`, and drain any `/image` `/video` `/youtube` attachments!
+      const inlineMedia = this.#extractInlineMedia(consumed.text);
+      const turnMedia = [
+        ...this.pendingAttachments.splice(0),
+        ...(Array.isArray(opts.media) ? opts.media : []),
+        ...inlineMedia.media,
+      ];
+      if (turnMedia.length > 0) {
+        this.commitMediaAttachments(turnMedia, { emitEvent: !opts.suppressMediaEmit });
+      }
+      const safeInput = this.sanitizer.scrub(inlineMedia.text);
       await this.#persistKeymap();
 
       this.#appendUserMessage(safeInput);
@@ -1003,9 +1246,12 @@ export class BaffleAgent extends EventEmitter {
           return;
         }
 
-        // Drain mid-run operator `tx` REPL interactions, steers (with any attached pastes!), and staged
-        // Code-Mode prompt toggles atomically at the turn boundary!
+        // Drain mid-run operator `tx` REPL interactions, queued media attachments, steers (with any attached
+        // pastes or `@media` refs!), and staged Code-Mode prompt toggles atomically at the turn boundary!
         this.#applyPendingTx();
+        if (this.pendingAttachments.length > 0) {
+          this.commitMediaAttachments(this.pendingAttachments.splice(0), { emitEvent: true });
+        }
         if (this.steers.length > 0) {
           const steerBatch = this.steers.splice(0);
           const steerLines = [];
@@ -1015,6 +1261,9 @@ export class BaffleAgent extends EventEmitter {
             } else if (item) {
               if (item.pastes?.length) {
                 this.commitPastes(item.pastes, { emitEvent: false });
+              }
+              if (item.media?.length) {
+                this.commitMediaAttachments(item.media, { emitEvent: true });
               }
               if (item.text) steerLines.push(item.text);
             }
@@ -1574,6 +1823,7 @@ export class BaffleAgent extends EventEmitter {
             forcedSynthesisSent,
             autoContinuesUsed: Math.max(nudges, episodeAutoContinues),
             maxAutoContinues: this.cfg?.maxAutoContinues ?? MAX_NUDGES,
+            baffleHome: this.cfg?.home,
             speculator: this.completionSpeculator || null,
           });
 

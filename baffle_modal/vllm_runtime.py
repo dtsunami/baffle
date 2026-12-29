@@ -603,7 +603,26 @@ def resolve_cached_model_dir(
 
     base_snapshot_dir = local_model_dir
     if serving_merged and merged_dir is not None:
-        repair_merged_vocab_tail_from_base(merged_dir, Path(base_snapshot_dir), hf_vol=hf_vol, log_prefix=log_prefix)
+        base_snap_p = Path(base_snapshot_dir)
+        repair_merged_vocab_tail_from_base(merged_dir, base_snap_p, hf_vol=hf_vol, log_prefix=log_prefix)
+        # Backfill VLM image/video processor configs from cached base snapshot if an older merged
+        # checkpoint (`MuseGlimmerForConditionalGeneration`, etc.) was exported without them.
+        if base_snap_p.is_dir():
+            backfilled_proc: list[str] = []
+            for proc_fn in ("processor_config.json", "preprocessor_config.json", "video_preprocessor_config.json"):
+                src_pf = base_snap_p / proc_fn
+                dst_pf = merged_dir / proc_fn
+                if src_pf.is_file() and not dst_pf.is_file():
+                    try:
+                        shutil.copy2(src_pf, dst_pf)
+                        backfilled_proc.append(proc_fn)
+                    except OSError:
+                        pass
+            if backfilled_proc and hf_vol is not None:
+                try:
+                    hf_vol.commit()
+                except Exception:
+                    pass
         local_model_dir = str(merged_dir)
         print(f"{log_prefix} Resolved merged fine-tuned checkpoint: {merged_dir}", flush=True)
     elif serving_lora and lora_peft_dir is not None:
@@ -1725,22 +1744,6 @@ def build_vllm_serve_cmd(
                 else lora_dir
             )
             cmd += ["--enable-lora", "--max-lora-rank", str(lora_rank), "--lora-modules", f"{lora_name}={eff_lora_dir}"]
-            if not is_qwen4 and (lora_dir / "chat_template.jinja").is_file():
-                lora_tpl_p = lora_dir / "chat_template.jinja"
-                use_upgraded_sovereign = False
-                if write_template_file and (
-                    family_spec.inject_sovereign_chatml or getattr(family_spec, "use_sovereign_template_on_lora", False)
-                ):
-                    try:
-                        if "<harness_mode " in lora_tpl_p.read_text(encoding="utf-8"):
-                            chatml_template_path.parent.mkdir(parents=True, exist_ok=True)
-                            chatml_template_path.write_text(SOVEREIGN_CHATML_TEMPLATE, encoding="utf-8")
-                            use_upgraded_sovereign = True
-                    except OSError:
-                        pass
-                lora_supplied_template = True
-                cmd += ["--chat-template", str(chatml_template_path if use_upgraded_sovereign else lora_tpl_p)]
-
     is_ergo = family_spec.family == "ergo_moe"
     uses_deepseek_v41_tpl = family_spec.family == "deepseek_frontier"
     # Three families omit `--chat-template` on the `vllm serve` CLI:
@@ -1761,19 +1764,55 @@ def build_vllm_serve_cmd(
         and family_spec.family not in ("ripple_dense", "ripple_instruct")
         else chatml_template_path
     )
-    if serving_merged and desired_serve_tpl and (Path(local_model_dir) / "chat_template.jinja").is_file():
-        merged_tpl_p = Path(local_model_dir) / "chat_template.jinja"
-        # Refresh NVMe-staged Baffle templates (`<harness_mode `) with latest `desired_serve_tpl`
-        # so already-merged Volume checkpoints immediately gain `prefill_thinking` & `last_human_user` upgrades!
-        if write_template_file and desired_serve_tpl and str(local_model_dir).startswith("/tmp/"):
+
+    if lora_attached and not is_qwen4 and (Path(f"/cache/loras/{lora_name}") / "chat_template.jinja").is_file():
+        lora_tpl_p = Path(f"/cache/loras/{lora_name}") / "chat_template.jinja"
+        chosen_lora_tpl = lora_tpl_p
+        if write_template_file and desired_serve_tpl:
             try:
-                cur_tpl = merged_tpl_p.read_text(encoding="utf-8")
-                if (uses_deepseek_v41_tpl or "<harness_mode " in cur_tpl) and cur_tpl != desired_serve_tpl:
-                    merged_tpl_p.write_text(desired_serve_tpl, encoding="utf-8")
+                cur_lora_tpl = lora_tpl_p.read_text(encoding="utf-8")
+                if uses_deepseek_v41_tpl or "<harness_mode " in cur_lora_tpl:
+                    if cur_lora_tpl != desired_serve_tpl:
+                        eff_tpl_path.parent.mkdir(parents=True, exist_ok=True)
+                        eff_tpl_path.write_text(desired_serve_tpl, encoding="utf-8")
+                        chosen_lora_tpl = eff_tpl_path
             except OSError:
                 pass
         lora_supplied_template = True
-        cmd += ["--chat-template", str(merged_tpl_p)]
+        cmd += ["--chat-template", str(chosen_lora_tpl)]
+
+    if serving_merged and desired_serve_tpl and (Path(local_model_dir) / "chat_template.jinja").is_file():
+        merged_tpl_p = Path(local_model_dir) / "chat_template.jinja"
+        chosen_merged_tpl = merged_tpl_p
+        # Refresh Baffle templates (`<harness_mode `) with latest `desired_serve_tpl` so already-merged
+        # Volume checkpoints (`muse_glimmer_30b_bf_ops_v3`, etc.) immediately gain multimodal & CoT upgrades
+        # whether staged on `/tmp/model_nvme` or streamed directly from `/cache/merged/...`!
+        if write_template_file and desired_serve_tpl:
+            try:
+                cur_tpl = merged_tpl_p.read_text(encoding="utf-8")
+                if (uses_deepseek_v41_tpl or "<harness_mode " in cur_tpl) and cur_tpl != desired_serve_tpl:
+                    if str(local_model_dir).startswith("/tmp/"):
+                        merged_tpl_p.write_text(desired_serve_tpl, encoding="utf-8")
+                        tcfg_nvme = Path(local_model_dir) / "tokenizer_config.json"
+                        if tcfg_nvme.is_file():
+                            try:
+                                tcfg_obj = json.loads(tcfg_nvme.read_text(encoding="utf-8"))
+                                if tcfg_obj.get("chat_template") != desired_serve_tpl:
+                                    tcfg_obj["chat_template"] = desired_serve_tpl
+                                    tcfg_nvme.write_text(
+                                        json.dumps(tcfg_obj, indent=2, ensure_ascii=False) + "\n",
+                                        encoding="utf-8",
+                                    )
+                            except (OSError, ValueError):
+                                pass
+                    else:
+                        eff_tpl_path.parent.mkdir(parents=True, exist_ok=True)
+                        eff_tpl_path.write_text(desired_serve_tpl, encoding="utf-8")
+                        chosen_merged_tpl = eff_tpl_path
+            except OSError:
+                pass
+        lora_supplied_template = True
+        cmd += ["--chat-template", str(chosen_merged_tpl)]
 
     if not lora_supplied_template and desired_serve_tpl:
         if write_template_file:
@@ -1784,8 +1823,22 @@ def build_vllm_serve_cmd(
                 pass
         cmd += ["--chat-template", str(eff_tpl_path)]
 
-    if family_spec.disable_multimodal_images and not is_inkling and not is_qwen4:
+    # CRITICAL FOR MULTIMODAL JINJA TEMPLATES (`Muse-Glimmer-1.5-30B` `<|patch|>` & `<|video|>`):
+    # Force `--chat-template-content-format openai` whenever `--chat-template` is active on a multimodal
+    # perception-encoder model. Under `"auto"`, if vLLM falls back to `"string"`, it pre-flattens
+    # `[{"type": "video_url", ...}]` into `"<|video|>\n..."`, which `baffle_muse_glimmer.jinja`'s `esc()`
+    # defangs into `"< |video|>"`, causing `Failed to apply prompt replacement for mm_items['video'][0]` (HTTP 400)!
+    if is_muse_glimmer and "--chat-template" in cmd:
+        cmd += ["--chat-template-content-format", "openai"]
+
+    mm_disabled_env = os.environ.get("BAFFLE_DISABLE_MULTIMODAL", "").strip().lower() in ("1", "true", "yes")
+    if (family_spec.disable_multimodal_images or mm_disabled_env) and not is_inkling and not is_qwen4:
         cmd += ["--limit-mm-per-prompt", '{"image":0}' if is_nemochonk else '{"image":0,"video":0}']
+    elif getattr(family_spec, "multimodal_limits_json", None) and not is_inkling and not is_qwen4:
+        cmd += [
+            "--limit-mm-per-prompt",
+            '{"image":0,"video":0}' if mode == "batch" else str(family_spec.multimodal_limits_json),
+        ]
 
     if is_inkling:
         if mode == "interactive":
@@ -2315,8 +2368,9 @@ _CTX_400_PATTERNS = (
     # vLLM V0/V1 standard: "This model's maximum context length is 65536 tokens and your request has 59120 input tokens"
     re.compile(r"maximum context length is (\d+)\s+tokens.*?(\d+)\s+input tokens", re.IGNORECASE | re.DOTALL),
     # Alternate vLLM V1 phrasing: "decoder prompt (length 59120) + max_tokens (16384) ... max_model_len (65536)"
+    # or "input_tokens (195000) + max_tokens (32768) cannot exceed max_model_len (262144)"
     re.compile(
-        r"prompt\s*\(?length\s+(\d+)\)?.*?max_model_len\s*\(?(\d+)\)?",
+        r"(?:prompt\s*\(?length|input[ _]tokens)\s*\(?(\d+)\)?.*?max_model_len\s*\(?(\d+)\)?",
         re.IGNORECASE | re.DOTALL,
     ),
 )

@@ -78,6 +78,29 @@ function flattenMsgText(m) {
   return '';
 }
 
+function hasNonTextParts(m) {
+  return (
+    Array.isArray(m?.content) &&
+    m.content.some((p) => p && typeof p === 'object' && p.type && p.type !== 'text')
+  );
+}
+
+function appendSuffixToContent(content, suffix) {
+  if (typeof content === 'string') return `${content}${suffix}`;
+  if (Array.isArray(content)) {
+    const cloned = content.map((p) => (p && typeof p === 'object' ? { ...p } : p));
+    for (let i = cloned.length - 1; i >= 0; i--) {
+      if (cloned[i] && typeof cloned[i] === 'object' && cloned[i].type === 'text') {
+        cloned[i].text = `${cloned[i].text || ''}${suffix}`;
+        return cloned;
+      }
+    }
+    cloned.push({ type: 'text', text: suffix.replace(/^\n+/, '') });
+    return cloned;
+  }
+  return `${String(content || '')}${suffix}`;
+}
+
 function isToolObsText(txt) {
   const s = String(txt || '').trimStart();
   return (
@@ -201,14 +224,15 @@ export function buildKvForestTrunks({
 } = {}) {
   const sysPrefix = typeof system === 'string' && system.length > 0 ? [{ role: 'system', content: system }] : [];
   const flat = messages.map((m) => {
-    const content = flattenMsgText(m);
+    const content = hasNonTextParts(m) ? m.content.map((p) => (p && typeof p === 'object' ? { ...p } : p)) : flattenMsgText(m);
+    const textView = flattenMsgText(m);
     const rc = m.role === 'assistant' ? m.reasoning_content || m.thinking || '' : '';
-    return { role: m.role, content, ...(rc ? { reasoning_content: rc } : {}) };
+    return { role: m.role, content, textView, ...(rc ? { reasoning_content: rc } : {}) };
   });
 
   let lastHumanIdx = -1;
   for (let i = 0; i < flat.length; i++) {
-    if (flat[i].role === 'user' && !isToolObsText(flat[i].content)) {
+    if (flat[i].role === 'user' && !isToolObsText(flat[i].textView)) {
       lastHumanIdx = i;
     }
   }
@@ -230,7 +254,10 @@ export function buildKvForestTrunks({
   const hasPriorHistory = flat.length > 1;
   const cleanNonSys = flat.map((m, idx) => ({
     role: m.role,
-    content: idx < flat.length - 1 && m.role === 'user' ? compactObservationStub(m.content) : m.content,
+    content:
+      idx < flat.length - 1 && m.role === 'user' && typeof m.content === 'string'
+        ? compactObservationStub(m.content)
+        : m.content,
   }));
   const cleanMsgs = [...sysPrefix, ...cleanNonSys];
   const cleanDiffers = hasPriorHistory && JSON.stringify(cleanMsgs) !== JSON.stringify(fullMsgs);
@@ -287,7 +314,7 @@ export function buildKvForestTrunks({
         const lastIdx = baseHist.length - 1;
         baseHist[lastIdx] = {
           ...baseHist[lastIdx],
-          content: `${baseHist[lastIdx].content}\n\n${spec.directive}`,
+          content: appendSuffixToContent(baseHist[lastIdx].content, `\n\n${spec.directive}`),
         };
       }
       trunks.push({
@@ -447,7 +474,10 @@ export function buildLeafDiversificationSchedule({
         const cloned = tr.messages.map((x) => ({ ...x }));
         const last = cloned[cloned.length - 1];
         if (last && last.role === 'user') {
-          last.content = `${last.content}\n<turn_mode effort="${effEffort}" role="candidate" lens="${prof.lens}" />`;
+          last.content = appendSuffixToContent(
+            last.content,
+            `\n<turn_mode effort="${effEffort}" role="candidate" lens="${prof.lens}" />`,
+          );
           leafMessages = cloned;
         }
       }

@@ -45,6 +45,9 @@ export const BAFFLE_HELP = `Baffle Slash Commands
   /modem <devices|test|send <prof> <msg>> send encrypted AFSK/BPSK/QPSK/DSSS/CSS audio burst
   $ <cmd> | sh <cmd>               run shell command directly in sandbox (Ctrl+G toggles persistent $sh mode)
   /think <off|1k..32k|auto> · /act · /nudge live <think> budget (Alt+↑/↓), act-now cut (Alt+A) & nudge
+  /image [path]                    attach an image file (or clipboard image when path omitted; also @path.png)
+  /video <path>                    attach a local video file for Gemini or Muse Glimmer 1.5 (also @clip.mp4)
+  /youtube <url> [minutes]         attach a YouTube video (Gemini fileUri or local E2EE MP4+captions for Glimmer 1.5)
   /artifacts · /copy [n] · /save   inspect, clipboard-copy or save fenced code blocks (Ctrl+A opens pane)
   /context · /compact · /tps       interactive context manager (Ctrl+K), compact & tok/s chart (Ctrl+T)
   /vllm · /modal spec|engine       live Modal vLLM monitor (Ctrl+V): tok/s, TTFT, spec acceptance, params & logs

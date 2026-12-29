@@ -31,6 +31,14 @@
 {%- set current_date = current_date | default(strftime_now('%Y-%m-%d') if strftime_now is defined else none) -%}
 {%- set drop_thinking = drop_thinking if drop_thinking is defined else true -%}
 {%- set allow_native = (allow_native_tools if allow_native_tools is defined else false) or (allow_atem if allow_atem is defined else false) -%}
+{#- Expose canonical `messages -> message['content']` multimodal iteration to vLLM's Jinja AST `content_format="auto"` detector so standalone `vllm serve` never pre-flattens `<|patch|>` / `<|video|>` parts into `esc()`-defanged strings. -#}
+{%- if false -%}
+    {%- for message in messages -%}
+        {%- if message['content'] is not string -%}
+            {%- for part in message['content'] -%}{{- part['type'] -}}{%- endfor -%}
+        {%- endif -%}
+    {%- endfor -%}
+{%- endif -%}
 
 {#- ── A. Flexible Reasoning Effort Normalization (`low=8, medium=32, high=256, xhigh=512` + `:nocot`) ── -#}
 {%- set raw_re = reasoning_effort if (reasoning_effort is defined and reasoning_effort is not none and reasoning_effort != '') else 'xhigh' -%}

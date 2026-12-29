@@ -177,7 +177,172 @@ import {
   defaultMaxModelLenForConfig,
   getModelSpec,
   resolveHfModelId,
+  resolveModelModalities,
 } from './model_specs.js';
+import {
+  VIDEO_TOKENS_PER_SECOND,
+  estimateImageTokens,
+  estimateVideoTokens,
+  isYouTubeUrl,
+  resolveYouTubeForMultimodal,
+} from '../context/media.js';
+
+/**
+ * Convert Baffle's structured `messages` (text + image + local video + YouTube refs) into
+ * vLLM-compatible OpenAI Chat Completions wire messages (`image_url` -> `<|patch|>`, `video_url` -> `<|video|>`),
+ * keeping text-only messages as compact plain strings while estimating media token budgets accurately
+ * (never counting multi-megabyte base64 strings as prompt text chars!).
+ */
+async function serializeMessagesForModalVllm(
+  rawMessages = [],
+  { system = '', model = '', sanitizer = null, youtubeResolver = null, signal = undefined } = {},
+) {
+  const caps = resolveModelModalities({ provider: 'modal-e2ee', model });
+  const coalescedMsgs = [];
+  for (const m of rawMessages || []) {
+    if (!m) continue;
+    const prev = coalescedMsgs[coalescedMsgs.length - 1];
+    if (
+      prev &&
+      prev.role === 'user' &&
+      m.role === 'user' &&
+      Array.isArray(prev.content) &&
+      Array.isArray(m.content)
+    ) {
+      prev.content = [...prev.content, ...m.content];
+    } else {
+      coalescedMsgs.push(Array.isArray(m.content) ? { ...m, content: [...m.content] } : { ...m });
+    }
+  }
+
+  let totalTextChars = typeof system === 'string' ? system.length + 16 : 0;
+  let extraMediaTokens = 0;
+  const wireMessages = typeof system === 'string' && system.length > 0 ? [{ role: 'system', content: system }] : [];
+
+  for (const m of coalescedMsgs) {
+    const extra =
+      m.role === 'assistant' && (m.reasoning_content || m.thinking)
+        ? { reasoning_content: m.reasoning_content || m.thinking }
+        : {};
+
+    if (typeof m.content === 'string' || !Array.isArray(m.content)) {
+      const text = typeof m.content === 'string' ? m.content : '';
+      totalTextChars += text.length + 16;
+      wireMessages.push({ role: m.role, content: text, ...extra });
+      continue;
+    }
+
+    const hasMedia = m.content.some(
+      (p) =>
+        p &&
+        typeof p === 'object' &&
+        (p.type === 'image' ||
+          p.type === 'image_url' ||
+          p.type === 'input_image' ||
+          p.type === 'video' ||
+          p.type === 'video_url' ||
+          p.type === 'input_video'),
+    );
+
+    if (!hasMedia) {
+      const text = m.content.map((p) => (typeof p === 'string' ? p : p?.text || '')).join('\n');
+      totalTextChars += text.length + 16;
+      wireMessages.push({ role: m.role, content: text, ...extra });
+      continue;
+    }
+
+    const wireParts = [];
+    for (const p of m.content) {
+      if (typeof p === 'string') {
+        if (p) {
+          totalTextChars += p.length;
+          wireParts.push({ type: 'text', text: p });
+        }
+        continue;
+      }
+      if (!p || typeof p !== 'object') continue;
+
+      if (p.type === 'image' || p.type === 'image_url' || p.type === 'input_image') {
+        if (!caps.images) {
+          throw new Error(
+            `Active Modal model "${model}" has multimodal vision disabled — switch to Muse Glimmer 1.5 (\`/modal spawn 1xb200 muse-glimmer-1.5-30b\`) or Gemini.`,
+          );
+        }
+        const url =
+          p.image_url?.url ||
+          p.url ||
+          (p.data ? `data:${p.mediaType || 'image/png'};base64,${p.data}` : '');
+        if (url) {
+          wireParts.push({ type: 'image_url', image_url: { url } });
+          const approxBytes = p.bytes || (p.data ? Math.floor((p.data.length * 3) / 4) : 300_000);
+          extraMediaTokens += Number(p.tokens) > 0 ? Number(p.tokens) : estimateImageTokens(approxBytes);
+        }
+      } else if (p.type === 'video' || p.type === 'video_url' || p.type === 'input_video') {
+        if (!caps.video) {
+          throw new Error(
+            `Active Modal model "${model}" does not accept video inputs — switch to Muse Glimmer 1.5 (\`/modal spawn 1xb200 muse-glimmer-1.5-30b\`) or Gemini.`,
+          );
+        }
+        const rawRefUrl = p.uri || p.video_url?.url || p.url || '';
+        const hydratedCheck =
+          sanitizer && typeof sanitizer.hydrate === 'function' && rawRefUrl
+            ? sanitizer.hydrate(rawRefUrl, { includeVault: false })
+            : rawRefUrl;
+        if (p.data) {
+          wireParts.push({
+            type: 'video_url',
+            video_url: { url: `data:${p.mediaType || 'video/mp4'};base64,${p.data}` },
+          });
+          const approxBytes = p.bytes || Math.floor((p.data.length * 3) / 4);
+          extraMediaTokens += Number(p.tokens) > 0 ? Number(p.tokens) : estimateVideoTokens(approxBytes);
+        } else if (rawRefUrl && (p.uri || isYouTubeUrl(hydratedCheck))) {
+          const yt = await resolveYouTubeForMultimodal(hydratedCheck, {
+            sanitizer,
+            customResolver: youtubeResolver,
+            signal,
+          });
+          wireParts.push({
+            type: 'video_url',
+            video_url: { url: `data:${yt.mediaType};base64,${yt.data}` },
+          });
+          if (yt.captionText) {
+            totalTextChars += yt.captionText.length;
+            wireParts.push({ type: 'text', text: yt.captionText });
+          }
+          // Reconcile assumed 10-minute (`~177,000` tok) YouTube placeholders against the actual resolved
+          // clip duration / byte size so default 262k single-GPU contexts never clamp `safeMaxTokens` unnecessarily.
+          const resolvedYtTokens =
+            !p.assumed && Number(p.tokens) > 0
+              ? Number(p.tokens)
+              : Number(yt.durationSec) > 0
+                ? Math.max(VIDEO_TOKENS_PER_SECOND, Math.round(Number(yt.durationSec) * VIDEO_TOKENS_PER_SECOND))
+                : estimateVideoTokens(yt.bytes);
+          if (p.assumed && Number(yt.durationSec) > 0) {
+            p.tokens = resolvedYtTokens;
+            p.minutes = Math.max(0.05, Number((Number(yt.durationSec) / 60).toFixed(2)));
+            p.assumed = false;
+          }
+          extraMediaTokens += resolvedYtTokens;
+        } else if (rawRefUrl) {
+          wireParts.push({ type: 'video_url', video_url: { url: rawRefUrl } });
+          extraMediaTokens += Number(p.tokens) > 0 ? Number(p.tokens) : 4096;
+        }
+      } else if (typeof p.text === 'string' && p.text.length > 0) {
+        totalTextChars += p.text.length;
+        wireParts.push({ type: 'text', text: p.text });
+      }
+    }
+
+    totalTextChars += 16;
+    wireMessages.push({
+      role: m.role,
+      content: wireParts.length ? wireParts : '',
+      ...extra,
+    });
+  }
+
+  return { wireMessages, totalTextChars, extraMediaTokens };
+}
 
 export {
   DEFAULT_INKLING_ADAPTER,
@@ -1997,25 +2162,47 @@ export class ModalEphemeralManager {
         };
         signal?.addEventListener('abort', onOuterAbort, { once: true });
 
-        const maxTrunkChars = trunks.reduce(
-          (mx, tr) =>
-            Math.max(
-              mx,
-              (tr.messages || []).reduce((acc, m) => acc + (m.content?.length || 0) + 16, 0),
-            ),
-          0,
-        );
-        const estPromptToks = Math.ceil(maxTrunkChars / 3.2);
+        const serializedTrunks = [];
+        let maxTrunkEstToks = 0;
+        for (const tr of trunks) {
+          const ser = await serializeMessagesForModalVllm(tr.messages || [], {
+            system: '',
+            model: self.model,
+            sanitizer: self.sanitizer || null,
+            youtubeResolver: self.youtubeResolver || null,
+            signal: boostAc.signal,
+          });
+          const trToks = Math.ceil(ser.totalTextChars / 3.2) + ser.extraMediaTokens;
+          if (trToks > maxTrunkEstToks) maxTrunkEstToks = trToks;
+          serializedTrunks.push({ trunkId: tr.trunkId, messages: ser.wireMessages });
+        }
+        const estPromptToks = maxTrunkEstToks;
         const ctxCeiling = self.maxModelLen || 65536;
         const safeMax = Math.max(256, Math.min(Number(maxTokens || 16384), ctxCeiling - estPromptToks - 512));
 
         const modelSpec = getModelSpec(self.model);
-        const preparedLeaves = leaves.map((lf, idx) => ({
-          ...lf,
-          cid: lf.cid || `c${idx}`,
-          streamId: lf.streamId || `${boostId}-${idx}`,
-          max_tokens: lf.max_tokens || safeMax,
-        }));
+        const preparedLeaves = [];
+        for (let idx = 0; idx < leaves.length; idx++) {
+          const lf = leaves[idx];
+          let leafWireMsgs = lf.messages;
+          if (Array.isArray(lf.messages)) {
+            const serLf = await serializeMessagesForModalVllm(lf.messages, {
+              system: '',
+              model: self.model,
+              sanitizer: self.sanitizer || null,
+              youtubeResolver: self.youtubeResolver || null,
+              signal: boostAc.signal,
+            });
+            leafWireMsgs = serLf.wireMessages;
+          }
+          preparedLeaves.push({
+            ...lf,
+            ...(leafWireMsgs ? { messages: leafWireMsgs } : {}),
+            cid: lf.cid || `c${idx}`,
+            streamId: lf.streamId || `${boostId}-${idx}`,
+            max_tokens: lf.max_tokens || safeMax,
+          });
+        }
 
         // Per-leaf `<think>...</think>` stream splitters!
         // When `baffle_deepseek_v41.jinja` (or Sovereign ChatML) prefills `<｜Assistant｜><think>` on `:think`
@@ -2050,7 +2237,7 @@ export class ModalEphemeralManager {
             ...(self.activeLora ? { lora: self.activeLora } : {}),
             max_tokens: safeMax,
             replyKey: replyKey.toString('base64'),
-            trunks: trunks.map((tr) => ({ trunkId: tr.trunkId, messages: tr.messages })),
+            trunks: serializedTrunks,
             leaves: preparedLeaves,
           };
           const sealed = await sealToPublicKey(JSON.stringify(inner), self.workerPubKey);
@@ -2198,35 +2385,18 @@ export class ModalEphemeralManager {
                   (modelSpec.supportsEnableThinking && explicitEnableThinking === true),
               );
         const isInkling = Boolean(modelSpec.supportsReasoningEffort);
-        const coalescedMsgs = [];
-        for (const m of messages) {
-          const prev = coalescedMsgs[coalescedMsgs.length - 1];
-          if (prev && prev.role === 'user' && m.role === 'user' && Array.isArray(prev.content) && Array.isArray(m.content)) {
-            prev.content = [...prev.content, ...m.content];
-          } else {
-            coalescedMsgs.push(Array.isArray(m.content) ? { ...m, content: [...m.content] } : m);
-          }
-        }
-        const flatMessages = [
-          ...(typeof system === 'string' && system.length > 0 ? [{ role: 'system', content: system }] : []),
-          ...coalescedMsgs.map((m) => {
-            const text =
-              typeof m.content === 'string'
-                ? m.content
-                : Array.isArray(m.content)
-                  ? m.content.map((p) => (typeof p === 'string' ? p : p?.text || '')).join('\n')
-                  : '';
-            const extra =
-              m.role === 'assistant' && (m.reasoning_content || m.thinking)
-                ? { reasoning_content: m.reasoning_content || m.thinking }
-                : {};
-            return { role: m.role, content: text, ...extra };
-          }),
-        ];
-        // Dynamically clamp `max_tokens` against estimated input tokens so `prompt_tokens + max_tokens`
-        // NEVER exceeds vLLM's `--max-model-len` (`65536`) and triggers `400 Bad Request -> Error: terminated`!
-        const totalPromptChars = flatMessages.reduce((acc, m) => acc + (m.content?.length || 0) + 16, 0);
-        const estPromptTokens = Math.ceil(totalPromptChars / 3.2);
+        const serialized = await serializeMessagesForModalVllm(messages, {
+          system,
+          model: self.model,
+          sanitizer: self.sanitizer || null,
+          youtubeResolver: self.youtubeResolver || null,
+          signal,
+        });
+        const flatMessages = serialized.wireMessages;
+        // Dynamically clamp `max_tokens` against estimated input tokens (text + multimodal patch/video tokens)
+        // so `prompt_tokens + max_tokens` NEVER exceeds vLLM's `--max-model-len`!
+        const totalPromptChars = serialized.totalTextChars;
+        const estPromptTokens = Math.ceil(totalPromptChars / 3.2) + serialized.extraMediaTokens;
         const ctxCeiling = self.maxModelLen || 262144;
         const familyMax =
           Number(modelSpec.defaultMaxTokens) > 0

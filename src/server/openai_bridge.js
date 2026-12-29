@@ -34,7 +34,7 @@ function extractBearer(req) {
   return '';
 }
 
-function readJsonBody(req, maxBytes = 16 * 1024 * 1024) {
+function readJsonBody(req, maxBytes = 36 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -114,9 +114,28 @@ function splitOpenAiMessages(rawMessages = []) {
     if (m.role === 'system' || m.role === 'developer') {
       if (text) sysParts.push(text);
     } else {
+      const parts = Array.isArray(m.content)
+        ? m.content
+            .map((p) => {
+              if (typeof p === 'string') return { type: 'text', text: p };
+              if (!p || typeof p !== 'object') return null;
+              if (
+                p.type === 'image' ||
+                p.type === 'image_url' ||
+                p.type === 'input_image' ||
+                p.type === 'video' ||
+                p.type === 'video_url' ||
+                p.type === 'input_video'
+              ) {
+                return p;
+              }
+              return { type: 'text', text: p.text || '' };
+            })
+            .filter(Boolean)
+        : [{ type: 'text', text }];
       chat.push({
         role: m.role || 'user',
-        content: [{ type: 'text', text }],
+        content: parts.length ? parts : [{ type: 'text', text: '' }],
         ...(m.reasoning_content ? { reasoning_content: m.reasoning_content } : {}),
       });
     }
@@ -201,7 +220,10 @@ export async function startOpenAiBridge({
         max_completion_tokens: maxOut,
       },
       pricing: { prompt: '0', completion: '0' },
-      architecture: { input_modalities: ['text'], output_modalities: ['text'] },
+      architecture: {
+        input_modalities: Array.isArray(spec.inputModalities) ? spec.inputModalities : ['text'],
+        output_modalities: ['text'],
+      },
       supported_parameters: ['reasoning', 'include_reasoning', 'temperature', 'max_tokens', 'chat_template_kwargs'],
     }));
   };

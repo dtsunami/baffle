@@ -832,9 +832,9 @@ describe('CP-1 Multi-Trunk KV-Forest, HBM Watermark Governor & CoW StagedFS Siev
         async *send({ messages }) {
           const lastMsg = messages[messages.length - 1];
           const lastTxt = typeof lastMsg?.content === 'string' ? lastMsg.content : lastMsg?.content?.[0]?.text || '';
-          if (lastTxt.includes('```bf_results')) {
+          if (lastTxt.includes('```bf_results') || lastTxt.startsWith('[AUTO_CONTINUE]')) {
             agentTurnCount++;
-            yield { t: 'text', delta: 'Updated `DB_POOL` to `32` cleanly.' };
+            yield { t: 'text', delta: 'Updated `DB_POOL` to `32` cleanly. Work is complete.' };
             yield { t: 'stop', reason: 'end_turn' };
             return;
           }

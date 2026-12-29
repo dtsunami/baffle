@@ -17,13 +17,24 @@ import Anthropic from '@anthropic-ai/sdk';
 import { GoogleGenAI } from '@google/genai';
 import OpenAI from 'openai';
 import { ThinkTagStreamSplitter } from '../baffle/modal_ephemeral.js';
-import { getModelSpec } from '../baffle/model_specs.js';
+import { getModelSpec, resolveModelModalities } from '../baffle/model_specs.js';
+import {
+  ANTHROPIC_MAX_IMAGE_BYTES,
+  isYouTubeUrl,
+  resolveYouTubeForMultimodal,
+} from '../context/media.js';
 import {
   DEFAULT_FIRST_CHUNK_TIMEOUT_MS,
   DEFAULT_IDLE_CHUNK_TIMEOUT_MS,
   iterateWithIdleTimeout,
   raceWithAbort,
 } from './watchdog.js';
+
+function parseDataUri(rawUrl) {
+  const m = /^data:([^;,]+);base64,([\s\S]+)$/i.exec(String(rawUrl || '').trim());
+  if (!m) return null;
+  return { mediaType: m[1].trim().toLowerCase(), data: m[2].replace(/\s+/g, '') };
+}
 
 export const DEFAULT_MODELS = {
   anthropic: 'claude-sonnet-4-5',
@@ -338,7 +349,35 @@ export function createProviderAdapter({
             system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }],
             messages: coalesceWireMessages(messages).map((m) => ({
               role: m.role,
-              content: m.content.map((p) => ({ type: 'text', text: p.text || '' })),
+              content: m.content.map((p) => {
+                if (p?.type === 'image' && p.data) {
+                  const approxBytes = p.bytes || Math.floor((p.data.length * 3) / 4);
+                  if (approxBytes > ANTHROPIC_MAX_IMAGE_BYTES) {
+                    throw new Error(
+                      `Image "${p.name || 'attachment'}" is ${(approxBytes / 1024 / 1024).toFixed(1)}MB — Anthropic caps images at 5MB (Gemini and Muse Glimmer 1.5 accept up to 10MB).`,
+                    );
+                  }
+                  return {
+                    type: 'image',
+                    source: { type: 'base64', media_type: p.mediaType || 'image/png', data: p.data },
+                  };
+                }
+                if (p?.type === 'image_url' && p.image_url?.url) {
+                  const parsed = parseDataUri(p.image_url.url);
+                  if (parsed) {
+                    return {
+                      type: 'image',
+                      source: { type: 'base64', media_type: parsed.mediaType, data: parsed.data },
+                    };
+                  }
+                }
+                if (p?.type === 'video' || p?.type === 'video_url' || p?.type === 'input_video') {
+                  throw new Error(
+                    `Provider "anthropic" (${chosenModel}) does not accept video inputs — switch to Gemini or Muse Glimmer 1.5 (\`/modal spawn 1xb200 muse-glimmer-1.5-30b\`).`,
+                  );
+                }
+                return { type: 'text', text: p?.text || '' };
+              }),
             })),
           },
           { signal },
@@ -411,11 +450,47 @@ export function createProviderAdapter({
           }
         }
 
+        const hydrateMediaUri = (u) =>
+          liveCfg?.sanitizer && typeof liveCfg.sanitizer.hydrate === 'function'
+            ? liveCfg.sanitizer.hydrate(String(u || ''), { includeVault: false })
+            : String(u || '');
+
         const contents = coalesceWireMessages(messages).map((m) => {
           const isModel = m.role === 'assistant';
           return {
             role: isModel ? 'model' : 'user',
             parts: m.content.map((p) => {
+              if (!p || typeof p !== 'object') return { text: String(p ?? '') };
+              // YouTube video (or remote fileData reference): passed by reference as `fileData.fileUri`
+              // without asserting a container mimeType on an unseen YouTube stream (matches `davai/src/providers/gemini.js`).
+              if (p.type === 'video' && p.uri) {
+                const fileUri = hydrateMediaUri(p.uri);
+                return {
+                  fileData: {
+                    fileUri,
+                    ...(p.mediaType ? { mimeType: p.mediaType } : {}),
+                  },
+                };
+              }
+              if ((p.type === 'image' || p.type === 'video') && p.data) {
+                return {
+                  inlineData: {
+                    mimeType: p.mediaType || (p.type === 'image' ? 'image/png' : 'video/mp4'),
+                    data: p.data,
+                  },
+                };
+              }
+              if (p.type === 'image_url' && p.image_url?.url) {
+                const parsed = parseDataUri(p.image_url.url);
+                if (parsed) return { inlineData: { mimeType: parsed.mediaType, data: parsed.data } };
+                return { fileData: { fileUri: hydrateMediaUri(p.image_url.url) } };
+              }
+              if (p.type === 'video_url' && p.video_url?.url) {
+                const rawV = hydrateMediaUri(p.video_url.url);
+                const parsed = parseDataUri(rawV);
+                if (parsed) return { inlineData: { mimeType: parsed.mediaType, data: parsed.data } };
+                return { fileData: { fileUri: rawV } };
+              }
               const rawTxt = p.text || '';
               if (!isModel || !rawTxt) return { text: rawTxt };
               const sp = splitLeakedGeminiText(rawTxt);
@@ -581,6 +656,76 @@ export function createProviderAdapter({
       const effMaxTokens = resolveTurnMaxTokens(turnMaxTokens);
       const effTemp = temperature ?? liveCfg?.temperature ?? undefined;
       const wd = resolveWatchdogOpts(signal);
+      const caps = resolveModelModalities({ provider, model: chosenModel });
+      const serializedWireMsgs = [];
+      for (const m of coalesceWireMessages(messages)) {
+        const rawParts = Array.isArray(m.content) ? m.content : [{ type: 'text', text: String(m.content ?? '') }];
+        const hasNonText = rawParts.some(
+          (p) => p && typeof p === 'object' && p.type && p.type !== 'text',
+        );
+        if (!hasNonText) {
+          serializedWireMsgs.push({
+            role: m.role,
+            content: rawParts.map((p) => (typeof p === 'string' ? p : p?.text || '')).join('\n'),
+          });
+          continue;
+        }
+        const wireParts = [];
+        for (const p of rawParts) {
+          if (!p || typeof p !== 'object') {
+            if (p) wireParts.push({ type: 'text', text: String(p) });
+            continue;
+          }
+          if (p.type === 'image' && p.data) {
+            if (!caps.images && !isLocal) {
+              throw new Error(
+                `Model "${chosenModel}" (${provider}) does not accept image inputs — switch to Gemini or Muse Glimmer 1.5.`,
+              );
+            }
+            wireParts.push({
+              type: 'image_url',
+              image_url: { url: `data:${p.mediaType || 'image/png'};base64,${p.data}` },
+            });
+          } else if (p.type === 'image_url' && p.image_url?.url) {
+            wireParts.push({ type: 'image_url', image_url: { url: p.image_url.url } });
+          } else if (p.type === 'video' || p.type === 'video_url' || p.type === 'input_video') {
+            if (!caps.video && !isLocal) {
+              throw new Error(
+                `Model "${chosenModel}" (${provider}) does not accept video inputs — switch to Gemini or Muse Glimmer 1.5 (\`/modal spawn 1xb200 muse-glimmer-1.5-30b\`).`,
+              );
+            }
+            const rawVidUrl = p.uri || p.video_url?.url || '';
+            if (p.data) {
+              wireParts.push({
+                type: 'video_url',
+                video_url: { url: `data:${p.mediaType || 'video/mp4'};base64,${p.data}` },
+              });
+            } else if (rawVidUrl && (p.uri || isYouTubeUrl(rawVidUrl))) {
+              const yt = await resolveYouTubeForMultimodal(rawVidUrl, {
+                sanitizer: liveCfg?.sanitizer || null,
+                customResolver: liveCfg?.youtubeResolver || null,
+                signal,
+              });
+              wireParts.push({
+                type: 'video_url',
+                video_url: { url: `data:${yt.mediaType};base64,${yt.data}` },
+              });
+              if (yt.captionText) {
+                wireParts.push({ type: 'text', text: yt.captionText });
+              }
+            } else if (rawVidUrl) {
+              wireParts.push({ type: 'video_url', video_url: { url: rawVidUrl } });
+            }
+          } else if (typeof p.text === 'string' && p.text.length > 0) {
+            wireParts.push({ type: 'text', text: p.text });
+          }
+        }
+        serializedWireMsgs.push({
+          role: m.role,
+          content: wireParts.length ? wireParts : '',
+        });
+      }
+
       const body = {
         model: chosenModel,
         max_tokens: effMaxTokens,
@@ -588,10 +733,7 @@ export function createProviderAdapter({
         stream: true,
         messages: [
           { role: 'system', content: system },
-          ...coalesceWireMessages(messages).map((m) => ({
-            role: m.role,
-            content: m.content.map((p) => p.text || '').join('\n'),
-          })),
+          ...serializedWireMsgs,
         ],
         // Hardened OpenRouter ZDR policy (post-Dragos report): `zdr: true` + `data_collection: "deny"`
         // + `allow_fallbacks: false` so OpenRouter NEVER falls back onto non-ZDR resellers!

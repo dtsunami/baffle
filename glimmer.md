@@ -433,3 +433,10 @@ baffle --idle-kill 600 -m muse-glimmer-1.5-30b --modal 1xb200 --lora muse_glimme
 └──────────────────────────────────────┴────────────────────┴──────────┴──────────┴──────────┴────────┴──────────┴────────┴────────────┘
 (.venv) PS G:\dfstar\baffle> 
 
+   # 2. Daily-drive Glimmer v8 with live [AUTO_CONTINUE] gate + StatusBar ↻Ncont telemetry + auto_continues.jsonl capture
+   node .\bin\baffle.js -m muse-glimmer-1.5-30b --modal 1xb200 --lora muse_glimmer_30b_bf_ops_v8 --web --open --name glimmer-v8-spec
+
+   # 3. Anytime after new sessions accumulate, refresh the 6-slot speculator weights & continuation DPO pairs ($0 local CPU, ~5s)
+   node .\bin\baffle.js forge speculator
+   📎 artifact #6 [powershell] (13 lines · Ctrl+A or /copy 6)
+ last turn #74: 99.5 tok/s (peak 145, low 59) · 1412 tok in 36.5s · ttft 22.30s  ·▆▅▅▆▄▇▄█▆▇▆▄▃▃▃    

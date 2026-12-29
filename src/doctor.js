@@ -330,6 +330,25 @@ export async function runDoctor(opts = {}) {
     );
   });
 
+  // 14b. Multimodal YouTube helper (`yt-dlp` — optional; Gemini resolves YouTube server-side, while
+  // Muse Glimmer 1.5 / E2EE Modal uses local `yt-dlp` + `ffmpeg` to seal MP4 frames + captions).
+  // `yt-dlp` uses GNU `--version` (single-dash `-version` fails with exit 2 on `-e`), and `media.js`
+  // also falls back to `python -m yt_dlp --version`.
+  probe('multimodal', () => {
+    const pyCandidates = process.platform === 'win32' ? ['python', 'py', 'python3'] : ['python3', 'python'];
+    const ytdlp =
+      binProbe('yt-dlp', { args: ['--version'] }) ||
+      pyCandidates.some((py) => binProbe(py, { args: ['-m', 'yt_dlp', '--version'] }));
+    const ffmpeg = binProbe('ffmpeg');
+    add(
+      'multimodal',
+      ytdlp ? 'ok' : 'skip',
+      ytdlp
+        ? `yt-dlp=yes · ffmpeg=${ffmpeg ? 'yes' : 'no'} (YouTube -> E2EE MP4 + captions ready for Muse Glimmer 1.5 & Gemini)`
+        : 'yt-dlp=no (Gemini YouTube fileUri + local /image & /video work natively; install yt-dlp for YouTube on Muse Glimmer 1.5)',
+    );
+  });
+
   // 15. Ephemeral Modal runner
   if (opts.skipModal) {
     add('modal', 'skip', 'probe skipped');
