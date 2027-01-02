@@ -169,7 +169,9 @@ export class StagedFS {
 
   #hydratePath(p) {
     const s = String(p);
-    return this.sanitizer ? this.sanitizer.hydrate(s, { includeVault: Boolean(this.vault?.unlocked) }) : s;
+    return this.sanitizer
+      ? this.sanitizer.hydrate(s, { includeVault: Boolean(this.vault?.unlocked), preserveMissingVault: true })
+      : s;
   }
 
   #scrubRel(relPath) {
@@ -235,15 +237,6 @@ export class StagedFS {
         throw new Error(
           `Blocked raw credential write in tx (${f.label}: ${f.preview}) — reference @vault:<slug> instead.`,
         );
-      }
-    }
-    for (const m of nextText.matchAll(/@vault:([A-Za-z0-9_./-]+)/g)) {
-      const slug = m[1];
-      if (!this.vault || !this.vault.unlocked) {
-        throw new Error(`Vault is locked (tx requires @vault:${slug}) — unlock with \`/vault unlock\``);
-      }
-      if (!this.vault.has(slug)) {
-        throw new Error(`Vault entry "@vault:${slug}" does not exist — set it with \`/vault set ${slug} <secret>\``);
       }
     }
 
@@ -1139,8 +1132,14 @@ export function opBfTx(op, ctx) {
   const entries = [];
   const changes = [];
 
-  const hydrateContent = (txt) =>
-    ctx.sanitizer ? ctx.sanitizer.hydrate(txt, { includeVault: Boolean(ctx.vault?.unlocked) }) : txt;
+  const hydrateContent = (txt, skipVaultSlugs = null) =>
+    ctx.sanitizer
+      ? ctx.sanitizer.hydrate(txt, {
+          includeVault: Boolean(ctx.vault?.unlocked),
+          preserveMissingVault: true,
+          skipVaultSlugs,
+        })
+      : txt;
 
   for (const rAbs of staged.readAbsPaths) {
     ctx.scenarioRecorder?.recordFileRead?.(rAbs, { via: 'tx' });
@@ -1157,9 +1156,22 @@ export function opBfTx(op, ctx) {
         ctx.scenarioRecorder?.afterFileMutation?.(abs, 'deleted', { via: 'tx' });
         changes.push({ path: rel, action: 'deleted', delta: -meta.beforeLines });
       } else {
-        const stagedText = /** @type {string} */ (staged.files.get(abs));
-        const diskText = hydrateContent(stagedText);
         const existed = meta.action !== 'created';
+        let preExistingVaultSlugs = null;
+        if (existed && ctx.vault?.unlocked && fs.existsSync(abs)) {
+          try {
+            const existingRaw = fs.readFileSync(abs, 'utf8');
+            if (existingRaw.includes('@vault:')) {
+              preExistingVaultSlugs = new Set(
+                [...existingRaw.matchAll(/@vault:([A-Za-z0-9_./-]+)/g)].map((m) => m[1]),
+              );
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+        const stagedText = /** @type {string} */ (staged.files.get(abs));
+        const diskText = hydrateContent(stagedText, preExistingVaultSlugs);
         const pre = ctx.journal.snapshot(abs);
         entries.push(
           ctx.journal.record({

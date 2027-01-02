@@ -127,8 +127,12 @@ export function classifyOp(op) {
     case 'browse.press':
     case 'browse.wait':
     case 'mail.poll':
+    case 'journal.distill':
     case 'session.name':
       return 'write';
+
+    case 'journal.print':
+      return op.dryRun ? 'write' : 'irreversible';
 
     case 'shell':
     case 'voice.call':
@@ -144,4 +148,149 @@ export function classifyOp(op) {
     default:
       return 'write';
   }
+}
+
+const GENERIC_VAULT_NAMESPACES = new Set([
+  'api',
+  'app',
+  'auth',
+  'admin',
+  'cred',
+  'creds',
+  'db',
+  'default',
+  'dev',
+  'env',
+  'http',
+  'identity',
+  'jwt',
+  'key',
+  'keys',
+  'local',
+  'login',
+  'mail',
+  'modem',
+  'oauth',
+  'pass',
+  'password',
+  'prod',
+  'rpc',
+  'secret',
+  'secrets',
+  'service',
+  'sip',
+  'smtp',
+  'ssh',
+  'sso',
+  'staging',
+  'sync',
+  'test',
+  'token',
+  'totp',
+  'user',
+  'vault',
+  'vendor',
+  'web',
+  'webhook',
+]);
+
+/**
+ * Evaluate whether a `@vault:<slug>` credential fill matches the live browser page origin.
+ *
+ * 1. If explicit allowed `origins` are bound to `slug` (`vault.bindOrigins('acme/pass', ['acme.com'])`),
+ *    the live page hostname MUST equal or be a subdomain of one of those bound hosts.
+ * 2. Otherwise, check vendor-namespace affinity: `acme/pass` matches `https://acme.example.com/...`
+ *    (domain label `acme`), whereas filling `acme/pass` into `https://evil.xyz/...` or an unbound
+ *    generic slug (`prod/password`) into an external page returns `match: false` so `executor.js`
+ *    escalates `browse.fill` / `browse.select` to mandatory human approval (even when YOLO is ON!).
+ *
+ * @param {string} slug
+ * @param {string} currentUrl
+ * @param {{origins?: string[]}|null} [slugMeta]
+ */
+export function checkVaultOriginAffinity(slug, currentUrl, slugMeta = null) {
+  const cleanSlug = String(slug || '').trim().replace(/^@vault:/, '');
+  let parsed;
+  try {
+    parsed = new URL(String(currentUrl || '').trim());
+  } catch {
+    return {
+      match: false,
+      explicit: Boolean(slugMeta?.origins?.length),
+      origin: '',
+      host: '',
+      reason: 'browser has no active http(s) page origin',
+    };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return {
+      match: false,
+      explicit: Boolean(slugMeta?.origins?.length),
+      origin: parsed.origin || '',
+      host: '',
+      reason: `unsupported browser protocol "${parsed.protocol}"`,
+    };
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+  const bound = Array.isArray(slugMeta?.origins)
+    ? slugMeta.origins.map((o) => String(o || '').toLowerCase().replace(/^\*\./, '').replace(/\.$/, '')).filter(Boolean)
+    : [];
+
+  if (bound.length > 0) {
+    const matchedHost = bound.find((allowed) => host === allowed || host.endsWith(`.${allowed}`));
+    if (matchedHost) {
+      return {
+        match: true,
+        explicit: true,
+        origin: parsed.origin,
+        host,
+        matchedRule: `bound origin ${matchedHost}`,
+      };
+    }
+    return {
+      match: false,
+      explicit: true,
+      origin: parsed.origin,
+      host,
+      reason: `page host "${host}" does not match bound origin(s) [${bound.join(', ')}]`,
+    };
+  }
+
+  if (host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || /^\d+\.\d+\.\d+\.\d+$/.test(host)) {
+    return {
+      match: false,
+      explicit: false,
+      origin: parsed.origin,
+      host,
+      reason: `unverified IP/loopback origin "${parsed.origin}" has no explicit /vault bind for @vault:${cleanSlug}`,
+    };
+  }
+
+  const rawNs = cleanSlug.includes('/') ? cleanSlug.split('/')[0] : '';
+  const normNs = rawNs.toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (normNs.length >= 3 && !GENERIC_VAULT_NAMESPACES.has(normNs)) {
+    const hostLabels = host
+      .split('.')
+      .slice(0, -1) // exclude TLD (`.com`, `.org`, `.io`) from matching namespace
+      .map((lbl) => lbl.replace(/[^a-z0-9]/g, ''))
+      .filter(Boolean);
+    if (hostLabels.includes(normNs)) {
+      return {
+        match: true,
+        explicit: false,
+        origin: parsed.origin,
+        host,
+        matchedRule: `namespace "${rawNs}" matches host "${host}"`,
+      };
+    }
+  }
+
+  return {
+    match: false,
+    explicit: false,
+    origin: parsed.origin,
+    host,
+    reason: `page host "${host}" does not match @vault:${cleanSlug} (bind explicitly with \`/vault bind ${cleanSlug} ${host}\`)`,
+  };
 }

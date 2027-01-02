@@ -25,6 +25,7 @@ import {
   buildDavaiForgeSystemPrompt,
   buildOperatorNextStepsFlows,
   buildCodeModeFlows,
+  buildWalkingJournalFlows,
 } from './flows.js';
 import {
   discoverHarnessSessionRoots,
@@ -237,6 +238,9 @@ export const DPO_FAILURE_MODE_WEIGHTS = Object.freeze({
   'duplicate-ops-or-double-block': 0.9,
   'unbounded-read-flood': 0.85,
   'code-mode-context-bloat-dump': 0.8,
+  'walking-journal-shell-bypass': 0.8,
+  'walking-journal-top3-overflow': 0.75,
+  'overwhelm-wall-of-text': 0.65,
   'missing-next-steps-runargs': 0.35,
   'distill-missing-next-steps-runargs': 0.35,
   'base-runon-user-turn': 0.65,
@@ -1392,7 +1396,12 @@ export function buildForgeDataset({
 
       const nextStepsFlows = buildOperatorNextStepsFlows();
       const codeModeFlows = buildCodeModeFlows();
-      for (const flowRow of [...codeModeFlows.sftRows, ...nextStepsFlows.sftRows]) {
+      const walkingJournalFlows = buildWalkingJournalFlows();
+      for (const flowRow of [
+        ...codeModeFlows.sftRows,
+        ...nextStepsFlows.sftRows,
+        ...walkingJournalFlows.sftRows,
+      ]) {
         if (emitSft(flowRow)) {
           byHarness[flowRow.harness || 'seed'] = (byHarness[flowRow.harness || 'seed'] || 0) + 1;
           if (instructFd) emitInstructRow(flowRow);
@@ -1407,7 +1416,11 @@ export function buildForgeDataset({
           }
         }
       }
-      for (const flowPair of [...codeModeFlows.dpoPairs, ...nextStepsFlows.dpoPairs]) {
+      for (const flowPair of [
+        ...codeModeFlows.dpoPairs,
+        ...nextStepsFlows.dpoPairs,
+        ...walkingJournalFlows.dpoPairs,
+      ]) {
         emitDpo(flowPair);
       }
     }

@@ -71,7 +71,7 @@
     {%- set eff_ops = true if enable_bf_ops else false -%}
 {%- elif ops_mode is defined and ops_mode is not none -%}
     {%- set eff_ops = false if ops_mode in ["none", "off", "false", ""] else true -%}
-{%- elif "# The da_ops protocol" in raw_sys_0 or "# The bf_ops protocol" in raw_sys_0 or "```da_ops" in raw_sys_0 or "```bf_ops" in raw_sys_0 -%}
+{%- elif "# The da_ops protocol" in raw_sys_0 or "# The bf_ops protocol" in raw_sys_0 or "```da_ops" in raw_sys_0 or "```bf_ops" in raw_sys_0 or "```fb_ops" in raw_sys_0 -%}
     {%- set eff_ops = true -%}
 {%- else -%}
     {%- set eff_ops = false -%}
@@ -121,7 +121,7 @@
 
 {%- macro is_baffle_obs_text(txt) -%}
     {%- set s = (txt or "") | trim -%}
-    {%- if ("```bf_results" in s) or ("```da_results" in s) or s.startswith("Results of your da_ops batch") or s.startswith("Results of your bf_ops batch") -%}
+    {%- if ("```bf_results" in s) or ("```da_results" in s) or ("```fb_results" in s) or s.startswith("Results of your da_ops batch") or s.startswith("Results of your bf_ops batch") -%}
         {{- "1" -}}
     {%- else -%}
         {{- "" -}}
@@ -262,8 +262,9 @@
     {%- endif -%}
 {%- endif -%}
 
+{%- set pf_cont_think = (continue_thinking is defined and continue_thinking) and (pf_think != "") and (pf_asst == "") -%}
 {%- if has_kw_prefill -%}
-    {%- set sns.list = sns.list + [{"role": "assistant", "reasoning_content": pf_think, "content": pf_asst, "wo_eos": true}] -%}
+    {%- set sns.list = sns.list + [{"role": "assistant", "reasoning_content": pf_think, "content": pf_asst, "wo_eos": true, "open_thinking": pf_cont_think}] -%}
     {%- set add_generation_prompt = false -%}
 {%- endif -%}
 
@@ -318,7 +319,7 @@
         {%- if idx == 0 and emit_harness_tag and "<harness_mode " not in sys_body -%}
             {%- set hm_agentic = ' agentic="' ~ eff_agentic ~ '"' if eff_agentic else '' -%}
             {{- '<harness_mode ops="' ~ ('enabled' if eff_ops else 'disabled') ~ '" tx="' ~ ('enabled' if eff_tx else 'disabled') ~ '" engineer="' ~ ('enabled' if eff_eng else 'disabled') ~ '"' ~ hm_agentic ~ ' />' -}}
-            {%- if eff_ops and "# The da_ops protocol" not in sys_body and "# The bf_ops protocol" not in sys_body and "```da_ops" not in sys_body and "```bf_ops" not in sys_body -%}
+            {%- if eff_ops and "# The da_ops protocol" not in sys_body and "# The bf_ops protocol" not in sys_body and "```da_ops" not in sys_body and "```bf_ops" not in sys_body and "```fb_ops" not in sys_body -%}
                 {{- '\nExpress actions as at most ONE ```bf_ops (or ```da_ops alias) fenced block `{"ops": [...]}`. Reference multi-line strings as `"@NAME"` with `--baffle:NAME--` ... `--baffle:end--` (or `--davai:NAME--` ... `--davai:end--`) payload blocks, and preserve `@vault:*` and `@sym:*` sentinels verbatim.' -}}
             {%- endif -%}
             {%- if eff_tx and "Code Mode (`tx` op" not in sys_body -%}
@@ -374,7 +375,7 @@
         {%- set is_live_asst = (not add_generation_prompt) and loop.last -%}
         {%- set asst_thinking = is_thinking if is_live_asst else hist_thinking -%}
         {%- if asst_thinking and not prev_has_task and (not effective_drop or idx > state.last_user) -%}
-            {{- ((m.reasoning_content if m.get("reasoning_content") is not none else m.get("thinking")) or "") ~ "</think>" -}}
+            {{- ((m.reasoning_content if m.get("reasoning_content") is not none else m.get("thinking")) or "") ~ ("" if m.get("open_thinking", false) else "</think>") -}}
         {%- endif -%}
         {{- content or "" -}}
         {%- if m.get("tool_calls") and (allow_dsml or not eff_ops) -%}

@@ -18,7 +18,7 @@ import { isInside } from './sandbox.js';
 import { planBfBatch, simulateReplaceContent } from './planner.js';
 import { opBfTx, verifyWrittenBuffer } from './tx.js';
 import { runShardMapReduceOp } from './shard.js';
-import { classifyOp, validateDialDestination } from './policy.js';
+import { classifyOp, validateDialDestination, checkVaultOriginAffinity } from './policy.js';
 import { screenUntrustedInput } from '../baffle/injection_guard.js';
 import { isRepoPublishCommand, scanForRawSecrets } from '../baffle/leak_guard.js';
 import { packModemFrame, unpackModemFrame } from '../channels/modem/frame.js';
@@ -26,6 +26,16 @@ import { modulateFrame, demodulateFrame } from '../channels/modem/dsp_wasm.js';
 import { modulateDsss, demodulateDsss, modulateCss, demodulateCss } from '../channels/modem/dsss_chirp.js';
 import { listAudioDevices, playPcm16, pcm16ToWavBuffer, wavBufferToPcm16 } from '../audio/devices.js';
 import { exportSyncBundle, createFountainQrStream } from '../channels/modem/acoustic_sync.js';
+import {
+  normalizeJournalPlan,
+  formatJournalMarkdown,
+  renderPrintableJournalHtml,
+} from '../baffle/walking_journal.js';
+import {
+  transcribeWalkingAudio,
+  distillWalkingJournal,
+  saveAndPrintJournal,
+} from '../channels/journal/printer.js';
 
 const MAX_READ_BYTES = 200_000;
 const MAX_SHELL_BYTES = 100_000;
@@ -35,6 +45,160 @@ const WIN = process.platform === 'win32';
 let shellSpillSeq = 0;
 
 const countLines = (s) => (s === '' ? 0 : s.split('\n').length - (s.endsWith('\n') ? 1 : 0));
+
+const CHANNEL_VAULT_OPS = new Set([
+  'shell',
+  'voice.call',
+  'voice.say',
+  'voice.dtmf',
+  'voice.forward',
+  'browse.goto',
+  'browse.fill',
+  'browse.select',
+  'mail.send',
+  'maneuver.run',
+  'modem.send',
+  'modem.decode',
+  'sync.fountain',
+]);
+
+/**
+ * Bind `@vault:<slug>` tokens in a shell command to ephemeral child-process environment variables
+ * (`__BF_V0`, `__BF_V1`, ...) so raw secrets never appear in OS process `argv` (`ps` / WMI) and
+ * special characters inside secrets cannot inject shell metacharacters.
+ *
+ * @param {string} cmd
+ * @param {import('../vault/secretbox.js').Vault|null} vault
+ * @param {{platform?: string}} [opts]
+ */
+export function bindVaultSecretsToShellEnv(cmd, vault, opts = {}) {
+  const raw = String(cmd ?? '');
+  if (!raw.includes('@vault:') || !vault || !vault.unlocked) {
+    return { boundCmd: raw, vaultEnv: null, slugs: [] };
+  }
+  const isWin = (opts.platform || process.platform) === 'win32';
+  const slugToVar = new Map();
+  const vaultEnv = {};
+  const slugs = [];
+
+  const allocVar = (slug) => {
+    if (slugToVar.has(slug)) return slugToVar.get(slug);
+    const varName = `__BF_V${slugToVar.size}`;
+    slugToVar.set(slug, varName);
+    vaultEnv[varName] = vault.get(slug);
+    slugs.push(slug);
+    return varName;
+  };
+
+  let out = '';
+  let i = 0;
+  let inSingle = false;
+  let inDouble = false;
+
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (!isWin && ch === '\\' && !inSingle && i + 1 < raw.length) {
+      out += raw.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (!isWin && ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      out += ch;
+      i++;
+      continue;
+    }
+
+    if (raw.startsWith('@vault:', i)) {
+      const rest = raw.slice(i + 7);
+      const m = /^([A-Za-z0-9_./-]+)/.exec(rest);
+      if (m) {
+        const slug = m[1];
+        const tokenLen = 7 + slug.length;
+        if (!slug.startsWith('/') && slug !== 'slug' && vault.has(slug)) {
+          const varName = allocVar(slug);
+          if (isWin) {
+            out += inDouble ? `%${varName}%` : `"%${varName}%"`;
+          } else if (inSingle) {
+            // Break out of single quotes, expand double-quoted env var, and re-enter single quotes
+            out += `'"$${varName}"'`;
+          } else if (inDouble) {
+            out += `$${varName}`;
+          } else {
+            out += `"$${varName}"`;
+          }
+          i += tokenLen;
+          continue;
+        }
+      }
+    }
+
+    out += ch;
+    i++;
+  }
+
+  if (slugs.length === 0) {
+    return { boundCmd: raw, vaultEnv: null, slugs: [] };
+  }
+  return { boundCmd: out, vaultEnv, slugs };
+}
+
+/**
+ * Inspect a channel op for `@vault:<slug>` secret consumption and verify browser origin affinity.
+ */
+export function inspectOpVaultDisclosure(rawOp, ctx) {
+  if (!rawOp || !CHANNEL_VAULT_OPS.has(rawOp.op)) return null;
+  const serialized = JSON.stringify(rawOp);
+  if (!serialized.includes('@vault:')) return null;
+
+  const slugs = [];
+  for (const m of serialized.matchAll(/@vault:([A-Za-z0-9_./-]+)/g)) {
+    const slug = m[1];
+    if (slug.startsWith('/') || slug === 'slug') continue;
+    if (!slugs.includes(slug)) slugs.push(slug);
+  }
+  if (!slugs.length) return null;
+
+  if (rawOp.op === 'browse.fill' || rawOp.op === 'browse.select') {
+    const currentUrl = ctx.web?.getCurrentUrl?.() || '';
+    const checks = slugs.map((slug) => ({
+      slug,
+      ...checkVaultOriginAffinity(slug, currentUrl, ctx.vault?.getMeta?.(slug) || null),
+    }));
+    const allMatch = checks.every((c) => c.match);
+    return {
+      slugs,
+      channel: rawOp.op,
+      targetOrigin: checks[0]?.origin || currentUrl || '(no active page)',
+      originMatch: allMatch,
+      escalatedCrossOrigin: !allMatch,
+      reasons: checks.filter((c) => !c.match).map((c) => c.reason),
+    };
+  }
+
+  const rawTarget =
+    rawOp.op === 'shell'
+      ? 'ephemeral shell env (__BF_V*)'
+      : String(rawOp.to || rawOp.url || rawOp.dest || rawOp.target || rawOp.op);
+  const safeTarget = ctx.sanitizer
+    ? ctx.sanitizer.hydrate(rawTarget, { includeVault: false })
+    : rawTarget;
+
+  return {
+    slugs,
+    channel: rawOp.op,
+    targetOrigin: safeTarget,
+    originMatch: true,
+    escalatedCrossOrigin: false,
+    reasons: [],
+  };
+}
 
 /** Collapse carriage-return (`\r`) progress-bar frames on each line while preserving `\n`. */
 export function collapseCarriageReturns(text) {
@@ -244,8 +408,17 @@ export async function executeBfBatch(ops, ctx) {
       }
     }
 
-    // Irreversible ops (`shell`, `voice.call`, `voice.say`, `modem.send`, `mail.send`, commit clicks)
-    // pause IN PLACE for explicit human approval — preserving exact sequential causality!
+    // Origin-affinity guard for `@vault:*` browser credential fills (`browse.fill` / `browse.select`):
+    // escalate unbound or mismatched page origins to mandatory human approval (even under YOLO mode!).
+    const vaultDisclosure = inspectOpVaultDisclosure(rawOp, ctx);
+    let forceHumanApproval = false;
+    if (vaultDisclosure?.escalatedCrossOrigin) {
+      safetyClass = 'irreversible';
+      forceHumanApproval = true;
+    }
+
+    // Irreversible ops (`shell`, `voice.call`, `voice.say`, `modem.send`, `mail.send`, commit clicks,
+    // and cross-origin `@vault:*` fills) pause IN PLACE for explicit human approval!
     let effectiveOp = rawOp;
     if (safetyClass === 'irreversible') {
       const decision = await ctx.approve({
@@ -254,11 +427,18 @@ export async function executeBfBatch(ops, ctx) {
         hydratedPreview: ctx.sanitizer
           ? ctx.sanitizer.hydrateOp(rawOp, { includeVault: false })
           : rawOp,
+        ...(vaultDisclosure ? { vaultDisclosure } : {}),
+        ...(forceHumanApproval ? { forceHumanApproval: true } : {}),
       });
       if (!decision?.allow) {
         const msg = decision?.reason || 'denied by operator';
         results.push({ index: i, op: rawOp.op, ok: false, error: msg });
-        ctx.audit?.append('op.denied', { op: rawOp.op, index: i, reason: msg });
+        ctx.audit?.append('op.denied', {
+          op: rawOp.op,
+          index: i,
+          reason: msg,
+          ...(vaultDisclosure ? { vaultSlugs: vaultDisclosure.slugs, targetOrigin: vaultDisclosure.targetOrigin } : {}),
+        });
         return {
           status: 'denied',
           results,
@@ -270,10 +450,51 @@ export async function executeBfBatch(ops, ctx) {
       }
     }
 
-    // Hydrate `@sym:*` and `@vault:*` in RAM strictly for execution
-    const hydrated = ctx.sanitizer
-      ? ctx.sanitizer.hydrateOp(effectiveOp, { includeVault: true })
-      : effectiveOp;
+    // Hydrate `@sym:*` and `@vault:*` in RAM strictly for execution (`tx` runs in sentinel space inside `opBfTx`;
+    // `shell` binds `@vault:*` via ephemeral child env vars in `applySingleOp` so secrets never enter `argv`).
+    const isNonChannelOp =
+      effectiveOp.op === 'read' ||
+      effectiveOp.op === 'list' ||
+      effectiveOp.op === 'grep' ||
+      effectiveOp.op === 'glob' ||
+      effectiveOp.op === 'write' ||
+      effectiveOp.op === 'replace' ||
+      effectiveOp.op === 'delete' ||
+      effectiveOp.op === 'move' ||
+      effectiveOp.op === 'shard' ||
+      effectiveOp.op === 'session.name';
+    let skipVaultSlugs = null;
+    if ((effectiveOp.op === 'replace' || effectiveOp.op === 'write') && effectiveOp.path && ctx.vault?.unlocked) {
+      try {
+        const targetPath = ctx.sanitizer
+          ? ctx.sanitizer.hydrate(String(effectiveOp.path), {
+              includeVault: true,
+              preserveMissingVault: true,
+            })
+          : String(effectiveOp.path);
+        const abs = ctx.sandbox.resolveForWrite(targetPath);
+        if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+          const existingRaw = fs.readFileSync(abs, 'utf8');
+          if (existingRaw.includes('@vault:')) {
+            skipVaultSlugs = new Set(
+              [...existingRaw.matchAll(/@vault:([A-Za-z0-9_./-]+)/g)].map((m) => m[1]),
+            );
+          }
+        }
+      } catch {
+        /* path errors handled by applySingleOp */
+      }
+    }
+    const hydrated =
+      rawOp.op === 'tx' || !ctx.sanitizer
+        ? effectiveOp
+        : effectiveOp.op === 'shell'
+          ? ctx.sanitizer.hydrateOp(effectiveOp, { includeVault: false })
+          : ctx.sanitizer.hydrateOp(effectiveOp, {
+              includeVault: true,
+              preserveMissingVault: isNonChannelOp,
+              skipVaultSlugs,
+            });
 
     try {
       const { entry, entries, result, untrustedSource } =
@@ -506,15 +727,25 @@ async function applySingleOp(op, ctx) {
           }
         }
       }
+      const { boundCmd, vaultEnv } = bindVaultSecretsToShellEnv(op.cmd, ctx.vault);
       const spillDir = ctx.sessionDir || ctx.journal?.dir || '';
       const canSpill =
         Boolean(spillDir) && Boolean(ctx.sandbox?.readRoots?.some((r) => isInside(r, spillDir)));
       const rawRes =
         typeof ctx.shellExecOverride === 'function'
-          ? await ctx.shellExecOverride(op.cmd, { cwd, rawCwd: op.cwd || '', timeoutMs: ctx.shellTimeout || 120_000, signal: ctx.signal })
-          : await execShellCommand(op.cmd, cwd, ctx.shellTimeout || 120_000, ctx.signal, {
+          ? await ctx.shellExecOverride(boundCmd, {
+              cwd,
+              rawCwd: op.cwd || '',
+              timeoutMs: ctx.shellTimeout || 120_000,
+              signal: ctx.signal,
+              env: vaultEnv,
+              displayCmd: op.cmd,
+            })
+          : await execShellCommand(boundCmd, cwd, ctx.shellTimeout || 120_000, ctx.signal, {
               spillDir: canSpill ? path.join(spillDir, 'shell-output') : '',
               sanitizer: ctx.sanitizer,
+              env: vaultEnv,
+              displayCmd: op.cmd,
             });
       ctx.scenarioRecorder?.recordShell?.({
         cmd: op.cmd,
@@ -529,6 +760,7 @@ async function applySingleOp(op, ctx) {
         return {
           result: {
             ...rawRes,
+            cmd: op.cmd,
             stdout: truncateMiddle(cleanOut, MAX_SHELL_BYTES).text,
             stderr: truncateMiddle(cleanErr, MAX_SHELL_BYTES).text,
           },
@@ -734,6 +966,123 @@ async function applySingleOp(op, ctx) {
       };
     }
 
+    case 'journal.distill': {
+      let transcriptText = typeof op.transcript === 'string' ? op.transcript.trim() : '';
+      let sttBackend = 'inline-transcript';
+      if (!transcriptText && op.audioPath) {
+        const audioAbs = ctx.sandbox.resolveForRead(op.audioPath);
+        const sttRes = await transcribeWalkingAudio(fs.readFileSync(audioAbs), {
+          mimeType: path.extname(audioAbs),
+          sanitizer: ctx.sanitizer,
+          sovereignOnly: Boolean(ctx.cfg?.sovereignOnly),
+          sttCloudOptIn: Boolean(ctx.cfg?.sttCloudOptIn),
+          openaiApiKey: ctx.cfg?.keys?.openai || '',
+        });
+        transcriptText = sttRes.transcript;
+        sttBackend = sttRes.sttBackend;
+      }
+      const plan = await distillWalkingJournal(transcriptText, {
+        router: ctx.router || null,
+        sanitizer: ctx.sanitizer,
+        title: op.title,
+        date: op.date,
+        signal: ctx.signal,
+      });
+
+      let entry = null;
+      let mdRel = null;
+      let htmlRel = null;
+      if (op.outPath) {
+        const mdAbs = ctx.sandbox.resolveForWrite(op.outPath);
+        const pre = fs.existsSync(mdAbs) ? ctx.journal.snapshot(mdAbs) : null;
+        const mdBody = formatJournalMarkdown(plan);
+        Journal.atomicWrite(mdAbs, mdBody);
+        entry = ctx.journal.record({ op: 'write', path: mdAbs, pre, bytes: Buffer.byteLength(mdBody) });
+        mdRel = ctx.sandbox.rel(mdAbs);
+      }
+      if (op.htmlPath) {
+        const htmlAbs = ctx.sandbox.resolveForWrite(op.htmlPath);
+        const preH = fs.existsSync(htmlAbs) ? ctx.journal.snapshot(htmlAbs) : null;
+        const htmlBody = renderPrintableJournalHtml(plan, { autoPrint: false });
+        Journal.atomicWrite(htmlAbs, htmlBody);
+        if (!entry) {
+          entry = ctx.journal.record({ op: 'write', path: htmlAbs, pre: preH, bytes: Buffer.byteLength(htmlBody) });
+        }
+        htmlRel = ctx.sandbox.rel(htmlAbs);
+      }
+
+      return {
+        ...(entry ? { entry } : {}),
+        result: {
+          date: plan.date,
+          title: plan.title,
+          overwhelm: plan.overwhelm,
+          topThree: plan.topThree,
+          secondaryCount: plan.secondary.length,
+          secondaryUnlocked: plan.secondaryUnlocked,
+          unblocks: plan.unblocks,
+          sttBackend,
+          source: plan.source,
+          ...(mdRel ? { outPath: mdRel } : {}),
+          ...(htmlRel ? { htmlPath: htmlRel } : {}),
+        },
+      };
+    }
+
+    case 'journal.print': {
+      let plan;
+      if (Array.isArray(op.topThree) && op.topThree.length > 0) {
+        plan = normalizeJournalPlan({
+          title: op.title,
+          date: op.date,
+          overwhelm: op.overwhelm,
+          topThree: op.topThree,
+          secondary: op.secondary || [],
+          unblocks: op.unblocks || [],
+          transcript: op.transcript || '',
+          source: 'bf_ops',
+        });
+      } else {
+        let rawSource = typeof op.transcript === 'string' ? op.transcript : '';
+        if (!rawSource && op.markdownPath) {
+          const mdAbs = ctx.sandbox.resolveForRead(op.markdownPath);
+          rawSource = fs.readFileSync(mdAbs, 'utf8');
+        }
+        plan = await distillWalkingJournal(rawSource, {
+          router: ctx.router || null,
+          sanitizer: ctx.sanitizer,
+          title: op.title,
+          date: op.date,
+          signal: ctx.signal,
+        });
+      }
+
+      const mdAbs = op.outPath ? ctx.sandbox.resolveForWrite(op.outPath) : undefined;
+      const htmlAbs = op.htmlPath ? ctx.sandbox.resolveForWrite(op.htmlPath) : undefined;
+      const printRes = saveAndPrintJournal(plan, {
+        markdownPath: mdAbs,
+        htmlPath: htmlAbs,
+        printer: op.printer,
+        dryRun: Boolean(op.dryRun),
+        sanitizer: ctx.sanitizer,
+        hydrateForPaper: Boolean(ctx.vault?.unlocked),
+      });
+      if (!printRes.ok) {
+        throw new Error(printRes.error || 'Failed to print Walking Journal sheet');
+      }
+      return {
+        result: {
+          printed: printRes.printed,
+          dryRun: printRes.dryRun,
+          printer: printRes.printer,
+          topThree: plan.topThree.map((t) => t.text),
+          overwhelm: plan.overwhelm,
+          ...(mdAbs ? { outPath: ctx.sandbox.rel(mdAbs) } : {}),
+          ...(htmlAbs ? { htmlPath: ctx.sandbox.rel(htmlAbs) } : {}),
+        },
+      };
+    }
+
     case 'session.name': {
       const cleanRaw = String(op.name ?? '').replace(/[\r\n\t]+/g, ' ').trim();
       const safeName = ctx.sanitizer ? ctx.sanitizer.scrub(cleanRaw) : cleanRaw;
@@ -757,14 +1106,26 @@ async function applySingleOp(op, ctx) {
 export function execShellCommand(cmd, cwd, timeoutMs, signal, opts = {}) {
   return new Promise((resolve) => {
     const t0 = Date.now();
+    const displayCmd = opts.displayCmd ?? cmd;
+    const vaultEnvOverlay = opts.env && typeof opts.env === 'object' ? { ...opts.env } : null;
+    const spawnEnv = vaultEnvOverlay ? { ...process.env, ...vaultEnvOverlay } : process.env;
+    const wipeVaultEnv = () => {
+      if (!vaultEnvOverlay) return;
+      for (const k of Object.keys(vaultEnvOverlay)) {
+        vaultEnvOverlay[k] = '';
+        spawnEnv[k] = '';
+      }
+    };
     const child = WIN
       ? spawn(process.env.COMSPEC || 'cmd.exe', ['/d', '/s', '/c', cmd], {
           cwd,
+          env: spawnEnv,
           windowsVerbatimArguments: true,
           stdio: ['ignore', 'pipe', 'pipe'],
         })
       : spawn('/bin/sh', ['-c', cmd], {
           cwd,
+          env: spawnEnv,
           stdio: ['ignore', 'pipe', 'pipe'],
           detached: true,
         });
@@ -812,6 +1173,7 @@ export function execShellCommand(cmd, cwd, timeoutMs, signal, opts = {}) {
     const finish = (exitCode) => {
       if (settled) return;
       settled = true;
+      wipeVaultEnv();
       clearTimeout(timer);
       clearTimeout(graceTimer);
       signal?.removeEventListener('abort', onAbort);
@@ -833,7 +1195,7 @@ export function execShellCommand(cmd, cwd, timeoutMs, signal, opts = {}) {
         shapedErr = truncateMiddle(cleanErr, MAX_SHELL_BYTES, spill).text;
       }
       resolve({
-        cmd,
+        cmd: displayCmd,
         exitCode,
         durationMs: Date.now() - t0,
         stdout: shapedOut,
@@ -872,11 +1234,12 @@ export function execShellCommand(cmd, cwd, timeoutMs, signal, opts = {}) {
     child.on('error', (err) => {
       if (settled) return;
       settled = true;
+      wipeVaultEnv();
       clearTimeout(timer);
       clearTimeout(graceTimer);
       signal?.removeEventListener('abort', onAbort);
       resolve({
-        cmd,
+        cmd: displayCmd,
         exitCode: -1,
         durationMs: Date.now() - t0,
         error: err.message,

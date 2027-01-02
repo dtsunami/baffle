@@ -53,7 +53,7 @@ export const SLASH_COMMANDS = [
   { cmd: '/doctor', desc: 'environment & security posture check' },
   { cmd: '/status', desc: 'session, vault, router, SIP, Modal & P2P state' },
   { cmd: '/audit', desc: 'verify SHA-256 receipt hash chain' },
-  { cmd: '/vault', desc: 'Argon2id secret vault', subs: ['unlock', 'set', 'list', 'lock', 'wipe'] },
+  { cmd: '/vault', desc: 'Argon2id secret vault (screen-redacted unlock/set & origin bind)', subs: ['unlock', 'set', 'bind', 'list', 'lock', 'wipe'] },
   {
     cmd: '/2fa',
     desc: 'offline iPhone Pocket TOTP, Acoustic 2FA chirp & voip.ms SMS codes',
@@ -87,7 +87,14 @@ export const SLASH_COMMANDS = [
   { cmd: '/maneuver', desc: 'Standing-Mandate anti-friction maneuvers', subs: ['list', 'run', 'runs'] },
   { cmd: '/mail', desc: 'catch-all statutory email & deadlines', subs: ['status', 'dns', 'poll', 'complaint'] },
   { cmd: '/rendezvous', desc: 'speakerphone cell-call -> P2P SRTP link', subs: ['init', 'join', 'verify-sas', 'status', 'close'] },
-  { cmd: '/sync', desc: 'air-gap iPhone Pocket & Fountain-QR sync', subs: ['pickup', 'dropoff', 'fountain', 'pocket', 'dsss-tx', 'css-tx', 'dsss-rx'] },
+  {
+    cmd: '/journal',
+    desc: 'Walking Journal -> :overwhelm -> Top-3 laser printer & iPhone Walk app',
+    subs: ['status', 'distill', 'check', 'print', 'printers', 'pocket'],
+  },
+  { cmd: '/walk', desc: 'alias for /journal Walking Journal', subs: ['status', 'distill', 'check', 'print', 'pocket'] },
+  { cmd: '/overwhelm', desc: '1-2 sentence :overwhelm condenser & mode toggle', subs: ['on', 'off', 'status'] },
+  { cmd: '/sync', desc: 'air-gap iPhone Pocket & Fountain-QR sync', subs: ['pickup', 'dropoff', 'fountain', 'ingest', 'pocket', 'dsss-tx', 'css-tx', 'dsss-rx', 'css-rx'] },
   { cmd: '/modem', desc: 'encrypted AFSK/BPSK/QPSK/DSSS/CSS modem', subs: ['devices', 'test', 'send'] },
 ];
 

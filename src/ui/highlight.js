@@ -359,6 +359,30 @@ function renderLineSpans(text, spans, lineStart, lineEnd, cursor, hideCursor) {
   return parts;
 }
 
+/**
+ * Mask secret arguments on inline sensitive slash commands with `•` (preserving string length 1:1
+ * for cursor geometry) so accidental inline `/vault unlock <pass>` typing never leaks to screen capture.
+ */
+export function maskSensitiveInlineDisplay(value) {
+  if (!value || !value.startsWith('/')) return value;
+  const patterns = [
+    /^(\/vault\s+unlock\s+)(?!phone(?:\s|$))([\s\S]+)$/i,
+    /^(\/vault\s+set\s+\S+\s+)([\s\S]+)$/i,
+    /^(\/modal\s+hf-token\s+)([\s\S]+)$/i,
+    /^(\/keys?(?:\s+set)?\s+\S+\s+)([\s\S]+)$/i,
+    /^(\/(?:2fa|totp)\s+add\s+\S+\s+)([\s\S]+)$/i,
+    /^(\/sync\s+(?:ingest|import)\s+\S+\s+)([\s\S]+)$/i,
+    /^(\/sync\s+(?:pickup|dropoff|fountain|dsss-tx|css-tx|dsss-rx|css-rx)(?:\s+--(?:keys|all))*\s+)(?!--)([\s\S]+)$/i,
+  ];
+  for (const re of patterns) {
+    const m = re.exec(value);
+    if (m) {
+      return m[1] + m[2].replace(/[^\n]/g, '•');
+    }
+  }
+  return value;
+}
+
 export function HighlightedInput({
   value,
   cursor = 0,
@@ -371,20 +395,21 @@ export function HighlightedInput({
   prefix = null,
   continuationPrefix = `${glyphs.bullet} `,
 }) {
-  const spans = tokenizeInput(value, { mode, shellMode, txMode, sandbox, cwd });
+  const displayValue = mode === 'composer' ? maskSensitiveInlineDisplay(value) : value;
+  const spans = tokenizeInput(displayValue, { mode, shellMode, txMode, sandbox, cwd });
 
-  if (!value.includes('\n')) {
+  if (!displayValue.includes('\n')) {
     return h(
       Box,
       {},
       prefix,
-      h(Text, {}, ...renderLineSpans(value, spans, 0, value.length, cursor, hideCursor)),
+      h(Text, {}, ...renderLineSpans(displayValue, spans, 0, displayValue.length, cursor, hideCursor)),
     );
   }
 
   const lines = [];
   let pos = 0;
-  for (const rawLine of value.split('\n')) {
+  for (const rawLine of displayValue.split('\n')) {
     lines.push({ start: pos, end: pos + rawLine.length });
     pos += rawLine.length + 1;
   }
@@ -397,7 +422,7 @@ export function HighlightedInput({
         Box,
         { key: idx },
         idx === 0 ? prefix : h(Text, { color: colors.dim }, continuationPrefix),
-        h(Text, {}, ...renderLineSpans(value, spans, ln.start, ln.end, cursor, hideCursor)),
+        h(Text, {}, ...renderLineSpans(displayValue, spans, ln.start, ln.end, cursor, hideCursor)),
       ),
     ),
   );

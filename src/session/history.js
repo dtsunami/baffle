@@ -53,8 +53,12 @@ export class PromptHistory {
    * @param {string} text
    */
   add(text) {
-    const trimmed = String(text || '').trim();
+    let trimmed = String(text || '').trim();
     if (!trimmed) return null;
+    // Defense-in-depth: never persist passphrases or raw secrets into history.jsonl even if a caller passes a slash command
+    if (/^\/(?:vault\s+(?:unlock|set)|modal\s+hf-token|keys?\s+|sip\s+setup\s+(?:api|manual)|(?:2fa|totp)\s+add)\b/i.test(trimmed)) {
+      return null;
+    }
     if (this.entries.at(-1)?.text === trimmed) return null;
 
     const entry = { text: trimmed, at: new Date().toISOString(), ...(this.cwd ? { cwd: this.cwd } : {}) };

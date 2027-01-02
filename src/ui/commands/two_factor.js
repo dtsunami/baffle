@@ -391,15 +391,25 @@ export async function handleTwoFactorCommand(cmdLower, rest, argStr, deps) {
         role: 'system',
         text: `🎤 Listening 4.5s for iPhone Baffle Pocket Acoustic 2FA Chirp (tap 🔊 Chirp on your iPhone 2FA card now)…`,
       });
-      const pcm16 = await recordAudio({ durationSec: 4.5, sampleRate: 16000 });
-      const f32 = new Float32Array(pcm16.length);
-      for (let i = 0; i < pcm16.length; i++) f32[i] = pcm16[i] / 32768;
+      const rec = await recordAudio({ durationMs: 4500, durationSec: 4.5, sampleRate: 16000 });
+      const pcm16 = rec?.pcm instanceof Int16Array ? rec.pcm : rec;
+      const actualRate = rec?.sampleRate || 16000;
 
-      let decoded = demodulateDsss(f32, { psk: pskBytes, sampleRate: 16000 });
+      let decoded = null;
       let transport = 'DSSS';
-      if (!decoded?.payload) {
-        decoded = demodulateCss(f32, { psk: pskBytes, sampleRate: 16000 });
-        transport = 'CSS';
+      try {
+        decoded = demodulateDsss(pcm16, { psk: pskText, sampleRate: actualRate });
+      } catch {
+        try {
+          decoded = demodulateDsss(pcm16, { psk: pskBytes, sampleRate: actualRate });
+        } catch {
+          try {
+            decoded = demodulateCss(pcm16, { sampleRate: actualRate });
+            transport = 'CSS';
+          } catch {
+            decoded = null;
+          }
+        }
       }
       if (!decoded?.payload) {
         push({ role: 'error', text: '✗ No Acoustic 2FA chirp detected — hold iPhone speaker within 40 cm of mic and retry.' });

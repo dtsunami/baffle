@@ -152,6 +152,16 @@ export class EphemeralWebChannel {
     return { isCommit: COMMIT_CLICK_RE.test(label), label };
   }
 
+  /** Return the live un-scrubbed page URL so `executor.js` can verify `@vault:*` origin affinity after redirects. */
+  getCurrentUrl() {
+    if (!this.page) return '';
+    try {
+      return typeof this.page.url === 'function' ? String(this.page.url() || '') : String(this.page.url || '');
+    } catch {
+      return '';
+    }
+  }
+
   /**
    * Capture accessibility tree, scrub PII/URLs into `@sym:*` sentinels, and screen against DOM prompt injection!
    */

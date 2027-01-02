@@ -1,19 +1,42 @@
 /**
- * Baffle Pocket — Offline iPhone Safari PWA Runtime (`src/ui/pocket/pocket.js`).
+ * Baffle Pocket — Offline iPhone Safari PWA & Native Secure Enclave Runtime (`src/ui/pocket/pocket.js`).
  *
- * Shares the EXACT pure-JS `dsss_chirp.js` (PSK-seeded Direct-Sequence Spread Spectrum +
- * Audio-LoRa Chirp Spread Spectrum) and `fountain_qr.js` (Luby-Transform rateless Fountain-QR)
- * modules with the desktop/Pi `baffle` CLI!
- *
- * Hardware hooks on iOS Safari:
- *   - Raw unprocessed microphone capture (`echoCancellation: false, noiseSuppression: false, autoGainControl: false`)
- *     so iOS DSP never strips DSSS chip noise or CSS chirps.
- *   - `AudioContext` 16 kHz / 48 kHz Float32 playback for acoustic key beaming.
- *   - `BarcodeDetector` (iOS 17+ WebKit native QR scanner) with canvas constellation renderer.
- *   - `crypto.subtle` (`PBKDF2-SHA256` 210,000 iterations + `AES-256-GCM`) local encrypted vault in `IndexedDB`.
+ * Bi-directional Air-Gap Keyring & Session Courier:
+ *   - Shares pure-JS `dsss_chirp.js` (PSK-seeded DSSS + Audio-LoRa CSS), `fountain_qr.js`
+ *     (rateless Luby-Transform Fountain-QR), and `airgap_bundle.js` (`0xBF59 v3` WebCrypto
+ *     PBKDF2-SHA256 + AES-256-GCM + Deflate) with the desktop/Pi `baffle` CLI.
+ *   - Moves Sessions, `@sym` Keymaps, `@vault` Secrets, Provider API Keys, Encryption Keys,
+ *     and RFC 6238 2FA TOTP seeds INTO and OUT OF Pocket via Acoustic Audio, Fountain-QR,
+ *     `BF2:` Armored Envelopes, and `.bfpocket` files — 100% offline in Airplane Mode.
  */
-import { modulateDsss, demodulateDsss, modulateCss, demodulateCss, inspectPcmSignal, derivePrngState } from '/shared/dsss_chirp.js';
+import {
+  modulateDsss,
+  demodulateDsss,
+  modulateCss,
+  demodulateCss,
+  inspectPcmSignal,
+  derivePrngState,
+} from '/shared/dsss_chirp.js';
 import { FountainEncoder, FountainDecoder, encodeQrMatrix } from '/shared/fountain_qr.js';
+import {
+  AIRGAP_CIPHER_WEBCRYPTO,
+  SLUG_TO_PROVIDER,
+  PROVIDER_LABELS,
+  classifyVaultSlug,
+  isCouplerTicketBytes,
+  isAirgapBundleBytes,
+  packAirgapBundle,
+  unpackAirgapBundle,
+  encodeArmoredBundle,
+  decodeArmoredBundle,
+  packBfPocketContainer,
+  unpackBfPocketContainer,
+  generateOfflineCryptoKey,
+  bytesToBase64,
+  base64ToBytes,
+  bytesToHex,
+  hexToBytes,
+} from '/shared/airgap_bundle.js';
 import {
   parseOtpAuthUri,
   serializeVaultTotpEntry,
@@ -23,11 +46,19 @@ import {
   extractSmsVerificationCodes,
   formatTotpCodeDisplay,
 } from '/shared/totp.js';
+import {
+  condenseOverwhelm,
+  extractWalkingJournalOffline,
+  normalizeJournalPlan,
+  toggleJournalTask,
+  formatJournalMarkdown,
+  renderPrintableJournalHtml,
+} from '/shared/walking_journal.js';
 import jsQR from '/shared/jsqr.js';
 import { sealToP256PublicKeyBrowser, parseUnlockQrPayload } from '/shared/phone_unlock.js';
 
-// Evict stale v6..v10 Service Workers if WebKit's `swcd` daemon cannot update (e.g. before Root CA
-// trust is enabled), then register the offline-forever Service Worker in Secure Contexts.
+// Evict stale Service Workers if WebKit's `swcd` daemon cannot update before Root CA trust,
+// then register the offline-forever Service Worker in Secure Contexts.
 if ('serviceWorker' in navigator && window.isSecureContext) {
   (async () => {
     try {
@@ -69,7 +100,78 @@ if (!window.isSecureContext) {
 }
 
 // ============================================================================
-// 1. IndexedDB + WebCrypto Encrypted Pocket Store
+// 0. Tactile Toast, Logging & Shared PSK Controller
+// ============================================================================
+const logEl = document.getElementById('acousticLog');
+let toastTimer = null;
+
+function log(msg) {
+  if (!logEl) return;
+  const ts = new Date().toLocaleTimeString();
+  logEl.textContent = `[${ts}] ${msg}\n` + logEl.textContent.slice(0, 2800);
+}
+
+function showToast(msg, kind = 'info') {
+  const el = document.getElementById('pocketToast');
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.remove('ok', 'err');
+  if (kind === 'ok') el.classList.add('ok');
+  else if (kind === 'err') el.classList.add('err');
+  el.classList.add('visible');
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    el.classList.remove('visible');
+  }, 2600);
+}
+
+function pskFingerprint4(pskStr) {
+  const st = derivePrngState(String(pskStr || '').trim(), 'baffle-psk-diag-v1');
+  return (st[0] & 0xffff).toString(16).padStart(4, '0');
+}
+
+function currentPsk() {
+  return (document.getElementById('acousticPsk')?.value || 'baffle-pocket-sync').trim() || 'baffle-pocket-sync';
+}
+
+function currentAcousticMode() {
+  return document.getElementById('acousticMode')?.value || 'dsss';
+}
+
+function refreshPskUi() {
+  const tag = pskFingerprint4(currentPsk());
+  const mode = currentAcousticMode().toUpperCase();
+  const tagEl = document.getElementById('pskTagBadge');
+  const sumEl = document.getElementById('radioModeSummary');
+  if (tagEl) tagEl.textContent = `#${tag}`;
+  if (sumEl) sumEl.textContent = `${mode} · psk#${tag}`;
+}
+
+document.getElementById('acousticPsk')?.addEventListener('input', refreshPskUi);
+document.getElementById('acousticMode')?.addEventListener('change', () => {
+  refreshPskUi();
+  refreshOutboundScopeEstimate();
+});
+document.getElementById('btnPskPill')?.addEventListener('click', () => {
+  const d = document.getElementById('pskDrawer');
+  if (!d) return;
+  d.style.display = d.style.display === 'none' ? 'block' : 'none';
+});
+document.getElementById('btnClosePskDrawer')?.addEventListener('click', () => {
+  const d = document.getElementById('pskDrawer');
+  if (d) d.style.display = 'none';
+});
+document.getElementById('btnUseVaultPsk')?.addEventListener('click', () => {
+  if (ramVaultEntries['sync/psk']) {
+    const inp = document.getElementById('acousticPsk');
+    if (inp) inp.value = ramVaultEntries['sync/psk'];
+    refreshPskUi();
+    showToast('Loaded @vault:sync/psk into Air-Gap channel', 'ok');
+  }
+});
+
+// ============================================================================
+// 1. IndexedDB + WebCrypto Encrypted Pocket Store (v2 schema + v1 migration)
 // ============================================================================
 const DB_NAME = 'baffle_pocket_db';
 const DB_VER = 1;
@@ -124,20 +226,24 @@ async function deriveAesKey(passphrase, saltBytes) {
 }
 
 let ramKey = null;
-let ramVaultEntries = {}; // slug -> secret
-let carriedSessions = []; // [{sessionId, turns, symbols, rawBytesB64, importedAt}]
+/** @type {Record<string, string>} slug -> secret value */
+let ramVaultEntries = {};
+/** @type {Record<string, { category?: string, origins?: string[], alg?: string, updatedAt?: string }>} */
+let ramVaultMeta = {};
+/** @type {Record<string, string>} @sym:* -> realValue */
+let ramKeymap = {};
+/** @type {Array<object>} */
+let carriedSessions = [];
+/** @type {{ envelope: object, summary: object, sourceLabel: string } | null} */
+let pendingIncomingBundle = null;
+
+let activeVaultFilter = 'all';
+const revealedSlugs = new Set();
 let activeListenAbort = null;
 let acousticBusy = false;
 
-const logEl = document.getElementById('acousticLog');
-function log(msg) {
-  if (!logEl) return;
-  const ts = new Date().toLocaleTimeString();
-  logEl.textContent = `[${ts}] ${msg}\n` + logEl.textContent.slice(0, 2400);
-}
-
 // ============================================================================
-// 1b. Clean Checkmark Stepper + Instant Tactile Button State Controller
+// 1b. Stepper + Tactile Coupler State Controller
 // ============================================================================
 function setStepState(elId, state, customLabel) {
   const el = document.getElementById(elId);
@@ -190,13 +296,18 @@ function setAcousticBusy(isBusy, activeBtnId = null, canCancel = false) {
   acousticBusy = isBusy;
   const bPickup = document.getElementById('btnListenRx');
   const bDropoff = document.getElementById('btnDropoffSync');
+  const bDirectRx = document.getElementById('btnDirectAcousticRx');
+  const bChirpTx = document.getElementById('btnChirpTx');
   const cancelRow = document.getElementById('cancelListenRow');
-  for (const b of [bPickup, bDropoff]) {
+  const stopDirectBtn = document.getElementById('btnStopDirectRx');
+
+  for (const b of [bPickup, bDropoff, bDirectRx, bChirpTx]) {
     if (!b) continue;
     b.disabled = isBusy;
     b.classList.toggle('pulse-busy', isBusy && b.id === activeBtnId);
   }
-  if (cancelRow) cancelRow.style.display = isBusy && canCancel ? 'flex' : 'none';
+  if (cancelRow) cancelRow.style.display = isBusy && canCancel && activeBtnId !== 'btnDirectAcousticRx' ? 'flex' : 'none';
+  if (stopDirectBtn) stopDirectBtn.style.display = isBusy && canCancel && activeBtnId === 'btnDirectAcousticRx' ? 'inline-flex' : 'none';
   if (!isBusy) {
     refreshButtonLabels();
   }
@@ -206,33 +317,42 @@ function refreshButtonLabels() {
   const armed = carriedSessions.find((s) => s.oneTimeKeyHex && getEntryBytes(s));
   const bPickup = document.getElementById('btnListenRx');
   const bDropoff = document.getElementById('btnDropoffSync');
+  const bDirectRx = document.getElementById('btnDirectAcousticRx');
   const saveBtn = document.getElementById('btnSaveCarryFile');
+  const dotAcoustic = document.getElementById('badgeAcoustic');
+
   if (window.isSecureContext) {
     setStepState('stepHttps', 'done', '✓ HTTPS Ready');
   } else {
     setStepState('stepHttps', 'fail', 'Tap Open HTTPS');
   }
+  if (bDirectRx) bDirectRx.textContent = '🎙 Listen for Acoustic Bundle (11s)';
   if (armed) {
     const kb = Math.max(1, Math.round((armed.bytes || 0) / 1024));
     setStepState('stepPickup', 'done', `✓ ${armed.sessionCount || 1} Sess (${kb}KB)`);
     if (bPickup) bPickup.textContent = '✓ Re-Pickup (Rig A)';
-    if (bDropoff) bDropoff.textContent = `2 · Dropoff ${armed.sessionCount || 1} Sess → Rig B`;
+    if (bDropoff) bDropoff.textContent = `⬆ 2 · Dropoff ${armed.sessionCount || 1} Sess → Rig B`;
     if (saveBtn) saveBtn.style.display = 'inline-flex';
+    if (dotAcoustic) dotAcoustic.style.display = 'inline-block';
   } else {
-    if (bPickup) bPickup.textContent = '1 · Pickup from Rig A';
-    if (bDropoff) bDropoff.textContent = '2 · Dropoff to Rig B';
+    if (bPickup) bPickup.textContent = '⬇ 1 · Pickup (Rig A)';
+    if (bDropoff) bDropoff.textContent = '⬆ 2 · Dropoff (Rig B)';
+    if (saveBtn) saveBtn.style.display = 'none';
+    if (dotAcoustic) dotAcoustic.style.display = 'none';
   }
 }
 
-document.getElementById('btnCancelListen')?.addEventListener('click', () => {
+function abortActiveListen() {
   if (activeListenAbort) {
     activeListenAbort.abort();
     activeListenAbort = null;
   }
-});
+}
+document.getElementById('btnCancelListen')?.addEventListener('click', abortActiveListen);
+document.getElementById('btnStopDirectRx')?.addEventListener('click', abortActiveListen);
 
 // ============================================================================
-// 2. Tab Navigation, Deep-Link Mode (`?mode=...`) & Host Connection Beacon
+// 2. Tab Navigation, Sub-Flow Switchers & Deep-Link Mode (`?mode=...`)
 // ============================================================================
 function activateTab(tabId) {
   document.querySelectorAll('nav.tabbar button').forEach((b) => {
@@ -241,33 +361,83 @@ function activateTab(tabId) {
   document.querySelectorAll('.tab-pane').forEach((p) => {
     p.classList.toggle('active', p.id === tabId);
   });
+  if (tabId === 'tab-optical') {
+    refreshEmitSourceDropdown();
+  }
+}
+
+function switchAcousticSub(sub) {
+  document.querySelectorAll('[data-acoustic-sub]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.acousticSub === sub);
+  });
+  document.getElementById('acousticSubCoupler')?.classList.toggle('active', sub === 'coupler');
+  document.getElementById('acousticSubDirect')?.classList.toggle('active', sub === 'direct');
+  if (sub === 'direct') refreshOutboundScopeEstimate();
+}
+
+function switchOpticalSub(sub) {
+  document.querySelectorAll('[data-optical-sub]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.opticalSub === sub);
+  });
+  document.getElementById('opticalSubScan')?.classList.toggle('active', sub === 'scan');
+  document.getElementById('opticalSubEmit')?.classList.toggle('active', sub === 'emit');
+  if (sub === 'emit') {
+    stopCameraScan();
+    refreshEmitSourceDropdown();
+  }
 }
 
 document.querySelectorAll('nav.tabbar button').forEach((btn) => {
   btn.addEventListener('click', () => activateTab(btn.dataset.tab));
 });
+document.querySelectorAll('[data-acoustic-sub]').forEach((btn) => {
+  btn.addEventListener('click', () => switchAcousticSub(btn.dataset.acousticSub));
+});
+document.querySelectorAll('[data-optical-sub]').forEach((btn) => {
+  btn.addEventListener('click', () => switchOpticalSub(btn.dataset.opticalSub));
+});
+document.getElementById('vaultBadge')?.addEventListener('click', () => {
+  activateTab('tab-vault');
+  if (!ramKey) document.getElementById('vaultPass')?.focus();
+});
+
+// Scope chip toggles
+document.querySelectorAll('.scope-chip').forEach((chip) => {
+  chip.addEventListener('click', () => {
+    chip.classList.toggle('active');
+    refreshOutboundScopeEstimate();
+  });
+});
 
 const urlMode = (new URLSearchParams(window.location.search).get('mode') || '').toLowerCase();
-if (urlMode === 'fountain' || urlMode === 'qr') {
+if (urlMode === 'walk' || urlMode === 'journal' || urlMode === 'overwhelm') {
+  activateTab('tab-walk');
+} else if (urlMode === 'fountain' || urlMode === 'qr') {
   activateTab('tab-optical');
+  switchOpticalSub('scan');
+} else if (urlMode === 'emit') {
+  activateTab('tab-optical');
+  switchOpticalSub('emit');
 } else if (urlMode === '2fa' || urlMode === 'totp' || urlMode === 'otp') {
   activateTab('tab-2fa');
 } else if (urlMode === 'vault') {
   activateTab('tab-vault');
+} else if (urlMode === 'dsss' || urlMode === 'direct') {
+  activateTab('tab-acoustic');
+  switchAcousticSub('direct');
 } else if (urlMode === 'pickup') {
   activateTab('tab-acoustic');
-  const btn = document.getElementById('btnListenRx');
-  btn?.focus?.();
-  log('Connected to Rig A — tap "1 · Pickup from Rig A" above (& Allow Mic); Rig A will chirp as soon as your mic is live!');
+  switchAcousticSub('coupler');
+  document.getElementById('btnListenRx')?.focus?.();
+  log('Connected to Rig A — tap "1 · Pickup (Rig A)" (& Allow Mic); Rig A chirps once your mic is live.');
 } else if (urlMode === 'dropoff') {
   activateTab('tab-acoustic');
-  const btn = document.getElementById('btnDropoffSync');
-  btn?.focus?.();
-  log('Connected to Rig B — tap "2 · Dropoff to Rig B" above (& Allow Mic); Rig B will chirp as soon as your mic is live!');
+  switchAcousticSub('coupler');
+  document.getElementById('btnDropoffSync')?.focus?.();
+  log('Connected to Rig B — tap "2 · Dropoff (Rig B)" (& Allow Mic); Rig B chirps once your mic is live.');
 }
 
-// Notify host `baffle` TUI that Pocket is open on the phone so `/sync` auto-transitions from
-// the onboarding QR straight into the Fountain stream or Acoustic chirp! (No-op when offline.)
+// Notify host `baffle` TUI that Pocket is open on the phone so `/sync` auto-transitions
 fetch('/api/client-ready', {
   method: 'POST',
   headers: { 'content-type': 'application/json' },
@@ -278,12 +448,14 @@ fetch('/api/client-ready', {
   }),
 }).catch(() => {});
 
+// Spread-spectrum constellation visualizer
 const specCanvas = document.getElementById('spectrumCanvas');
-const specCtx = specCanvas.getContext('2d');
+const specCtx = specCanvas?.getContext('2d');
 let ringPhase = 0;
 let activeEnergy = 0.08;
 
 function drawConstellationRing() {
+  if (!specCanvas || !specCtx) return;
   const w = specCanvas.width;
   const h = specCanvas.height;
   const cx = w / 2;
@@ -292,68 +464,301 @@ function drawConstellationRing() {
   specCtx.fillRect(0, 0, w, h);
 
   ringPhase += 0.025 + activeEnergy * 0.12;
-  const dots = 96;
+  const dots = 72;
   for (let i = 0; i < dots; i++) {
     const a = (i / dots) * Math.PI * 2 + ringPhase * (i % 2 === 0 ? 1 : -0.7);
-    const wave = Math.sin(a * 6 + ringPhase * 3) * (8 + activeEnergy * 28);
-    const r = (i % 3 === 0 ? 96 : i % 3 === 1 ? 76 : 112) + wave;
+    const wave = Math.sin(a * 6 + ringPhase * 3) * (6 + activeEnergy * 22);
+    const r = (i % 3 === 0 ? 54 : i % 3 === 1 ? 42 : 64) + wave;
     const x = cx + Math.cos(a) * r;
     const y = cy + Math.sin(a) * r;
     specCtx.fillStyle = i % 2 === 0 ? 'rgba(34,211,238,0.85)' : 'rgba(168,85,247,0.8)';
     specCtx.beginPath();
-    specCtx.arc(x, y, i % 4 === 0 ? 2.6 : 1.7, 0, Math.PI * 2);
+    specCtx.arc(x, y, i % 4 === 0 ? 2.3 : 1.5, 0, Math.PI * 2);
     specCtx.fill();
   }
 
   specCtx.fillStyle = '#e2e8f0';
-  specCtx.font = '600 12px -apple-system, sans-serif';
+  specCtx.font = '600 10.5px -apple-system, sans-serif';
   specCtx.textAlign = 'center';
-  specCtx.fillText(activeEnergy > 0.2 ? 'TRANSCEIVING SPREAD SPECTRUM' : 'READY · AIR-GAP COUPLER', cx, cy + 4);
+  specCtx.fillText(activeEnergy > 0.2 ? 'TRANSCEIVING SPREAD SPECTRUM' : 'READY · AIR-GAP TRANSCEIVER', cx, cy + 4);
   activeEnergy = Math.max(0.08, activeEnergy * 0.95);
   requestAnimationFrame(drawConstellationRing);
 }
 requestAnimationFrame(drawConstellationRing);
 
 // ============================================================================
-// 3. Vault Unlock / Save / Wipe
+// 3. Pocket Vault, API Keys, Offline Encryption Key Minter & Carried Sessions
 // ============================================================================
 const badge = document.getElementById('vaultBadge');
 const vaultControls = document.getElementById('vaultControls');
 const vaultList = document.getElementById('vaultList');
 const sessionList = document.getElementById('sessionList');
 
+function maskSecretPreview(slug, val, cat) {
+  const s = String(val || '');
+  if (revealedSlugs.has(slug)) {
+    return s.length > 44 ? `${s.slice(0, 20)}…${s.slice(-14)} (${s.length}c)` : s;
+  }
+  if (cat === 'enc' && s.startsWith('{')) {
+    try {
+      const obj = JSON.parse(s);
+      if (obj.publicKeySpkiB64) {
+        return `${obj.alg || 'Keypair'} · pub ${obj.publicKeySpkiB64.slice(0, 12)}…`;
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  const head = s.length >= 10 && (cat === 'api' || cat === 'enc') ? `${s.slice(0, 4)}…` : '';
+  return `${head}•••••• (${s.length}c)`;
+}
+
+function updateVaultBadgesAndCounts() {
+  const allEntries = Object.keys(ramVaultEntries);
+  const nonTotpCount = allEntries.filter((k) => !k.startsWith('totp/')).length;
+  const totpCount = allEntries.length - nonTotpCount;
+  const symCount = Object.keys(ramKeymap).length;
+
+  const tabCountEl = document.getElementById('badgeVaultCount');
+  if (tabCountEl) {
+    if (ramKey && allEntries.length > 0) {
+      tabCountEl.textContent = String(allEntries.length);
+      tabCountEl.style.display = 'inline-block';
+    } else {
+      tabCountEl.style.display = 'none';
+    }
+  }
+
+  const summaryBar = document.getElementById('vaultSummaryCounts');
+  if (summaryBar) {
+    const parts = [`${nonTotpCount} keys/secrets`];
+    if (totpCount > 0) parts.push(`${totpCount} 2FA`);
+    if (symCount > 0) parts.push(`${symCount} @sym`);
+    summaryBar.textContent = parts.join(' · ');
+  }
+
+  const useVaultPskBtn = document.getElementById('btnUseVaultPsk');
+  if (useVaultPskBtn) {
+    useVaultPskBtn.style.display = ramKey && ramVaultEntries['sync/psk'] ? 'inline-flex' : 'none';
+  }
+  refreshOutboundScopeEstimate();
+}
+
 function renderVaultList() {
+  if (!vaultList) return;
+  updateVaultBadgesAndCounts();
   vaultList.innerHTML = '';
-  for (const [slug, val] of Object.entries(ramVaultEntries)) {
+
+  const rows = Object.entries(ramVaultEntries)
+    .filter(([slug]) => !slug.startsWith('totp/'))
+    .map(([slug, val]) => {
+      const meta = ramVaultMeta[slug] || {};
+      const cat = classifyVaultSlug(slug, meta);
+      return { slug, val, meta, cat };
+    })
+    .filter((item) => activeVaultFilter === 'all' || item.cat === activeVaultFilter)
+    .sort((a, b) => a.cat.localeCompare(b.cat) || a.slug.localeCompare(b.slug));
+
+  if (!rows.length) {
+    const emptyLi = document.createElement('li');
+    emptyLi.className = 'kv-item';
+    emptyLi.style.color = 'var(--muted)';
+    emptyLi.style.fontSize = '12px';
+    emptyLi.textContent =
+      activeVaultFilter === 'all'
+        ? 'No keys or secrets yet — tap "+ Add / Mint Key" above, or scan /sync fountain --keys!'
+        : `No ${activeVaultFilter.toUpperCase()} entries in Vault yet.`;
+    vaultList.appendChild(emptyLi);
+    return;
+  }
+
+  for (const { slug, val, meta, cat } of rows) {
     const li = document.createElement('li');
-    li.innerHTML = `<span>@vault:${slug}</span><span style="color:var(--muted)">•••• (${val.length}c)</span>`;
+    li.className = 'kv-item';
+
+    const top = document.createElement('div');
+    top.className = 'kv-top';
+
+    const titleGrp = document.createElement('div');
+    titleGrp.className = 'kv-title-group';
+
+    const catBadge = document.createElement('span');
+    catBadge.className = `cat-badge ${cat}`;
+    catBadge.textContent = cat === 'api' ? 'API' : cat === 'enc' ? 'ENC' : 'SECRET';
+
+    const slugSpan = document.createElement('span');
+    slugSpan.className = 'kv-slug';
+    const provKey = SLUG_TO_PROVIDER[slug];
+    slugSpan.textContent = provKey ? `${PROVIDER_LABELS[provKey] || provKey} (@vault:${slug})` : `@vault:${slug}`;
+
+    titleGrp.append(catBadge, slugSpan);
+
+    const metaTag = document.createElement('span');
+    metaTag.className = 'mono-dim';
+    if (meta.origins?.length) {
+      metaTag.textContent = `📌 ${meta.origins.join(', ')}`;
+    } else if (meta.alg) {
+      metaTag.textContent = meta.alg;
+    }
+
+    top.append(titleGrp, metaTag);
+
+    const bottom = document.createElement('div');
+    bottom.className = 'kv-bottom';
+
+    const previewSpan = document.createElement('span');
+    previewSpan.className = 'kv-preview';
+    previewSpan.textContent = maskSecretPreview(slug, val, cat);
+
+    const actions = document.createElement('div');
+    actions.className = 'kv-actions';
+
+    const revealBtn = document.createElement('button');
+    revealBtn.type = 'button';
+    revealBtn.className = 'icon-btn';
+    revealBtn.textContent = revealedSlugs.has(slug) ? 'Hide' : '👁';
+    revealBtn.title = 'Toggle reveal';
+    revealBtn.addEventListener('click', () => {
+      if (revealedSlugs.has(slug)) revealedSlugs.delete(slug);
+      else revealedSlugs.add(slug);
+      renderVaultList();
+    });
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'icon-btn';
+    copyBtn.textContent = 'Copy';
+    copyBtn.addEventListener('click', () => copyTextWithToast(val, copyBtn));
+
+    const beamBtn = document.createElement('button');
+    beamBtn.type = 'button';
+    beamBtn.className = 'icon-btn beam';
+    beamBtn.textContent = '↗ Beam';
+    beamBtn.title = 'Air-gap beam this single entry via Acoustic or Fountain-QR';
+    beamBtn.addEventListener('click', () => openBeamSheet({ singleSlug: slug }));
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'icon-btn del';
+    delBtn.textContent = '✕';
+    delBtn.title = 'Delete from Pocket Vault';
+    delBtn.addEventListener('click', async () => {
+      delete ramVaultEntries[slug];
+      delete ramVaultMeta[slug];
+      revealedSlugs.delete(slug);
+      await persistVault();
+      renderVaultList();
+      showToast(`Removed @vault:${slug}`, 'info');
+    });
+
+    actions.append(revealBtn, copyBtn, beamBtn, delBtn);
+    bottom.append(previewSpan, actions);
+    li.append(top, bottom);
     vaultList.appendChild(li);
   }
 }
 
 function renderSessionList() {
+  if (!sessionList) return;
   sessionList.innerHTML = '';
+
   if (!carriedSessions.length) {
-    sessionList.innerHTML = `<li style="color:var(--muted)">No carried sessions yet — scan a TUI Fountain-QR!</li>`;
-    return;
+    const empty = document.createElement('li');
+    empty.className = 'kv-item';
+    empty.style.color = 'var(--muted)';
+    empty.style.fontSize = '12px';
+    empty.textContent = 'No carried sessions yet — run /sync pickup or /sync fountain on a rig!';
+    sessionList.appendChild(empty);
+  } else {
+    carriedSessions.forEach((s, idx) => {
+      const li = document.createElement('li');
+      li.className = 'kv-item';
+
+      const top = document.createElement('div');
+      top.className = 'kv-top';
+
+      const titleGrp = document.createElement('div');
+      titleGrp.className = 'kv-title-group';
+      const badgeEl = document.createElement('span');
+      badgeEl.className = `cat-badge ${s.oneTimeKeyHex ? 'enc' : 'api'}`;
+      badgeEl.textContent = s.oneTimeKeyHex ? 'FLEET' : 'BUNDLE';
+      const tagSpan = document.createElement('span');
+      tagSpan.className = 'kv-slug';
+      tagSpan.textContent = s.tag || `bundle-${idx + 1}`;
+      titleGrp.append(badgeEl, tagSpan);
+
+      const whenSpan = document.createElement('span');
+      whenSpan.className = 'mono-dim';
+      whenSpan.textContent = s.importedAt || '';
+      top.append(titleGrp, whenSpan);
+
+      const bottom = document.createElement('div');
+      bottom.className = 'kv-bottom';
+
+      const details = [];
+      if (s.sessionCount) details.push(`${s.sessionCount} sess`);
+      if (s.turnCount) details.push(`${s.turnCount} turns`);
+      if (s.symbolCount) details.push(`${s.symbolCount} @sym`);
+      const kb = s.bytes >= 1024 ? `${(s.bytes / 1024).toFixed(1)} KB` : `${s.bytes || 0} B`;
+      details.push(kb);
+
+      const metaSpan = document.createElement('span');
+      metaSpan.className = 'kv-preview';
+      metaSpan.textContent = details.join(' · ');
+
+      const actions = document.createElement('div');
+      actions.className = 'kv-actions';
+
+      const qrBtn = document.createElement('button');
+      qrBtn.type = 'button';
+      qrBtn.className = 'icon-btn beam';
+      qrBtn.textContent = '💠 QR';
+      qrBtn.addEventListener('click', () => {
+        activateTab('tab-optical');
+        switchOpticalSub('emit');
+        refreshEmitSourceDropdown(`carried:${idx}`);
+        startFountainEmission();
+      });
+
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'button';
+      saveBtn.className = 'icon-btn';
+      saveBtn.textContent = '💾 File';
+      saveBtn.addEventListener('click', () => {
+        const bytes = getEntryBytes(s);
+        if (!bytes) return showToast('No binary payload on entry', 'err');
+        downloadBfPocketEntry(s, bytes);
+      });
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'icon-btn del';
+      delBtn.textContent = '✕';
+      delBtn.addEventListener('click', async () => {
+        carriedSessions.splice(idx, 1);
+        await idbSet('sessions_v1', carriedSessions);
+        renderSessionList();
+      });
+
+      actions.append(qrBtn, saveBtn, delBtn);
+      bottom.append(metaSpan, actions);
+      li.append(top, bottom);
+      sessionList.appendChild(li);
+    });
   }
-  for (const s of carriedSessions) {
-    const li = document.createElement('li');
-    const extra = s.sessionCount ? `${s.sessionCount} sess · ` : '';
-    li.innerHTML = `<span>${s.tag}</span><span style="color:var(--cyan)">${extra}${s.bytes} B · ${s.importedAt}</span>`;
-    sessionList.appendChild(li);
-  }
+
   const cStat = document.getElementById('couplerStat');
   const armed = carriedSessions.find((s) => s.oneTimeKeyHex && getEntryBytes(s));
   if (cStat) {
-    cStat.textContent = armed ? `✓ Armed (${armed.sessionCount || 1} sessions)` : 'Ready';
+    cStat.textContent = armed ? `✓ Armed (${armed.sessionCount || 1} sess)` : 'Ready';
   }
   refreshButtonLabels();
+  refreshEmitSourceDropdown();
   if (armed && !acousticBusy) {
     setHeroStatus(
       'ok',
       `✓ Armed with ${armed.sessionCount || 1} Encrypted Sessions`,
-      `Run /sync dropoff on Rig B, tap "2 · Dropoff" below, then press Space on Rig B.`,
+      'Run /sync dropoff on Rig B, then tap "2 · Dropoff" below.',
     );
   }
 }
@@ -361,7 +766,13 @@ function renderSessionList() {
 async function persistVault() {
   if (!ramKey) return;
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const pt = new TextEncoder().encode(JSON.stringify(ramVaultEntries));
+  const payload = {
+    v: 2,
+    entries: ramVaultEntries,
+    meta: ramVaultMeta,
+    keymap: ramKeymap,
+  };
+  const pt = new TextEncoder().encode(JSON.stringify(payload));
   const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, ramKey.key, pt);
   await idbSet('vault_v1', {
     salt: Array.from(ramKey.salt),
@@ -370,9 +781,23 @@ async function persistVault() {
   });
 }
 
-document.getElementById('btnUnlockVault').addEventListener('click', async () => {
-  const pass = document.getElementById('vaultPass').value;
-  if (!pass) return alert('Enter a passphrase');
+function setVaultUnlockedUiState(isUnlocked) {
+  if (badge) {
+    badge.textContent = isUnlocked ? 'Vault Unlocked' : 'Vault Locked';
+    badge.classList.toggle('locked', !isUnlocked);
+  }
+  const lockedRow = document.getElementById('vaultLockedRow');
+  const unlockedToolbar = document.getElementById('vaultUnlockedToolbar');
+  if (lockedRow) lockedRow.style.display = isUnlocked ? 'none' : 'flex';
+  if (unlockedToolbar) unlockedToolbar.style.display = isUnlocked ? 'block' : 'none';
+  if (vaultControls) vaultControls.style.display = isUnlocked ? 'block' : 'none';
+}
+
+async function unlockPocketVaultWithPassphrase(pass) {
+  if (!pass) {
+    showToast('Enter your Vault passphrase', 'err');
+    return false;
+  }
   try {
     const existing = await idbGet('vault_v1');
     if (!existing) {
@@ -380,8 +805,11 @@ document.getElementById('btnUnlockVault').addEventListener('click', async () => 
       const key = await deriveAesKey(pass, salt);
       ramKey = { key, salt };
       ramVaultEntries = {};
+      ramVaultMeta = {};
+      ramKeymap = {};
       await persistVault();
-      log('Initialized new encrypted Pocket Vault (AES-256-GCM + PBKDF2).');
+      log('Initialized new encrypted Pocket Vault (AES-256-GCM + PBKDF2-SHA256).');
+      showToast('Created & unlocked Pocket Vault', 'ok');
     } else {
       const salt = new Uint8Array(existing.salt);
       const key = await deriveAesKey(pass, salt);
@@ -390,24 +818,195 @@ document.getElementById('btnUnlockVault').addEventListener('click', async () => 
         key,
         new Uint8Array(existing.ct),
       );
+      const parsed = JSON.parse(new TextDecoder().decode(pt));
       ramKey = { key, salt };
-      ramVaultEntries = JSON.parse(new TextDecoder().decode(pt));
+      if (parsed && parsed.v === 2 && parsed.entries && typeof parsed.entries === 'object') {
+        ramVaultEntries = { ...parsed.entries };
+        ramVaultMeta = { ...(parsed.meta || {}) };
+        ramKeymap = { ...(parsed.keymap || {}) };
+      } else {
+        // Transparent migration from v1 flat `{ slug: secret }` store
+        ramVaultEntries = { ...(parsed || {}) };
+        ramVaultMeta = {};
+        ramKeymap = {};
+      }
       log(`Unlocked Pocket Vault (${Object.keys(ramVaultEntries).length} entries).`);
+      showToast(`Vault unlocked (${Object.keys(ramVaultEntries).length} entries)`, 'ok');
     }
+
+    if (ramVaultEntries['sync/psk']) {
+      const pskInp = document.getElementById('acousticPsk');
+      if (pskInp && pskInp.value === 'baffle-pocket-sync') {
+        pskInp.value = ramVaultEntries['sync/psk'];
+        refreshPskUi();
+      }
+    }
+
     carriedSessions = await loadCarriedSessions();
-    badge.textContent = 'Vault Unlocked';
-    badge.classList.remove('locked');
-    vaultControls.style.display = 'block';
-    document.getElementById('vaultPass').value = '';
+    setVaultUnlockedUiState(true);
+    const vp = document.getElementById('vaultPass');
+    if (vp) vp.value = '';
+
     if (hasNativeSecureEnclaveBridge()) {
       callSecureEnclaveBridge('seal', { passphrase: pass }).catch(() => {});
     }
+
+    // Auto-merge any staged air-gap bundle that arrived while Vault was locked!
+    if (pendingIncomingBundle) {
+      const staged = pendingIncomingBundle;
+      pendingIncomingBundle = null;
+      await mergeDecodedAirgapEnvelopeIntoVault(staged.envelope, staged.sourceLabel);
+    }
+
     renderVaultList();
     renderSessionList();
     syncTotpUnlockUi();
+    return true;
   } catch {
-    alert('Wrong passphrase or corrupted vault');
+    showToast('Wrong passphrase or corrupted vault', 'err');
+    return false;
   }
+}
+
+document.getElementById('btnUnlockVault')?.addEventListener('click', () => {
+  const pass = document.getElementById('vaultPass')?.value || '';
+  void unlockPocketVaultWithPassphrase(pass);
+});
+document.getElementById('vaultPass')?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    void unlockPocketVaultWithPassphrase(e.currentTarget.value);
+  }
+});
+
+// Vault Category Filter & Add / Mint Drawer Controls
+document.querySelectorAll('#vaultCategoryFilter .f-pill').forEach((pill) => {
+  pill.addEventListener('click', () => {
+    activeVaultFilter = pill.dataset.vcat || 'all';
+    document.querySelectorAll('#vaultCategoryFilter .f-pill').forEach((p) => {
+      p.classList.toggle('active', p === pill);
+    });
+    renderVaultList();
+  });
+});
+
+document.getElementById('btnToggleAddDrawer')?.addEventListener('click', () => {
+  const d = document.getElementById('vaultAddDrawer');
+  if (!d) return;
+  d.style.display = d.style.display === 'none' ? 'block' : 'none';
+});
+
+document.querySelectorAll('#addKindTabs .seg-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const kind = btn.dataset.addKind;
+    document.querySelectorAll('#addKindTabs .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
+    document.getElementById('addFormApi').style.display = kind === 'api' ? 'block' : 'none';
+    document.getElementById('addFormEnc').style.display = kind === 'enc' ? 'block' : 'none';
+    document.getElementById('addFormSecret').style.display = kind === 'secret' ? 'block' : 'none';
+  });
+});
+
+document.getElementById('apiProviderSelect')?.addEventListener('change', (e) => {
+  const customRow = document.getElementById('apiCustomSlugRow');
+  if (customRow) customRow.style.display = e.target.value === 'custom' ? 'flex' : 'none';
+});
+
+document.getElementById('btnSaveApiKey')?.addEventListener('click', async () => {
+  if (!ramKey) return showToast('Unlock Vault first', 'err');
+  const sel = document.getElementById('apiProviderSelect')?.value || 'api/anthropic';
+  const customSlug = document.getElementById('apiCustomSlug')?.value.trim().replace(/^@vault:/, '') || '';
+  const slug = sel === 'custom' ? (customSlug.startsWith('api/') ? customSlug : `api/${customSlug}`) : sel;
+  const val = document.getElementById('apiSecretInput')?.value.trim() || '';
+  if (!slug || slug === 'api/' || !val) return showToast('Provide API provider & secret key', 'err');
+  ramVaultEntries[slug] = val;
+  ramVaultMeta[slug] = { ...(ramVaultMeta[slug] || {}), category: 'api', updatedAt: new Date().toISOString() };
+  await persistVault();
+  document.getElementById('apiSecretInput').value = '';
+  if (document.getElementById('apiCustomSlug')) document.getElementById('apiCustomSlug').value = '';
+  renderVaultList();
+  showToast(`Saved @vault:${slug}`, 'ok');
+  log(`Saved API key @vault:${slug} to encrypted Vault.`);
+});
+
+document.getElementById('btnMintEncKey')?.addEventListener('click', async () => {
+  try {
+    const preset = document.getElementById('encKeyPreset')?.value || 'aes256-hex';
+    const minted = await generateOfflineCryptoKey(preset);
+    const valInp = document.getElementById('encKeyValue');
+    const nameInp = document.getElementById('encKeyName');
+    if (valInp) valInp.value = minted.value;
+    if (nameInp && !nameInp.value.trim()) {
+      nameInp.value = `${minted.labelHint}-${Math.random().toString(16).slice(2, 6)}`;
+    }
+    showToast(`Minted ${minted.alg} offline in WebCrypto`, 'ok');
+  } catch (err) {
+    showToast(`Key mint error: ${err.message}`, 'err');
+  }
+});
+
+document.getElementById('btnSaveEncKey')?.addEventListener('click', async () => {
+  if (!ramKey) return showToast('Unlock Vault first', 'err');
+  const rawName = document.getElementById('encKeyName')?.value.trim().replace(/^@vault:/, '').replace(/^key\//, '') || '';
+  const val = document.getElementById('encKeyValue')?.value.trim() || '';
+  const preset = document.getElementById('encKeyPreset')?.value || 'aes256-hex';
+  if (!rawName || !val) return showToast('Enter key name & value (or tap ⚡ Mint)', 'err');
+  const slug = rawName === 'sync/psk' || rawName.startsWith('modem/psk') ? rawName : `key/${rawName}`;
+  const algLabel =
+    preset === 'p256-keypair' ? 'ECDH-P256' : preset === 'psk-hex' ? 'PSK-128' : preset === 'key256-b64' ? '256b-B64' : 'AES-256';
+  ramVaultEntries[slug] = val;
+  ramVaultMeta[slug] = { category: 'enc', alg: algLabel, updatedAt: new Date().toISOString() };
+  await persistVault();
+  document.getElementById('encKeyName').value = '';
+  document.getElementById('encKeyValue').value = '';
+  renderVaultList();
+  showToast(`Saved encryption key @vault:${slug}`, 'ok');
+  log(`Saved encryption key @vault:${slug} (${algLabel}).`);
+});
+
+document.getElementById('btnSaveSecret')?.addEventListener('click', async () => {
+  if (!ramKey) return showToast('Unlock Vault first', 'err');
+  const slug = document.getElementById('newSlug')?.value.trim().replace(/^@vault:/, '') || '';
+  const secret = document.getElementById('newSecret')?.value || '';
+  const rawOrigins = document.getElementById('newOrigins')?.value.trim() || '';
+  if (!slug || !secret) return showToast('Enter both slug and secret value', 'err');
+  const origins = rawOrigins
+    ? rawOrigins
+        .split(/[\s,]+/)
+        .map((o) => o.trim().toLowerCase().replace(/^\*\./, ''))
+        .filter(Boolean)
+    : [];
+  ramVaultEntries[slug] = secret;
+  ramVaultMeta[slug] = {
+    category: classifyVaultSlug(slug),
+    ...(origins.length ? { origins } : {}),
+    updatedAt: new Date().toISOString(),
+  };
+  await persistVault();
+  document.getElementById('newSlug').value = '';
+  document.getElementById('newSecret').value = '';
+  if (document.getElementById('newOrigins')) document.getElementById('newOrigins').value = '';
+  renderVaultList();
+  syncTotpUnlockUi();
+  showToast(`Saved @vault:${slug}`, 'ok');
+  log(`Saved @vault:${slug}${origins.length ? ` [pinned: ${origins.join(', ')}]` : ''} to encrypted Vault.`);
+});
+
+document.getElementById('btnLockVault')?.addEventListener('click', () => {
+  ramKey = null;
+  ramVaultEntries = {};
+  ramVaultMeta = {};
+  ramKeymap = {};
+  revealedSlugs.clear();
+  setVaultUnlockedUiState(false);
+  if (vaultList) vaultList.innerHTML = '';
+  updateVaultBadgesAndCounts();
+  syncTotpUnlockUi();
+  showToast('Wiped decrypted keys from RAM', 'info');
+  log('Wiped decrypted keys from iPhone RAM.');
+});
+
+document.getElementById('btnBeamAllVault')?.addEventListener('click', () => {
+  openBeamSheet({ singleSlug: null });
 });
 
 // Optional SwiftUI Companion Shell (`ios/BafflePocketApp.swift`) FaceID Secure Enclave bridge
@@ -446,19 +1045,16 @@ if (hasNativeSecureEnclaveBridge()) {
     faceBtn.addEventListener('click', async () => {
       const res = await callSecureEnclaveBridge('unwrap');
       if (res?.ok && res.passphrase) {
-        const vp = document.getElementById('vaultPass');
-        if (vp) {
-          vp.value = res.passphrase;
-          document.getElementById('btnUnlockVault')?.click();
-        }
+        await unlockPocketVaultWithPassphrase(res.passphrase);
       } else if (res?.error) {
+        showToast(res.error, 'err');
         log(`Face ID note: ${res.error}`);
       }
     });
   }
 }
 
-// ── Rig phone unlock: scan 10s challenge QR → Face ID/passcode → sealed POST ──
+// ── Rig Phone Unlock: scan 10s challenge QR → Face ID/passcode → sealed P-256 POST ──
 let unlockScanStream = null;
 let unlockScanRaf = null;
 let unlockScanBusy = false;
@@ -478,7 +1074,12 @@ function stopUnlockScan() {
 
 async function submitUnlockChallenge(challenge) {
   const statusEl = document.getElementById('unlockScanStatus');
-  const setStatus = (msg) => { if (statusEl) { statusEl.style.display = 'block'; statusEl.textContent = msg; } };
+  const setStatus = (msg) => {
+    if (statusEl) {
+      statusEl.style.display = 'block';
+      statusEl.textContent = msg;
+    }
+  };
   let passphrase = '';
   if (hasNativeSecureEnclaveBridge()) {
     setStatus('🔐 Face ID / Touch ID / passcode…');
@@ -489,11 +1090,14 @@ async function submitUnlockChallenge(challenge) {
     }
     passphrase = res.passphrase;
   } else {
-    const typed = prompt('Enter rig vault passphrase (PWA fallback — native app uses Face ID/passcode):');
-    if (!typed) { setStatus('✗ Cancelled'); return; }
+    const typed = prompt('Enter rig vault passphrase (sealed via P-256 ECDH to rig):');
+    if (!typed) {
+      setStatus('✗ Cancelled');
+      return;
+    }
     passphrase = typed;
   }
-  setStatus('🔒 Sealing passphrase to rig…');
+  setStatus('🔒 Sealing passphrase to rig P-256 challenge key…');
   const envelope = await sealToP256PublicKeyBrowser(passphrase, challenge.pub);
   passphrase = '';
   const postEnvelope = (targetUrl) =>
@@ -507,9 +1111,6 @@ async function submitUnlockChallenge(challenge) {
     try {
       r = await postEnvelope(challenge.url);
     } catch (netErr) {
-      // `pocket_server.js` multiplexes HTTPS + HTTP on the same port, and `envelope` is already E2EE
-      // sealed to `challenge.pub` (P-256 ECDH + HKDF-SHA256 + AES-256-GCM). If the native iOS app has
-      // not installed the rig's self-signed Root CA yet, fall back cleanly to HTTP on the same port.
       if (hasNativeSecureEnclaveBridge() && /^https:\/\//i.test(challenge.url)) {
         r = await postEnvelope(challenge.url.replace(/^https:\/\//i, 'http://'));
       } else {
@@ -519,12 +1120,15 @@ async function submitUnlockChallenge(challenge) {
     const data = await r.json().catch(() => ({}));
     if (!r.ok || !data.ok) {
       setStatus(`✗ ${data.error || 'Unlock failed — challenge may have expired'}`);
+      showToast(data.error || 'Rig unlock failed', 'err');
       return;
     }
-    setStatus('✓ Rig vault unlocked (reveal/admin window active)');
-    log('✓ Rig vault unlocked via phone challenge');
+    setStatus('✓ Rig vault unlocked (10m reveal/admin window active)');
+    showToast('✓ Rig vault unlocked!', 'ok');
+    log('✓ Rig vault unlocked via 10s P-256 phone challenge.');
   } catch (err) {
     setStatus(`✗ ${err.message}`);
+    showToast(`Unlock error: ${err.message}`, 'err');
   }
 }
 
@@ -534,6 +1138,7 @@ document.getElementById('btnScanUnlockQr')?.addEventListener('click', async () =
   const stopBtn = document.getElementById('btnStopUnlockScan');
   try {
     if (!navigator.mediaDevices?.getUserMedia) throw new Error('Camera API unavailable — open over HTTPS.');
+    stopUnlockScan();
     unlockScanStream = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 960 } },
     });
@@ -553,80 +1158,493 @@ document.getElementById('btnScanUnlockQr')?.addEventListener('click', async () =
             await submitUnlockChallenge(challenge);
             return;
           }
-        } catch { /* next frame */ } finally { unlockScanBusy = false; }
+        } catch {
+          /* next frame */
+        } finally {
+          unlockScanBusy = false;
+        }
       }
       if (unlockScanStream) unlockScanRaf = requestAnimationFrame(tick);
     };
     unlockScanRaf = requestAnimationFrame(tick);
   } catch (err) {
-    if (statusEl) { statusEl.style.display = 'block'; statusEl.textContent = `Camera error: ${err.message}`; }
+    if (statusEl) {
+      statusEl.style.display = 'block';
+      statusEl.textContent = `Camera error: ${err.message}`;
+    }
   }
 });
 document.getElementById('btnStopUnlockScan')?.addEventListener('click', stopUnlockScan);
 
-document.getElementById('btnSaveSecret').addEventListener('click', async () => {
-  const slug = document.getElementById('newSlug').value.trim().replace(/^@vault:/, '');
-  const secret = document.getElementById('newSecret').value;
-  if (!slug || !secret) return;
-  ramVaultEntries[slug] = secret;
+// ============================================================================
+// 4. Unified Air-Gap Ingest & Outbound Bundle Engine (INTO & OUT OF Pocket)
+// ============================================================================
+async function mergeDecodedAirgapEnvelopeIntoVault(envelope, sourceLabel = 'Air-Gap') {
+  let importedApi = 0;
+  let importedEnc = 0;
+  let importedSecrets = 0;
+  let importedTotp = 0;
+
+  const incomingMeta = envelope.vaultMeta && typeof envelope.vaultMeta === 'object' ? envelope.vaultMeta : {};
+  const incomingEntries = { ...(envelope.vaultEntries || {}) };
+
+  for (const [prov, val] of Object.entries(envelope.apiKeys || {})) {
+    if (!val) continue;
+    const slug = `api/${String(prov).toLowerCase()}`;
+    if (!incomingEntries[slug]) incomingEntries[slug] = String(val);
+    incomingMeta[slug] = { ...(incomingMeta[slug] || {}), category: 'api' };
+  }
+
+  for (const [kName, val] of Object.entries(envelope.encryptionKeys || {})) {
+    if (!val) continue;
+    const clean = String(kName).replace(/^@vault:/, '').replace(/^key\//, '');
+    const slug = `key/${clean}`;
+    if (!incomingEntries[slug]) {
+      incomingEntries[slug] = typeof val === 'string' ? val : JSON.stringify(val);
+    }
+    incomingMeta[slug] = { ...(incomingMeta[slug] || {}), category: 'enc' };
+  }
+
+  for (const [slug, val] of Object.entries(incomingEntries)) {
+    ramVaultEntries[slug] = String(val);
+    const meta = incomingMeta[slug] || {};
+    const cat = classifyVaultSlug(slug, meta);
+    ramVaultMeta[slug] = { ...(ramVaultMeta[slug] || {}), ...meta, category: cat, updatedAt: new Date().toISOString() };
+    if (cat === 'api') importedApi++;
+    else if (cat === 'enc') importedEnc++;
+    else if (cat === 'totp') importedTotp++;
+    else importedSecrets++;
+  }
+
+  let importedSyms = 0;
+  if (envelope.keymap && typeof envelope.keymap === 'object') {
+    for (const [sym, realVal] of Object.entries(envelope.keymap)) {
+      ramKeymap[sym] = String(realVal);
+      importedSyms++;
+    }
+  }
+
   await persistVault();
-  document.getElementById('newSlug').value = '';
-  document.getElementById('newSecret').value = '';
   renderVaultList();
   syncTotpUnlockUi();
-  log(`Saved @vault:${slug} to encrypted OPFS/IndexedDB store.`);
+
+  const parts = [];
+  if (importedApi) parts.push(`${importedApi} API key${importedApi > 1 ? 's' : ''}`);
+  if (importedEnc) parts.push(`${importedEnc} enc key${importedEnc > 1 ? 's' : ''}`);
+  if (importedSecrets) parts.push(`${importedSecrets} secret${importedSecrets > 1 ? 's' : ''}`);
+  if (importedTotp) parts.push(`${importedTotp} 2FA seed${importedTotp > 1 ? 's' : ''}`);
+  if (importedSyms) parts.push(`${importedSyms} @sym`);
+
+  const summaryMsg = parts.length
+    ? `✓ Merged ${parts.join(', ')} into Pocket Vault (${sourceLabel})`
+    : `✓ Verified bundle from ${sourceLabel}`;
+  showToast(summaryMsg, 'ok');
+  log(summaryMsg);
+  renderIncomingBundleCard(null);
+}
+
+function renderIncomingBundleCard(info) {
+  const box = document.getElementById('incomingBundleCard');
+  if (!box) return;
+  if (!info) {
+    box.style.display = 'none';
+    box.innerHTML = '';
+    return;
+  }
+  box.style.display = 'block';
+  const { summary, sourceLabel, lockedNeedsMerge, undecryptableNote } = info;
+  const badges = [];
+  if (summary?.sessionCount) badges.push(`${summary.sessionCount} session(s) (${summary.turnCount || 0} turns)`);
+  if (summary?.apiKeyCount) badges.push(`${summary.apiKeyCount} API key(s)`);
+  if (summary?.encKeyCount) badges.push(`${summary.encKeyCount} enc key(s)`);
+  if (summary?.secretCount) badges.push(`${summary.secretCount} @vault secret(s)`);
+  if (summary?.totpCount) badges.push(`${summary.totpCount} 2FA seed(s)`);
+  if (summary?.symbolCount) badges.push(`${summary.symbolCount} @sym tokens`);
+
+  box.innerHTML = '';
+  const title = document.createElement('div');
+  title.style.fontWeight = '700';
+  title.style.color = undecryptableNote ? 'var(--amber)' : 'var(--green)';
+  title.textContent = undecryptableNote
+    ? `✓ Stored Encrypted Capsule (${sourceLabel})`
+    : `✓ Air-Gap Bundle Received (${sourceLabel})`;
+  box.appendChild(title);
+
+  const detail = document.createElement('div');
+  detail.style.color = 'var(--text)';
+  detail.style.marginTop = '4px';
+  detail.textContent = undecryptableNote || (badges.length ? badges.join(' · ') : 'Verified air-gap payload');
+  box.appendChild(detail);
+
+  if (lockedNeedsMerge) {
+    const unlockPrompt = document.createElement('div');
+    unlockPrompt.style.marginTop = '8px';
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.style.marginBottom = '0';
+    const passInp = document.createElement('input');
+    passInp.type = 'password';
+    passInp.placeholder = 'Unlock Vault to save keys…';
+    const mergeBtn = document.createElement('button');
+    mergeBtn.type = 'button';
+    mergeBtn.className = 'btn green';
+    mergeBtn.style.flex = '0 0 132px';
+    mergeBtn.style.minHeight = '38px';
+    mergeBtn.textContent = 'Unlock & Save';
+    mergeBtn.addEventListener('click', async () => {
+      await unlockPocketVaultWithPassphrase(passInp.value);
+    });
+    row.append(passInp, mergeBtn);
+    unlockPrompt.appendChild(row);
+    box.appendChild(unlockPrompt);
+  }
+}
+
+/**
+ * Ingest an encrypted `0xBF59` bundle received via Fountain-QR, Direct Acoustic RX, `BF2:` paste, or `.bfpocket` file.
+ */
+async function ingestEncryptedAirgapBytes(rawBytes, { sourceLabel = 'Air-Gap', tagHint = '' } = {}) {
+  const bytes = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
+
+  // Case 1: Isomorphic WebCrypto `0xBF59 v3` Air-Gap Bundle
+  if (bytes.length >= 48 && bytes[0] === 0xbf && bytes[1] === 0x59 && bytes[2] === AIRGAP_CIPHER_WEBCRYPTO) {
+    try {
+      const { envelope, summary } = await unpackAirgapBundle(bytes, { psk: currentPsk() });
+      const sessions = Array.isArray(envelope.sessions) ? envelope.sessions : [];
+      if (sessions.length > 0 || (Array.isArray(envelope.transcript) && envelope.transcript.length > 0)) {
+        const sid = envelope.sessionId || sessions[0]?.sessionId || tagHint || 'airgap';
+        const entry = {
+          tag: `session-${String(sid).slice(0, 12)}`,
+          bytes: bytes.length,
+          sessionCount: summary.sessionCount || 1,
+          turnCount: summary.turnCount || 0,
+          symbolCount: summary.symbolCount || 0,
+          decodedSessions: sessions.length
+            ? sessions
+            : [{ sessionId: sid, meta: envelope.meta || { id: sid }, transcript: envelope.transcript || [] }],
+          decodedKeymap: envelope.keymap || {},
+          rawBytes: bytes,
+          importedAt: new Date().toLocaleTimeString(),
+        };
+        carriedSessions = [entry, ...carriedSessions.filter((x) => x.tag !== entry.tag).slice(0, 18)];
+        await idbSet('sessions_v1', carriedSessions);
+        renderSessionList();
+      }
+
+      const hasVaultAssets = summary.totalVaultItems > 0 || summary.symbolCount > 0;
+      if (hasVaultAssets) {
+        if (ramKey) {
+          await mergeDecodedAirgapEnvelopeIntoVault(envelope, sourceLabel);
+          renderIncomingBundleCard({ summary, sourceLabel, lockedNeedsMerge: false });
+        } else {
+          pendingIncomingBundle = { envelope, summary, sourceLabel };
+          renderIncomingBundleCard({ summary, sourceLabel, lockedNeedsMerge: true });
+          showToast('Bundle decrypted! Unlock Vault to save keys.', 'info');
+        }
+      } else {
+        renderIncomingBundleCard({ summary, sourceLabel, lockedNeedsMerge: false });
+        showToast(`✓ Imported ${summary.sessionCount || 1} session(s) via ${sourceLabel}`, 'ok');
+      }
+      return { decrypted: true, summary };
+    } catch (err) {
+      // Wrong PSK on phone — still keep opaque capsule so operator can carry it or fix PSK!
+      const fallbackTag = tagHint || bytesToHex(bytes.subarray(4, 8));
+      const entry = {
+        tag: `capsule-${fallbackTag}`,
+        bytes: bytes.length,
+        rawBytes: bytes,
+        importedAt: new Date().toLocaleTimeString(),
+      };
+      carriedSessions = [entry, ...carriedSessions.slice(0, 18)];
+      await idbSet('sessions_v1', carriedSessions);
+      renderSessionList();
+      renderIncomingBundleCard({
+        sourceLabel,
+        undecryptableNote: `Saved ${bytes.length} B encrypted capsule (tap PSK pill at top if you want to decrypt keys locally: ${err.message}).`,
+      });
+      showToast('Stored encrypted capsule (check PSK to decrypt locally)', 'info');
+      return { decrypted: false };
+    }
+  }
+
+  // Case 2: Legacy `0xBF59 v1/v2` (`XChaCha20-Poly1305`) opaque courier capsule
+  if (isAirgapBundleBytes(bytes)) {
+    const entry = {
+      tag: `bundle-${tagHint || bytes.length}`,
+      bytes: bytes.length,
+      rawBytes: bytes,
+      importedAt: new Date().toLocaleTimeString(),
+    };
+    carriedSessions = [entry, ...carriedSessions.slice(0, 18)];
+    await idbSet('sessions_v1', carriedSessions);
+    renderSessionList();
+    renderIncomingBundleCard({
+      sourceLabel,
+      undecryptableNote: `Carried ${bytes.length} B encrypted Rig capsule — ready to re-emit via Fountain-QR or Save .bfpocket.`,
+    });
+    showToast(`Stored ${bytes.length} B encrypted capsule`, 'ok');
+    return { decrypted: false };
+  }
+
+  // Case 3: Plain JSON keyring fallback
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(bytes));
+    if (parsed?.vault && typeof parsed.vault === 'object') {
+      if (!ramKey) {
+        pendingIncomingBundle = {
+          envelope: { vaultEntries: parsed.vault },
+          summary: { totalVaultItems: Object.keys(parsed.vault).length },
+          sourceLabel,
+        };
+        renderIncomingBundleCard({
+          summary: { secretCount: Object.keys(parsed.vault).length },
+          sourceLabel,
+          lockedNeedsMerge: true,
+        });
+        return { decrypted: true };
+      }
+      await mergeDecodedAirgapEnvelopeIntoVault({ vaultEntries: parsed.vault }, sourceLabel);
+      return { decrypted: true };
+    }
+  } catch {
+    /* not JSON */
+  }
+  throw new Error('Unrecognized air-gap bundle header');
+}
+
+function getActiveScopes(containerId) {
+  const scopes = new Set();
+  document.querySelectorAll(`#${containerId} .scope-chip.active`).forEach((el) => {
+    if (el.dataset.scope) scopes.add(el.dataset.scope);
+  });
+  return scopes;
+}
+
+/**
+ * Assemble & encrypt a `0xBF59 v3` WebCrypto AES-256-GCM Air-Gap Bundle from Pocket's unlocked Vault
+ * and/or carried sessions.
+ */
+async function buildOutboundAirgapBundle({
+  scopes = new Set(['api', 'enc', 'secret', 'totp', 'sessions']),
+  singleSlug = null,
+  sourceMode = 'selected',
+} = {}) {
+  // If user explicitly picked a carried raw bundle from `#emitSourceSelect`, emit its exact bytes!
+  if (!singleSlug && sourceMode.startsWith('carried:')) {
+    const idx = Number(sourceMode.split(':')[1]);
+    const picked = carriedSessions[idx];
+    const raw = picked ? getEntryBytes(picked) : null;
+    if (!raw) throw new Error('Selected session bundle has no binary payload');
+    return {
+      encryptedBytes: raw,
+      label: picked.tag || `session-${idx + 1}`,
+      itemCount: picked.sessionCount || 1,
+    };
+  }
+
+  const vaultEntries = {};
+  const vaultMeta = {};
+  let count = 0;
+
+  if (singleSlug) {
+    if (!ramKey || !(singleSlug in ramVaultEntries)) {
+      throw new Error('Unlock Pocket Vault first to beam this entry');
+    }
+    vaultEntries[singleSlug] = ramVaultEntries[singleSlug];
+    if (ramVaultMeta[singleSlug]) vaultMeta[singleSlug] = ramVaultMeta[singleSlug];
+    count = 1;
+  } else if (ramKey) {
+    for (const [slug, val] of Object.entries(ramVaultEntries)) {
+      const meta = ramVaultMeta[slug] || {};
+      const cat = classifyVaultSlug(slug, meta);
+      if (scopes.has(cat)) {
+        vaultEntries[slug] = val;
+        if (Object.keys(meta).length) vaultMeta[slug] = meta;
+        count++;
+      }
+    }
+  }
+
+  const sessions = [];
+  let mergedKeymap = { ...ramKeymap };
+  if (!singleSlug && scopes.has('sessions')) {
+    for (const s of carriedSessions) {
+      if (Array.isArray(s.decodedSessions) && s.decodedSessions.length > 0) {
+        sessions.push(...s.decodedSessions);
+        if (s.decodedKeymap) mergedKeymap = { ...mergedKeymap, ...s.decodedKeymap };
+        count += s.decodedSessions.length;
+      }
+    }
+  }
+
+  // Fallback: if Vault is locked and no decoded sessions are selected, but there is an opaque carried session, emit it
+  if (count === 0 && !singleSlug && scopes.has('sessions') && carriedSessions.length > 0) {
+    const latestBytes = getEntryBytes(carriedSessions[0]);
+    if (latestBytes) {
+      return {
+        encryptedBytes: latestBytes,
+        label: carriedSessions[0].tag || 'carried-bundle',
+        itemCount: carriedSessions[0].sessionCount || 1,
+      };
+    }
+  }
+
+  if (count === 0 && Object.keys(mergedKeymap).length === 0) {
+    throw new Error(
+      ramKey
+        ? 'No matching keys/sessions in selected scope — add keys in Vault or toggle scope chips.'
+        : 'Unlock Pocket Vault (or carry a session) before beaming out.',
+    );
+  }
+
+  const packed = await packAirgapBundle(
+    {
+      source: 'pocket',
+      sessions,
+      keymap: mergedKeymap,
+      vaultEntries,
+      vaultMeta,
+    },
+    { psk: currentPsk() },
+  );
+
+  return {
+    encryptedBytes: packed.encryptedBytes,
+    label: singleSlug ? slugToFilename(singleSlug) : `pocket-airgap-${count}items`,
+    itemCount: count,
+    summary: packed.summary,
+  };
+}
+
+function slugToFilename(slug) {
+  return String(slug || 'key').replace(/[^a-zA-Z0-9_.-]+/g, '-');
+}
+
+function refreshOutboundScopeEstimate() {
+  const badgeEl = document.getElementById('acousticEstBadge');
+  if (!badgeEl) return;
+  if (!ramKey) {
+    badgeEl.textContent = 'Unlock Vault';
+    return;
+  }
+  const scopes = getActiveScopes('acousticScopeChips');
+  let selectedCount = 0;
+  let approxChars = 48;
+  for (const [slug, val] of Object.entries(ramVaultEntries)) {
+    const cat = classifyVaultSlug(slug, ramVaultMeta[slug]);
+    if (scopes.has(cat)) {
+      selectedCount++;
+      approxChars += slug.length + String(val).length + 12;
+    }
+  }
+  const estSec = Math.max(1.8, Math.min(18, (approxChars * 0.72 * 8) / 125)).toFixed(1);
+  badgeEl.textContent = selectedCount > 0 ? `${selectedCount} item(s) · ~${estSec}s` : '0 selected';
+}
+
+function refreshEmitSourceDropdown(selectValue = null) {
+  const sel = document.getElementById('emitSourceSelect');
+  if (!sel) return;
+  const prev = selectValue || sel.value || 'selected';
+  sel.innerHTML = '';
+
+  const optDefault = document.createElement('option');
+  optDefault.value = 'selected';
+  optDefault.textContent = ramKey
+    ? `Selected Vault & Sessions (${Object.keys(ramVaultEntries).length} vault)`
+    : 'Selected Scope (Unlock Vault for Keys)';
+  sel.appendChild(optDefault);
+
+  carriedSessions.forEach((s, idx) => {
+    const opt = document.createElement('option');
+    opt.value = `carried:${idx}`;
+    const kb = s.bytes >= 1024 ? `${(s.bytes / 1024).toFixed(1)}KB` : `${s.bytes || 0}B`;
+    opt.textContent = `Carried: ${s.tag} (${kb})`;
+    sel.appendChild(opt);
+  });
+
+  if ([...sel.options].some((o) => o.value === prev)) {
+    sel.value = prev;
+  }
+}
+
+// Bottom Sheet Air-Gap Export Controller (for single-item or full-vault 1-tap beam)
+let activeSheetTargetSlug = null;
+
+function openBeamSheet({ singleSlug = null } = {}) {
+  activeSheetTargetSlug = singleSlug;
+  const backdrop = document.getElementById('beamSheetBackdrop');
+  const titleEl = document.getElementById('beamSheetTitle');
+  const descEl = document.getElementById('beamSheetDesc');
+  if (!backdrop) return;
+  const pskTag = pskFingerprint4(currentPsk());
+  if (titleEl) {
+    titleEl.textContent = singleSlug ? `Air-Gap Beam: @vault:${singleSlug}` : 'Air-Gap Export All Unlocked Keys';
+  }
+  if (descEl) {
+    descEl.textContent = `Sealed with AES-256-GCM under PSK #${pskTag}. Choose outbound physics channel:`;
+  }
+  backdrop.style.display = 'flex';
+}
+
+function closeBeamSheet() {
+  const backdrop = document.getElementById('beamSheetBackdrop');
+  if (backdrop) backdrop.style.display = 'none';
+}
+
+document.getElementById('btnCloseBeamSheet')?.addEventListener('click', closeBeamSheet);
+document.getElementById('beamSheetBackdrop')?.addEventListener('click', (e) => {
+  if (e.target.id === 'beamSheetBackdrop') closeBeamSheet();
 });
 
-document.getElementById('btnLockVault').addEventListener('click', () => {
-  ramKey = null;
-  ramVaultEntries = {};
-  badge.textContent = 'Vault Locked';
-  badge.classList.add('locked');
-  vaultControls.style.display = 'none';
-  vaultList.innerHTML = '';
-  syncTotpUnlockUi();
-  log('Wiped decrypted keys from iPhone RAM.');
+document.getElementById('btnSheetChirpAudio')?.addEventListener('click', async () => {
+  const slug = activeSheetTargetSlug;
+  closeBeamSheet();
+  activateTab('tab-acoustic');
+  switchAcousticSub('direct');
+  await transmitDirectAcousticKeyring({ singleSlug: slug });
+});
+
+document.getElementById('btnSheetStreamQr')?.addEventListener('click', async () => {
+  const slug = activeSheetTargetSlug;
+  closeBeamSheet();
+  activateTab('tab-optical');
+  switchOpticalSub('emit');
+  await startFountainEmission({ singleSlug: slug });
+});
+
+document.getElementById('btnSheetCopyBf2')?.addEventListener('click', async (ev) => {
+  try {
+    const built = await buildOutboundAirgapBundle({ singleSlug: activeSheetTargetSlug });
+    const armored = encodeArmoredBundle(built.encryptedBytes);
+    await copyTextWithToast(armored, ev.currentTarget, '✓ Copied BF2:');
+    showToast(`Copied BF2: envelope (${built.encryptedBytes.length} B) — run /sync ingest on rig`, 'ok');
+    closeBeamSheet();
+  } catch (err) {
+    showToast(err.message, 'err');
+  }
+});
+
+document.getElementById('btnSheetSaveFile')?.addEventListener('click', async () => {
+  try {
+    const built = await buildOutboundAirgapBundle({ singleSlug: activeSheetTargetSlug });
+    downloadAirgapBfPocket(built.label, built.encryptedBytes, built.summary);
+    closeBeamSheet();
+  } catch (err) {
+    showToast(err.message, 'err');
+  }
 });
 
 // ============================================================================
-// 4. Acoustic Spread-Spectrum TX & RX + Two-Stage Walk-Across Coupler (`0xBF59`)
+// 5. Acoustic Spread-Spectrum DSP + Walk-Across Coupler + Direct Keyring TX/RX
 // ============================================================================
 async function sha256PskBytes(pskText) {
   const txt = pskText.trim();
   if (/^[0-9a-fA-F]{64}$/.test(txt)) {
-    const out = new Uint8Array(32);
-    for (let i = 0; i < 32; i++) out[i] = parseInt(txt.slice(i * 2, i * 2 + 2), 16);
-    return out;
+    return hexToBytes(txt);
   }
   const enc = new TextEncoder().encode(`baffle-modem-psk-v1:${txt}`);
   const hash = await crypto.subtle.digest('SHA-256', enc);
   return new Uint8Array(hash);
-}
-
-function bytesToHex(u8) {
-  return Array.from(u8, (b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-function hexToBytes(hex) {
-  const out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  return out;
-}
-
-function bytesToBase64(u8) {
-  let bin = '';
-  const step = 0x8000;
-  for (let i = 0; i < u8.length; i += step) {
-    bin += String.fromCharCode(...u8.subarray(i, i + step));
-  }
-  return btoa(bin);
-}
-
-function base64ToBytes(b64) {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
 }
 
 async function hmacSha256Trunc11(pskBytes, dataBytes) {
@@ -635,17 +1653,6 @@ async function hmacSha256Trunc11(pskBytes, dataBytes) {
   return sig.subarray(0, 11);
 }
 
-/**
- * Re-seal a `BAFFLE_FLEET_V1` (`0xBF5A`) AES-256-GCM archive from Rig A's acoustically beamed
- * `oneTimeKeyA` directly under Rig B's acoustically beamed `oneTimeKeyB` using iOS `crypto.subtle`!
- *
- * Why this eliminates the 2nd chirp on Dropoff WITHOUT sending any key over Wi-Fi/LAN:
- *   1. Rig A beamed `K_A` over room audio -> iPhone heard `K_A`.
- *   2. Rig B beamed `K_B` in its dropoff beacon over room audio -> iPhone heard `K_B`.
- *   3. iPhone decrypts with `K_A` and re-encrypts with `K_B` in RAM in ~40ms, then POSTs the
- *      re-sealed ciphertext (`x-baffle-reencrypted: 1`). Rig B already holds `K_B` in RAM and
- *      unlocks immediately — zero iPhone speaker chirp, zero Rig B microphone needed!
- */
 async function reencryptFleetArchiveWeb(wireBytes, keyABytes, keyBBytes) {
   if (
     wireBytes.length < 3 + 12 + 16 ||
@@ -657,7 +1664,7 @@ async function reencryptFleetArchiveWeb(wireBytes, keyABytes, keyBBytes) {
   }
   const aad = new TextEncoder().encode('BAFFLE_FLEET_V1');
   const ivA = wireBytes.subarray(3, 15);
-  const ctAndTagA = wireBytes.subarray(15); // WebCrypto AES-GCM expects ciphertext || 16B tag concatenated!
+  const ctAndTagA = wireBytes.subarray(15);
 
   const cryptoKeyA = await crypto.subtle.importKey('raw', keyABytes, { name: 'AES-GCM' }, false, ['decrypt']);
   const compressedPlain = await crypto.subtle.decrypt(
@@ -682,7 +1689,7 @@ async function reencryptFleetArchiveWeb(wireBytes, keyABytes, keyBBytes) {
 }
 
 async function unpackCouplerTicketWeb(buf, pskBytes) {
-  if (buf.length !== 62 || buf[0] !== 0xbf || buf[1] !== 0x59) return null;
+  if (!isCouplerTicketBytes(buf)) return null;
   const expected = await hmacSha256Trunc11(pskBytes, buf.subarray(0, 51));
   for (let i = 0; i < 11; i++) {
     if (expected[i] !== buf[51 + i]) throw new Error('Coupler Ticket HMAC mismatch (wrong PSK)');
@@ -693,8 +1700,6 @@ async function unpackCouplerTicketWeb(buf, pskBytes) {
   const dropIdHex = bytesToHex(buf.subarray(9, 17));
   const oneTimeKey = buf.subarray(17, 49);
   const sessionCount = (buf[49] << 8) | buf[50];
-  // Match current page scheme (`https:` on iPhone PWA vs `http:` on localhost) so Safari never
-  // blocks LAN coupler pulls/pushes as Mixed Content — `pocket_server.js` speaks both on the same port!
   const scheme = window.location?.protocol === 'https:' ? 'https' : 'http';
   return {
     direction,
@@ -728,16 +1733,6 @@ async function packCouplerTicketWeb({ direction = 2, ip = '0.0.0.0', port = 0, d
   return out;
 }
 
-/**
- * Non-secret 4-hex-char fingerprint of PSK so Rig & Phone logs immediately catch PSK typos
- * (e.g. Rig unlocked vault has `@vault:sync/psk` while Phone still has default `baffle-pocket-sync`)
- * without ever revealing or transmitting the PSK!
- */
-function pskFingerprint4(pskStr) {
-  const st = derivePrngState(String(pskStr || '').trim(), 'baffle-psk-diag-v1');
-  return (st[0] & 0xffff).toString(16).padStart(4, '0');
-}
-
 function postAcousticDiag(payload) {
   fetch('/api/acoustic-diag', {
     method: 'POST',
@@ -746,12 +1741,6 @@ function postAcousticDiag(payload) {
   }).catch(() => {});
 }
 
-/**
- * Downsample arbitrary browser `AudioContext` capture rate (48 kHz / 44.1 kHz on iOS Safari)
- * to 16 kHz WITH an anti-aliasing FIR low-pass prefilter (`fc < 8 kHz`).
- * Without anti-aliasing, ultrasonic room noise & speaker harmonics in `8..24 kHz` fold directly
- * onto the 3 kHz DSSS carrier (`16k - 13k = 3k`, `32k - 29k = 3k`) and crush despreading SNR!
- */
 function resampleTo16k(pcm, srcRate) {
   if (!srcRate || srcRate === 16000) return pcm;
   const ratio = srcRate / 16000;
@@ -820,6 +1809,7 @@ async function playAcousticPayload(payloadBytes, mode, pskStr) {
 
 async function listenAcousticWindow(durationMs, mode, pskStr, { role = 'rx' } = {}) {
   const cleanPsk = String(pskStr || 'baffle-pocket-sync').trim();
+  const pskBytes = await sha256PskBytes(cleanPsk);
   const pskTag = pskFingerprint4(cleanPsk);
   const couplerStatEl = document.getElementById('couplerStat');
   const meterWrap = document.getElementById('listenMeterWrap');
@@ -827,8 +1817,10 @@ async function listenAcousticWindow(durationMs, mode, pskStr, { role = 'rx' } = 
   const meterDb = document.getElementById('listenMeterDb');
   const meterFill = document.getElementById('listenMeterFill');
 
-  if (couplerStatEl) couplerStatEl.textContent = 'Opening Mic…';
-  setHeroStatus('busy', 'Opening iPhone Microphone…', 'Tap Allow if iOS asks for microphone access.');
+  if (couplerStatEl && role !== 'direct-rx') couplerStatEl.textContent = 'Opening Mic…';
+  if (role !== 'direct-rx') {
+    setHeroStatus('busy', 'Opening iPhone Microphone…', 'Tap Allow if iOS asks for microphone access.');
+  }
 
   const abortCtrl = new AbortController();
   activeListenAbort = abortCtrl;
@@ -857,7 +1849,6 @@ async function listenAcousticWindow(durationMs, mode, pskStr, { role = 'rx' } = 
   const actualRate = ctx.sampleRate || 16000;
   const source = ctx.createMediaStreamSource(stream);
   const proc = ctx.createScriptProcessor(4096, 1, 1);
-  // Route ScriptProcessor through a 0-gain sink so live mic samples NEVER feed back out the phone speaker!
   const muteGain = ctx.createGain();
   muteGain.gain.value = 0;
 
@@ -896,7 +1887,6 @@ async function listenAcousticWindow(durationMs, mode, pskStr, { role = 'rx' } = 
   proc.connect(muteGain);
   muteGain.connect(ctx.destination);
 
-  // Wait up to 2.5s for hardware ADC to stream its first PCM callback (post-permission modal!)
   await Promise.race([firstChunkReady, new Promise((r) => setTimeout(r, 2500))]);
   log(
     `Mic live (${actualRate}Hz, mic="${trackLabel}"${trackSettings.echoCancellation ? ', AEC=ON!' : ''}, psk#${pskTag}) — listening ${(durationMs / 1000).toFixed(1)}s…`,
@@ -909,20 +1899,27 @@ async function listenAcousticWindow(durationMs, mode, pskStr, { role = 'rx' } = 
 
   const startedAt = Date.now();
   if (meterWrap) meterWrap.classList.add('visible');
-  setHeroStatus(
-    'busy',
-    role === 'dropoff' ? 'Listening for Rig B Beacon…' : 'Listening for Rig A Chirp…',
-    role === 'dropoff'
-      ? 'Hold near Rig B speakers (press Space on Rig B if not chirping yet).'
-      : 'Hold near Rig A speakers — auto-chirps now!',
-  );
+  if (role !== 'direct-rx') {
+    setHeroStatus(
+      'busy',
+      role === 'dropoff' ? 'Listening for Rig B Beacon…' : 'Listening for Rig A Chirp…',
+      role === 'dropoff'
+        ? 'Hold near Rig B speakers (press Space on Rig B if not chirping yet).'
+        : 'Hold near Rig A speakers — auto-chirps now!',
+    );
+  }
 
+  const directStatEl = document.getElementById('directRxStat');
   const uiTimer = setInterval(() => {
     const elapsed = Date.now() - startedAt;
     const remSec = Math.max(0, (durationMs - elapsed) / 1000).toFixed(1);
     const db = latestChunkPeak > 0 ? Math.round(20 * Math.log10(latestChunkPeak / 32768) * 10) / 10 : -100;
     const pct = Math.max(4, Math.min(100, Math.round(((db + 65) / 60) * 100)));
-    if (couplerStatEl) couplerStatEl.textContent = `Listening ${remSec}s`;
+    if (role === 'direct-rx') {
+      if (directStatEl) directStatEl.textContent = `Listening ${remSec}s (${db}dB)`;
+    } else if (couplerStatEl) {
+      couplerStatEl.textContent = `Listening ${remSec}s`;
+    }
     if (meterText) meterText.textContent = `Mic Live · ${remSec}s left`;
     if (meterDb) meterDb.textContent = `${db} dBFS`;
     if (meterFill) meterFill.style.width = `${pct}%`;
@@ -952,9 +1949,12 @@ async function listenAcousticWindow(durationMs, mode, pskStr, { role = 'rx' } = 
   if (abortCtrl.signal.aborted) {
     throw new Error('Cancelled listening');
   }
-  if (couplerStatEl) couplerStatEl.textContent = 'Decoding DSP…';
-  setHeroStatus('busy', 'Decoding Spread-Spectrum Frame…', 'Running Reed-Solomon FEC + clock-skew search…');
-  // Yield 1 animation frame so iOS paints "Decoding…" before synchronous DSP runs!
+  if (role === 'direct-rx') {
+    if (directStatEl) directStatEl.textContent = 'Decoding DSP…';
+  } else {
+    if (couplerStatEl) couplerStatEl.textContent = 'Decoding DSP…';
+    setHeroStatus('busy', 'Decoding Spread-Spectrum Frame…', 'Running Reed-Solomon FEC + clock-skew search…');
+  }
   await new Promise((r) => setTimeout(r, 20));
 
   const total = chunks.reduce((s, c) => s + c.length, 0);
@@ -968,13 +1968,24 @@ async function listenAcousticWindow(durationMs, mode, pskStr, { role = 'rx' } = 
   const pcm16k = resampleTo16k(fullPcm, actualRate);
 
   try {
-    const res =
-      mode === 'dsss'
-        ? demodulateDsss(pcm16k, { psk: cleanPsk, sampleRate: 16000 })
-        : demodulateCss(pcm16k, { sampleRate: 16000 });
+    let res;
+    if (mode === 'dsss') {
+      try {
+        // Match Rig `/sync pickup|dropoff|dsss-tx` string PSK first, with SHA-256 `normalizePsk` fallback
+        res = demodulateDsss(pcm16k, { psk: cleanPsk, sampleRate: 16000 });
+      } catch (firstErr) {
+        try {
+          res = demodulateDsss(pcm16k, { psk: pskBytes, sampleRate: 16000 });
+        } catch {
+          throw firstErr;
+        }
+      }
+    } else {
+      res = demodulateCss(pcm16k, { sampleRate: 16000 });
+    }
     const d = res.diag || {};
     log(
-      `RX DSP lock: lock@${d.lockOffsetMs ?? '?'}ms · corr=${d.peakToMeanDb ?? '?'}dB · skew=${d.skewPpm ?? 0}ppm · fecFixed=${d.rsCorrectedBytes ?? 0}B · mic=${rawStats.dbfs}dBFS (peak=${rawStats.peak})`,
+      `RX DSP lock: lock@${d.lockOffsetMs ?? '?'}ms · corr=${d.peakToMeanDb ?? '?'}dB · skew=${d.skewPpm ?? 0}ppm · fecFixed=${d.rsCorrectedBytes ?? 0}B · mic=${rawStats.dbfs}dBFS`,
     );
     postAcousticDiag({
       event: 'rx_ok',
@@ -992,8 +2003,8 @@ async function listenAcousticWindow(durationMs, mode, pskStr, { role = 'rx' } = 
   } catch (err) {
     const d = err.diag || {};
     log(
-      `RX diag: mic=${rawStats.dbfs}dBFS (peak=${rawStats.peak}, dur=${rawStats.durationMs}ms @ ${actualRate}Hz, cb=${chunks.length}) · ` +
-        `codeMatch=${d.pilotCodeMatchPct ?? '?'}% · corr=${d.peakToMeanDb ?? '?'}dB @ ${d.bestStartMs ?? '?'}ms · magicDist=${d.closestMagicHamming ?? '?'}/32 · psk#${pskTag}`,
+      `RX diag: mic=${rawStats.dbfs}dBFS (peak=${rawStats.peak}, dur=${rawStats.durationMs}ms @ ${actualRate}Hz) · ` +
+        `codeMatch=${d.pilotCodeMatchPct ?? '?'}% · corr=${d.peakToMeanDb ?? '?'}dB · psk#${pskTag}`,
     );
     postAcousticDiag({
       event: 'rx_fail',
@@ -1012,51 +2023,81 @@ async function listenAcousticWindow(durationMs, mode, pskStr, { role = 'rx' } = 
   }
 }
 
-document.getElementById('btnChirpTx').addEventListener('click', async () => {
+// Direct Pure-Audio Keyring Receive INTO Pocket (`/sync dsss-tx [--keys]`)
+document.getElementById('btnDirectAcousticRx')?.addEventListener('click', async () => {
+  if (acousticBusy) return;
+  const directStatEl = document.getElementById('directRxStat');
+  setAcousticBusy(true, 'btnDirectAcousticRx', true);
   try {
-    const mode = document.getElementById('acousticMode').value;
-    const pskStr = document.getElementById('acousticPsk').value || 'baffle-pocket-sync';
-
-    const payloadObj = {
-      t: 'pocket_keyring',
-      ts: Math.floor(Date.now() / 1000),
-      vault: ramVaultEntries,
-    };
-    const payloadBytes = new TextEncoder().encode(JSON.stringify(payloadObj));
-    log(`Beaming ${payloadBytes.length}B keyring via ${mode.toUpperCase()}…`);
-    const mod = await playAcousticPayload(payloadBytes, mode, pskStr);
-    log(`✓ Keyring beamed (${mod.durationMs}ms).`);
+    const mode = currentAcousticMode();
+    const pskStr = currentPsk();
+    showToast(`Listening 11s for ${mode.toUpperCase()} bundle…`, 'info');
+    const res = await listenAcousticWindow(11000, mode, pskStr, { role: 'direct-rx' });
+    if (isCouplerTicketBytes(res.payload)) {
+      switchAcousticSub('coupler');
+      showToast('Heard a Rig Coupler Ticket — use Coupler Pickup/Dropoff!', 'info');
+      return;
+    }
+    await ingestEncryptedAirgapBytes(res.payload, { sourceLabel: `${mode.toUpperCase()} Audio` });
+    if (directStatEl) directStatEl.textContent = '✓ Received!';
   } catch (err) {
-    log(`TX error: ${err.message}`);
+    const cancelled = /Cancelled/i.test(err.message || '');
+    if (directStatEl) directStatEl.textContent = cancelled ? 'Zero-Network' : 'Retry RX';
+    if (!cancelled) showToast(`Acoustic RX: ${err.message}`, 'err');
+  } finally {
+    setAcousticBusy(false);
   }
 });
 
-/**
- * Cross-Origin Transfer Helper (iOS Safari Origin Isolation Fix!):
- *
- * Each ephemeral `/sync` server listens on `https://<rig-ip>:<random-port>`, which browsers isolate
- * into its OWN IndexedDB origin! If the user scans Rig B's QR code (`https://<rigB-ip>:<portB>/?mode=dropoff`),
- * IndexedDB on Origin B cannot see `sessions_v1` saved on Origin A (`https://<rigA-ip>:<portA>`)!
- *
- * How we bridge Rig A -> Phone -> Rig B seamlessly while keeping the 256-bit key 100% off the network:
- *   1. Same browser tab (`window.name`): survives cross-origin navigation (`location.href` or typing URL)
- *      inside the same Safari/Chrome tab while NEVER sending a single byte in HTTP requests or Referer headers!
- *   2. Portable `.bfpocket` Encrypted Coupler File (`Download` / `Load Armed Bundle`): when iOS Camera QR
- *      opens a brand-new Safari tab on Rig B's origin, 1 tap loads the saved `.bfpocket` file from iPhone
- *      Files/Downloads (or shares between Home Screen PWA & Safari)!
- */
+// Direct Pure-Audio Keyring Beam OUT OF Pocket (`-> /sync dsss-rx` or `css-rx`)
+async function transmitDirectAcousticKeyring({ singleSlug = null } = {}) {
+  if (acousticBusy) return;
+  setAcousticBusy(true, 'btnChirpTx', false);
+  const btn = document.getElementById('btnChirpTx');
+  const prevLabel = btn?.textContent || '🔊 Chirp Selected Keyring to Rig';
+  try {
+    const mode = currentAcousticMode();
+    const pskStr = currentPsk();
+    const scopes = getActiveScopes('acousticScopeChips');
+    const built = await buildOutboundAirgapBundle({ scopes, singleSlug });
+
+    if (built.encryptedBytes.length > 1400) {
+      throw new Error(
+        `Bundle is ${built.encryptedBytes.length} B — use Fountain-QR for large payloads (>1.4 KB) or uncheck large scopes.`,
+      );
+    }
+    if (btn) btn.textContent = `🔊 Beaming ${built.encryptedBytes.length} B (${mode.toUpperCase()})…`;
+    showToast(`Beaming ${built.encryptedBytes.length} B encrypted keyring…`, 'info');
+    log(`Beaming ${built.encryptedBytes.length}B AES-256-GCM bundle via ${mode.toUpperCase()} (psk#${pskFingerprint4(pskStr)})…`);
+    const mod = await playAcousticPayload(built.encryptedBytes, mode, pskStr);
+    showToast(`✓ Beamed ${built.itemCount} item(s) (${(mod.durationMs / 1000).toFixed(1)}s)`, 'ok');
+    log(`✓ Air-gap keyring beamed (${mod.durationMs}ms).`);
+  } catch (err) {
+    showToast(err.message, 'err');
+    log(`TX error: ${err.message}`);
+  } finally {
+    if (btn) btn.textContent = prevLabel;
+    setAcousticBusy(false);
+  }
+}
+
+document.getElementById('btnChirpTx')?.addEventListener('click', () => {
+  void transmitDirectAcousticKeyring({ singleSlug: null });
+});
+
+// ============================================================================
+// 5b. Cross-Origin `.bfpocket` Container & Walk-Across Coupler (`0xBF59`)
+// ============================================================================
 const WINDOW_CARRY_PREFIX = 'BAFFLE_CARRY_V1:';
 
 function saveCrossTabCarry(metaOnlyEntry, rawBytes) {
   try {
-    // Store binary Uint8Array directly in IndexedDB (avoids 33% base64 bloat on 11MB fleet archives!)
-    // AND stash compact metadata + base64 in `window.name` if <= 16 MB so same-tab navigation carries it across ports!
     if (rawBytes && rawBytes.length <= 16 * 1024 * 1024) {
       const payload = { ...metaOnlyEntry, rawBytesB64: bytesToBase64(rawBytes) };
       window.name = WINDOW_CARRY_PREFIX + JSON.stringify(payload);
     }
   } catch {
-    /* window.name quota exceeded; IDB + file export still available */
+    /* window.name quota exceeded */
   }
 }
 
@@ -1067,7 +2108,6 @@ async function loadCarriedSessions() {
   } catch {
     list = [];
   }
-  // Hydrate from `window.name` if user navigated the same tab from Rig A's `ip:port` to Rig B's `ip:port`!
   try {
     if (typeof window.name === 'string' && window.name.startsWith(WINDOW_CARRY_PREFIX)) {
       const carried = JSON.parse(window.name.slice(WINDOW_CARRY_PREFIX.length));
@@ -1083,6 +2123,7 @@ async function loadCarriedSessions() {
 }
 
 function getEntryBytes(entry) {
+  if (!entry) return null;
   if (entry.rawBytes instanceof Uint8Array) return entry.rawBytes;
   if (entry.rawBytes instanceof ArrayBuffer) return new Uint8Array(entry.rawBytes);
   if (ArrayBuffer.isView(entry.rawBytes)) {
@@ -1094,70 +2135,92 @@ function getEntryBytes(entry) {
   return null;
 }
 
-function downloadArmedBundleFile(entry, encBytes) {
+function triggerBlobDownload(bytes, filename) {
+  const blob = new Blob([bytes], { type: 'application/octet-stream' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => {
+    URL.revokeObjectURL(a.href);
+    a.remove();
+  }, 2000);
+}
+
+function downloadBfPocketEntry(entry, encBytes) {
   try {
-    // `.bfpocket` binary format: [Magic "BFPK" 4B] [headerLen u32 BE] [JSON header (tag, sessionCount, dropIdHex, oneTimeKeyHex)] [encBytes]
-    const hdrBytes = new TextEncoder().encode(
-      JSON.stringify({
-        v: 1,
+    const out = packBfPocketContainer(
+      {
+        kind: entry.oneTimeKeyHex ? 'coupler-fleet' : 'airgap-v2',
         tag: entry.tag,
         sessionCount: entry.sessionCount || 1,
-        dropIdHex: entry.dropIdHex,
-        oneTimeKeyHex: entry.oneTimeKeyHex,
+        dropIdHex: entry.dropIdHex || undefined,
+        oneTimeKeyHex: entry.oneTimeKeyHex || undefined,
         importedAt: entry.importedAt,
-      }),
+      },
+      encBytes,
     );
-    const out = new Uint8Array(8 + hdrBytes.length + encBytes.length);
-    out.set([0x42, 0x46, 0x50, 0x4b], 0); // "BFPK"
-    out[4] = (hdrBytes.length >>> 24) & 0xff;
-    out[5] = (hdrBytes.length >>> 16) & 0xff;
-    out[6] = (hdrBytes.length >>> 8) & 0xff;
-    out[7] = hdrBytes.length & 0xff;
-    out.set(hdrBytes, 8);
-    out.set(encBytes, 8 + hdrBytes.length);
-
-    const blob = new Blob([out], { type: 'application/octet-stream' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `${entry.tag || 'baffle-fleet'}.bfpocket`;
-    document.body.appendChild(a);
-    a.click();
-    setTimeout(() => {
-      URL.revokeObjectURL(a.href);
-      a.remove();
-    }, 2000);
+    triggerBlobDownload(out, `${entry.tag || 'baffle-bundle'}.bfpocket`);
+    showToast(`Saved ${entry.tag || 'baffle-bundle'}.bfpocket`, 'ok');
   } catch (e) {
-    log(`Bundle file save note: ${e.message}`);
+    showToast(`Save error: ${e.message}`, 'err');
   }
 }
 
-async function importArmedBundleFile(file) {
+function downloadAirgapBfPocket(label, encryptedBytes, summary = null) {
+  const out = packBfPocketContainer(
+    {
+      kind: 'airgap-v2',
+      tag: label,
+      pskTag: pskFingerprint4(currentPsk()),
+      summary,
+    },
+    encryptedBytes,
+  );
+  triggerBlobDownload(out, `${label}.bfpocket`);
+  showToast(`Saved ${label}.bfpocket (${encryptedBytes.length} B)`, 'ok');
+  log(`Exported encrypted ${label}.bfpocket — import on any rig with: /sync ingest ${label}.bfpocket`);
+}
+
+async function importAnyBfPocketFile(file) {
   const buf = new Uint8Array(await file.arrayBuffer());
-  if (buf.length < 16 || buf[0] !== 0x42 || buf[1] !== 0x46 || buf[2] !== 0x50 || buf[3] !== 0x4b) {
-    throw new Error('Not a valid .bfpocket bundle file');
+  if (buf.length >= 16 && buf[0] === 0x42 && buf[1] === 0x46 && buf[2] === 0x50 && buf[3] === 0x4b) {
+    const { header: hdr, payloadBytes: encBytes } = unpackBfPocketContainer(buf);
+    if (hdr.oneTimeKeyHex || (encBytes[0] === 0xbf && encBytes[1] === 0x5a)) {
+      const entry = {
+        tag: hdr.tag || `fleet-${String(hdr.dropIdHex || '').slice(0, 8)}`,
+        bytes: encBytes.length,
+        sessionCount: hdr.sessionCount || 1,
+        dropIdHex: hdr.dropIdHex || '0000000000000000',
+        oneTimeKeyHex: hdr.oneTimeKeyHex,
+        rawBytes: encBytes,
+        importedAt: hdr.importedAt || new Date().toLocaleTimeString(),
+      };
+      carriedSessions = [entry, ...carriedSessions.filter((s) => s.dropIdHex !== entry.dropIdHex).slice(0, 8)];
+      await idbSet('sessions_v1', carriedSessions);
+      saveCrossTabCarry({ ...entry, rawBytes: undefined }, encBytes);
+      renderSessionList();
+      return { kind: 'fleet', entry };
+    }
+    await ingestEncryptedAirgapBytes(encBytes, { sourceLabel: file.name, tagHint: hdr.tag });
+    return { kind: 'airgap', tag: hdr.tag || file.name };
   }
-  const hdrLen = ((buf[4] << 24) >>> 0) + (buf[5] << 16) + (buf[6] << 8) + buf[7];
-  if (8 + hdrLen > buf.length) throw new Error('Corrupted .bfpocket header');
-  const hdr = JSON.parse(new TextDecoder().decode(buf.subarray(8, 8 + hdrLen)));
-  const encBytes = buf.slice(8 + hdrLen);
-  const entry = {
-    tag: hdr.tag || `fleet-${String(hdr.dropIdHex || '').slice(0, 8)}`,
-    bytes: encBytes.length,
-    sessionCount: hdr.sessionCount || 1,
-    dropIdHex: hdr.dropIdHex || '0000000000000000',
-    oneTimeKeyHex: hdr.oneTimeKeyHex,
-    rawBytes: encBytes,
-    importedAt: hdr.importedAt || new Date().toLocaleTimeString(),
-  };
-  carriedSessions = [entry, ...carriedSessions.filter((s) => s.dropIdHex !== entry.dropIdHex).slice(0, 4)];
-  await idbSet('sessions_v1', carriedSessions);
-  saveCrossTabCarry({ ...entry, rawBytes: undefined }, encBytes);
-  renderSessionList();
-  return entry;
+  // Also accept raw `BF2:...` text files or raw `0xBF59` binary bundles!
+  const maybeText = new TextDecoder().decode(buf).trim();
+  if (maybeText.startsWith('BF2:')) {
+    await ingestEncryptedAirgapBytes(decodeArmoredBundle(maybeText), { sourceLabel: file.name });
+    return { kind: 'airgap', tag: file.name };
+  }
+  if (isAirgapBundleBytes(buf)) {
+    await ingestEncryptedAirgapBytes(buf, { sourceLabel: file.name });
+    return { kind: 'airgap', tag: file.name };
+  }
+  throw new Error('Not a valid .bfpocket or BF2 air-gap bundle');
 }
 
-// Step 1 on Rig A: Listen for `0xBF59` Acoustic Coupler Pickup Ticket -> store 256-bit key in Phone + pull encrypted archive!
-document.getElementById('btnListenRx').addEventListener('click', async () => {
+// Step 1 on Rig A: Listen for `0xBF59` Coupler Pickup Ticket (or direct `0xBF59 v3` air-gap bundle!)
+document.getElementById('btnListenRx')?.addEventListener('click', async () => {
   if (acousticBusy) return;
   const couplerStatEl = document.getElementById('couplerStat');
   const bPickup = document.getElementById('btnListenRx');
@@ -1166,20 +2229,22 @@ document.getElementById('btnListenRx').addEventListener('click', async () => {
   setStepState('stepPickup', 'active', 'Listening Rig A…');
 
   try {
-    const mode = document.getElementById('acousticMode').value;
-    const pskStr = document.getElementById('acousticPsk').value || 'baffle-pocket-sync';
+    const mode = currentAcousticMode();
+    const pskStr = currentPsk();
     const pskBytes = await sha256PskBytes(pskStr);
 
-    log(`Opening mic — Rig A will chirp once mic is live (13.0s window)…`);
+    log('Opening mic — Rig A will chirp once mic is live (13.0s window)…');
     const res = await listenAcousticWindow(13000, mode, pskStr, { role: 'pickup' });
 
-    // Check if this is a 62-byte `0xBF59` Two-Stage Acoustic Coupler Ticket!
-    if (res.payload.length === 62 && res.payload[0] === 0xbf && res.payload[1] === 0x59) {
+    if (isCouplerTicketBytes(res.payload)) {
       const ticket = await unpackCouplerTicketWeb(res.payload, pskBytes);
       if (ticket.direction === 1) {
         setAcousticBusy(true, 'btnListenRx', false);
-        setHeroStatus('busy', `✓ Key Captured! Pulling ${ticket.sessionCount} Sessions…`, `Downloading encrypted archive from ${ticket.ip}:${ticket.port}…`);
-        log(`✓ Acoustic Key Captured! Pulling encrypted fleet archive (${ticket.sessionCount} sessions) from ${ticket.ip}:${ticket.port}…`);
+        setHeroStatus(
+          'busy',
+          `✓ Key Captured! Pulling ${ticket.sessionCount} Sessions…`,
+          `Downloading encrypted archive from ${ticket.ip}:${ticket.port}…`,
+        );
         const httpRes = await fetch(ticket.url);
         if (!httpRes.ok) throw new Error(`Coupler HTTP ${httpRes.status}`);
         const encBuf = new Uint8Array(await httpRes.arrayBuffer());
@@ -1189,42 +2254,49 @@ document.getElementById('btnListenRx').addEventListener('click', async () => {
           sessionCount: ticket.sessionCount,
           dropIdHex: ticket.dropIdHex,
           oneTimeKeyHex: bytesToHex(ticket.oneTimeKey),
-          rawBytes: encBuf, // Native binary Uint8Array in IndexedDB (handles 10-50MB archives cleanly on iOS!)
+          rawBytes: encBuf,
           importedAt: new Date().toLocaleTimeString(),
         };
-        carriedSessions = [entry, ...carriedSessions.slice(0, 4)];
+        carriedSessions = [entry, ...carriedSessions.slice(0, 8)];
         await idbSet('sessions_v1', carriedSessions);
         saveCrossTabCarry({ ...entry, rawBytes: undefined }, encBuf);
         renderSessionList();
         const kb = (encBuf.length / 1024).toFixed(1);
         setStepState('stepPickup', 'done', `✓ ${ticket.sessionCount} Sess (${Math.round(encBuf.length / 1024)}KB)`);
         setStepState('stepUpload', 'idle', 'Rig B Upload');
-        setStepState('stepDropoff', 'idle', 'Rig B Key Chirp');
+        setStepState('stepDropoff', 'idle', 'Rig B Unlock');
         setHeroStatus(
           'ok',
-          `✓ Armed! ${ticket.sessionCount} Sessions (${kb} KB) + Key Saved`,
-          `Stay on THIS tab -> run /sync dropoff on Rig B -> tap "2 · Dropoff" below!`,
+          `✓ Armed! ${ticket.sessionCount} Sessions (${kb} KB) + Key`,
+          'Run /sync dropoff on Rig B -> tap "2 · Dropoff" below!',
         );
-        if (couplerStatEl) couplerStatEl.textContent = `✓ Armed (${ticket.sessionCount} sessions)`;
+        if (couplerStatEl) couplerStatEl.textContent = `✓ Armed (${ticket.sessionCount} sess)`;
         postAcousticDiag({
           event: 'pickup_armed',
           sessionCount: ticket.sessionCount,
           bytes: encBuf.length,
           dropIdHex: ticket.dropIdHex,
         });
-        log(`✓ ARMED! Stored ${ticket.sessionCount} encrypted sessions (${kb} KB) + 256-bit key in Phone.`);
+        showToast(`✓ Armed ${ticket.sessionCount} sessions (${kb} KB)`, 'ok');
         return;
       }
       if (ticket.direction === 2) {
-        throw new Error('Heard a Rig B Dropoff beacon! Tap "2 · Dropoff to Rig B" instead of Pickup.');
+        throw new Error('Heard a Rig B Dropoff beacon! Tap "2 · Dropoff (Rig B)" instead.');
       }
+    }
+
+    // If Rig beamed a direct `0xBF59 v3` keyring bundle (`/sync dsss-tx`), ingest it seamlessly!
+    if (isAirgapBundleBytes(res.payload)) {
+      await ingestEncryptedAirgapBytes(res.payload, { sourceLabel: 'Acoustic Beam' });
+      setStepState('stepPickup', 'done', '✓ Keyring Saved');
+      setHeroStatus('ok', '✓ Received Air-Gap Keyring Bundle', 'Check Vault tab to inspect imported keys & secrets.');
+      return;
     }
 
     if (couplerStatEl) couplerStatEl.textContent = '✓ Decoded';
     setStepState('stepPickup', 'done', '✓ Decoded');
     const text = new TextDecoder().decode(res.payload);
     setHeroStatus('ok', `✓ Decoded ${res.payload.length} Bytes`, text.slice(0, 90));
-    log(`DECODED (${res.payload.length}B, CRC OK): ${text.slice(0, 180)}`);
   } catch (err) {
     const cancelled = /Cancelled/i.test(err.message || '');
     const hadArmed = carriedSessions.some((s) => s.oneTimeKeyHex && getEntryBytes(s));
@@ -1232,7 +2304,7 @@ document.getElementById('btnListenRx').addEventListener('click', async () => {
     if (couplerStatEl) couplerStatEl.textContent = cancelled ? 'Ready' : 'Tap to Retry';
     setHeroStatus(
       cancelled ? 'idle' : 'err',
-      cancelled ? 'Listening Stopped' : 'Pickup Did Not Lock — Tap Step 1 Again',
+      cancelled ? 'Listening Stopped' : 'Pickup Did Not Lock — Tap Pickup Again',
       cancelled ? 'Tap 1 · Pickup or 2 · Dropoff when ready.' : err.message,
     );
     log(`Pickup note: ${err.message}`);
@@ -1243,37 +2315,39 @@ document.getElementById('btnListenRx').addEventListener('click', async () => {
 
 document.getElementById('btnSaveCarryFile')?.addEventListener('click', () => {
   const armed = carriedSessions.find((s) => s.oneTimeKeyHex && getEntryBytes(s));
-  if (!armed) return log('No armed bundle to save yet.');
-  downloadArmedBundleFile(armed, getEntryBytes(armed));
+  if (!armed) return showToast('No armed bundle to save yet', 'err');
+  downloadBfPocketEntry(armed, getEntryBytes(armed));
   setHeroStatus('ok', `✓ Saved ${armed.tag}.bfpocket`, 'Open Rig B tab and tap "📂 Load .bfpocket" to import.');
-  log(`Saved ${armed.tag}.bfpocket to iPhone Downloads — you can load it from any Rig B tab!`);
 });
 
 const carryFileInput = document.getElementById('carryFileInput');
 document.getElementById('btnLoadCarryFile')?.addEventListener('click', () => carryFileInput?.click());
+document.getElementById('btnImportSessionFile')?.addEventListener('click', () => carryFileInput?.click());
 carryFileInput?.addEventListener('change', async (ev) => {
   const file = ev.target.files?.[0];
   if (!file) return;
   try {
-    const entry = await importArmedBundleFile(file);
-    setHeroStatus(
-      'ok',
-      `✓ Loaded ${entry.sessionCount} Sessions (${(entry.bytes / 1024).toFixed(0)} KB)`,
-      'Tap "2 · Dropoff" below (and press Space on Rig B if needed)!',
-    );
-    log(`✓ Loaded armed bundle ${entry.tag} (${entry.sessionCount} sessions, ${(entry.bytes / 1024).toFixed(1)} KB)!`);
+    const imported = await importAnyBfPocketFile(file);
+    if (imported.kind === 'fleet') {
+      const entry = imported.entry;
+      setHeroStatus(
+        'ok',
+        `✓ Loaded ${entry.sessionCount} Sessions (${(entry.bytes / 1024).toFixed(0)} KB)`,
+        'Tap "2 · Dropoff" below (and press Space on Rig B if needed)!',
+      );
+      showToast(`Loaded ${entry.sessionCount} sessions`, 'ok');
+    }
   } catch (err) {
     setHeroStatus('err', 'Could Not Load .bfpocket File', err.message);
-    log(`Load bundle error: ${err.message}`);
+    showToast(err.message, 'err');
   }
   carryFileInput.value = '';
 });
 
-// Step 2 on Rig B: Walk up to Rig B running `/sync dropoff`, tap once:
-//   1. Opens mic -> notifies `/api/mic-listening` (if on Rig B's origin) -> listens 14.0s for Rig B's `0xBF59` beacon (`ip:port` + `dropIdHex`).
-//   2. POSTs the carried AES-256-GCM ciphertext (`0xBF5A`) to Rig B's coupler over LAN/WireGuard.
-//   3. Waits for Rig B's `/api/await-host-mic` barrier so Rig B's FFmpeg mic is LIVE, then chirps the 256-bit `oneTimeKey` over room audio!
-document.getElementById('btnDropoffSync').addEventListener('click', async () => {
+// Step 2 on Rig B: Single-Chirp WebCrypto Re-Seal (`K_A -> K_B`) + Legacy 2-Chirp Fallback
+let lastDropoffKeyArgs = null;
+
+document.getElementById('btnDropoffSync')?.addEventListener('click', async () => {
   if (acousticBusy) return;
   const couplerStatEl = document.getElementById('couplerStat');
   const bDropoff = document.getElementById('btnDropoffSync');
@@ -1283,18 +2357,11 @@ document.getElementById('btnDropoffSync').addEventListener('click', async () => 
     setStepState('stepPickup', 'fail', 'No Bundle Here');
     setHeroStatus(
       'err',
-      'No Bundle in This Tab — Pick .bfpocket or Switch Tab',
-      'Select your saved .bfpocket file, OR switch back to your Rig A browser tab!',
+      'No Armed Fleet Bundle — Load .bfpocket or Switch Tab',
+      'Select your saved .bfpocket file, OR switch back to your Rig A tab!',
     );
-    log(
-      `No armed fleet bundle in THIS browser origin (${window.location.origin})!\n` +
-        `  -> Switch back to your Rig A tab, OR load your saved .bfpocket file now.`,
-    );
-    postAcousticDiag({
-      event: 'dropoff_no_bundle',
-      origin: window.location.origin,
-    });
-    if (carryFileInput) carryFileInput.click();
+    postAcousticDiag({ event: 'dropoff_no_bundle', origin: window.location.origin });
+    carryFileInput?.click();
     return;
   }
 
@@ -1303,12 +2370,10 @@ document.getElementById('btnDropoffSync').addEventListener('click', async () => 
   setStepState('stepUpload', 'active', 'Hearing Rig B…');
 
   try {
-    const mode = document.getElementById('acousticMode').value;
-    const pskStr = document.getElementById('acousticPsk').value || 'baffle-pocket-sync';
+    const mode = currentAcousticMode();
+    const pskStr = currentPsk();
     const pskBytes = await sha256PskBytes(pskStr);
 
-    log(`Opening mic (14.0s window) — press Space on Rig B if keeping Rig A's browser tab…`);
-    // 14.0s window guarantees >= 1 full un-truncated 6.7s Rig B beacon even if Rig B repeats mid-window!
     const rx = await listenAcousticWindow(14000, mode, pskStr, { role: 'dropoff' });
     const beacon = await unpackCouplerTicketWeb(rx.payload, pskBytes);
     if (!beacon || beacon.direction !== 2) {
@@ -1320,73 +2385,47 @@ document.getElementById('btnDropoffSync').addEventListener('click', async () => 
     const baseRigBUrl = beacon.url.replace(/\/api\/coupler\/[^/]+$/, '');
     const mb = (encBytes.length / (1024 * 1024)).toFixed(1);
 
-    // Check if Rig B included a non-zero 256-bit `oneTimeKeyB` in its acoustic beacon!
-    // If so, we re-encrypt in RAM (`K_A -> K_B` via WebCrypto AES-256-GCM) and unlock Rig B in ONE chirp
-    // without needing iPhone speaker playback or Rig B microphone capture!
     const hasBeaconKeyB = beacon.oneTimeKey && beacon.oneTimeKey.some((b) => b !== 0);
     let uploadPayload = encBytes;
     let reencrypted = false;
     if (hasBeaconKeyB) {
       setStepState('stepUpload', 'active', 'Sealing to Rig B…');
-      setHeroStatus('busy', `✓ Heard Rig B Acoustic Key! Re-Sealing…`, `Re-encrypting ${mb} MB under Rig B's one-time acoustic key…`);
-      uploadPayload = await reencryptFleetArchiveWeb(
-        encBytes,
-        hexToBytes(armed.oneTimeKeyHex),
-        beacon.oneTimeKey,
-      );
+      setHeroStatus('busy', '✓ Heard Rig B Key! Re-Sealing…', `Re-encrypting ${mb} MB under Rig B's one-time acoustic key…`);
+      uploadPayload = await reencryptFleetArchiveWeb(encBytes, hexToBytes(armed.oneTimeKeyHex), beacon.oneTimeKey);
       reencrypted = true;
     }
 
     if (bDropoff) bDropoff.textContent = `⬆ Uploading ${mb} MB…`;
     setStepState('stepUpload', 'active', `Uploading ${mb}MB…`);
-    setHeroStatus('busy', `✓ Heard Rig B (${beacon.ip})! Uploading…`, `Sending ${mb} MB AES-256-GCM ciphertext over LAN…`);
-    log(`Heard Rig B (${beacon.ip}:${beacon.port})! Uploading ${(uploadPayload.length / 1024).toFixed(1)} KB ciphertext…`);
 
     let upRes;
     try {
       const headers = { 'content-type': 'application/octet-stream' };
       if (reencrypted) headers['x-baffle-reencrypted'] = '1';
-      upRes = await fetch(beacon.url, {
-        method: 'POST',
-        headers,
-        body: uploadPayload,
-      });
-    } catch (fetchErr) {
-      // Cross-machine HTTPS fallback: if Rig B's Root CA isn't trusted on the iPhone yet, Safari blocks
-      // `https://<rigB-ip>:45959` fetch with "Load failed". Recommend installing Rig B's CA or `.bfpocket`:
+      upRes = await fetch(beacon.url, { method: 'POST', headers, body: uploadPayload });
+    } catch {
       throw new Error(
-        `Safari blocked untrusted HTTPS upload to Rig B (${beacon.ip}:${beacon.port}). Either install Rig B's CA (http://${beacon.ip}:${beacon.port}/ca.crt), OR tap "💾 Save .bfpocket" -> scan Rig B's QR -> "📂 Load .bfpocket"!`,
+        `Safari blocked untrusted HTTPS upload to Rig B (${beacon.ip}:${beacon.port}). Install Rig B's CA or tap "💾 Save .bfpocket" -> scan Rig B QR -> "📂 Load .bfpocket"!`,
       );
     }
     if (!upRes.ok) throw new Error(`Upload HTTP ${upRes.status}`);
 
     setStepState('stepUpload', 'done', `✓ Uploaded ${mb}MB`);
 
-    // Single-chirp fast path: Rig B already holds `K_B` from its acoustic beacon and unlocks the moment POST lands!
     if (reencrypted) {
       setStepState('stepDropoff', 'done', '✓ Rig B Unlocked!');
       if (couplerStatEl) couplerStatEl.textContent = '✓ Dropoff Complete';
       setHeroStatus(
         'ok',
-        `✓ Dropoff Complete! (${armed.sessionCount || 1} Sessions Unlocked on Rig B)`,
-        'Single-chirp air-gap re-seal succeeded — zero iPhone speaker chirp needed!',
+        `✓ Dropoff Complete! (${armed.sessionCount || 1} Sessions Unlocked)`,
+        'Single-chirp air-gap re-seal succeeded — zero phone speaker chirp needed!',
       );
-      log(
-        `✓ DROPOFF COMPLETE! Re-sealed ${armed.sessionCount || 1} sessions under Rig B's acoustic key & uploaded (${mb} MB). Check Rig B terminal for "ACOUSTIC DROPOFF UNLOCKED"!`,
-      );
-      postAcousticDiag({
-        event: 'dropoff_complete',
-        sessionCount: armed.sessionCount || 1,
-        bytes: uploadPayload.length,
-      });
+      showToast(`✓ Unlocked ${armed.sessionCount || 1} sessions on Rig B!`, 'ok');
+      postAcousticDiag({ event: 'dropoff_complete', sessionCount: armed.sessionCount || 1, bytes: uploadPayload.length });
       return;
     }
 
-    // Legacy fallback (only if talking to an older Rig B whose beacon had an all-zero key):
     setStepState('stepDropoff', 'active', 'Awaiting Rig Mic…');
-    if (couplerStatEl) couplerStatEl.textContent = 'Awaiting Rig B Mic…';
-    setHeroStatus('busy', '✓ Ciphertext Uploaded! Opening Rig B Mic…', 'Hold iPhone speaker near Rig B mic (Silent switch OFF, volume 80%).');
-    log(`Upload OK! Waiting for Rig B microphone to go live…`);
     try {
       await fetch(`${baseRigBUrl}/api/await-host-mic?timeoutMs=4000`);
     } catch {
@@ -1405,19 +2444,11 @@ document.getElementById('btnDropoffSync').addEventListener('click', async () => 
     });
     if (bDropoff) bDropoff.textContent = '🔊 Chirping 256-bit Key…';
     setStepState('stepDropoff', 'active', '🔊 Chirping Key…');
-    if (couplerStatEl) couplerStatEl.textContent = '🔊 Chirping Key…';
-    setHeroStatus('busy', '🔊 Chirping 256-bit Key to Rig B…', 'Keep phone steady near Rig B microphone (~6.7s)…');
-    log(`Rig B mic is LIVE — chirping 256-bit decryption key over room audio…`);
     await playAcousticPayload(keyTicket, mode, pskStr);
 
     setStepState('stepDropoff', 'done', '✓ Key Beamed!');
     if (couplerStatEl) couplerStatEl.textContent = '✓ Dropoff Complete';
-    setHeroStatus(
-      'ok',
-      `✓ Dropoff Complete! (${armed.sessionCount || 1} Sessions Unlocked)`,
-      'Check Rig B terminal for ✓ ACOUSTIC DROPOFF UNLOCKED (or tap Re-Chirp below if needed).',
-    );
-    log(`✓ Key chirped! Check Rig B terminal for "ACOUSTIC DROPOFF UNLOCKED".`);
+    setHeroStatus('ok', `✓ Dropoff Complete! (${armed.sessionCount || 1} Sessions)`, 'Check Rig B terminal for ✓ ACOUSTIC DROPOFF UNLOCKED.');
     lastDropoffKeyArgs = { keyTicket, mode, pskStr, baseRigBUrl };
     const reRow = document.getElementById('rechirpRow');
     if (reRow) reRow.style.display = 'flex';
@@ -1430,14 +2461,12 @@ document.getElementById('btnDropoffSync').addEventListener('click', async () => 
       cancelled ? 'Dropoff Paused (Bundle Still Armed)' : 'Dropoff Needs Retry — Tap Step 2',
       err.message,
     );
-    log(`Dropoff error: ${err.message}`);
     postAcousticDiag({ event: 'dropoff_fail', error: err.message });
   } finally {
     setAcousticBusy(false);
   }
 });
 
-let lastDropoffKeyArgs = null;
 document.getElementById('btnRechirpKey')?.addEventListener('click', async () => {
   if (!lastDropoffKeyArgs || acousticBusy) return;
   const reBtn = document.getElementById('btnRechirpKey');
@@ -1447,9 +2476,6 @@ document.getElementById('btnRechirpKey')?.addEventListener('click', async () => 
     reBtn.disabled = true;
     reBtn.textContent = '🔊 Chirping Key…';
   }
-  setStepState('stepDropoff', 'active', '🔊 Re-Chirping…');
-  setHeroStatus('busy', '🔊 Re-Chirping 256-bit Key to Rig B…', 'Hold iPhone speaker near Rig B mic…');
-  log(`Re-chirping 256-bit decryption key to Rig B…`);
   try {
     fetch(`${baseRigBUrl}/api/acoustic-diag`, {
       method: 'POST',
@@ -1459,8 +2485,7 @@ document.getElementById('btnRechirpKey')?.addEventListener('click', async () => 
     await new Promise((r) => setTimeout(r, 400));
     await playAcousticPayload(keyTicket, mode, pskStr);
     setStepState('stepDropoff', 'done', '✓ Key Re-Chirped');
-    setHeroStatus('ok', '✓ 256-bit Key Re-Chirped!', 'Check Rig B terminal for ✓ ACOUSTIC DROPOFF UNLOCKED.');
-    log(`✓ Key re-chirped!`);
+    showToast('✓ 256-bit Key Re-Chirped!', 'ok');
   } finally {
     if (reBtn) {
       reBtn.disabled = false;
@@ -1471,65 +2496,94 @@ document.getElementById('btnRechirpKey')?.addEventListener('click', async () => 
 });
 
 // ============================================================================
-// 5. Fountain-QR Camera Scanner & Animated Emitter
+// 6. Universal Optical Scanner (Fountain BF1 + Single BF2 + Rig Unlock + 2FA)
+//    & Fountain-QR / Single-QR / BF2 Emitter
 // ============================================================================
 const fountainDecoder = new FountainDecoder();
 let scanStream = null;
 let scanRaf = null;
+let scannedFrames = 0;
+let matchedDroplets = 0;
 
 const videoEl = document.getElementById('qrVideo');
+const viewfinderWrap = document.getElementById('qrViewfinderWrap');
 const statEl = document.getElementById('fountainStat');
 const progEl = document.getElementById('fountainProgress');
 const diagEl = document.getElementById('fountainScanDiag');
 
-// (`/ca.crt` anchors including `#linkSafariCa` and `#btnInstallCaAcoustic` are rewritten at startup above.)
+async function handleUniversalOpticalPayload(rawText, sourceLabel = 'Optical QR') {
+  const text = String(rawText || '').trim();
+  if (!text) return false;
 
-let scannedFrames = 0;
-let matchedDroplets = 0;
+  // 1. Single-frame `BF2:<base64url>` Armored Air-Gap Bundle
+  if (text.startsWith('BF2:')) {
+    stopCameraScan();
+    const encBytes = decodeArmoredBundle(text);
+    if (progEl) progEl.style.width = '100%';
+    if (statEl) statEl.textContent = `1 / 1 frame (100%)`;
+    if (diagEl) diagEl.textContent = `✓ Instant BF2 Single-QR captured (${encBytes.length} B)!`;
+    await ingestEncryptedAirgapBytes(encBytes, { sourceLabel });
+    return true;
+  }
 
-async function handleScannedDroplet(text) {
-  try {
+  // 2. Rateless Luby-Transform `BF1:...` Fountain-QR Droplet
+  if (text.startsWith('BF1:')) {
     matchedDroplets++;
     const status = fountainDecoder.ingest(text);
     const pct = Math.round(status.progress * 100);
-    statEl.textContent = `${status.solved} / ${status.total} slices (${pct}%)`;
-    progEl.style.width = `${pct}%`;
+    if (statEl) statEl.textContent = `${status.solved} / ${status.total} slices (${pct}%)`;
+    if (progEl) progEl.style.width = `${pct}%`;
 
     if (status.done && status.data) {
       const doneTag = fountainDecoder.tag;
-      const doneLen = status.data.length;
+      const doneBytes = new Uint8Array(status.data);
+      fountainDecoder.reset();
       stopCameraScan();
       if (diagEl) {
-        diagEl.textContent = `✓ 100% COMPLETE — ${doneLen} encrypted bytes reassembled & saved!`;
+        diagEl.textContent = `✓ 100% COMPLETE — ${doneBytes.length} encrypted bytes reassembled!`;
       }
-      const b64 = btoa(String.fromCharCode(...status.data));
-      const entry = {
-        tag: `session-${doneTag}`,
-        bytes: doneLen,
-        rawBytesB64: b64,
-        importedAt: new Date().toLocaleTimeString(),
-      };
-      carriedSessions = [entry, ...carriedSessions.slice(0, 19)];
-      await idbSet('sessions_v1', carriedSessions);
-      renderSessionList();
-      log(`Fountain-QR transfer 100% COMPLETE (${doneLen} encrypted bytes stored)!`);
       fetch('/api/fountain-complete', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ tag: doneTag, bytes: doneLen }),
+        body: JSON.stringify({ tag: doneTag, bytes: doneBytes.length }),
       }).catch(() => {});
-      fountainDecoder.reset();
+      await ingestEncryptedAirgapBytes(doneBytes, { sourceLabel: 'Fountain-QR', tagHint: doneTag });
+      return true;
     }
-  } catch (err) {
-    log(`QR frame note: ${err.message}`);
+    return false;
   }
+
+  // 3. `otpauth://` 2FA Authenticator QR
+  if (/^otpauth:\/\//i.test(text)) {
+    stopCameraScan();
+    await importOtpAuthQrIntoPocket(text);
+    return true;
+  }
+
+  // 4. Rig 10s Phone Unlock Challenge QR (`baffle-unlock`)
+  const unlockChallenge = parseUnlockQrPayload(text);
+  if (unlockChallenge) {
+    stopCameraScan();
+    activateTab('tab-vault');
+    await submitUnlockChallenge(unlockChallenge);
+    return true;
+  }
+
+  return false;
 }
 
-document.getElementById('btnIngestDroplet').addEventListener('click', () => {
-  const val = document.getElementById('manualDroplet').value.trim();
-  if (val) {
-    handleScannedDroplet(val);
-    document.getElementById('manualDroplet').value = '';
+document.getElementById('btnIngestDroplet')?.addEventListener('click', async () => {
+  const inp = document.getElementById('manualDroplet');
+  const val = inp?.value.trim() || '';
+  if (!val) return;
+  try {
+    const handled = await handleUniversalOpticalPayload(val, 'Manual Paste');
+    if (!handled && !val.startsWith('BF1:')) {
+      showToast('Expected BF2:..., BF1:..., otpauth://, or unlock payload', 'err');
+    }
+    inp.value = '';
+  } catch (err) {
+    showToast(err.message, 'err');
   }
 });
 
@@ -1540,10 +2594,12 @@ function stopCameraScan() {
     scanStream.getTracks().forEach((t) => t.stop());
     scanStream = null;
   }
-  videoEl.style.display = 'none';
+  if (viewfinderWrap) viewfinderWrap.style.display = 'none';
+  const stopBtn = document.getElementById('btnScanStop');
+  if (stopBtn) stopBtn.style.display = 'none';
 }
 
-document.getElementById('btnScanStop').addEventListener('click', stopCameraScan);
+document.getElementById('btnScanStop')?.addEventListener('click', stopCameraScan);
 
 async function resolveNativeQrDetector() {
   if (!('BarcodeDetector' in window)) return null;
@@ -1561,10 +2617,6 @@ async function resolveNativeQrDetector() {
 const qrFrameCanvas = document.createElement('canvas');
 const qrFrameCtx = qrFrameCanvas.getContext('2d', { willReadFrequently: true });
 
-/**
- * Draw either a crisp center crop (high pixels-per-QR-module at normal desk distance) or full
- * frame onto `qrFrameCanvas` and decode with `jsQR`.
- */
 function decodeSourceWithJsQr(sourceEl, srcW, srcH, centerCrop = false) {
   if (!srcW || !srcH || typeof jsQR !== 'function') return null;
   let sx = 0;
@@ -1592,30 +2644,30 @@ function decodeSourceWithJsQr(sourceEl, srcW, srcH, centerCrop = false) {
   return hit?.data || null;
 }
 
-document.getElementById('btnScanStart').addEventListener('click', async () => {
+document.getElementById('btnScanStart')?.addEventListener('click', async () => {
   try {
     if (!navigator.mediaDevices?.getUserMedia) {
-      throw new Error('Camera API unavailable — tap "Open HTTPS Now" above so iOS enables camera access.');
+      throw new Error('Camera API unavailable — tap "Open HTTPS Now" above.');
     }
+    stopCameraScan();
     fountainDecoder.reset();
     scannedFrames = 0;
     matchedDroplets = 0;
-    progEl.style.width = '0%';
-    statEl.textContent = '0 / ? slices';
+    if (progEl) progEl.style.width = '0%';
+    if (statEl) statEl.textContent = '0 / ? slices';
+    renderIncomingBundleCard(null);
 
     scanStream = await navigator.mediaDevices.getUserMedia({
-      video: {
-        facingMode: { ideal: 'environment' },
-        width: { ideal: 1280 },
-        height: { ideal: 960 },
-      },
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 960 } },
     });
     videoEl.srcObject = scanStream;
-    videoEl.style.display = 'block';
+    if (viewfinderWrap) viewfinderWrap.style.display = 'block';
+    const stopBtn = document.getElementById('btnScanStop');
+    if (stopBtn) stopBtn.style.display = 'inline-flex';
     await videoEl.play();
 
     let detector = await resolveNativeQrDetector();
-    log(`Camera active — scanning Fountain-QR via jsQR${detector ? ' + BarcodeDetector' : ''}…`);
+    log(`Camera active — scanning Optical Air-Gap via jsQR${detector ? ' + BarcodeDetector' : ''}…`);
 
     let busyTick = false;
     const tick = async () => {
@@ -1624,36 +2676,19 @@ document.getElementById('btnScanStart').addEventListener('click', async () => {
         busyTick = true;
         scannedFrames++;
         try {
-          let found = null;
-          // Alternate sharp center-square crop (2/3 of frames) & full-frame (1/3 of frames)
           const useCenter = scannedFrames % 3 !== 0;
-          const jsHit = decodeSourceWithJsQr(videoEl, videoEl.videoWidth, videoEl.videoHeight, useCenter);
-          if (jsHit?.startsWith('BF1:')) {
-            found = jsHit;
-          } else if (jsHit && /^otpauth:\/\//i.test(jsHit)) {
-            stopCameraScan();
-            await importOtpAuthQrIntoPocket(jsHit);
-            return;
-          } else if (detector) {
+          let rawHit = decodeSourceWithJsQr(videoEl, videoEl.videoWidth, videoEl.videoHeight, useCenter);
+          if (!rawHit && detector) {
             try {
               const codes = await detector.detect(qrFrameCanvas);
-              for (const c of codes) {
-                if (c.rawValue?.startsWith('BF1:')) {
-                  found = c.rawValue;
-                  break;
-                }
-                if (c.rawValue && /^otpauth:\/\//i.test(c.rawValue)) {
-                  stopCameraScan();
-                  await importOtpAuthQrIntoPocket(c.rawValue);
-                  return;
-                }
-              }
+              rawHit = codes[0]?.rawValue || null;
             } catch {
-              detector = null; // Disable broken WebKit BarcodeDetector instead of starving loop
+              detector = null;
             }
           }
-          if (found) {
-            await handleScannedDroplet(found);
+          if (rawHit) {
+            const finished = await handleUniversalOpticalPayload(rawHit, 'Camera QR');
+            if (finished) return;
           }
           if (diagEl && scanStream) {
             diagEl.textContent =
@@ -1671,11 +2706,10 @@ document.getElementById('btnScanStart').addEventListener('click', async () => {
     scanRaf = requestAnimationFrame(tick);
   } catch (err) {
     if (diagEl) diagEl.textContent = `Camera error: ${err.message}`;
-    log(`Camera error: ${err.message}`);
+    showToast(`Camera error: ${err.message}`, 'err');
   }
 });
 
-// Single-shot photo QR fallback (works even without live getUserMedia stream!)
 const qrPhotoInput = document.getElementById('qrPhotoInput');
 document.getElementById('btnScanPhoto')?.addEventListener('click', () => qrPhotoInput?.click());
 qrPhotoInput?.addEventListener('change', (ev) => {
@@ -1686,42 +2720,41 @@ qrPhotoInput?.addEventListener('change', (ev) => {
   img.onload = async () => {
     URL.revokeObjectURL(objUrl);
     const raw = decodeSourceWithJsQr(img, img.naturalWidth, img.naturalHeight);
-    if (raw?.startsWith('BF1:')) {
-      await handleScannedDroplet(raw);
+    if (raw) {
+      await handleUniversalOpticalPayload(raw, 'Photo QR');
     } else {
-      log(raw ? `Decoded non-BF1 QR: ${raw.slice(0, 80)}` : 'No QR found in photo — move closer to terminal.');
+      showToast('No QR found in photo — move closer', 'err');
     }
     qrPhotoInput.value = '';
   };
   img.src = objUrl;
 });
 
-// Animated Fountain-QR + Radial Sync Ring Emitter on `#opticalCanvas`
+// Optical Fountain-QR & Single-Frame `BF2:` Emitter
 const optCanvas = document.getElementById('opticalCanvas');
-const optCtx = optCanvas.getContext('2d');
+const optCtx = optCanvas?.getContext('2d');
 let emitTimer = null;
 
 function drawQrAndConstellation(qr, ringStep) {
+  if (!optCanvas || !optCtx) return;
   const w = optCanvas.width;
   const h = optCanvas.height;
   optCtx.fillStyle = '#05080d';
   optCtx.fillRect(0, 0, w, h);
 
-  // Outer Apple-style radial color sync ring
   const cx = w / 2;
   const cy = h / 2;
   for (let i = 0; i < 64; i++) {
     const ang = (i / 64) * Math.PI * 2 + ringStep * 0.08;
     optCtx.fillStyle = i % 2 === 0 ? '#22d3ee' : '#a855f7';
     optCtx.beginPath();
-    optCtx.arc(cx + Math.cos(ang) * 146, cy + Math.sin(ang) * 146, 2.2, 0, Math.PI * 2);
+    optCtx.arc(cx + Math.cos(ang) * 148, cy + Math.sin(ang) * 148, 2.1, 0, Math.PI * 2);
     optCtx.fill();
   }
 
-  // Crisp centered ISO 18004 QR matrix inside white quiet zone
-  const quiet = 3;
+  const quiet = 4;
   const totalMods = qr.size + quiet * 2;
-  const boxPx = 216;
+  const boxPx = 228;
   const cell = boxPx / totalMods;
   const x0 = (w - boxPx) / 2;
   const y0 = (h - boxPx) / 2;
@@ -1738,29 +2771,90 @@ function drawQrAndConstellation(qr, ringStep) {
   }
 }
 
-document.getElementById('btnEmitFountain').addEventListener('click', () => {
-  if (emitTimer) clearInterval(emitTimer);
-  const latest = carriedSessions[0];
-  const bytes = latest
-    ? Uint8Array.from(atob(latest.rawBytesB64), (c) => c.charCodeAt(0))
-    : new TextEncoder().encode(JSON.stringify({ t: 'pocket_vault_export', vault: ramVaultEntries }));
+function stopFountainEmission() {
+  if (emitTimer) {
+    clearInterval(emitTimer);
+    emitTimer = null;
+  }
+}
 
-  const enc = new FountainEncoder(bytes, { sliceBytes: 110 });
-  let step = 0;
-  emitTimer = setInterval(() => {
-    const droplet = enc.nextDroplet();
-    const qr = encodeQrMatrix(droplet);
-    drawQrAndConstellation(qr, step++);
-  }, 90);
+async function startFountainEmission({ singleSlug = null } = {}) {
+  stopFountainEmission();
+  const captionEl = document.getElementById('emitFrameCaption');
+  const metaBadge = document.getElementById('emitMetaBadge');
+  try {
+    const scopes = getActiveScopes('opticalScopeChips');
+    const sourceMode = document.getElementById('emitSourceSelect')?.value || 'selected';
+    const intervalMs = Number(document.getElementById('emitFpsSelect')?.value || 125);
+    const built = await buildOutboundAirgapBundle({ scopes, singleSlug, sourceMode });
+    const bytes = built.encryptedBytes;
+
+    // Compact single-QR fast path when armored `BF2:` fits cleanly inside QR Version <= 11 (`<= 310` chars)!
+    const armored = encodeArmoredBundle(bytes);
+    if (armored.length <= 310) {
+      const qr = encodeQrMatrix(armored);
+      drawQrAndConstellation(qr, 0);
+      if (metaBadge) metaBadge.textContent = `1 QR · ${bytes.length} B`;
+      if (captionEl) {
+        captionEl.textContent = `Instant Single-QR (BF2 · ${bytes.length} B · QR ${qr.size}×${qr.size}) — scan with another Pocket or copy BF2 below!`;
+      }
+      showToast(`Displaying instant single-frame QR (${bytes.length} B)`, 'ok');
+      return;
+    }
+
+    const enc = new FountainEncoder(bytes, { sliceBytes: 105 });
+    let step = 0;
+    if (metaBadge) metaBadge.textContent = `${enc.K} slices · ${bytes.length} B`;
+    const paintNext = () => {
+      const droplet = enc.nextDroplet();
+      const qr = encodeQrMatrix(droplet);
+      drawQrAndConstellation(qr, step++);
+      if (captionEl) {
+        captionEl.textContent = `Streaming Droplet #${enc.seq - 1} · ${enc.K} slices (${bytes.length} B) · psk#${pskFingerprint4(currentPsk())}`;
+      }
+    };
+    paintNext();
+    emitTimer = setInterval(paintNext, intervalMs);
+    showToast(`Streaming Fountain-QR (${enc.K} slices)`, 'ok');
+  } catch (err) {
+    showToast(err.message, 'err');
+    if (captionEl) captionEl.textContent = `Note: ${err.message}`;
+  }
+}
+
+document.getElementById('btnEmitFountain')?.addEventListener('click', () => {
+  void startFountainEmission({ singleSlug: null });
 });
-
-document.getElementById('btnStopEmit').addEventListener('click', () => {
-  if (emitTimer) clearInterval(emitTimer);
-  emitTimer = null;
+document.getElementById('btnStopEmit')?.addEventListener('click', () => {
+  stopFountainEmission();
+  const captionEl = document.getElementById('emitFrameCaption');
+  if (captionEl) captionEl.textContent = 'Paused optical stream.';
+});
+document.getElementById('btnCopyArmoredBf2')?.addEventListener('click', async (ev) => {
+  try {
+    const scopes = getActiveScopes('opticalScopeChips');
+    const sourceMode = document.getElementById('emitSourceSelect')?.value || 'selected';
+    const built = await buildOutboundAirgapBundle({ scopes, sourceMode });
+    const armored = encodeArmoredBundle(built.encryptedBytes);
+    await copyTextWithToast(armored, ev.currentTarget, '✓ Copied BF2:');
+    showToast('Copied BF2: envelope — run /sync ingest BF2:... on rig', 'ok');
+  } catch (err) {
+    showToast(err.message, 'err');
+  }
+});
+document.getElementById('btnExportAirgapFile')?.addEventListener('click', async () => {
+  try {
+    const scopes = getActiveScopes('opticalScopeChips');
+    const sourceMode = document.getElementById('emitSourceSelect')?.value || 'selected';
+    const built = await buildOutboundAirgapBundle({ scopes, sourceMode });
+    downloadAirgapBfPocket(built.label, built.encryptedBytes, built.summary);
+  } catch (err) {
+    showToast(err.message, 'err');
+  }
 });
 
 // ============================================================================
-// 6. Offline iPhone 2FA Authenticator (RFC 6238), Acoustic 2FA Chirp & SMS OTPs
+// 7. Offline iPhone 2FA Authenticator (RFC 6238), Acoustic 2FA Chirp & SMS OTPs
 // ============================================================================
 let totpScanStream = null;
 let totpScanRaf = null;
@@ -1779,11 +2873,10 @@ function syncTotpUnlockUi() {
 
 document.getElementById('btnTotpQuickUnlock')?.addEventListener('click', () => {
   const qp = document.getElementById('totpQuickPass');
-  const vp = document.getElementById('vaultPass');
   if (!qp?.value) return;
-  if (vp) vp.value = qp.value;
+  const val = qp.value;
   qp.value = '';
-  document.getElementById('btnUnlockVault')?.click();
+  void unlockPocketVaultWithPassphrase(val);
 });
 
 async function copyTextWithToast(text, btnEl, okLabel = '✓ Copied') {
@@ -1815,18 +2908,19 @@ async function chirpTotpCodeAcoustically(code, slug, btnEl) {
     btnEl.textContent = '🔊 Beaming…';
   }
   try {
-    const pskStr = document.getElementById('acousticPsk')?.value || 'baffle-pocket-sync';
-    const mode = document.getElementById('acousticMode')?.value || 'dsss';
+    const pskStr = currentPsk();
+    const mode = currentAcousticMode();
     const pskBytes = await sha256PskBytes(pskStr);
     const pkt = await packAcousticTotpPacket({ code, slug, pskBytes });
     await playAcousticPayload(pkt, mode, pskStr);
     log(`🔊 Beamed 24B Acoustic 2FA packet (${slug}) over ${mode.toUpperCase()}!`);
+    showToast(`🔊 Beamed 2FA code for ${slug}`, 'ok');
     if (btnEl) btnEl.textContent = '✓ Sent';
     setTimeout(() => {
       if (btnEl) btnEl.textContent = prev;
     }, 1200);
   } catch (err) {
-    log(`Acoustic 2FA chirp error: ${err.message}`);
+    showToast(`2FA chirp error: ${err.message}`, 'err');
     if (btnEl) btnEl.textContent = prev;
   } finally {
     if (btnEl) btnEl.disabled = false;
@@ -1848,8 +2942,8 @@ async function renderTotpCards() {
 
   if (!totpEntries.length) {
     listEl.innerHTML =
-      `<div style="color:var(--muted);font-size:12.5px;padding:8px 2px">` +
-      `No 2FA seeds yet — run <code>/2fa setup</code> in Baffle and tap <b>📷 Scan 2FA QR</b> below (works 100% offline thereafter!).` +
+      `<div style="color:var(--muted);font-size:12.2px;padding:6px 2px">` +
+      `No 2FA seeds yet — run <code>/2fa setup</code> in Baffle and tap <b>📷 Scan 2FA QR</b> below.` +
       `</div>`;
     return;
   }
@@ -1882,12 +2976,12 @@ async function renderTotpCards() {
       const digitsEl = document.createElement('div');
       digitsEl.className = `totp-digits${expiring ? ' expiring' : ''}`;
       digitsEl.textContent = formatTotpCodeDisplay(live.code);
-      digitsEl.title = 'Tap to copy code';
 
       const actions = document.createElement('div');
       actions.className = 'totp-actions';
 
       const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
       copyBtn.className = 'totp-mini-btn';
       copyBtn.textContent = 'Copy';
       const onCopy = () => copyTextWithToast(live.code, copyBtn);
@@ -1895,11 +2989,19 @@ async function renderTotpCards() {
       digitsEl.addEventListener('click', onCopy);
 
       const chirpBtn = document.createElement('button');
+      chirpBtn.type = 'button';
       chirpBtn.className = 'totp-mini-btn chirp';
       chirpBtn.textContent = '🔊 Chirp';
       chirpBtn.addEventListener('click', () => chirpTotpCodeAcoustically(live.code, shortSlug, chirpBtn));
 
-      actions.append(copyBtn, chirpBtn);
+      const beamSeedBtn = document.createElement('button');
+      beamSeedBtn.type = 'button';
+      beamSeedBtn.className = 'totp-mini-btn';
+      beamSeedBtn.textContent = '↗';
+      beamSeedBtn.title = 'Air-gap export this 2FA seed';
+      beamSeedBtn.addEventListener('click', () => openBeamSheet({ singleSlug: fullSlug }));
+
+      actions.append(copyBtn, chirpBtn, beamSeedBtn);
       main.append(digitsEl, actions);
 
       const track = document.createElement('div');
@@ -1922,7 +3024,7 @@ async function renderTotpCards() {
 async function importOtpAuthQrIntoPocket(rawSecretOrUri, explicitLabel = '') {
   activateTab('tab-2fa');
   if (!ramKey) {
-    alert('Unlock your Pocket Vault first so the 2FA seed is saved encrypted!');
+    showToast('Unlock Pocket Vault first to encrypt 2FA seed!', 'err');
     return false;
   }
   const parsed = parseOtpAuthUri(rawSecretOrUri, explicitLabel || 'account');
@@ -1936,9 +3038,11 @@ async function importOtpAuthQrIntoPocket(rawSecretOrUri, explicitLabel = '') {
     slug,
   );
   ramVaultEntries[`totp/${slug}`] = canonical;
+  ramVaultMeta[`totp/${slug}`] = { category: 'totp', updatedAt: new Date().toISOString() };
   await persistVault();
   renderVaultList();
   await renderTotpCards();
+  showToast(`✓ Added 2FA seed (${parsed.label})`, 'ok');
   log(`✓ Imported 2FA authenticator @vault:totp/${slug} (${parsed.label})!`);
   return true;
 }
@@ -1956,7 +3060,7 @@ function stopTotpCamera() {
   if (stopBtn) stopBtn.style.display = 'none';
 }
 
-document.getElementById('btnStopTotpQr')?.addEventListener('click', () => stopTotpCamera());
+document.getElementById('btnStopTotpQr')?.addEventListener('click', stopTotpCamera);
 
 document.getElementById('btnScanTotpQr')?.addEventListener('click', async () => {
   const vid = document.getElementById('totpQrVideo');
@@ -1972,7 +3076,7 @@ document.getElementById('btnScanTotpQr')?.addEventListener('click', async () => 
     if (stopBtn) stopBtn.style.display = 'inline-flex';
     if (stEl) {
       stEl.style.display = 'block';
-      stEl.textContent = 'Point camera at /2fa setup terminal QR or any website 2FA QR…';
+      stEl.textContent = 'Point camera at /2fa setup terminal QR or any service 2FA QR…';
     }
     await vid.play();
     let detector = await resolveNativeQrDetector();
@@ -2042,7 +3146,7 @@ document.getElementById('btnAddTotpManual')?.addEventListener('click', async () 
       document.getElementById('totpSecretInput').value = '';
     }
   } catch (err) {
-    alert(`Invalid TOTP secret: ${err.message}`);
+    showToast(`Invalid TOTP secret: ${err.message}`, 'err');
   }
 });
 
@@ -2077,6 +3181,7 @@ function renderSms2faCards() {
     digits.textContent = m.primaryCode || '—';
 
     const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
     copyBtn.className = 'totp-mini-btn';
     copyBtn.textContent = 'Copy';
     if (m.primaryCode) {
@@ -2104,11 +3209,11 @@ async function refreshSms2faFromHost() {
       renderSms2faCards();
     }
   } catch {
-    /* offline mode — keep cached list */
+    /* offline mode */
   }
 }
 
-document.getElementById('btnRefreshSms2fa')?.addEventListener('click', () => refreshSms2faFromHost());
+document.getElementById('btnRefreshSms2fa')?.addEventListener('click', refreshSms2faFromHost);
 
 document.getElementById('btnExtractSmsCode')?.addEventListener('click', async (ev) => {
   const inp = document.getElementById('smsExtractInput');
@@ -2116,7 +3221,7 @@ document.getElementById('btnExtractSmsCode')?.addEventListener('click', async (e
   if (!txt) return;
   const ex = extractSmsVerificationCodes(txt);
   if (!ex.primaryCode) {
-    alert('No 4–8 digit verification code detected in pasted text.');
+    showToast('No 4–8 digit verification code detected', 'err');
     return;
   }
   cachedSms2fa = [
@@ -2141,16 +3246,662 @@ setInterval(() => {
   }
 }, 1000);
 
+// ============================================================================
+// 6. Walking Journal -> `:overwhelm` -> Top-3 Physical Laser Printer (`tab-walk`)
+// ============================================================================
+let currentWalkPlan = null;
+let walkRecording = false;
+let walkMediaStream = null;
+let walkMediaRecorder = null;
+let walkAudioChunks = [];
+let walkAudioCtx = null;
+let walkAnalyser = null;
+let walkWaveRaf = null;
+let walkSpeechRec = null;
+let walkFinalTranscript = '';
+let walkClockTimer = null;
+let walkStartedAt = 0;
+let pendingWalkAudioBase64 = '';
+let pendingWalkAudioMime = '';
+
+function updateWalkWordCount() {
+  const txt = (document.getElementById('walkTranscriptInput')?.value || '').trim();
+  const words = txt ? txt.split(/\s+/).filter(Boolean).length : 0;
+  const el = document.getElementById('walkWordCount');
+  if (el) el.textContent = `${words} word${words === 1 ? '' : 's'}`;
+}
+
+document.getElementById('walkTranscriptInput')?.addEventListener('input', updateWalkWordCount);
+
+function drawIdleWalkWaveform() {
+  const canvas = document.getElementById('walkWaveCanvas');
+  const ctx = canvas?.getContext('2d');
+  if (!canvas || !ctx) return;
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.fillStyle = '#04080c';
+  ctx.fillRect(0, 0, w, h);
+  ctx.strokeStyle = 'rgba(52, 211, 153, 0.28)';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(6, h / 2);
+  ctx.lineTo(w - 6, h / 2);
+  ctx.stroke();
+}
+
+function animateWalkWaveform() {
+  const canvas = document.getElementById('walkWaveCanvas');
+  const ctx = canvas?.getContext('2d');
+  if (!canvas || !ctx || !walkAnalyser || !walkRecording) return;
+  const w = canvas.width;
+  const h = canvas.height;
+  const bins = new Uint8Array(walkAnalyser.frequencyBinCount);
+  walkAnalyser.getByteTimeDomainData(bins);
+
+  ctx.fillStyle = '#04080c';
+  ctx.fillRect(0, 0, w, h);
+
+  const barCount = 44;
+  const step = Math.max(1, Math.floor(bins.length / barCount));
+  const barW = Math.max(3, Math.floor((w - 16) / barCount) - 2);
+  for (let i = 0; i < barCount; i++) {
+    let peak = 0;
+    for (let j = 0; j < step; j++) {
+      const v = Math.abs((bins[i * step + j] || 128) - 128) / 128;
+      if (v > peak) peak = v;
+    }
+    const barH = Math.max(3, Math.min(h - 6, Math.round(peak * (h - 4) * 1.75)));
+    const x = 8 + i * (barW + 2);
+    const y = Math.round((h - barH) / 2);
+    ctx.fillStyle = peak > 0.45 ? '#fde047' : '#34d399';
+    ctx.fillRect(x, y, barW, barH);
+  }
+  walkWaveRaf = requestAnimationFrame(animateWalkWaveform);
+}
+
+function formatWalkClock(ms) {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  const mm = String(Math.floor(sec / 60)).padStart(2, '0');
+  const ss = String(sec % 60).padStart(2, '0');
+  return `${mm}:${ss}`;
+}
+
+async function blobToBase64(blob) {
+  const buf = await blob.arrayBuffer();
+  return bytesToBase64(new Uint8Array(buf));
+}
+
+async function startWalkRecording() {
+  if (walkRecording) return;
+  if (!navigator.mediaDevices?.getUserMedia) {
+    showToast('Microphone requires HTTPS (tap Open HTTPS or use native app)', 'err');
+    return;
+  }
+
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  walkMediaStream = stream;
+  walkRecording = true;
+  walkAudioChunks = [];
+  pendingWalkAudioBase64 = '';
+  pendingWalkAudioMime = '';
+
+  // Live waveform visualizer
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (AudioCtx) {
+    walkAudioCtx = new AudioCtx();
+    if (walkAudioCtx.state === 'suspended') await walkAudioCtx.resume().catch(() => {});
+    const src = walkAudioCtx.createMediaStreamSource(stream);
+    walkAnalyser = walkAudioCtx.createAnalyser();
+    walkAnalyser.fftSize = 256;
+    src.connect(walkAnalyser);
+  }
+
+  // Record compressed audio memo (`audio/mp4` on iOS Safari or `audio/webm`) for local Rig Whisper STT
+  if (typeof window.MediaRecorder === 'function') {
+    const preferredMime = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', ''].find(
+      (m) => !m || (window.MediaRecorder.isTypeSupported && window.MediaRecorder.isTypeSupported(m)),
+    );
+    walkMediaRecorder = preferredMime
+      ? new window.MediaRecorder(stream, { mimeType: preferredMime })
+      : new window.MediaRecorder(stream);
+    pendingWalkAudioMime = walkMediaRecorder.mimeType || preferredMime || 'audio/mp4';
+    walkMediaRecorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) walkAudioChunks.push(ev.data);
+    };
+    walkMediaRecorder.start(1000);
+  }
+
+  // Optional on-device iOS SpeechRecognition for live streaming transcript while walking offline!
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const textarea = document.getElementById('walkTranscriptInput');
+  walkFinalTranscript = textarea?.value ? `${textarea.value.trim()} ` : '';
+  if (SpeechRec) {
+    try {
+      const rec = new SpeechRec();
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.lang = navigator.language || 'en-US';
+      rec.onresult = (event) => {
+        let interim = '';
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const piece = event.results[i][0]?.transcript || '';
+          if (event.results[i].isFinal) {
+            walkFinalTranscript += `${piece.trim()} `;
+          } else {
+            interim += piece;
+          }
+        }
+        if (textarea) {
+          textarea.value = `${walkFinalTranscript}${interim}`.trim();
+          updateWalkWordCount();
+        }
+      };
+      rec.onerror = () => {
+        /* keep MediaRecorder running even if iOS dictation pauses */
+      };
+      rec.onend = () => {
+        if (walkRecording && walkSpeechRec === rec) {
+          try {
+            rec.start();
+          } catch {
+            /* ignore */
+          }
+        }
+      };
+      rec.start();
+      walkSpeechRec = rec;
+    } catch {
+      walkSpeechRec = null;
+    }
+  }
+
+  walkStartedAt = Date.now();
+  const btn = document.getElementById('btnWalkRecord');
+  const tag = document.getElementById('walkRecState');
+  const clockEl = document.getElementById('walkClock');
+  const metaEl = document.getElementById('walkAudioMeta');
+  const trackLabel = stream.getAudioTracks()[0]?.label || 'iPhone Mic';
+
+  if (btn) {
+    btn.textContent = '⏹ Finish Walk & Distill';
+    btn.classList.remove('green');
+    btn.classList.add('danger');
+  }
+  if (tag) {
+    tag.textContent = '● REC · WALKING JOURNAL';
+    tag.classList.add('live');
+  }
+  if (metaEl) {
+    metaEl.textContent = `${trackLabel}${walkSpeechRec ? ' · Live Dictation ON' : ' · Audio Memo'}`;
+  }
+  if (clockEl) clockEl.textContent = '00:00';
+  walkClockTimer = setInterval(() => {
+    if (clockEl) clockEl.textContent = formatWalkClock(Date.now() - walkStartedAt);
+  }, 500);
+  animateWalkWaveform();
+}
+
+async function stopWalkRecordingAndDistill() {
+  if (!walkRecording) return;
+  walkRecording = false;
+  if (walkClockTimer) clearInterval(walkClockTimer);
+  walkClockTimer = null;
+  if (walkWaveRaf) cancelAnimationFrame(walkWaveRaf);
+  walkWaveRaf = null;
+
+  if (walkSpeechRec) {
+    const sr = walkSpeechRec;
+    walkSpeechRec = null;
+    try {
+      sr.stop();
+    } catch {
+      /* ignore */
+    }
+  }
+
+  if (walkMediaRecorder && walkMediaRecorder.state !== 'inactive') {
+    await new Promise((resolve) => {
+      walkMediaRecorder.addEventListener('stop', resolve, { once: true });
+      try {
+        walkMediaRecorder.stop();
+      } catch {
+        resolve();
+      }
+    });
+  }
+  walkMediaRecorder = null;
+
+  if (walkMediaStream) {
+    walkMediaStream.getTracks().forEach((t) => t.stop());
+    walkMediaStream = null;
+  }
+  if (walkAudioCtx) {
+    walkAudioCtx.close().catch(() => {});
+    walkAudioCtx = null;
+    walkAnalyser = null;
+  }
+  drawIdleWalkWaveform();
+
+  if (walkAudioChunks.length > 0) {
+    const blob = new Blob(walkAudioChunks, { type: pendingWalkAudioMime || 'audio/mp4' });
+    pendingWalkAudioBase64 = await blobToBase64(blob);
+  }
+  walkAudioChunks = [];
+
+  const btn = document.getElementById('btnWalkRecord');
+  const tag = document.getElementById('walkRecState');
+  if (btn) {
+    btn.textContent = '🎙 Start Morning Walk';
+    btn.classList.remove('danger');
+    btn.classList.add('green');
+  }
+  if (tag) {
+    tag.textContent = ':record · SAVED';
+    tag.classList.remove('live');
+  }
+
+  await distillCurrentWalkInput();
+}
+
+document.getElementById('btnWalkRecord')?.addEventListener('click', async () => {
+  try {
+    if (walkRecording) {
+      await stopWalkRecordingAndDistill();
+    } else {
+      await startWalkRecording();
+    }
+  } catch (err) {
+    showToast(`Mic error: ${err.message}`, 'err');
+  }
+});
+
+const walkFileInput = document.getElementById('walkAudioFileInput');
+document.getElementById('btnWalkImportAudio')?.addEventListener('click', () => walkFileInput?.click());
+walkFileInput?.addEventListener('change', async (ev) => {
+  const file = ev.target.files?.[0];
+  if (!file) return;
+  try {
+    pendingWalkAudioMime = file.type || 'audio/mp4';
+    pendingWalkAudioBase64 = await blobToBase64(file);
+    const metaEl = document.getElementById('walkAudioMeta');
+    if (metaEl) {
+      metaEl.textContent = `Loaded ${file.name} (${Math.max(1, Math.round(file.size / 1024))} KB)`;
+    }
+    showToast(`Loaded voice memo ${file.name} — distilling…`, 'ok');
+    await distillCurrentWalkInput();
+  } catch (err) {
+    showToast(`Failed to read audio memo: ${err.message}`, 'err');
+  } finally {
+    walkFileInput.value = '';
+  }
+});
+
+function renderWalkPlanUi(plan) {
+  const norm = plan ? normalizeJournalPlan(plan) : null;
+  currentWalkPlan = norm;
+
+  const badgeWalk = document.getElementById('badgeWalk');
+  const overwhelmCard = document.getElementById('walkOverwhelmCard');
+  const overwhelmText = document.getElementById('walkOverwhelmText');
+  const sourceBadge = document.getElementById('walkPlanSourceBadge');
+  const planCard = document.getElementById('walkPlanCard');
+  const bannerTitle = document.getElementById('walkBannerTitle');
+  const ruleSub = document.getElementById('walkRuleSub');
+  const scoreBadge = document.getElementById('walkScoreBadge');
+  const topList = document.getElementById('walkTopThreeList');
+  const secWrap = document.getElementById('walkSecondaryWrap');
+  const secLockLbl = document.getElementById('walkSecLockLabel');
+  const secCount = document.getElementById('walkSecCount');
+  const secList = document.getElementById('walkSecondaryList');
+  const unbWrap = document.getElementById('walkUnblocksWrap');
+  const unbList = document.getElementById('walkUnblocksList');
+
+  if (!norm || norm.topThree.length === 0) {
+    if (badgeWalk) badgeWalk.style.display = 'none';
+    if (planCard) planCard.classList.remove('all-done');
+    if (bannerTitle) bannerTitle.textContent = 'Top three';
+    if (scoreBadge) scoreBadge.textContent = '0/3';
+    if (topList) {
+      topList.innerHTML =
+        `<div style="color:var(--muted);font-size:12.5px;padding:6px 2px">` +
+        `Record a 10–15 min morning walk or ramble above, then tap <b>⚡ Distill Top 3</b>.` +
+        `</div>`;
+    }
+    if (secWrap) secWrap.style.display = 'none';
+    if (unbWrap) unbWrap.style.display = 'none';
+    return;
+  }
+
+  if (badgeWalk) {
+    badgeWalk.style.display = 'inline-block';
+    badgeWalk.textContent = `${norm.topDoneCount}/${norm.topTotal}`;
+  }
+
+  if (norm.overwhelm && overwhelmCard && overwhelmText) {
+    overwhelmCard.style.display = 'block';
+    overwhelmText.textContent = norm.overwhelm;
+    if (sourceBadge) sourceBadge.textContent = norm.source || 'local';
+  }
+
+  if (planCard) planCard.classList.toggle('all-done', Boolean(norm.topComplete));
+  if (bannerTitle) {
+    bannerTitle.textContent = norm.topComplete ? 'Dang, dude. I did all that.' : 'Top three';
+  }
+  if (ruleSub) {
+    ruleSub.textContent = norm.topComplete
+      ? 'Table stakes crushed — secondary backlog unlocked!'
+      : "Finish all 3 table-stakes boxes first — or the day didn't day.";
+  }
+  if (scoreBadge) scoreBadge.textContent = `${norm.topDoneCount}/${norm.topTotal}`;
+
+  if (topList) {
+    topList.innerHTML = '';
+    norm.topThree.forEach((item) => {
+      const row = document.createElement('div');
+      row.className = `walk-top-item${item.done ? ' done' : ''}`;
+      const box = document.createElement('div');
+      box.className = 'walk-big-box';
+      box.textContent = item.done ? '✓' : '';
+      const lbl = document.createElement('div');
+      lbl.className = 'walk-top-label';
+      lbl.textContent = item.text;
+      row.append(box, lbl);
+      row.addEventListener('click', () => handleWalkTaskToggle(item.id));
+      topList.appendChild(row);
+    });
+  }
+
+  if (secWrap && secList) {
+    if (norm.secondary.length > 0) {
+      secWrap.style.display = 'block';
+      secWrap.classList.toggle('locked', !norm.secondaryUnlocked);
+      if (secLockLbl) {
+        secLockLbl.textContent = norm.secondaryUnlocked
+          ? '✓ Secondary Backlog (Unlocked)'
+          : `🔒 Locked until Top ${norm.topTotal} = ${norm.topTotal}/${norm.topTotal}`;
+      }
+      if (secCount) secCount.textContent = `${norm.secondary.length} item${norm.secondary.length === 1 ? '' : 's'}`;
+      secList.innerHTML = '';
+      norm.secondary.forEach((s) => {
+        const row = document.createElement('div');
+        row.className = `walk-sec-item${s.done ? ' done' : ''}`;
+        const box = document.createElement('span');
+        box.className = 'walk-sm-box';
+        box.textContent = s.done ? '✓' : '';
+        const txt = document.createElement('span');
+        txt.textContent = s.text;
+        row.append(box, txt);
+        row.addEventListener('click', () => handleWalkTaskToggle(s.id));
+        secList.appendChild(row);
+      });
+    } else {
+      secWrap.style.display = 'none';
+    }
+  }
+
+  if (unbWrap && unbList) {
+    if (norm.unblocks.length > 0) {
+      unbWrap.style.display = 'block';
+      unbList.innerHTML = '';
+      norm.unblocks.forEach((u) => {
+        const li = document.createElement('li');
+        li.textContent = u;
+        unbList.appendChild(li);
+      });
+    } else {
+      unbWrap.style.display = 'none';
+    }
+  }
+}
+
+async function handleWalkTaskToggle(itemId) {
+  if (!currentWalkPlan) return;
+  const res = toggleJournalTask(currentWalkPlan, itemId);
+  if (!res.ok) {
+    showToast(`🔒 ${res.reason}`, 'err');
+    return;
+  }
+  renderWalkPlanUi(res.plan);
+  await idbSet('walk_plan_v1', res.plan).catch(() => {});
+  if (res.plan.topComplete && !currentWalkPlan?.topComplete) {
+    showToast('✓ Dang, dude! Top 3 complete!', 'ok');
+  }
+  // Sync checkbox toggle back to Rig `today.md` if reachable on LAN/Tailscale
+  fetch('/api/journal/check', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ itemId, plan: res.plan }),
+  }).catch(() => {});
+}
+
+async function distillCurrentWalkInput() {
+  const transcript = (document.getElementById('walkTranscriptInput')?.value || '').trim();
+  const autoPrint = Boolean(document.getElementById('walkAutoPrintChk')?.checked);
+  const printer = document.getElementById('walkPrinterSelect')?.value || '';
+  const btn = document.getElementById('btnWalkDistill');
+
+  if (!transcript && !pendingWalkAudioBase64) {
+    showToast('Record a walk or type/paste notes first', 'err');
+    return;
+  }
+
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '⏳ Distilling…';
+  }
+
+  try {
+    // 1. Try Rig Local / Ephemeral Modal LLM + Whisper STT + Laser Printer endpoint first
+    let handledOnRig = false;
+    try {
+      const res = await fetch('/api/journal/walk', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          transcript,
+          ...(pendingWalkAudioBase64
+            ? { audioBase64: pendingWalkAudioBase64, mimeType: pendingWalkAudioMime || 'audio/mp4' }
+            : {}),
+          autoPrint,
+          printer,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok && data.plan) {
+        handledOnRig = true;
+        pendingWalkAudioBase64 = '';
+        if (!transcript && data.plan.transcript) {
+          const ta = document.getElementById('walkTranscriptInput');
+          if (ta) {
+            ta.value = data.plan.transcript;
+            updateWalkWordCount();
+          }
+        }
+        renderWalkPlanUi(data.plan);
+        await idbSet('walk_plan_v1', data.plan).catch(() => {});
+        showToast(
+          data.printed
+            ? `✓ Top 3 distilled & printed on ${data.printer}!`
+            : `✓ Top 3 distilled (${data.plan.source})`,
+          'ok',
+        );
+      } else if (data.error && !transcript && pendingWalkAudioBase64) {
+        showToast(data.error, 'err');
+        return;
+      }
+    } catch {
+      /* offline / away from home Wi-Fi -> fall back to on-device deterministic extractor! */
+    }
+
+    // 2. Pure offline on-device iPhone fallback (works mid-walk in Airplane Mode!)
+    if (!handledOnRig) {
+      if (!transcript) {
+        showToast('Offline audio saved — connect to Rig Wi-Fi for Whisper STT or dictate live', 'info');
+        return;
+      }
+      const offlinePlan = extractWalkingJournalOffline(transcript);
+      renderWalkPlanUi(offlinePlan);
+      await idbSet('walk_plan_v1', offlinePlan).catch(() => {});
+      showToast('✓ Top 3 distilled offline on iPhone!', 'ok');
+    }
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '⚡ Distill Top 3';
+    }
+  }
+}
+
+document.getElementById('btnWalkDistill')?.addEventListener('click', distillCurrentWalkInput);
+
+document.getElementById('btnWalkOverwhelm')?.addEventListener('click', async () => {
+  const txt = (document.getElementById('walkTranscriptInput')?.value || '').trim();
+  if (!txt) {
+    showToast('Enter or record text to shrink with :overwhelm', 'err');
+    return;
+  }
+  let summary = '';
+  let source = 'iphone-offline';
+  try {
+    const res = await fetch('/api/journal/overwhelm', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: txt }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.ok && data.summary) {
+      summary = data.summary;
+      source = data.source || 'rig';
+    }
+  } catch {
+    /* offline */
+  }
+  if (!summary) {
+    summary = condenseOverwhelm(txt, { maxSentences: 2 });
+  }
+  const card = document.getElementById('walkOverwhelmCard');
+  const body = document.getElementById('walkOverwhelmText');
+  const badgeEl = document.getElementById('walkPlanSourceBadge');
+  if (card && body) {
+    card.style.display = 'block';
+    body.textContent = summary;
+    if (badgeEl) badgeEl.textContent = source;
+  }
+  showToast(':overwhelm shrunk to 2 sentences', 'ok');
+});
+
+document.getElementById('btnWalkRigPrint')?.addEventListener('click', async () => {
+  if (!currentWalkPlan || !currentWalkPlan.topThree?.length) {
+    showToast('Distill your Top 3 first', 'err');
+    return;
+  }
+  const printer = document.getElementById('walkPrinterSelect')?.value || '';
+  try {
+    const res = await fetch('/api/journal/print', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ plan: currentWalkPlan, printer }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      showToast(data.error || 'Rig printer unavailable — try 📄 AirPrint', 'err');
+      return;
+    }
+    showToast(`🖨 Printed Top-3 sheet on ${data.printer}!`, 'ok');
+  } catch {
+    showToast('Rig offline — tap 📄 AirPrint to print directly from iPhone', 'err');
+  }
+});
+
+document.getElementById('btnWalkAirPrint')?.addEventListener('click', () => {
+  if (!currentWalkPlan || !currentWalkPlan.topThree?.length) {
+    showToast('Distill your Top 3 first', 'err');
+    return;
+  }
+  const html = renderPrintableJournalHtml(currentWalkPlan, { autoPrint: true });
+  const win = window.open('', '_blank');
+  if (win) {
+    win.document.open();
+    win.document.write(html);
+    win.document.close();
+  } else {
+    const frame = document.createElement('iframe');
+    frame.style.position = 'fixed';
+    frame.style.width = '0';
+    frame.style.height = '0';
+    frame.style.border = '0';
+    document.body.appendChild(frame);
+    frame.contentDocument?.open();
+    frame.contentDocument?.write(html);
+    frame.contentDocument?.close();
+    setTimeout(() => {
+      frame.contentWindow?.print();
+      setTimeout(() => frame.remove(), 4000);
+    }, 180);
+  }
+});
+
+document.getElementById('btnWalkCopyMd')?.addEventListener('click', async (ev) => {
+  if (!currentWalkPlan) {
+    showToast('Distill your Top 3 first', 'err');
+    return;
+  }
+  await copyTextWithToast(formatJournalMarkdown(currentWalkPlan), ev.currentTarget, '✓ Copied today.md');
+});
+
+async function refreshWalkRigStatus() {
+  try {
+    const res = await fetch('/api/journal/status', { cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json();
+    const routeBadge = document.getElementById('walkRouteBadge');
+    if (routeBadge && data.router) {
+      routeBadge.textContent = data.router;
+    }
+    const autoChk = document.getElementById('walkAutoPrintChk');
+    if (autoChk && typeof data.autoPrint === 'boolean' && !autoChk.dataset.touched) {
+      autoChk.checked = data.autoPrint;
+    }
+    const sel = document.getElementById('walkPrinterSelect');
+    if (sel && Array.isArray(data.printers) && data.printers.length > 0) {
+      const prev = sel.value || data.defaultPrinter || '';
+      sel.innerHTML = '<option value="">Default Rig Printer</option>';
+      for (const p of data.printers) {
+        const opt = document.createElement('option');
+        opt.value = p;
+        opt.textContent = p;
+        if (p === prev) opt.selected = true;
+        sel.appendChild(opt);
+      }
+    }
+    if (data.latestPlan && !currentWalkPlan) {
+      renderWalkPlanUi(data.latestPlan);
+    }
+  } catch {
+    /* offline mode */
+  }
+}
+
+document.getElementById('walkAutoPrintChk')?.addEventListener('change', (ev) => {
+  ev.currentTarget.dataset.touched = '1';
+});
+
+// Boot initialization
+refreshPskUi();
 syncTotpUnlockUi();
 renderSms2faCards();
+drawIdleWalkWaveform();
 void refreshSms2faFromHost();
+void refreshWalkRigStatus();
 
-// Initial load of carried sessions metadata (including cross-port same-tab `window.name` hydration!)
+idbGet('walk_plan_v1')
+  .then((savedPlan) => {
+    if (savedPlan && !currentWalkPlan) renderWalkPlanUi(savedPlan);
+    else if (!currentWalkPlan) renderWalkPlanUi(null);
+  })
+  .catch(() => renderWalkPlanUi(null));
+
 loadCarriedSessions().then((list) => {
   carriedSessions = list || [];
   renderSessionList();
-  if (carriedSessions.some((s) => s.oneTimeKeyHex && getEntryBytes(s))) {
-    const saveBtn = document.getElementById('btnSaveCarryFile');
-    if (saveBtn) saveBtn.style.display = 'inline-block';
-  }
 });

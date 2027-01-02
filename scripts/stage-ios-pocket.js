@@ -356,7 +356,9 @@ export function stageIosPocket({ skipXcodeproj = false, bundleIdentifier = bundl
   copyShared('dsss_chirp.js', path.join(MODEM_DIR, 'dsss_chirp.js'));
   copyShared('rs_fec.js', path.join(MODEM_DIR, 'rs_fec.js'));
   copyShared('fountain_qr.js', path.join(MODEM_DIR, 'fountain_qr.js'));
+  copyShared('airgap_bundle.js', path.join(MODEM_DIR, 'airgap_bundle.js'));
   copyShared('totp.js', path.join(REPO_ROOT, 'src', 'baffle', 'totp.js'));
+  copyShared('walking_journal.js', path.join(REPO_ROOT, 'src', 'baffle', 'walking_journal.js'));
   fs.writeFileSync(path.join(OUT_SHARED, 'phone_unlock.js'), buildBrowserPhoneUnlockEsm(), 'utf8');
   fs.writeFileSync(path.join(OUT_SHARED, 'dsp_crc.js'), buildDspCrcEsm(), 'utf8');
   fs.writeFileSync(path.join(OUT_SHARED, 'jsqr.js'), buildJsQrEsm(), 'utf8');

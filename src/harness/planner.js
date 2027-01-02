@@ -83,6 +83,29 @@ export const BF_OPS_SPEC = {
   'modem.decode': { required: ['wavPath'], optional: ['profile', 'psk'] },
   'sync.fountain': { required: [], optional: ['psk', 'compactOnly'] },
 
+  // Walking Journal, `:overwhelm` Condenser & Top-3 Laser Printer ops
+  'journal.distill': {
+    required: [],
+    optional: ['transcript', 'audioPath', 'outPath', 'htmlPath', 'title', 'date'],
+  },
+  'journal.print': {
+    required: [],
+    optional: [
+      'markdownPath',
+      'transcript',
+      'topThree',
+      'secondary',
+      'overwhelm',
+      'unblocks',
+      'outPath',
+      'htmlPath',
+      'printer',
+      'dryRun',
+      'title',
+      'date',
+    ],
+  },
+
   // Session organization
   'session.name': { required: ['name'], optional: [] },
 };
@@ -374,8 +397,14 @@ export function planBfBatch(ops, ctx) {
   const pending = new Map();
   const overlay = new Map();
 
-  const hydrateForPlan = (val) =>
-    ctx.sanitizer ? ctx.sanitizer.hydrate(String(val || ''), { includeVault: Boolean(ctx.vault?.unlocked) }) : String(val || '');
+  const hydrateForPlan = (val, skipVaultSlugs = null) =>
+    ctx.sanitizer
+      ? ctx.sanitizer.hydrate(String(val || ''), {
+          includeVault: Boolean(ctx.vault?.unlocked),
+          preserveMissingVault: true,
+          skipVaultSlugs,
+        })
+      : String(val || '');
 
   const fail = (i, op, msg) => errors.push({ index: i, op: op.op, message: msg });
   const failReader = (i, op, msg) => (canSoftFailReads ? softErrors.set(i, msg) : fail(i, op, msg));
@@ -387,18 +416,42 @@ export function planBfBatch(ops, ctx) {
     return t;
   };
 
+  // Strict live-secret ops (browser form fills, voice/email/modem/shell channels) MUST unlock
+  // and resolve every referenced `@vault:<slug>`. Filesystem & `tx` ops frequently edit source,
+  // docs, HTML, and tests containing literal `@vault:*` examples/regexes (`/@vault:/g`, `@vault:slug`,
+  // `@vault:hf/token` in error strings), so literal `@vault:*` placeholders pass through verbatim on
+  // disk when locked or absent in `vault.enc` rather than deadlocking coding sessions!
+  const LIVE_SECRET_CHANNEL_OPS = new Set([
+    'shell',
+    'voice.call',
+    'voice.say',
+    'voice.dtmf',
+    'voice.forward',
+    'browse.goto',
+    'browse.fill',
+    'browse.select',
+    'mail.send',
+    'maneuver.run',
+    'modem.send',
+    'modem.decode',
+    'sync.fountain',
+  ]);
+
   ops.forEach((op, i) => {
     try {
-      // Check that any referenced `@vault:slug` is actually unlocked & present!
-      const rawJson = JSON.stringify(op);
-      const vaultMatches = rawJson.matchAll(/@vault:([A-Za-z0-9_./-]+)/g);
-      for (const m of vaultMatches) {
-        const slug = m[1];
-        if (!ctx.vault || !ctx.vault.unlocked) {
-          return fail(i, op, `Vault is locked (op requires @vault:${slug}) — unlock with \`/vault unlock\``);
-        }
-        if (!ctx.vault.has(slug)) {
-          return fail(i, op, `Vault entry "@vault:${slug}" does not exist — set it with \`/vault set ${slug} <secret>\``);
+      if (LIVE_SECRET_CHANNEL_OPS.has(op.op)) {
+        const rawJson = JSON.stringify(op);
+        const vaultMatches = rawJson.matchAll(/@vault:([A-Za-z0-9_./-]+)/g);
+        for (const m of vaultMatches) {
+          const slug = m[1];
+          // Ignore obvious regex/metasyntactic fragments like `/@vault:/g`, `/@vault:/.test`, `@vault:slug`
+          if (slug.startsWith('/') || slug === 'slug') continue;
+          if (!ctx.vault || !ctx.vault.unlocked) {
+            return fail(i, op, `Vault is locked (op requires @vault:${slug}) — unlock with \`/vault unlock\``);
+          }
+          if (!ctx.vault.has(slug)) {
+            return fail(i, op, `Vault entry "@vault:${slug}" does not exist — set it with \`/vault set ${slug} <secret>\``);
+          }
         }
       }
 
@@ -439,8 +492,21 @@ export function planBfBatch(ops, ctx) {
               return fail(i, op, rawWriteCheck);
             }
           }
+          let preExistingVaultSlugs = null;
+          if (exists && ctx.vault?.unlocked) {
+            try {
+              const prevText = readVirtual(abs);
+              if (prevText.includes('@vault:')) {
+                preExistingVaultSlugs = new Set(
+                  [...prevText.matchAll(/@vault:([A-Za-z0-9_./-]+)/g)].map((m) => m[1]),
+                );
+              }
+            } catch {
+              /* ignore */
+            }
+          }
           pending.set(abs, 'written');
-          overlay.set(abs, hydrateForPlan(op.text));
+          overlay.set(abs, hydrateForPlan(op.text, preExistingVaultSlugs));
           return;
         }
 
@@ -462,7 +528,17 @@ export function planBfBatch(ops, ctx) {
             }
           }
           const content = readVirtual(abs);
-          const hydratedOp = ctx.sanitizer ? ctx.sanitizer.hydrateOp(op, { includeVault: true }) : op;
+          const preExistingVaultSlugs =
+            ctx.vault?.unlocked && content.includes('@vault:')
+              ? new Set([...content.matchAll(/@vault:([A-Za-z0-9_./-]+)/g)].map((m) => m[1]))
+              : null;
+          const hydratedOp = ctx.sanitizer
+            ? ctx.sanitizer.hydrateOp(op, {
+                includeVault: Boolean(ctx.vault?.unlocked),
+                preserveMissingVault: true,
+                skipVaultSlugs: preExistingVaultSlugs,
+              })
+            : op;
           const { updated } = simulateReplaceContent(content, hydratedOp, rel);
           overlay.set(abs, updated);
           pending.set(abs, 'written');
@@ -539,9 +615,29 @@ export function planBfBatch(ops, ctx) {
               pending.set(abs, 'deleted');
               overlay.delete(abs);
             } else {
+              let preExistingVaultSlugs = null;
+              if (meta.action !== 'created' && ctx.vault?.unlocked) {
+                try {
+                  const prevText = overlay.has(abs)
+                    ? overlay.get(abs)
+                    : fs.existsSync(abs)
+                      ? fs.readFileSync(abs, 'utf8')
+                      : '';
+                  if (prevText.includes('@vault:')) {
+                    preExistingVaultSlugs = new Set(
+                      [...prevText.matchAll(/@vault:([A-Za-z0-9_./-]+)/g)].map((m) => m[1]),
+                    );
+                  }
+                } catch {
+                  /* ignore */
+                }
+              }
               const v = staged.files.get(abs);
               pending.set(abs, 'written');
-              overlay.set(abs, typeof v === 'string' && v !== TOMBSTONE ? hydrateForPlan(v) : '');
+              overlay.set(
+                abs,
+                typeof v === 'string' && v !== TOMBSTONE ? hydrateForPlan(v, preExistingVaultSlugs) : '',
+              );
             }
           }
           return;
@@ -609,6 +705,53 @@ export function planBfBatch(ops, ctx) {
         case 'modem.decode': {
           const abs = ctx.sandbox.resolveForRead(hydrateForPlan(op.wavPath));
           if (!fs.existsSync(abs)) return fail(i, op, `${ctx.sandbox.rel(abs)} does not exist`);
+          return;
+        }
+
+        case 'journal.distill': {
+          const hasTranscript = typeof op.transcript === 'string' && op.transcript.trim().length > 0;
+          const hasAudio = typeof op.audioPath === 'string' && op.audioPath.trim().length > 0;
+          if (!hasTranscript && !hasAudio) {
+            return fail(i, op, 'journal.distill requires either a non-empty "transcript" or "audioPath"');
+          }
+          if (hasAudio) {
+            const abs = ctx.sandbox.resolveForRead(hydrateForPlan(op.audioPath));
+            if (!fs.existsSync(abs) && pending.get(abs) !== 'written') {
+              return fail(i, op, `${ctx.sandbox.rel(abs)} does not exist`);
+            }
+          }
+          if (op.outPath) {
+            const mdAbs = ctx.sandbox.resolveForWrite(hydrateForPlan(op.outPath));
+            pending.set(mdAbs, 'written');
+          }
+          if (op.htmlPath) {
+            const htmlAbs = ctx.sandbox.resolveForWrite(hydrateForPlan(op.htmlPath));
+            pending.set(htmlAbs, 'written');
+          }
+          return;
+        }
+
+        case 'journal.print': {
+          const hasMd = typeof op.markdownPath === 'string' && op.markdownPath.trim().length > 0;
+          const hasTr = typeof op.transcript === 'string' && op.transcript.trim().length > 0;
+          const hasTop = Array.isArray(op.topThree) && op.topThree.length > 0;
+          if (!hasMd && !hasTr && !hasTop) {
+            return fail(i, op, 'journal.print requires "topThree", "transcript", or "markdownPath"');
+          }
+          if (hasMd) {
+            const abs = ctx.sandbox.resolveForRead(hydrateForPlan(op.markdownPath));
+            if (!fs.existsSync(abs) && pending.get(abs) !== 'written') {
+              return fail(i, op, `${ctx.sandbox.rel(abs)} does not exist`);
+            }
+          }
+          if (op.outPath) {
+            const mdAbs = ctx.sandbox.resolveForWrite(hydrateForPlan(op.outPath));
+            pending.set(mdAbs, 'written');
+          }
+          if (op.htmlPath) {
+            const htmlAbs = ctx.sandbox.resolveForWrite(hydrateForPlan(op.htmlPath));
+            pending.set(htmlAbs, 'written');
+          }
           return;
         }
 

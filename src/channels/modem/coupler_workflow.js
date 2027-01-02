@@ -8,6 +8,7 @@
  *   - `/sync pickup` (Rig A fleet AES-256-GCM drop + acoustic 256-bit key chirp)
  *   - `/sync dropoff` (Rig B single-chirp WebCrypto re-seal + legacy 2-chirp fallback)
  */
+import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { playPcm16, listAudioDevices } from '../../audio/devices.js';
@@ -16,6 +17,7 @@ import {
   modulateDsss,
   demodulateDsss,
   modulateCss,
+  demodulateCss,
   inspectPcmSignal,
   derivePrngState,
 } from './dsss_chirp.js';
@@ -25,6 +27,9 @@ import {
   createFountainQrStream,
   packCouplerTicket,
   unpackCouplerTicket,
+  FountainDecoder,
+  decodeArmoredBundle,
+  unpackBfPocketContainer,
 } from './acoustic_sync.js';
 import {
   packMultiHarnessSyncArchive,
@@ -32,18 +37,35 @@ import {
 } from '../../forge/multi_harvest.js';
 import { startPocketServer } from '../../server/pocket_server.js';
 
+function formatImportedAirgapSummary(imp, transportLabel) {
+  const parts = [];
+  if (imp.importedSessions > 0) parts.push(`${imp.importedSessions} session(s)`);
+  if (imp.importedSymbols > 0) parts.push(`${imp.importedSymbols} @sym tokens`);
+  if (imp.importedVaultCount > 0) parts.push(`${imp.importedVaultCount} @vault entries`);
+  if (imp.importedApiProviders?.length) parts.push(`API keys (${imp.importedApiProviders.join(', ')})`);
+  if (imp.importedEncKeys > 0) parts.push(`${imp.importedEncKeys} encryption key(s)`);
+  return `✓ Imported Air-Gap Bundle via ${transportLabel}: ${parts.length ? parts.join(' · ') : 'verified empty bundle'}`;
+}
+
 export async function handleSyncSlashCommand(rest, deps) {
   const { session, push, openFountainPane } = deps;
   const playAudio = deps.playAudio || playPcm16;
   const recordAudio = deps.recordAudio || recordPcm16;
   const openServer =
     deps.startPocketServer ||
-    ((opts = {}) => startPocketServer({ smsInbox: session.smsInbox || null, ...opts }));
+    ((opts = {}) =>
+      startPocketServer({
+        smsInbox: session.smsInbox || null,
+        phoneUnlock: session.phoneUnlock || null,
+        session,
+        ...opts,
+      }));
 
   const sub = (rest[0] || 'fountain').toLowerCase();
-  const psk =
-    rest[1] ||
-    (session.vault.has('sync/psk') ? session.vault.get('sync/psk') : 'baffle-pocket-sync');
+  const includeApiKeys = rest.includes('--keys') || rest.includes('--all');
+  const positional = rest.slice(1).filter((t) => !t.startsWith('--'));
+  const defaultPsk = session.vault.has('sync/psk') ? session.vault.get('sync/psk') : 'baffle-pocket-sync';
+  const psk = sub === 'ingest' ? positional[1] || defaultPsk : positional[0] || defaultPsk;
 
   if (sub === 'fountain' || sub === 'pocket') {
     const isPocketOnly = sub === 'pocket';
@@ -55,6 +77,8 @@ export async function handleSyncSlashCommand(rest, deps) {
           sanitizer: session.sanitizer,
           vault: session.vault,
           includeVaultSlugs: session.vault.unlocked ? session.vault.list() : [],
+          includeApiKeys,
+          sessionKeysConfig: session.cfg?.keys || {},
           maxTranscriptTurns: 24,
           psk,
         });
@@ -135,6 +159,8 @@ export async function handleSyncSlashCommand(rest, deps) {
       sanitizer: session.sanitizer,
       vault: session.vault,
       includeVaultSlugs: session.vault.unlocked ? session.vault.list() : [],
+      includeApiKeys,
+      sessionKeysConfig: session.cfg?.keys || {},
       psk,
       compactOnly: true,
     });
@@ -144,27 +170,49 @@ export async function handleSyncSlashCommand(rest, deps) {
         : modulateCss(bundle.encryptedBytes, { sampleRate: 16000 });
     push({
       role: 'system',
-      text: `Beaming ${bundle.encryptedBytes.length}B encrypted keyring via ${sub.toUpperCase()} (${mod.durationMs}ms)…`,
+      text: `Beaming ${bundle.encryptedBytes.length}B encrypted air-gap keyring via ${sub.toUpperCase()} (${mod.durationMs}ms)…`,
     });
     await playAudio(mod.pcm, { sampleRate: 16000 });
     push({ role: 'system', text: '✓ Spread-spectrum burst transmitted.' });
     return true;
   }
 
-  if (sub === 'dsss-rx') {
-    push({ role: 'system', text: 'Listening 5s on microphone for iPhone DSSS spread-spectrum burst…' });
-    const rec = await recordAudio({ durationMs: 5000, sampleRate: 16000 });
-    const { payload } = demodulateDsss(rec.pcm, { psk, sampleRate: rec.sampleRate });
+  if (sub === 'dsss-rx' || sub === 'css-rx') {
+    const isCss = sub === 'css-rx';
+    push({
+      role: 'system',
+      text: `Listening 9.0s on microphone for iPhone ${isCss ? 'CSS Audio-LoRa' : 'DSSS spread-spectrum'} air-gap burst…`,
+    });
+    const rec = await recordAudio({ durationMs: 9000, sampleRate: 16000 });
+    let demod;
+    if (isCss) {
+      demod = demodulateCss(rec.pcm, { sampleRate: rec.sampleRate });
+    } else {
+      try {
+        demod = demodulateDsss(rec.pcm, { psk, sampleRate: rec.sampleRate });
+      } catch (firstErr) {
+        const pskSha = new Uint8Array(
+          crypto.createHash('sha256').update(`baffle-modem-psk-v1:${String(psk).trim()}`, 'utf8').digest(),
+        );
+        try {
+          demod = demodulateDsss(rec.pcm, { psk: pskSha, sampleRate: rec.sampleRate });
+        } catch {
+          throw firstErr;
+        }
+      }
+    }
+    const { payload } = demod;
     if (payload[0] === 0xbf && payload[1] === 0x59) {
       const imp = await importSyncBundle(payload, {
         psk,
         homeDir: session.cfg.home,
         vault: session.vault,
         sanitizer: session.sanitizer,
+        session,
       });
       push({
         role: 'system',
-        text: `✓ Imported Sync Bundle (${imp.importedSymbols} @sym tokens, ${imp.importedVaultCount} @vault secrets)!`,
+        text: formatImportedAirgapSummary(imp, isCss ? 'CSS Audio-LoRa' : 'DSSS Acoustic'),
       });
     } else {
       const parsed = JSON.parse(Buffer.from(payload).toString('utf8'));
@@ -175,8 +223,91 @@ export async function handleSyncSlashCommand(rest, deps) {
           count++;
         }
       }
-      push({ role: 'system', text: `✓ Received Pocket Keyring via DSSS (${count} @vault secrets imported)!` });
+      push({
+        role: 'system',
+        text: `✓ Received Pocket Keyring via ${isCss ? 'CSS' : 'DSSS'} (${count} @vault secrets imported)!`,
+      });
     }
+    return true;
+  }
+
+  if (sub === 'ingest' || sub === 'import') {
+    const rawTarget = positional[0] || '';
+    if (!rawTarget) {
+      push({
+        role: 'error',
+        text: 'Usage: /sync ingest <BF2:... | BF1:... | path/to/bundle.bfpocket> [psk]',
+      });
+      return true;
+    }
+
+    let encryptedBytes = null;
+    let sourceDesc = 'Armored Envelope';
+
+    if (rawTarget.startsWith('BF2:')) {
+      encryptedBytes = decodeArmoredBundle(rawTarget);
+      sourceDesc = 'BF2 Armored Envelope';
+    } else if (rawTarget.startsWith('BF1:')) {
+      const dec = new FountainDecoder();
+      const st = dec.ingest(rawTarget);
+      if (!st.done || !st.data) {
+        push({
+          role: 'error',
+          text: `Fountain droplet requires ${st.total} slices (${st.solved}/${st.total} solved) — export a BF2:... envelope or .bfpocket file for single-step ingest.`,
+        });
+        return true;
+      }
+      encryptedBytes = st.data;
+      sourceDesc = 'BF1 Fountain Frame';
+    } else {
+      const resolvedPath = session.sandbox?.resolveForRead
+        ? session.sandbox.resolveForRead(rawTarget)
+        : path.resolve(rawTarget);
+      if (!fs.existsSync(resolvedPath)) {
+        push({ role: 'error', text: `Air-gap bundle file not found: ${rawTarget}` });
+        return true;
+      }
+      const fileBytes = new Uint8Array(fs.readFileSync(resolvedPath));
+      if (fileBytes[0] === 0x42 && fileBytes[1] === 0x46 && fileBytes[2] === 0x50 && fileBytes[3] === 0x4b) {
+        const { header, payloadBytes } = unpackBfPocketContainer(fileBytes);
+        if (payloadBytes[0] === 0xbf && payloadBytes[1] === 0x5a && header.oneTimeKeyHex) {
+          const destRootDir = path.join(session.cfg.home, 'imported_sessions');
+          const unpacked = unpackMultiHarnessSyncArchive(payloadBytes, {
+            decryptKey: Buffer.from(header.oneTimeKeyHex, 'hex'),
+            destRootDir,
+            sanitizer: session.sanitizer,
+          });
+          push({
+            role: 'system',
+            text: `✓ Imported .bfpocket Fleet Archive (${unpacked.writtenSessions} sessions, ${unpacked.importedSymbols} @sym tokens) into ${destRootDir}!`,
+          });
+          return true;
+        }
+        encryptedBytes = payloadBytes;
+        sourceDesc = `.bfpocket (${header.tag || path.basename(resolvedPath)})`;
+      } else {
+        const asText = Buffer.from(fileBytes).toString('utf8').trim();
+        if (asText.startsWith('BF2:')) {
+          encryptedBytes = decodeArmoredBundle(asText);
+          sourceDesc = `BF2 file (${path.basename(resolvedPath)})`;
+        } else {
+          encryptedBytes = fileBytes;
+          sourceDesc = path.basename(resolvedPath);
+        }
+      }
+    }
+
+    const imp = await importSyncBundle(encryptedBytes, {
+      psk,
+      homeDir: session.cfg.home,
+      vault: session.vault,
+      sanitizer: session.sanitizer,
+      session,
+    });
+    push({
+      role: 'system',
+      text: formatImportedAirgapSummary(imp, sourceDesc),
+    });
     return true;
   }
 
@@ -639,6 +770,9 @@ export async function handleSyncSlashCommand(rest, deps) {
     return true;
   }
 
-  push({ role: 'info', text: 'Usage: /sync <pickup | dropoff | fountain | pocket | dsss-tx | css-tx | dsss-rx> [psk]' });
+  push({
+    role: 'info',
+    text: 'Usage: /sync <pickup | dropoff | fountain | ingest <BF2:...|file.bfpocket> | pocket | dsss-tx | css-tx | dsss-rx | css-rx> [--keys] [psk]',
+  });
   return true;
 }

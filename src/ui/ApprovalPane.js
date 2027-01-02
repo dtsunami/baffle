@@ -21,6 +21,8 @@ export function ApprovalPane({ request, session, onRespond }) {
   const previewOp = request.hydratedPreview || request.op || {};
   const isShell = request.op?.op === 'shell';
   const rawCmd = String(request.op?.cmd || '');
+  const vd = request.vaultDisclosure || null;
+  const crossOriginVault = Boolean(vd?.escalatedCrossOrigin);
 
   const completeEdit = useCallback(
     (val, cur) => completeShellInput(val, cur, session, { cwd: request.op?.cwd }),
@@ -54,7 +56,7 @@ export function ApprovalPane({ request, session, onRespond }) {
         onRespond({ allow: true });
       } else if (key.escape || input === 'n' || input === 'N') {
         onRespond({ allow: false, reason: 'denied by operator' });
-      } else if (input === 'a' || input === 'A') {
+      } else if ((input === 'a' || input === 'A') && !crossOriginVault) {
         if (session?.cfg) session.cfg.yolo = true;
         onRespond({ allow: true, enabledYolo: true });
       } else if ((input === 'e' || input === 'E') && isShell) {
@@ -70,16 +72,31 @@ export function ApprovalPane({ request, session, onRespond }) {
     {
       flexDirection: 'column',
       borderStyle: 'round',
-      borderColor: colors.warn,
+      borderColor: crossOriginVault ? colors.err : colors.warn,
       paddingX: 1,
       marginTop: 1,
     },
     h(
       Text,
-      { bold: true, color: colors.warn },
-      `${glyphs.warn} Irreversible Op Approval Required [${request.op?.op}]`,
+      { bold: true, color: crossOriginVault ? colors.err : colors.warn },
+      crossOriginVault
+        ? `${glyphs.warn} Cross-Origin Vault Secret Disclosure Approval [${request.op?.op}]`
+        : `${glyphs.warn} Irreversible Op Approval Required [${request.op?.op}]`,
       request.op?.cwd ? h(Text, { color: colors.dim }, ` (cwd: ${request.op.cwd})`) : null,
     ),
+    vd
+      ? h(
+          Box,
+          { flexDirection: 'column', marginTop: 1 },
+          h(
+            Text,
+            { color: crossOriginVault ? colors.err : colors.warn, bold: true },
+            `  🔑 Hydrates ${vd.slugs.map((s) => `@vault:${s}`).join(', ')} → ${vd.targetOrigin}` +
+              (crossOriginVault ? ' (UNBOUND / MISMATCHED ORIGIN)' : ''),
+          ),
+          ...(vd.reasons || []).map((r, ri) => h(Text, { key: ri, color: colors.dim }, `     ↳ ${r}`)),
+        )
+      : null,
     editing
       ? h(
           Box,
@@ -118,9 +135,9 @@ export function ApprovalPane({ request, session, onRespond }) {
             h(
               Text,
               { color: colors.dim },
-              `[y / Enter] run ${glyphs.bullet} [n / Esc] deny ${glyphs.bullet} `,
-              isShell ? `[e] edit command ${glyphs.bullet} ` : '',
-              `[a] approve & enable YOLO for session`,
+              `[y / Enter] run ${glyphs.bullet} [n / Esc] deny`,
+              isShell ? ` ${glyphs.bullet} [e] edit command` : '',
+              crossOriginVault ? '' : ` ${glyphs.bullet} [a] approve & enable YOLO for session`,
             ),
           ),
         ),

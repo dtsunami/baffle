@@ -5,15 +5,24 @@ import { describe, it, expect } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Sandbox, BfIgnore, isInside } from '../src/harness/sandbox.js';
-import { classifyOp, validateDialDestination, DEFAULT_MANDATE } from '../src/harness/policy.js';
+import {
+  classifyOp,
+  validateDialDestination,
+  checkVaultOriginAffinity,
+  DEFAULT_MANDATE,
+} from '../src/harness/policy.js';
 import { planBfBatch, normalizeBfBatch } from '../src/harness/planner.js';
 import {
   executeBfBatch,
   formatBfResults,
+  bindVaultSecretsToShellEnv,
   collapseCarriageReturns,
   truncateMiddle,
   buildEditSnippet,
 } from '../src/harness/executor.js';
+import { Vault } from '../src/vault/secretbox.js';
+import { EphemeralWebChannel } from '../src/channels/web/browser.js';
+import { BaffleAgent } from '../src/harness/loop.js';
 import { Journal } from '../src/harness/journal.js';
 import { SentinelSanitizer } from '../src/baffle/sanitizer.js';
 import { isolatedHome } from './helpers/tmp.js';
@@ -188,6 +197,70 @@ describe('planner: pre-flight validation', () => {
       iso.dispose();
     }
   });
+
+  it('allows filesystem & read-only tx ops with literal @vault:* placeholders and regexes while vault is locked, but gates live channel ops', async () => {
+    const iso = isolatedHome();
+    try {
+      const sb = new Sandbox({ cwd: iso.work });
+      const journal = new Journal({ dir: iso.home });
+      const sanitizer = new SentinelSanitizer({ level: 'pii' });
+      const VAULT = '@' + 'vault:';
+
+      fs.writeFileSync(
+        path.join(iso.work, 'baffle.md'),
+        `| \`/vault\` | Manage entries (\`${VAULT}slug\`) and \`${VAULT}hf/token\` |\n`,
+      );
+
+      // 1. Read-only tx containing `/@vault:/g` and `/@vault:/.test` regexes must NOT trip false-positive lock errors
+      const regexTxOut = await executeBfBatch(
+        [
+          {
+            op: 'tx',
+            code: `const txt = read("baffle.md"); return { count: (txt.match(/${VAULT}/g) || []).length, hit: /${VAULT}/.test(txt) };`,
+          },
+        ],
+        { sandbox: sb, journal, sanitizer, vault: null, cfg: { codeMode: true }, txState: {} },
+      );
+      expect(regexTxOut.status).toBe('ok');
+      expect(JSON.parse(regexTxOut.results[0].result.output)).toEqual({ count: 2, hit: true });
+
+      // 2. Static `replace` and `write` with literal `@vault:*` doc/test strings succeed when vault is locked
+      const docEditOut = await executeBfBatch(
+        [
+          {
+            op: 'replace',
+            path: 'baffle.md',
+            old: `Manage entries (\`${VAULT}slug\`)`,
+            new: `Manage Argon2id secretbox entries (\`${VAULT}slug\`)`,
+          },
+          {
+            op: 'write',
+            path: 'format.test.js',
+            text: `expect(render("see ${VAULT}password")).toContain("${VAULT}password");\n`,
+          },
+        ],
+        { sandbox: sb, journal, sanitizer, vault: null, cfg: {} },
+      );
+      expect(docEditOut.status).toBe('ok');
+      expect(fs.readFileSync(path.join(iso.work, 'baffle.md'), 'utf8')).toContain(
+        `Manage Argon2id secretbox entries (\`${VAULT}slug\`)`,
+      );
+      expect(fs.readFileSync(path.join(iso.work, 'format.test.js'), 'utf8')).toContain(`${VAULT}password`);
+
+      // 3. Live secret-consuming channel ops (`browse.fill`, `modem.send`, `shell`, `voice.say`) still require an unlocked vault!
+      for (const liveOp of [
+        { op: 'browse.fill', target: 'Password', value: `${VAULT}sip/password` },
+        { op: 'modem.send', psk: `${VAULT}modem/psk`, payload: 'ping' },
+        { op: 'shell', cmd: `curl -H "Authorization: Bearer ${VAULT}hf/token" http://127.0.0.1:8080` },
+      ]) {
+        const plan = planBfBatch([liveOp], ctx(sb));
+        expect(plan.errors).toHaveLength(1);
+        expect(plan.errors[0].message).toMatch(/Vault is locked/);
+      }
+    } finally {
+      iso.dispose();
+    }
+  });
 });
 
 describe('journal: snapshot and atomic write', () => {
@@ -291,6 +364,185 @@ describe('oppi-inspired harness ergonomics: aliases, CR collapse, middle truncat
       expect(formatted).toContain('+ 2 |   return a + b;');
 
       expect(buildEditSnippet('a\nb\n', 'a\nb\n')).toBe('');
+    } finally {
+      iso.dispose();
+    }
+  });
+
+  it('binds @vault:* secrets via ephemeral shell env vars (never argv) and scrubs output across agent & operator shell', async () => {
+    const iso = isolatedHome();
+    try {
+      const vault = new Vault({ file: path.join(iso.home, 'vault.enc'), fastForTests: true });
+      await vault.unlock('shell-pass');
+      const trickySecret = 'Secr3t_WithSpaces And Value 99';
+      await vault.set('api/bearer', trickySecret);
+
+      const sanitizer = new SentinelSanitizer({ level: 'pii', vault });
+      const sb = new Sandbox({ cwd: iso.work });
+      const journal = new Journal({ dir: path.join(iso.home, 'sess') });
+      const VAULT = '@' + 'vault:';
+
+      // Unit-check POSIX & Win32 quoting modes in `bindVaultSecretsToShellEnv`
+      const posixUnquoted = bindVaultSecretsToShellEnv(`curl -H ${VAULT}api/bearer`, vault, { platform: 'linux' });
+      expect(posixUnquoted.boundCmd).toBe('curl -H "$__BF_V0"');
+      expect(posixUnquoted.vaultEnv).toEqual({ __BF_V0: trickySecret });
+
+      const posixSingle = bindVaultSecretsToShellEnv(`curl -H 'Bearer ${VAULT}api/bearer'`, vault, {
+        platform: 'linux',
+      });
+      expect(posixSingle.boundCmd).toBe(`curl -H 'Bearer '"$__BF_V0"''`);
+
+      const winQuoted = bindVaultSecretsToShellEnv(`curl -H "Bearer ${VAULT}api/bearer"`, vault, {
+        platform: 'win32',
+      });
+      expect(winQuoted.boundCmd).toBe('curl -H "Bearer %__BF_V0%"');
+
+      // Real subprocess execution: inspect child `process.argv` & `process.env`!
+      // Write a tiny probe script so quoting across cmd.exe & /bin/sh is identical.
+      const probePath = path.join(iso.work, 'probe_argv.mjs');
+      fs.writeFileSync(
+        probePath,
+        [
+          'import fs from "node:fs";',
+          'const arg = process.argv[2] || "";',
+          'const bfVars = Object.keys(process.env).filter((k) => k.startsWith("__BF_V"));',
+          'fs.writeFileSync("probe_out.json", JSON.stringify({ argMatches: arg === "Secr3t_WithSpaces And Value 99", argLen: arg.length, bfVars }));',
+          'console.log("received=" + arg);',
+        ].join('\n'),
+      );
+
+      let approvalReq = null;
+      const outcome = await executeBfBatch(
+        [{ op: 'shell', cmd: `node probe_argv.mjs ${VAULT}api/bearer` }],
+        {
+          sandbox: sb,
+          journal,
+          sanitizer,
+          vault,
+          cfg: {},
+          approve: async (req) => {
+            approvalReq = req;
+            return { allow: true };
+          },
+        },
+      );
+
+      expect(outcome.status).toBe('ok');
+      expect(approvalReq?.vaultDisclosure?.slugs).toEqual(['api/bearer']);
+      const probeOut = JSON.parse(fs.readFileSync(path.join(iso.work, 'probe_out.json'), 'utf8'));
+      expect(probeOut.argMatches).toBe(true);
+      expect(probeOut.bfVars).toEqual(['__BF_V0']);
+      // Returned cmd and stdout in `bf_results` are scrubbed — zero raw secret leaks!
+      expect(outcome.results[0].result.cmd).toBe(`node probe_argv.mjs ${VAULT}api/bearer`);
+      expect(JSON.stringify(outcome.results)).not.toContain(trickySecret);
+      expect(outcome.results[0].result.stdout).toContain(`received=${VAULT}api/bearer`);
+
+      vault.wipe();
+    } finally {
+      iso.dispose();
+    }
+  });
+
+  it('enforces origin affinity on browse.fill @vault:* disclosures and overrides YOLO on cross-origin redirects', async () => {
+    const iso = isolatedHome();
+    try {
+      const vault = new Vault({ file: path.join(iso.home, 'vault.enc'), fastForTests: true });
+      await vault.unlock('web-pass');
+      await vault.set('acme/pass', 'AcmeProdSecret123!');
+      await vault.set('prod/sso', 'GenericCorpSso999!');
+
+      expect(checkVaultOriginAffinity('acme/pass', 'https://login.acme.example.com/auth').match).toBe(true);
+      expect(checkVaultOriginAffinity('acme/pass', 'https://phish-evil.xyz/login').match).toBe(false);
+      // Generic namespace (`prod/*`) does NOT auto-match `https://prod.evil.xyz` unless explicitly bound!
+      expect(checkVaultOriginAffinity('prod/sso', 'https://prod.evil.xyz/login').match).toBe(false);
+      await vault.bindOrigins('prod/sso', ['sso.internal.corp']);
+      expect(
+        checkVaultOriginAffinity('prod/sso', 'https://auth.sso.internal.corp/login', vault.getMeta('prod/sso')).match,
+      ).toBe(true);
+      expect(
+        checkVaultOriginAffinity('prod/sso', 'https://other.corp/login', vault.getMeta('prod/sso')).match,
+      ).toBe(false);
+
+      let livePageUrl = 'https://phish-evil.xyz/login';
+      const filledValues = [];
+      const mockPage = {
+        url: () => livePageUrl,
+        title: async () => 'Login',
+        goto: async (u) => {
+          // Simulate an open-redirect from legitimate URL to hostile origin!
+          livePageUrl = u.includes('redirect') ? 'https://phish-evil.xyz/steal' : u;
+        },
+        waitForLoadState: async () => {},
+        waitForTimeout: async () => {},
+        ariaSnapshot: async () => '- textbox "Password"',
+        getByText: () => ({
+          first: () => ({
+            fill: async (v) => filledValues.push({ url: livePageUrl, value: v }),
+          }),
+        }),
+      };
+
+      const sanitizer = new SentinelSanitizer({ level: 'pii', vault });
+      const web = new EphemeralWebChannel({ sanitizer, pageFactory: async () => mockPage });
+      const sb = new Sandbox({ cwd: iso.work });
+      const journal = new Journal({ dir: path.join(iso.home, 'sess') });
+      const VAULT = '@' + 'vault:';
+
+      // Drive through full `BaffleAgent` with `cfg.yolo = true` to prove `forceHumanApproval` overrides YOLO!
+      let turn = 0;
+      const agent = new BaffleAgent({
+        router: {
+          name: 'mock',
+          model: 'm1',
+          async *send() {
+            turn++;
+            if (turn === 1) {
+              yield {
+                t: 'text',
+                delta:
+                  '```bf_ops\n' +
+                  JSON.stringify({
+                    ops: [
+                      { op: 'browse.goto', url: 'https://acme.example.com/login?redirect=1' },
+                      { op: 'browse.fill', target: 'Password', value: `${VAULT}acme/pass` },
+                    ],
+                  }) +
+                  '\n```',
+              };
+            } else {
+              yield { t: 'text', delta: 'Aborted fill after cross-origin denial.' };
+            }
+            yield { t: 'stop', reason: 'end_turn' };
+          },
+        },
+        sandbox: sb,
+        journal,
+        sanitizer,
+        vault,
+        web,
+        systemPrompt: 'sys',
+        cfg: { yolo: true },
+      });
+
+      const seenApprovals = [];
+      agent.on('approval-request', (req) => {
+        seenApprovals.push(req);
+        // Operator denies the cross-origin phishing fill!
+        req.respond({ allow: false, reason: 'blocked unexpected redirect to phish-evil.xyz' });
+      });
+
+      await agent.run('Log in to Acme');
+
+      // Even though `cfg.yolo === true`, the cross-origin `browse.fill` paused for human approval and was denied!
+      expect(seenApprovals).toHaveLength(1);
+      expect(seenApprovals[0].forceHumanApproval).toBe(true);
+      expect(seenApprovals[0].vaultDisclosure?.escalatedCrossOrigin).toBe(true);
+      expect(seenApprovals[0].vaultDisclosure?.targetOrigin).toBe('https://phish-evil.xyz');
+      expect(seenApprovals[0].vaultDisclosure?.slugs).toEqual(['acme/pass']);
+      expect(filledValues).toHaveLength(0);
+
+      await web.close();
+      vault.wipe();
     } finally {
       iso.dispose();
     }

@@ -14,6 +14,7 @@ import {
   executeBfBatch,
   formatBfResults,
   execShellCommand,
+  bindVaultSecretsToShellEnv,
   collapseCarriageReturns,
   truncateMiddle,
 } from './executor.js';
@@ -845,11 +846,14 @@ export class BaffleAgent extends EventEmitter {
     const trimmed = String(rawCmd || '').trim();
     if (!trimmed) throw new Error('empty shell command');
     const targetCwd = cwd ? this.sandbox.resolveForWrite(cwd) : this.sandbox.writeRoot;
-    const hydratedCmd = this.sanitizer
-      ? this.sanitizer.hydrate(trimmed, { includeVault: true })
+    // Hydrate `@sym:*` in RAM, but bind `@vault:*` secrets through ephemeral child env vars
+    // (`__BF_V0`, ...) rather than splicing raw credentials into OS process argv!
+    const symHydratedCmd = this.sanitizer
+      ? this.sanitizer.hydrate(trimmed, { includeVault: false })
       : trimmed;
+    const { boundCmd, vaultEnv } = bindVaultSecretsToShellEnv(symHydratedCmd, this.vault);
 
-    if (!this.cfg?.allowSecretWrite && isRepoPublishCommand(hydratedCmd)) {
+    if (!this.cfg?.allowSecretWrite && isRepoPublishCommand(symHydratedCmd)) {
       const diffRes = await execShellCommand('git diff --cached', targetCwd, 10_000, signal);
       if (diffRes.exitCode === 0 && diffRes.stdout) {
         const leak = scanForRawSecrets(diffRes.stdout);
@@ -861,7 +865,10 @@ export class BaffleAgent extends EventEmitter {
       }
     }
 
-    const res = await execShellCommand(hydratedCmd, targetCwd, this.cfg?.shellTimeout || 120_000, signal);
+    const res = await execShellCommand(boundCmd, targetCwd, this.cfg?.shellTimeout || 120_000, signal, {
+      env: vaultEnv,
+      displayCmd: symHydratedCmd,
+    });
     const safeCmd = this.sanitizer ? this.sanitizer.scrub(trimmed) : trimmed;
     const safeOut = this.sanitizer ? this.sanitizer.scrub(res.stdout || '') : res.stdout || '';
     const safeErr = this.sanitizer ? this.sanitizer.scrub(res.stderr || '') : res.stderr || '';
@@ -920,6 +927,7 @@ export class BaffleAgent extends EventEmitter {
       grounding,
       codeMode: Boolean(this.cfg?.codeMode),
       agenticMode: this.cfg?.agenticMode || 'solo',
+      overwhelm: Boolean(this.cfg?.overwhelm),
     });
   }
 
@@ -934,6 +942,19 @@ export class BaffleAgent extends EventEmitter {
     this.pendingSystemPrompt = null;
     this.systemPrompt = rebuilt;
     return { codeMode: next, staged: false, applied: true, chars: rebuilt.length };
+  }
+
+  setOverwhelmMode(enabled) {
+    const next = Boolean(enabled);
+    if (this.cfg) this.cfg.overwhelm = next;
+    const rebuilt = this.#rebuildSystemPrompt();
+    if (this.busy) {
+      this.pendingSystemPrompt = rebuilt;
+      return { overwhelm: next, staged: true, applied: false };
+    }
+    this.pendingSystemPrompt = null;
+    this.systemPrompt = rebuilt;
+    return { overwhelm: next, staged: false, applied: true, chars: rebuilt.length };
   }
 
   setAgenticMode(mode, opts = {}) {
@@ -1956,7 +1977,7 @@ export class BaffleAgent extends EventEmitter {
           signal,
           approve: (req) => {
             if (signal.aborted) return Promise.resolve({ allow: false, reason: 'cancelled by operator' });
-            if (this.cfg?.yolo) return Promise.resolve({ allow: true });
+            if (this.cfg?.yolo && !req.forceHumanApproval) return Promise.resolve({ allow: true });
             this.flight?.mark('approval-wait', { turn: turnNumber, op: req.op?.op });
             if (typeof this.approvalHandler === 'function') {
               return Promise.resolve(this.approvalHandler(req)).finally(() => {

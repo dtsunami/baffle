@@ -417,10 +417,71 @@ export async function handleVaultAndPostureCommand(cmdLower, rest, argStr, deps)
 
     case '/vault': {
       const sub = (rest[0] || '').toLowerCase();
+      const finishUnlockWithPass = async (rawPass) => {
+        const info = await session.vault.unlock(rawPass);
+        if (session.priorDir) {
+          const { SessionKeymap } = await import('../../baffle/keymap.js');
+          const { listBaffleSessions: listSess } = await import('../../session/bootstrap.js');
+          const byId = new Map(listSess(session.cfg.home).map((s) => [s.id, s]));
+          const chain = [];
+          const seen = new Set();
+          let cur = session.resumed?.id ? byId.get(session.resumed.id) : null;
+          while (cur && !seen.has(cur.id)) {
+            seen.add(cur.id);
+            chain.unshift(cur);
+            cur = cur.resumedFrom ? byId.get(cur.resumedFrom) : null;
+          }
+          if (!chain.length && session.resumed?.id) {
+            chain.push({ dir: session.priorDir, id: session.resumed.id });
+          }
+          for (const anc of chain) {
+            const pk = new SessionKeymap({ sessionDir: anc.dir, sessionId: anc.id, vault: session.vault });
+            if (pk.exists) {
+              try {
+                session.sanitizer.loadMap(await pk.load());
+              } catch {
+                /* ignore */
+              }
+            }
+          }
+          if (session.sanitizer.symbolCount > 0) {
+            await session.keymap?.save(session.sanitizer.exportMap()).catch(() => {});
+          }
+        }
+        push({
+          role: 'system',
+          text: info.created
+            ? `✓ Created & unlocked new ${info.kdf} vault (${session.vault.file})`
+            : `✓ Unlocked ${info.kdf} vault (${info.count} @vault:* secrets in RAM; wiped on exit)`,
+        });
+        return info;
+      };
+
       if (sub === 'unlock') {
-        const pass = argStr.replace(/^unlock\s+/i, '');
+        const pass = /^unlock(?:\s+([\s\S]+))?$/i.exec(argStr)?.[1]?.trim() || '';
         if (!pass) {
-          push({ role: 'error', text: 'Usage: /vault unlock <passphrase> | /vault unlock phone' });
+          if (typeof deps.promptMaskedSecret === 'function') {
+            deps.promptMaskedSecret({
+              kind: 'vault-unlock',
+              label: session.vault.exists
+                ? '🔒 Vault passphrase (screen-redacted): '
+                : '🔒 New vault passphrase (screen-redacted): ',
+              hint: 'Type passphrase & press Enter (hidden from screencap & history) · Esc cancel',
+              onSubmit: async (enteredPass) => {
+                await finishUnlockWithPass(enteredPass);
+              },
+            });
+            return true;
+          }
+          if (typeof deps.onWebPromptSecret === 'function') {
+            deps.onWebPromptSecret({
+              kind: 'vault-unlock',
+              title: session.vault.exists ? 'Unlock Vault' : 'Initialize New Vault',
+            });
+            push({ role: 'info', text: '🔒 Enter vault passphrase in the screen-redacted prompt…' });
+            return true;
+          }
+          push({ role: 'error', text: 'Usage: /vault unlock | /vault unlock phone' });
           return true;
         }
         if (pass.toLowerCase() === 'phone') {
@@ -453,64 +514,95 @@ export async function handleVaultAndPostureCommand(cmdLower, rest, argStr, deps)
           }
           return true;
         }
-        const info = await session.vault.unlock(pass);
-        if (session.priorDir) {
-          const { SessionKeymap } = await import('../../baffle/keymap.js');
-          const { listBaffleSessions } = await import('../../session/bootstrap.js');
-          const byId = new Map(listBaffleSessions(session.cfg.home).map((s) => [s.id, s]));
-          const chain = [];
-          const seen = new Set();
-          let cur = session.resumed?.id ? byId.get(session.resumed.id) : null;
-          while (cur && !seen.has(cur.id)) {
-            seen.add(cur.id);
-            chain.unshift(cur);
-            cur = cur.resumedFrom ? byId.get(cur.resumedFrom) : null;
-          }
-          if (!chain.length && session.resumed?.id) {
-            chain.push({ dir: session.priorDir, id: session.resumed.id });
-          }
-          for (const anc of chain) {
-            const pk = new SessionKeymap({ sessionDir: anc.dir, sessionId: anc.id, vault: session.vault });
-            if (pk.exists) {
-              try {
-                session.sanitizer.loadMap(await pk.load());
-              } catch {
-                /* ignore */
-              }
-            }
-          }
-          if (session.sanitizer.symbolCount > 0) {
-            await session.keymap?.save(session.sanitizer.exportMap()).catch(() => {});
-          }
-        }
-        push({
-          role: 'system',
-          text: info.created
-            ? `✓ Created & unlocked new ${info.kdf} vault (${session.vault.file})`
-            : `✓ Unlocked ${info.kdf} vault (${info.count} @vault:* secrets in RAM; wiped on exit)`,
-        });
+        await finishUnlockWithPass(pass);
         return true;
       }
       if (sub === 'set') {
         const slug = rest[1];
-        const val = argStr.replace(/^set\s+\S+\s+/i, '');
-        if (!slug || !val) {
+        if (!slug) {
+          push({ role: 'error', text: 'Usage: /vault set <slug>  (prompts with screen-redacted input)' });
+          return true;
+        }
+        if (!session.vault.unlocked) {
+          push({ role: 'error', text: 'Vault is locked — run `/vault unlock` first.' });
+          return true;
+        }
+        const val = /^set\s+\S+(?:\s+([\s\S]+))?$/i.exec(argStr)?.[1] ?? '';
+        if (!val) {
+          if (typeof deps.promptMaskedSecret === 'function') {
+            deps.promptMaskedSecret({
+              kind: 'vault-set',
+              slug,
+              label: `🔒 Secret for @vault:${slug.replace(/^@vault:/, '')} (screen-redacted): `,
+              hint: 'Paste or type secret & press Enter (hidden from screencap & history) · Esc cancel',
+              onSubmit: async (enteredSecret) => {
+                await session.vault.set(slug, enteredSecret);
+                push({
+                  role: 'system',
+                  text: `✓ Stored @vault:${slug.replace(/^@vault:/, '')} (literal occurrences auto-scrubbed)`,
+                });
+              },
+            });
+            return true;
+          }
+          if (typeof deps.onWebPromptSecret === 'function') {
+            deps.onWebPromptSecret({
+              kind: 'vault-set',
+              slug: slug.replace(/^@vault:/, ''),
+              title: `Set @vault:${slug.replace(/^@vault:/, '')}`,
+            });
+            push({ role: 'info', text: `🔒 Enter secret for @vault:${slug.replace(/^@vault:/, '')} in the screen-redacted prompt…` });
+            return true;
+          }
           push({ role: 'error', text: 'Usage: /vault set <slug> <secret>' });
           return true;
         }
         await session.vault.set(slug, val);
-        push({ role: 'system', text: `✓ Stored @vault:${slug} (literal occurrences auto-scrubbed)` });
+        push({ role: 'system', text: `✓ Stored @vault:${slug.replace(/^@vault:/, '')} (literal occurrences auto-scrubbed)` });
+        return true;
+      }
+      if (sub === 'bind') {
+        const slug = rest[1];
+        const rawOrigins = rest.slice(2);
+        if (!slug || !rawOrigins.length) {
+          push({
+            role: 'error',
+            text: 'Usage: /vault bind <slug> <domain...>  (or `/vault bind <slug> clear` to remove origin pin)',
+          });
+          return true;
+        }
+        if (!session.vault.unlocked) {
+          push({ role: 'error', text: 'Vault is locked — run `/vault unlock` first.' });
+          return true;
+        }
+        const shouldClear = rawOrigins.length === 1 && /^(?:clear|none|off|reset)$/i.test(rawOrigins[0]);
+        const bound = await session.vault.bindOrigins(slug, shouldClear ? [] : rawOrigins);
+        const clean = slug.replace(/^@vault:/, '');
+        push({
+          role: 'system',
+          text: bound.length
+            ? `✓ Bound @vault:${clean} browser fills to origin(s): ${bound.join(', ')}`
+            : `✓ Cleared explicit origin binding on @vault:${clean}`,
+        });
         return true;
       }
       if (sub === 'list') {
         if (!session.vault.unlocked) {
-          push({ role: 'error', text: 'Vault is locked — run `/vault unlock <pass>` first.' });
+          push({ role: 'error', text: 'Vault is locked — run `/vault unlock` first.' });
           return true;
         }
         const slugs = session.vault.list();
         push({
           role: 'system',
-          text: slugs.length ? slugs.map((s) => `  @vault:${s}`).join('\n') : 'Vault is empty.',
+          text: slugs.length
+            ? slugs
+                .map((s) => {
+                  const meta = session.vault.getMeta?.(s);
+                  const orig = meta?.origins?.length ? `  [origins: ${meta.origins.join(', ')}]` : '';
+                  return `  @vault:${s}${orig}`;
+                })
+                .join('\n')
+            : 'Vault is empty.',
         });
         return true;
       }
@@ -521,7 +613,10 @@ export async function handleVaultAndPostureCommand(cmdLower, rest, argStr, deps)
         push({ role: 'system', text: '✓ Wiped unlocked master key and secrets from RAM.' });
         return true;
       }
-      push({ role: 'info', text: 'Usage: /vault <unlock <pass> | unlock phone | set <slug> <val> | list | lock>' });
+      push({
+        role: 'info',
+        text: 'Usage: /vault <unlock | unlock phone | set <slug> | bind <slug> <domain> | list | lock>',
+      });
       return true;
     }
 

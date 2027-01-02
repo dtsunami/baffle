@@ -31,21 +31,59 @@ from typing import Any
 
 import modal
 
+from baffle_modal.forge_dpo_data import (  # noqa: F401 (re-exports)
+    DPO_FAILURE_MODE_WEIGHTS,
+    _apply_cot_mode_to_dpo_row,
+    _compute_dpo_pair_weight,
+    _order_and_weight_dpo_rows,
+)
+from baffle_modal.forge_losses import (  # noqa: F401 (re-exports)
+    _compute_weighted_marginal_dpo_losses,
+    _compute_weighted_marginal_sft_loss,
+    _install_weighted_marginal_dpo_loss,
+    _install_weighted_marginal_sft_loss,
+)
+from baffle_modal.forge_model_patches import (
+    _enable_activation_checkpointing_any_arch,
+    _patch_ricursive_for_fast_training,
+)
 from baffle_modal.forge_probe import run_probe, score_protocol_structural
+from baffle_modal.forge_sft_data import (  # noqa: F401 (re-exports)
+    _apply_cot_mode_to_messages,
+    _compact_sft_messages_to_fit_context,
+    _compute_sft_row_marginal_weight,
+    _filter_rows_by_tags,
+    _find_rejected_assistant_turn_indices,
+    _is_tool_observation_user_turn,
+    _parse_tag_csv,
+    _row_matches_tag_filter,
+    _row_requires_final_turn_only_loss_mask,
+    _sanitize_cot_text,
+    _split_inline_cot,
+)
+from baffle_modal.forge_sft_prep import (
+    PREFLIGHT_MAX_ROWS,
+    SftMaskError,
+    _apply_native_response_only_loss_mask,
+    duplicate_bos_prefix,
+    install_sft_masks_and_weights,
+    preflight_sft_rows,
+    prepare_sft_rows,
+    render_training_chat,
+)
 from baffle_modal.logprobs_sidecar import compute_unrenormalized_sidecar_kl_loss
 from baffle_modal.model_specs import (
     BAFFLE_DEEPSEEK_V41_TEMPLATE,
     SOVEREIGN_CHATML_TEMPLATE,
-    apply_harness_mode_to_messages,
     detect_response_delimiters,
     get_model_family_spec,
-    normalize_harness_template_kwargs,
     resolve_baffle_chat_template_for_family,
     resolve_model_repo,
 )
 from baffle_modal.vllm_runtime import (
     compute_host_memory_mib,
     measure_directory_bytes,
+    probe_gpu_cluster,
     repair_merged_vocab_tail_from_base,
     stage_dir_to_nvme_parallel,
 )
@@ -162,6 +200,70 @@ train_image = (
     )
     .add_local_python_source("baffle_modal")
 )
+
+# Blackwell Ultra `B300` (`sm_103`, CUDA 10.3) CUDA-13 Unsloth training image:
+# `cu128` predates `sm_103`, so `torch._grouped_mm` CUTLASS lacks `CUTE_ARCH_TCGEN05_TMEM_ENABLED` /
+# `CUTE_ARCH_TMA_SM90_ENABLED` on `sm_103` and faults the GPU with `Xid 43` (`cudaErrorLaunchFailure`)
+# during Unsloth's MoE grouped-GEMM load/forward! Using `--torch-backend=cu130` (with nightly `cu132`
+# fallback) provides native `sm_103` `tcgen05` / `grouped_mm` + Triton `sm_103` codegen while keeping
+# `train_image` (`cu128`) 100% cached and untouched for `B200` (`sm_100`), `H200`/`H100` (`sm_90`), and `RTX-PRO-6000` (`sm_120`).
+train_b300_image = (
+    modal.Image.debian_slim(python_version="3.11")
+    .apt_install("git", "build-essential", "ninja-build")
+    .pip_install("uv>=0.5.0")
+    .run_commands(
+        "(uv pip install --system --torch-backend=cu130 "
+        "unsloth "
+        '"transformers>=5.24.0" '
+        '"huggingface_hub>=0.34.0" '
+        '"datasets>=3.2.0,<5.0.0" '
+        '"torchao>=0.16.0" || '
+        "uv pip install --system --prerelease=allow "
+        "--extra-index-url https://download.pytorch.org/whl/cu132 "
+        "--index-strategy unsafe-best-match "
+        "unsloth "
+        '"transformers>=5.24.0" '
+        '"huggingface_hub>=0.34.0" '
+        '"datasets>=3.2.0,<5.0.0" '
+        '"torchao>=0.16.0") && '
+        'uv pip install --system --no-deps "trl==1.15.0" && '
+        'uv pip install --system --no-deps "flash-linear-attention>=0.4.0" && '
+        "uv pip install --system --no-deps --reinstall "
+        '"unsloth_zoo @ git+https://github.com/unslothai/unsloth-zoo" '
+        '"unsloth @ git+https://github.com/unslothai/unsloth" && '
+        "(unsloth install-kernels --without-gpu causal_conv1d flash_attn || true)"
+    )
+    .env(
+        {
+            "DO_NOT_TRACK": "1",
+            "HF_HUB_DISABLE_TELEMETRY": "1",
+            "HF_XET_HIGH_PERFORMANCE": "1",
+            "HF_HOME": "/cache/hf",
+            "WANDB_DISABLED": "true",
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+        }
+    )
+    .add_local_python_source("baffle_modal")
+)
+
+
+def _is_b300_gpu_spec(gpu_spec: str) -> bool:
+    base_gpu = str(gpu_spec or "").strip().upper().split(":", 1)[0]
+    return base_gpu == "B300"
+
+
+def resolve_train_jit_tar_path(cuda_version: str | None, sm_tag: str) -> Path:
+    """Build an `(CUDA major/minor, SM arch)`-partitioned Unsloth Triton/Inductor JIT bundle path
+    so `B200` (`sm100`, `cu128`) and `B300` (`sm103`, `cu130`/`cu132`) never cross-contaminate
+    `/root/.triton` or `/tmp/torchinductor_root` cubins across restarts!
+    """
+    raw_cu = str(cuda_version or "12.8").strip()
+    digits = "".join(ch for ch in raw_cu if ch.isdigit())
+    cu_tag = f"cu{digits[:3]}" if len(digits) >= 3 else (f"cu{digits}" if digits else "cu128")
+    clean_sm = re.sub(r"[^a-z0-9]+", "", str(sm_tag or "gpu").strip().lower()) or "gpu"
+    if not clean_sm.startswith("sm"):
+        clean_sm = f"sm{clean_sm}"
+    return Path(f"/cache/unsloth_jit_{cu_tag}_{clean_sm}.tar")
 
 app = modal.App(APP_NAME)
 
@@ -882,1927 +984,6 @@ def _unpack_jsonl_arg(val: str | bytes) -> list[dict]:
     return [json.loads(line) for line in raw_str.split("\n") if line.strip()]
 
 
-def _parse_tag_csv(raw: str) -> list[str]:
-    return [t.strip().lower() for t in (raw or "").split(",") if t.strip()]
-
-
-def _row_matches_tag_filter(row: dict[str, Any], include_tags: list[str], exclude_tags: list[str]) -> bool:
-    if not include_tags and not exclude_tags:
-        return True
-    row_tags = {str(t).strip().lower() for t in (row.get("tags") or []) if t}
-    repo = str(row.get("repo") or row.get("source") or "").lower()
-    if repo and "/" in repo:
-        row_tags.add(f"src:{repo.rsplit('/', 1)[-1]}")
-    if row.get("harness"):
-        row_tags.add(f"harness:{str(row['harness']).lower()}")
-    if row.get("dialect"):
-        row_tags.add(f"dialect:{str(row['dialect']).lower()}")
-
-    def _hit(tok: str) -> bool:
-        if tok in row_tags:
-            return True
-        # Allow prefix/substring shorthand like `toucan` matching `src:toucan-1.5m` or `domain:crm`
-        return any(rt == tok or rt.endswith(f":{tok}") or tok in rt for rt in row_tags)
-
-    if exclude_tags and any(_hit(ex) for ex in exclude_tags):
-        return False
-    if include_tags and not any(_hit(inc) for inc in include_tags):
-        return False
-    return True
-
-
-def _filter_rows_by_tags(rows: list[dict[str, Any]], include_csv: str, exclude_csv: str) -> tuple[list[dict[str, Any]], int]:
-    inc = _parse_tag_csv(include_csv)
-    exc = _parse_tag_csv(exclude_csv)
-    if not inc and not exc:
-        return rows, 0
-    kept = [r for r in rows if _row_matches_tag_filter(r, inc, exc)]
-    return kept, len(rows) - len(kept)
-
-
-_INLINE_COT_SPAN_RE = re.compile(r"(?:<think>([\s\S]*?)</think>|<ctrl1>([\s\S]*?)<ctrl2>)\s*", re.IGNORECASE)
-_COT_CODE_SPAN_MASK_RE = re.compile(r"`{3,}[\s\S]*?`{3,}|`[^`\n]+`")
-_ABORTED_DRAFT_IN_COT_RE = re.compile(
-    r"<(?:da_ops|bf_ops|dr_ops|bl_ops|tool_call|function_calls)\b|<｜DSML｜|```(?:da_ops|bf_ops|dr_ops|bl_ops)\b|--(?:davai|baffle|davag|blenderbot):|\"ops\"\s*:\s*\[",
-    re.IGNORECASE,
-)
-_UNQUOTED_COT_CLOSE_RE = re.compile(r"</think>|<ctrl2>", re.IGNORECASE)
-_UNQUOTED_COT_ANY_TAG_RE = re.compile(r"</?think>|<ctrl[12]>", re.IGNORECASE)
-_UNQUOTED_COT_BLEED_RE = re.compile(
-    r"<(?:da_ops|bf_ops|dr_ops|bl_ops|tool_call|function_calls)\b|<｜DSML｜",
-    re.IGNORECASE,
-)
-
-
-def _sanitize_cot_text(raw_cot: str) -> str:
-    """Scrub unquoted nested `</think>` + aborted `<da_ops`/`<bf_ops` drafts inside `reasoning_content`."""
-    s = str(raw_cot or "").strip()
-    if not s:
-        return ""
-    spans: list[str] = []
-
-    def _mask(m: re.Match[str]) -> str:
-        tok = f"\x00CSPAN_{len(spans)}\x00"
-        spans.append(m.group(0))
-        return tok
-
-    def _unmask(val: str) -> str:
-        cur = val
-        while "\x00CSPAN_" in cur:
-            cur = re.sub(r"\x00CSPAN_(\d+)\x00", lambda mm: spans[int(mm.group(1))], cur)
-        return cur
-
-    masked = _COT_CODE_SPAN_MASK_RE.sub(_mask, s)
-    masked = re.sub(r"^(?:<think>|<ctrl1>)\s*", "", masked, flags=re.IGNORECASE)
-    m_close = _UNQUOTED_COT_CLOSE_RE.search(masked)
-    if m_close:
-        pre = masked[: m_close.start()].strip()
-        post = masked[m_close.end() :].strip()
-        if _ABORTED_DRAFT_IN_COT_RE.search(_unmask(post)):
-            masked = pre
-        else:
-            clean_post = _UNQUOTED_COT_ANY_TAG_RE.sub("", post).strip()
-            masked = f"{pre}\n{clean_post}".strip() if (pre and clean_post) else (pre or clean_post)
-    masked = _UNQUOTED_COT_ANY_TAG_RE.sub("", masked)
-    m_bleed = _UNQUOTED_COT_BLEED_RE.search(masked)
-    if m_bleed:
-        masked = masked[: m_bleed.start()].strip()
-    return _unmask(masked).strip()
-
-
-def _split_inline_cot(text: str) -> tuple[str, str]:
-    extracted: list[str] = []
-
-    def _sub(m: re.Match[str]) -> str:
-        body = (m.group(1) or m.group(2) or "").strip()
-        if body:
-            extracted.append(body)
-        return ""
-
-    cleaned = _INLINE_COT_SPAN_RE.sub(_sub, str(text or "")).strip()
-    return cleaned, "\n".join(extracted).strip()
-
-
-def _is_tool_observation_user_turn(content: str) -> bool:
-    """Return True when a `role == 'user'` turn is a harness `bf_results` / `da_results` observation
-    rather than a new human prompt (so intra-episode `reasoning_content` is retained across tool steps!).
-    """
-    s = str(content or "").lstrip()
-    return (
-        ("```bf_results" in s)
-        or ("```da_results" in s)
-        or s.startswith("Results of your da_ops batch")
-        or s.startswith("Results of your bf_ops batch")
-    )
-
-
-def _apply_cot_mode_to_messages(
-    messages: list[dict[str, Any]],
-    cot_mode: str = "strip",
-    *,
-    pad_missing_cot: bool = False,
-    force_empty_think: bool = False,
-    native_reasoning_field: bool = False,
-    family_name: str = "",
-) -> list[dict[str, Any]]:
-    """Project stored `reasoning_content` / inline `<think>` according to train-time `cot_mode` (`strip` | `keep`).
-
-    - `strip` (default): strips any `<think>...</think>` / `<ctrl1>...<ctrl2>` from assistant `content` and
-      drops `reasoning_content` so training supervises 100% direct answers/ops with zero CoT token overhead.
-    - `keep`: strips historical CoT on earlier turns (`clear_thinking` KV hygiene) and wraps the final
-      assistant turn's `reasoning_content` (or inline `<think>`) as `<think>\\n...\\n</think>\\n<body>`.
-      When `pad_missing_cot=True` (used on `<think>`-aligned RL models like `Ripple-65B-Preview` for harvested
-      `davai` sessions lacking raw provider CoT) or `force_empty_think=True` (explicit `enable_thinking: false`
-      zero-CoT conditioning rows, matching runtime `add_generation_prompt` `<think>\\n\\n</think>\\n` prefill),
-      wraps the final turn with `<think>\\n\\n</think>\\n` so the trainer masks those prefix tokens (`-100`)
-      and supervises ONLY the post-`</think>` body!
-    - `native_reasoning_field=True` (`deepseek_frontier` / `DeepSeek-V4.1-Flash-1214`, `ds1214_agent.md` §4.2):
-      `1214`'s Jinja template natively wraps `m.reasoning_content` in `<think>...</think>` before emitting
-      `m.content`. Stuffing `<think>...</think>` into `content` would render `<｜Assistant｜><think></think><think>...`!
-      Instead, keeps `content = clean_body` and populates `reasoning_content` on active-episode turns
-      (`i > last_human_user_idx`, ignoring `bf_results` / `da_results` tool observations) while pruning prior
-      human episodes automatically!
-    """
-    mode = str(cot_mode or "strip").strip().lower()
-    last_asst_idx = -1
-    last_human_user_idx = -1
-    for i, m in enumerate(messages or []):
-        if not isinstance(m, dict):
-            continue
-        r_i = m.get("role")
-        if r_i == "assistant":
-            last_asst_idx = i
-        elif r_i == "user" and not _is_tool_observation_user_turn(str(m.get("content") or "")):
-            last_human_user_idx = i
-
-    out: list[dict[str, str]] = []
-    for i, m in enumerate(messages or []):
-        if not isinstance(m, dict):
-            continue
-        role = str(m.get("role") or "")
-        raw_content = str(m.get("content") or "")
-        if role != "assistant":
-            out.append({"role": role, "content": raw_content})
-            continue
-
-        clean_body, inline_cot = _split_inline_cot(raw_content)
-        stored_cot = str(m.get("reasoning_content") or m.get("reasoning") or "").strip()
-        cot_text = _sanitize_cot_text(stored_cot or inline_cot)
-        body_out = clean_body or raw_content.strip()
-
-        if native_reasoning_field:
-            msg_out: dict[str, Any] = {"role": "assistant", "content": body_out}
-            if i == last_asst_idx and force_empty_think:
-                msg_out["reasoning_content"] = ""
-                if family_name == "muse_glimmer":
-                    msg_out["empty_self_channel"] = True
-            elif mode == "keep" and i > last_human_user_idx:
-                if cot_text:
-                    msg_out["reasoning_content"] = cot_text
-                elif i == last_asst_idx and pad_missing_cot:
-                    msg_out["reasoning_content"] = ""
-                    if family_name == "muse_glimmer":
-                        msg_out["empty_self_channel"] = True
-            out.append(msg_out)
-            continue
-
-        if i == last_asst_idx and force_empty_think and body_out:
-            final_content = f"<think>\n\n</think>\n{body_out}"
-        elif mode == "keep" and i == last_asst_idx:
-            if cot_text:
-                final_content = f"<think>\n{cot_text}\n</think>\n{clean_body}" if clean_body else f"<think>\n{cot_text}\n</think>"
-            elif pad_missing_cot and body_out:
-                final_content = f"<think>\n\n</think>\n{body_out}"
-            else:
-                final_content = body_out
-        else:
-            final_content = body_out
-        out.append({"role": "assistant", "content": final_content})
-    return out
-
-
-def _row_requires_final_turn_only_loss_mask(
-    row: dict[str, Any],
-    cot_mode: str = "strip",
-    *,
-    native_reasoning_field: bool = False,
-) -> tuple[bool, int]:
-    """Return `(needs_final_only, num_assistant_turns)` for SFT response-only masking.
-
-    Masks historical assistant turns (`0 .. k-1`) to `-100` whenever:
-      1. `cot_mode == "keep"` on a multi-turn trajectory whose earlier assistant turns had `<think>` /
-         `reasoning_content` stripped (either `native_reasoning_field=False`, prior completed human episodes
-         exist before `last_human_user_idx`, or any intermediate assistant turn lacks banked CoT),
-      2. any historical turn contains an `[…omitted for context…]` compaction stub, OR
-      3. the row is a Turn-2 CoW sandbox recovery trajectory (`tx-sandbox-recovery` tag or `:live_turn2` source),
-         whose Turn-1 assistant message is an intentionally broken sandbox error even under `cot_mode == "strip"`!
-
-    When `native_reasoning_field=True` (`muse_glimmer` `to=self`, `deepseek_frontier` `<think>`) and every
-    assistant turn in the active tool-observation episode (`i > last_human_user_idx`) carries non-empty
-    `reasoning_content`, `_apply_cot_mode_to_messages` retains CoT on ALL turns — keeping `needs_final_only=False`
-    supervises the complete multi-step `shell` + `bf_ops` + `tx` verification loop without CoT-dropout bias!
-    """
-    raw_msgs = [m for m in (row.get("messages") or []) if isinstance(m, dict)]
-    asst_msgs = [m for m in raw_msgs if m.get("role") == "assistant"]
-    if len(asst_msgs) <= 1:
-        return False, len(asst_msgs)
-    has_stub = any("omitted for context" in str(m.get("content") or "") for m in asst_msgs[:-1])
-    tags = row.get("tags") or []
-    src = str(row.get("source") or "")
-    is_sandbox_recovery = (
-        (isinstance(tags, list) and "tx-sandbox-recovery" in tags)
-        or src.endswith(":live_turn2")
-        or "ro-turn2-recovery-" in src
-    )
-    if has_stub or is_sandbox_recovery:
-        return True, len(asst_msgs)
-    is_keep = str(cot_mode or "strip").lower() == "keep"
-    if not is_keep:
-        return False, len(asst_msgs)
-    if native_reasoning_field:
-        last_human_user_idx = -1
-        for i, m in enumerate(raw_msgs):
-            if m.get("role") == "user" and not _is_tool_observation_user_turn(str(m.get("content") or "")):
-                last_human_user_idx = i
-        all_active_have_cot = True
-        for i, m in enumerate(raw_msgs):
-            if m.get("role") != "assistant":
-                continue
-            if i <= last_human_user_idx:
-                all_active_have_cot = False
-                break
-            _, inline_cot = _split_inline_cot(str(m.get("content") or ""))
-            stored_cot = str(m.get("reasoning_content") or m.get("reasoning") or "").strip()
-            if not _sanitize_cot_text(stored_cot or inline_cot):
-                all_active_have_cot = False
-                break
-        if all_active_have_cot:
-            return False, len(asst_msgs)
-    return True, len(asst_msgs)
-
-
-_ZERO_MUTATION_REJECT_MARKERS: tuple[str, ...] = (
-    "BATCH REJECTED",
-    "[PROTOCOL_ERROR]",
-    "[STALL_NUDGE]",
-    "[EMPTY_THINKING_TURN]",
-)
-_OBS_OP_HEADER_RE = re.compile(r"^\[\d+\]\s+([A-Za-z0-9_.-]+)\b(.*)$")
-_ZERO_MUTATION_FAILED_OPS = frozenset({"read", "list", "grep", "glob", "replace", "tx"})
-
-
-def _is_all_failed_zero_mutation_obs(obs: str) -> bool:
-    """Return True when a `bf_results` / `da_results` observation contains >=1 op result header and EVERY
-    op in the batch was a zero-mutation failure (`read`/`list`/`grep`/`glob`/`replace`/`tx` `FAILED`),
-    so SFT masks the failed path-guess assistant turn to `-100` while retaining causal recovery context.
-    """
-    if "```bf_results" not in obs and "```da_results" not in obs:
-        return False
-    op_headers = 0
-    for raw_ln in obs.split("\n"):
-        m = _OBS_OP_HEADER_RE.match(raw_ln.strip())
-        if not m:
-            continue
-        op_headers += 1
-        op_name = m.group(1).lower()
-        rest = m.group(2).strip()
-        if op_name not in _ZERO_MUTATION_FAILED_OPS or not rest.startswith("FAILED"):
-            return False
-    return op_headers > 0
-
-
-def _find_rejected_assistant_turn_indices(row: dict[str, Any]) -> set[int]:
-    """Identify 0-based assistant turn indices (`0 .. K-2`, never the final winning turn `K-1`) whose
-    immediately following user observation indicates a rejected/aborted protocol or zero-mutation failed batch
-    (`BATCH REJECTED`, `[PROTOCOL_ERROR]`, `[STALL_NUDGE]`, `[EMPTY_THINKING_TURN]`, or 100%-failed
-    zero-mutation `read`/`list`/`grep`/`glob`/`replace`/`tx` path guesses).
-
-    Masking these spans to `labels = -100` under full-episode multi-turn SFT (`native_reasoning_field=True`)
-    keeps the recovery observation in KV context while ensuring zero positive gradient reinforces
-    hallucinated paths or failed `replace`/`tx` attempts.
-    """
-    raw_msgs = [m for m in (row.get("messages") or []) if isinstance(m, dict)]
-    total_asst = sum(1 for m in raw_msgs if m.get("role") == "assistant")
-    if total_asst <= 1:
-        return set()
-    bad_indices: set[int] = set()
-    asst_ord = 0
-    for i, m in enumerate(raw_msgs):
-        if m.get("role") != "assistant":
-            continue
-        if asst_ord < total_asst - 1 and i + 1 < len(raw_msgs):
-            nxt = raw_msgs[i + 1]
-            if isinstance(nxt, dict) and nxt.get("role") == "user":
-                obs = str(nxt.get("content") or "")
-                if any(marker in obs for marker in _ZERO_MUTATION_REJECT_MARKERS) or _is_all_failed_zero_mutation_obs(obs):
-                    bad_indices.add(asst_ord)
-        asst_ord += 1
-    return bad_indices
-
-
-def _compact_sft_messages_to_fit_context(
-    messages: list[dict[str, Any]],
-    max_seq_length: int = 32768,
-) -> tuple[list[dict[str, Any]], bool, bool]:
-    """Compact middle `bf_results` / `da_results` observations when a multi-turn trajectory would exceed
-    `max_seq_length` and suffer right-truncation (cutting off the final winning patch & prose stop turn!).
-
-    Returns `(compacted_messages, did_compact, fits_budget)`.
-    Preserves `system`, the initial user goal, all assistant actions, and the final 2 exchanges verbatim.
-    """
-    max_chars = max(16000, int(max_seq_length * 2.85))
-    hard_cap_chars = max(20000, int(max_seq_length * 3.35))
-
-    def _msg_chars(m: dict[str, Any]) -> int:
-        return len(str(m.get("content") or "")) + len(str(m.get("reasoning_content") or m.get("reasoning") or ""))
-
-    def _tot_chars(arr: list[dict[str, Any]]) -> int:
-        return sum(_msg_chars(x) for x in arr if isinstance(x, dict))
-
-    cur = [dict(m) for m in (messages or []) if isinstance(m, dict)]
-    if _tot_chars(cur) <= max_chars or len(cur) <= 6:
-        return cur, False, (_tot_chars(cur) <= hard_cap_chars)
-
-    target_chars = int(max_chars * 0.80)
-    protected_from = max(2, len(cur) - 4)  # protect system + user goal + final 2 exchanges
-    did_compact = False
-
-    for i in range(2, protected_from):
-        if _tot_chars(cur) <= target_chars:
-            break
-        m = cur[i]
-        txt = str(m.get("content") or "")
-        if m.get("role") == "user" and ("```bf_results" in txt[:256] or "```da_results" in txt[:256]) and len(txt) > 900:
-            hdrs = [
-                "  " + ln[:140]
-                for ln in txt.split("\n")
-                if re.match(r"^\[\d+\]\s+\w+", ln.strip())
-            ][:8]
-            kb = max(1, round(len(txt) / 1024))
-            m["content"] = (
-                f"[earlier bf_results compacted to free context (~{kb} KB); re-read specific line ranges if needed]\n"
-                + ("\n".join(hdrs) if hdrs else "  (op results omitted)")
-            )
-            did_compact = True
-
-    for i in range(2, len(cur) - 1):
-        if _tot_chars(cur) <= max_chars:
-            break
-        m = cur[i]
-        txt = str(m.get("content") or "")
-        if m.get("role") == "user" and len(txt) > 12000:
-            m["content"] = f"{txt[:6000]}\n…[earlier observation output compacted]…\n{txt[-3000:]}"
-            did_compact = True
-
-    return cur, did_compact, (_tot_chars(cur) <= hard_cap_chars)
-
-
-def _compute_sft_row_marginal_weight(
-    row: dict[str, Any],
-    *,
-    needs_final_only: bool = False,
-    rejected_turn_count: int = 0,
-) -> float:
-    """Compute per-row SFT importance & turn-mass normalization weight in `[0.15, 2.0]`.
-
-    1. Honors explicit `row["sft_weight"]` when supplied by mix builders (`marginal-win=1.25`, `breadth-reserve=0.60`).
-    2. Normalizes multi-turn supervised token mass by `1 / sqrt(K_supervised)` when all intermediate turns
-       are supervised (`needs_final_only=False`), preventing 15-turn exploratory trajectories from exerting
-       15x-20x the gradient pull of concise 1-turn RFT protocol/convergence examples.
-    3. Boosts high-signal marginal / targeted-weakness rows (`marginal-win`, `anti-repetition`,
-       `tx-sandbox-recovery`, `grounded-spec`, `weakness:*`) while down-weighting `breadth-reserve` / easy replay.
-    """
-    raw_msgs = [m for m in (row.get("messages") or []) if isinstance(m, dict)]
-    total_asst = max(1, sum(1 for m in raw_msgs if m.get("role") == "assistant"))
-    sup_turns = 1 if needs_final_only else max(1, total_asst - max(0, int(rejected_turn_count)))
-
-    explicit_w = row.get("sft_weight")
-    if isinstance(explicit_w, (int, float)) and not isinstance(explicit_w, bool) and explicit_w > 0:
-        base_w = float(explicit_w)
-    else:
-        base_w = 1.0
-        tags = {str(t) for t in (row.get("tags") or []) if t}
-        if "marginal-win" in tags or any(t.startswith("weakness:") for t in tags):
-            base_w *= 1.25
-        elif tags.intersection({"anti-repetition", "tx-sandbox-recovery", "grounded-spec", "multihunk-edits-payload"}):
-            base_w *= 1.15
-        elif "breadth-reserve" in tags or "easy-replay" in tags:
-            base_w *= 0.55
-
-    turn_norm = 1.0 / (float(sup_turns) ** 0.5) if sup_turns > 1 else 1.0
-    return round(min(2.0, max(0.15, base_w * turn_norm)), 4)
-
-
-def _compute_weighted_marginal_sft_loss(
-    raw_loss: Any,
-    *,
-    row_weight: Any = None,
-    min_ce_margin: float = 0.18,
-    num_items_in_batch: Any = None,
-    n_valid_micro_tokens: int | None = None,
-) -> Any:
-    """Apply smooth marginality saturation + per-row turn-mass weight to SFT cross-entropy loss.
-
-    CRITICAL (`num_items_in_batch` scaling invariance):
-      Under `gradient_accumulation_steps > 1`, HF `Trainer` / TRL passes `num_items_in_batch` (total
-      supervised tokens across ALL `G` micro-batches, e.g. `~20,000`) into `orig_compute_loss`, so
-      `raw_loss` equals `(microbatch_token_nll_sum / num_items_in_batch)` rather than the micro-batch's
-      per-token mean NLL. Comparing `raw_loss` directly against `min_ce_margin = 0.18` would attenuate
-      concise 1-turn RFT rows (`~350` tokens -> `raw_loss ~= 0.01`) by 7.5x while giving 20-turn rows
-      (`~7,000` tokens -> `raw_loss ~= 0.25`) full weight! Reconstructing true per-token mean NLL
-      `det_l = raw_loss * (num_items_in_batch / n_valid_micro_tokens)` makes the marginality gate
-      strictly length- and `grad_accum`-invariant.
-    """
-    import torch
-
-    loss = raw_loss
-    if row_weight is not None:
-        if isinstance(row_weight, torch.Tensor):
-            w_val = row_weight.to(device=loss.device, dtype=torch.float32).mean()
-        else:
-            w_val = torch.tensor(float(row_weight), device=loss.device, dtype=torch.float32)
-        loss = loss * w_val.to(dtype=loss.dtype)
-
-    if min_ce_margin and min_ce_margin > 0:
-        det_l = raw_loss.detach().float()
-        if num_items_in_batch is not None and n_valid_micro_tokens is not None and n_valid_micro_tokens > 0:
-            n_tot = float(
-                num_items_in_batch.detach().float().item()
-                if isinstance(num_items_in_batch, torch.Tensor)
-                else num_items_in_batch
-            )
-            if n_tot > 0:
-                det_l = det_l * (n_tot / float(n_valid_micro_tokens))
-        tau = max(0.06, float(min_ce_margin) * 0.5)
-        gate = torch.sigmoid((det_l - float(min_ce_margin)) / tau).to(device=loss.device, dtype=loss.dtype)
-        loss = loss * gate
-
-    return loss
-
-
-_SFT_COLLATOR_TENSOR_KEYS = frozenset(
-    {"input_ids", "attention_mask", "labels", "token_type_ids", "position_ids"}
-)
-
-
-def _count_valid_shifted_labels(labels: Any) -> int | None:
-    """Count non-`-100` target tokens in `labels` (using causal shift `labels[..., 1:]` for 2D batches)."""
-    import torch
-
-    if not isinstance(labels, torch.Tensor) or labels.numel() == 0:
-        return None
-    shifted = labels[..., 1:] if labels.ndim >= 2 and labels.shape[-1] > 1 else labels
-    cnt = int((shifted != -100).sum().item())
-    if cnt <= 0:
-        cnt = int((labels != -100).sum().item())
-    return cnt if cnt > 0 else None
-
-
-def _install_weighted_marginal_sft_loss(
-    sft_trainer: Any,
-    row_weights: list[float],
-    *,
-    min_ce_margin: float = 0.18,
-) -> dict[str, Any]:
-    """Attach per-row `sft_weight` routing + smooth SFT marginality gating onto `SFTTrainer` without
-    exposing extra keys to `model(**inputs)` or letting `Trainer._remove_unused_columns` strip `sft_weight`.
-    """
-    import torch
-
-    ds = getattr(sft_trainer, "train_dataset", None)
-    if ds is not None and len(row_weights) == len(ds) and hasattr(ds, "add_column"):
-        # Prune raw text/metadata columns before disabling `remove_unused_columns` so `sft_weight`
-        # survives `get_train_dataloader()` without leaking string columns into `DataCollatorForSeq2Seq`.
-        if hasattr(ds, "remove_columns"):
-            stale_cols = [
-                c for c in ds.column_names if c not in _SFT_COLLATOR_TENSOR_KEYS and c != "sft_weight"
-            ]
-            if stale_cols:
-                ds = ds.remove_columns(stale_cols)
-        if "sft_weight" not in ds.column_names:
-            ds = ds.add_column("sft_weight", [float(w) for w in row_weights])
-        sft_trainer.train_dataset = ds
-
-    tr_args = getattr(sft_trainer, "args", None)
-    if tr_args is not None and hasattr(tr_args, "remove_unused_columns"):
-        tr_args.remove_unused_columns = False
-
-    orig_collator = getattr(sft_trainer, "data_collator", None)
-    if callable(orig_collator):
-        def _sft_weighted_collator(features: list[dict[str, Any]]) -> dict[str, Any]:
-            ws: list[float] = []
-            clean_feats: list[dict[str, Any]] = []
-            for feat in features:
-                if isinstance(feat, dict):
-                    ws.append(float(feat.get("sft_weight", 1.0)))
-                    clean_feats.append(
-                        {
-                            k: v
-                            for k, v in feat.items()
-                            if k != "sft_weight" and not isinstance(v, str)
-                        }
-                    )
-                else:
-                    ws.append(1.0)
-                    clean_feats.append(feat)
-            batch = orig_collator(clean_feats)
-            if isinstance(batch, dict):
-                batch["_baffle_sft_weight"] = torch.tensor(ws, dtype=torch.float32)
-            return batch
-
-        sft_trainer.data_collator = _sft_weighted_collator
-
-    orig_compute_loss = sft_trainer.compute_loss
-
-    def _wrapped_sft_compute_loss(model_arg: Any, inputs: Any, *args: Any, **kwargs: Any) -> Any:
-        w_t = inputs.pop("_baffle_sft_weight", None) if isinstance(inputs, dict) else None
-        n_micro = _count_valid_shifted_labels(inputs.get("labels")) if isinstance(inputs, dict) else None
-        num_items = kwargs.get("num_items_in_batch")
-        if num_items is None and len(args) >= 2:
-            num_items = args[1]
-        ret_out = bool(kwargs.get("return_outputs", False))
-        res = orig_compute_loss(model_arg, inputs, *args, **kwargs)
-        if ret_out and isinstance(res, tuple):
-            raw_l, outs = res[0], res[1]
-            adj_l = _compute_weighted_marginal_sft_loss(
-                raw_l,
-                row_weight=w_t,
-                min_ce_margin=min_ce_margin,
-                num_items_in_batch=num_items,
-                n_valid_micro_tokens=n_micro,
-            )
-            return (adj_l, outs, *res[2:])
-        return _compute_weighted_marginal_sft_loss(
-            res,
-            row_weight=w_t,
-            min_ce_margin=min_ce_margin,
-            num_items_in_batch=num_items,
-            n_valid_micro_tokens=n_micro,
-        )
-
-    sft_trainer.compute_loss = _wrapped_sft_compute_loss
-    return {"installed": True, "rows": len(row_weights), "minCeMargin": min_ce_margin}
-
-
-def _apply_cot_mode_to_dpo_row(
-    row: dict[str, Any],
-    cot_mode: str = "strip",
-    *,
-    family_name: str = "",
-) -> tuple[list[dict[str, Any]], str, str]:
-    mode = str(cot_mode or "strip").strip().lower()
-    is_muse = family_name == "muse_glimmer"
-    prompt_msgs = _apply_cot_mode_to_messages(
-        row.get("prompt") or [],
-        "keep" if (is_muse and mode == "keep") else "strip",
-        native_reasoning_field=is_muse,
-        family_name=family_name,
-    )
-    raw_chosen = str(row.get("chosen") or "")
-    raw_rejected = str(row.get("rejected") or "")
-    failure_mode = str(row.get("failureMode") or "")
-    clean_chosen, inline_cot = _split_inline_cot(raw_chosen)
-    chosen_cot = _sanitize_cot_text(str(row.get("chosenReasoning") or "").strip() or inline_cot)
-    if is_muse:
-        clean_rej, rej_cot = _split_inline_cot(raw_rejected)
-        rej_body = (clean_rej or raw_rejected).lstrip()
-        chosen_body = clean_chosen or raw_chosen
-        if mode == "keep" and chosen_cot:
-            # Prompt with `add_generation_prompt=True, enable_thinking=True` ends at `<|start|>assistant`;
-            # emit identical ` to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>` prefix
-            # on both `chosen` and `rejected` so DPO log-ratios cancel across reasoning tokens!
-            muse_cot_esc = chosen_cot.replace("<|", "< |")
-            cot_prefix = f" to=self<|message|>{muse_cot_esc}<|eom|><|start|>assistant to=user<|message|>"
-            chosen_out = f"{cot_prefix}{chosen_body}"
-            if failure_mode != "leaked-cot-think-tag" and not rej_cot:
-                rejected_out = f"{cot_prefix}{rej_body}"
-            else:
-                eff_rc = _sanitize_cot_text(rej_cot).replace("<|", "< |")
-                rejected_out = (
-                    f" to=self<|message|>{eff_rc}<|eom|><|start|>assistant to=user<|message|>{rej_body}"
-                    if eff_rc and failure_mode != "leaked-cot-think-tag"
-                    else f"{cot_prefix}{raw_rejected.lstrip()}"
-                )
-        else:
-            # Prompt with `add_generation_prompt=True, enable_thinking=False` pre-opens
-            # `<|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>`.
-            chosen_out = chosen_body
-            rejected_out = raw_rejected if failure_mode == "leaked-cot-think-tag" else (clean_rej or raw_rejected)
-        return prompt_msgs, chosen_out, rejected_out
-    if mode == "keep" and chosen_cot:
-        cot_prefix = f"<think>\n{chosen_cot}\n</think>\n"
-        chosen_out = f"{cot_prefix}{clean_chosen}" if clean_chosen else f"<think>\n{chosen_cot}\n</think>"
-        # Share the identical `<think>...</think>` prefix onto CoT-less `rejected` variants (except
-        # `leaked-cot-think-tag`, which explicitly tests malformed `</think>` leakage) so the DPO
-        # log-ratio `log pi(y_w|x) - log pi(y_l|x)` cancels to exact 0 across reasoning tokens and
-        # never trains the policy to game `<think>` presence or CoT length asymmetry!
-        _, rej_cot = _split_inline_cot(raw_rejected)
-        if (
-            failure_mode != "leaked-cot-think-tag"
-            and not rej_cot
-            and "<think>" not in raw_rejected
-            and "</think>" not in raw_rejected
-        ):
-            rejected_out = f"{cot_prefix}{raw_rejected.lstrip()}"
-        else:
-            rejected_out = raw_rejected
-    else:
-        chosen_out = clean_chosen or raw_chosen
-        if mode != "keep" and failure_mode != "leaked-cot-think-tag":
-            clean_rej, _ = _split_inline_cot(raw_rejected)
-            rejected_out = clean_rej or raw_rejected
-        else:
-            rejected_out = raw_rejected
-    return prompt_msgs, chosen_out, rejected_out
-
-
-DPO_FAILURE_MODE_WEIGHTS: dict[str, float] = {
-    "shared-cot-minimal-repair": 1.0,
-    "real-session-inline-json": 1.0,
-    "distill-inline-json": 1.0,
-    "native-tool-bleed": 1.0,
-    "distill-native-tool-bleed": 1.0,
-    "unclosed-payload": 0.95,
-    "distill-invalid_bf_ops_schema": 0.85,
-    "hallucinated-field": 0.75,
-    "inline-json-escaping": 0.75,
-    "inline-json-mega-write": 0.70,
-    "leaked-cot-think-tag": 0.70,
-    "code-mode-missed-tx-opportunity": 0.95,
-    "distill-code-mode-missed-tx-opportunity": 0.95,
-    "distill-missed-tx-opportunity": 0.95,
-    "code-mode-async-or-ambient-api": 0.95,
-    "tx-when-code-mode-disabled": 0.95,
-    "code-mode-inline-json-code": 0.92,
-    "code-mode-read-string-not-array": 0.92,
-    "grep-missing-regex-flag": 0.90,
-    "code-mode-context-bloat-dump": 0.80,
-    "missing-next-steps-runargs": 0.35,
-    "distill-missing-next-steps-runargs": 0.35,
-    "base-runon-user-turn": 0.65,
-    "unnecessary-ops-on-chat": 0.30,
-    "distill-ok": 0.30,
-    "hesitant-prose-no-op": 0.25,
-    "distill-hesitant-prose-no-op": 0.25,
-}
-
-
-def _compute_dpo_pair_weight(row: dict[str, Any], family_spec: Any = None) -> float:
-    """Compute per-pair importance weight `w_i` in `[0.05, 2.0]` for Robust DPO.
-
-    Down-weights noisy behavioral/style heuristics (`hesitant-prose-no-op=0.25`, `unnecessary-ops-on-chat=0.30`,
-    `distill-ok=0.20..0.55`) and adjusts `base-runon-user-turn` by whether the target checkpoint is a pure
-    base model (`0.85`) vs already EOS-aligned instruct checkpoint (`0.35`).
-    """
-    mode = str(row.get("failureMode") or "").strip()
-    is_base_ckpt = bool(getattr(family_spec, "inject_sovereign_chatml", False)) if family_spec is not None else False
-
-    if mode == "base-runon-user-turn" and family_spec is not None:
-        return 0.85 if is_base_ckpt else 0.35
-
-    explicit_w = row.get("weight")
-    if isinstance(explicit_w, (int, float)) and not isinstance(explicit_w, bool) and explicit_w > 0:
-        return round(min(2.0, max(0.05, float(explicit_w))), 4)
-
-    w = DPO_FAILURE_MODE_WEIGHTS.get(mode)
-    if w is None and mode.startswith("onpolicy:"):
-        reason_tail = mode[len("onpolicy:") :].lower()
-        if any(
-            k in reason_tail
-            for k in (
-                "tx execution failed",
-                "tx syntax/async error",
-                "tx references unavailable",
-                "used inline escaped",
-                "unterminated",
-                "emitted 2 ",
-                "needed parser recovery",
-            )
-        ):
-            w = 0.95
-        elif "missed code mode opportunity" in reason_tail or "emitted forbidden op" in reason_tail:
-            w = 0.85
-        elif "hallucinated/forbidden token" in reason_tail:
-            w = 0.75
-        elif "hesitated / emitted prose only" in reason_tail:
-            w = 0.25
-        elif "missing required grounded token" in reason_tail:
-            w = 0.20
-    if w is None:
-        w = 0.75 if mode.startswith("distill-") else 0.65
-    if mode == "distill-ok":
-        gap = row.get("scoreGap")
-        if isinstance(gap, (int, float)) and gap > 0:
-            w = min(0.55, max(0.20, float(gap) * 1.1))
-    return round(min(2.0, max(0.05, float(w))), 4)
-
-
-def _order_and_weight_dpo_rows(
-    rows: list[dict[str, Any]],
-    family_spec: Any = None,
-) -> tuple[list[dict[str, Any]], list[float], dict[str, Any]]:
-    """Stratify & interleave DPO pairs across `(failureMode, source)` buckets and attach calibrated weights `w_i`.
-
-    Why two-level stratification (`failureMode` outer round-robin, `source` inner round-robin) is critical:
-      In a 4,000-pair corpus where 900 `inline-json` pairs all carry `w=1.0`, sorting purely by `w` puts all
-      900 `inline-json` pairs ahead of `w=0.95` `code-mode-*` and `w=0.70` `missing-next-steps-runargs` pairs,
-      so a 15-30 step (`60-120` pair) DPO burst visits ZERO `code-mode` or `engineer` pairs!
-      Stratifying across `failureMode` queues ordered by top weight guarantees EVERY mini-batch visits every
-      structural, Code-Mode (`tx`), regex-grep, and Engineer Next-Steps failure mode in balanced proportion!
-    """
-    if not rows:
-        return [], [], {"meanWeight": 0.0, "minWeight": 0.0, "maxWeight": 0.0, "tiers": {}}
-
-    all_sources: set[str] = set()
-    by_mode_source: dict[str, dict[str, list[tuple[float, int, dict[str, Any]]]]] = {}
-    for idx, r in enumerate(rows):
-        w = _compute_dpo_pair_weight(r, family_spec)
-        mode_key = str(r.get("failureMode") or "unspecified").strip() or "unspecified"
-        src = str(r.get("source") or f"row:{idx}")
-        all_sources.add(src)
-        by_mode_source.setdefault(mode_key, {}).setdefault(src, []).append((w, idx, r))
-
-    # Build a source-interleaved queue inside each `failureMode`
-    mode_queues: dict[str, list[tuple[float, int, dict[str, Any]]]] = {}
-    for mode_key, src_map in by_mode_source.items():
-        for items in src_map.values():
-            items.sort(key=lambda t: (-t[0], t[1]))
-        ordered_srcs = sorted(src_map.keys(), key=lambda s: (-src_map[s][0][0], src_map[s][0][1]))
-        mq: list[tuple[float, int, dict[str, Any]]] = []
-        r_i = 0
-        while True:
-            progressed = False
-            for s in ordered_srcs:
-                sq = src_map[s]
-                if r_i < len(sq):
-                    mq.append(sq[r_i])
-                    progressed = True
-            if not progressed:
-                break
-            r_i += 1
-        if mq:
-            mode_queues[mode_key] = mq
-
-    # Order failure-mode queues by highest weight (tie-breaking on earliest discovery index)
-    ordered_modes = sorted(
-        mode_queues.keys(),
-        key=lambda m: (-mode_queues[m][0][0], mode_queues[m][0][1]),
-    )
-
-    interleaved_rows: list[dict[str, Any]] = []
-    interleaved_weights: list[float] = []
-    tiers = {"high_structural": 0, "mid_schema": 0, "low_behavioral": 0}
-
-    round_idx = 0
-    while True:
-        added_any = False
-        for m in ordered_modes:
-            q = mode_queues[m]
-            if round_idx < len(q):
-                w, _, r = q[round_idx]
-                interleaved_rows.append(r)
-                interleaved_weights.append(w)
-                if w >= 0.9:
-                    tiers["high_structural"] += 1
-                elif w >= 0.5:
-                    tiers["mid_schema"] += 1
-                else:
-                    tiers["low_behavioral"] += 1
-                added_any = True
-        if not added_any:
-            break
-        round_idx += 1
-
-    summary = {
-        "meanWeight": round(sum(interleaved_weights) / len(interleaved_weights), 4),
-        "minWeight": round(min(interleaved_weights), 4),
-        "maxWeight": round(max(interleaved_weights), 4),
-        "uniqueSources": len(all_sources),
-        "uniqueModes": len(ordered_modes),
-        "tiers": tiers,
-    }
-    return interleaved_rows, interleaved_weights, summary
-
-
-def _compute_weighted_marginal_dpo_losses(
-    raw_losses: Any,
-    chosen_rewards: Any,
-    rejected_rewards: Any,
-    *,
-    live_chosen_rewards: Any = None,
-    pair_weights: Any = None,
-    max_margin: float = 1.5,
-    chosen_floor_weight: float = 0.25,
-) -> Any:
-    """Apply 3-way anti-collapse weighting to per-example Robust DPO losses:
-
-    1. `pair_weights` (`w_i`): scales each pair by failure-mode reliability (`1.0` real/bleed vs `0.25` hesitation).
-    2. Smooth marginality gate (`sigmoid((max_margin - margin_i) / tau)`): smoothly attenuates gradient push
-       on individual pairs whose detached margin `chosen_r - rejected_r` has already cleared `max_margin`,
-       preventing easy synthetic pairs from dominating updates and over-rotating LoRA weights.
-    3. Live chosen-reward floor (`chosen_floor_weight * relu(-live_chosen_r - 0.05)^2`): penalizes log-prob
-       squeezing whenever `pi_theta(chosen)` drops below `pi_ref(chosen)`.
-    """
-    import torch
-    import torch.nn.functional as F
-
-    losses = raw_losses
-    if pair_weights is not None:
-        w = pair_weights.to(device=losses.device, dtype=losses.dtype).view(-1)
-        if w.numel() == losses.numel():
-            losses = losses * w
-
-    if max_margin and max_margin > 0:
-        margins = (chosen_rewards.detach() - rejected_rewards.detach()).to(device=losses.device, dtype=torch.float32)
-        tau = max(0.25, float(max_margin) * 0.25)
-        margin_gate = torch.sigmoid((float(max_margin) - margins) / tau).to(dtype=losses.dtype)
-        losses = losses * margin_gate
-
-    active_chosen = live_chosen_rewards if live_chosen_rewards is not None else chosen_rewards
-    if chosen_floor_weight and chosen_floor_weight > 0 and active_chosen is not None:
-        squeeze_pen = float(chosen_floor_weight) * F.relu(-active_chosen - 0.05).pow(2).to(
-            device=losses.device, dtype=losses.dtype
-        )
-        if squeeze_pen.numel() == losses.numel():
-            losses = losses + squeeze_pen
-
-    return losses
-
-
-def _install_weighted_marginal_dpo_loss(
-    dpo_trainer: Any,
-    *,
-    beta: float = 0.35,
-    max_margin: float = 1.5,
-    chosen_floor_weight: float = 0.25,
-) -> dict[str, Any]:
-    """Attach per-pair `dpo_weight` routing + smooth marginality saturation onto a `DPOTrainer` instance
-    without altering `batch` keys seen by TRL or Unsloth's `PatchDPOTrainer`.
-    """
-    import torch
-
-    weight_by_fp: dict[tuple[tuple[int, ...], tuple[int, ...]], float] = {}
-    ds = getattr(dpo_trainer, "train_dataset", None)
-    if ds is not None and hasattr(ds, "column_names") and "dpo_weight" in ds.column_names:
-        cols = set(ds.column_names)
-        c_col = "chosen_input_ids" if "chosen_input_ids" in cols else ("input_ids_chosen" if "input_ids_chosen" in cols else "")
-        r_col = "rejected_input_ids" if "rejected_input_ids" in cols else ("input_ids_rejected" if "input_ids_rejected" in cols else "")
-        if c_col and r_col:
-            for item in ds:
-                ck = tuple(int(x) for x in (item.get(c_col) or ())[-20:])
-                rk = tuple(int(x) for x in (item.get(r_col) or ())[-20:])
-                weight_by_fp[(ck, rk)] = float(item.get("dpo_weight", 1.0))
-
-    orig_collator = getattr(dpo_trainer, "data_collator", None)
-    if callable(orig_collator):
-        def _weighted_collator(features: list[dict[str, Any]]) -> dict[str, Any]:
-            ws: list[float] = []
-            clean_features: list[dict[str, Any]] = []
-            for feat in features:
-                if isinstance(feat, dict):
-                    if "dpo_weight" in feat:
-                        ws.append(float(feat["dpo_weight"]))
-                        clean_features.append({k: v for k, v in feat.items() if k != "dpo_weight"})
-                    else:
-                        ck_raw = feat.get("chosen_input_ids") or feat.get("input_ids_chosen") or ()
-                        rk_raw = feat.get("rejected_input_ids") or feat.get("input_ids_rejected") or ()
-                        fp = (tuple(int(x) for x in ck_raw[-20:]), tuple(int(x) for x in rk_raw[-20:]))
-                        ws.append(weight_by_fp.get(fp, 1.0))
-                        clean_features.append(feat)
-                else:
-                    ws.append(1.0)
-                    clean_features.append(feat)
-            batch = orig_collator(clean_features)
-            if isinstance(batch, dict):
-                batch["_baffle_dpo_weight"] = torch.tensor(ws, dtype=torch.float32)
-            return batch
-
-        dpo_trainer.data_collator = _weighted_collator
-
-    dpo_trainer._baffle_active_weights = None
-    dpo_trainer._baffle_dpo_loss_called = False
-
-    if hasattr(dpo_trainer, "dpo_loss") and callable(dpo_trainer.dpo_loss):
-        orig_dpo_loss = dpo_trainer.dpo_loss
-
-        def _wrapped_dpo_loss(
-            policy_chosen_logps: Any,
-            policy_rejected_logps: Any,
-            reference_chosen_logps: Any,
-            reference_rejected_logps: Any,
-            *args: Any,
-            **kwargs: Any,
-        ) -> Any:
-            dpo_trainer._baffle_dpo_loss_called = True
-            raw_losses, chosen_rewards, rejected_rewards = orig_dpo_loss(
-                policy_chosen_logps,
-                policy_rejected_logps,
-                reference_chosen_logps,
-                reference_rejected_logps,
-                *args,
-                **kwargs,
-            )
-            live_chosen = float(beta) * (
-                policy_chosen_logps - reference_chosen_logps.to(policy_chosen_logps.device).detach()
-            )
-            adj_losses = _compute_weighted_marginal_dpo_losses(
-                raw_losses,
-                chosen_rewards,
-                rejected_rewards,
-                live_chosen_rewards=live_chosen,
-                pair_weights=getattr(dpo_trainer, "_baffle_active_weights", None),
-                max_margin=max_margin,
-                chosen_floor_weight=chosen_floor_weight,
-            )
-            return adj_losses, chosen_rewards, rejected_rewards
-
-        dpo_trainer.dpo_loss = _wrapped_dpo_loss
-
-    if hasattr(dpo_trainer, "get_batch_loss_metrics") and callable(dpo_trainer.get_batch_loss_metrics):
-        orig_gblm = dpo_trainer.get_batch_loss_metrics
-
-        def _wrapped_gblm(model_arg: Any, batch: Any, *args: Any, **kwargs: Any) -> Any:
-            w_t = batch.pop("_baffle_dpo_weight", None) if isinstance(batch, dict) else None
-            dpo_trainer._baffle_active_weights = w_t
-            dpo_trainer._baffle_dpo_loss_called = False
-            try:
-                loss, metrics = orig_gblm(model_arg, batch, *args, **kwargs)
-                # Fallback if a custom/patched trainer (e.g. Unsloth `PatchDPOTrainer`) bypassed `self.dpo_loss`:
-                # still enforce BOTH `pair_weights` AND `max_margin` marginality saturation + chosen floor!
-                if not dpo_trainer._baffle_dpo_loss_called:
-                    m_dict = metrics if isinstance(metrics, dict) else {}
-                    c_val = float(m_dict.get("rewards/chosen", 0.0) or 0.0)
-                    r_val = float(
-                        m_dict.get("rewards/rejected", c_val - float(m_dict.get("rewards/margins", 0.0) or 0.0)) or 0.0
-                    )
-                    c_t = torch.tensor([c_val], device=loss.device, dtype=torch.float32)
-                    r_t = torch.tensor([r_val], device=loss.device, dtype=torch.float32)
-                    pw_t = w_t.mean().view(1) if w_t is not None else None
-                    loss = _compute_weighted_marginal_dpo_losses(
-                        loss.view(1),
-                        c_t,
-                        r_t,
-                        live_chosen_rewards=None,
-                        pair_weights=pw_t,
-                        max_margin=max_margin,
-                        chosen_floor_weight=chosen_floor_weight,
-                    ).mean()
-                return loss, metrics
-            finally:
-                dpo_trainer._baffle_active_weights = None
-
-        dpo_trainer.get_batch_loss_metrics = _wrapped_gblm
-
-    return {
-        "installed": True,
-        "fingerprintedRows": len(weight_by_fp),
-        "wrappedDpoLoss": hasattr(dpo_trainer, "dpo_loss"),
-        "wrappedBatchMetrics": hasattr(dpo_trainer, "get_batch_loss_metrics"),
-    }
-
-
-def _enable_activation_checkpointing_any_arch(
-    model: Any,
-    use_reentrant: bool = False,
-) -> dict[str, Any]:
-    """Enable activation checkpointing even when custom `trust_remote_code` models (e.g. `RicursiveForCausalLM`,
-    written for `transformers <= 4.46`) lack `GradientCheckpointingLayer` / `gradient_checkpointing` booleans
-    required by `transformers >= 5.x` (`modeling_utils._set_gradient_checkpointing`), AND backfill `GenerationMixin`!
-    """
-    import functools
-    import torch
-    import torch.utils.checkpoint as _torch_ckpt
-    from transformers.generation import GenerationMixin
-
-    report: dict[str, Any] = {"patchedGenerationMixin": False, "mode": "native", "wrappedLayers": 0}
-
-    # 1. Backfill `GenerationMixin` on `model.__class__` when `transformers >= 5.x` dropped it from `PreTrainedModel`
-    for cls_owner in (model, getattr(model, "base_model", None)):
-        if cls_owner is None:
-            continue
-        mcls = cls_owner.__class__
-        if hasattr(cls_owner, "prepare_inputs_for_generation") and not issubclass(mcls, GenerationMixin):
-            try:
-                mcls.__bases__ = (*mcls.__bases__, GenerationMixin)
-                report["patchedGenerationMixin"] = True
-            except TypeError:
-                pass
-
-    # 2. Ensure `use_cache = False` during training so KV states aren't retained across checkpointed blocks
-    for cfg_holder in (model, getattr(model, "model", None), getattr(model, "base_model", None)):
-        cfg = getattr(cfg_holder, "config", None)
-        if cfg is not None and hasattr(cfg, "use_cache"):
-            cfg.use_cache = False
-
-    if hasattr(model, "enable_input_require_grads"):
-        try:
-            model.enable_input_require_grads()
-        except Exception:
-            in_emb = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
-            if in_emb is not None:
-                in_emb.register_forward_hook(lambda _m, _i, out: out.requires_grad_(True))
-
-    # 3. Try native HF `gradient_checkpointing_enable` first, preserving `use_reentrant` if downstream
-    #    `SFTTrainer` / `DPOTrainer` later re-invokes `model.gradient_checkpointing_enable()` with `None` kwargs!
-    try:
-        for owner in (model, getattr(model, "base_model", None), getattr(getattr(model, "base_model", None), "model", None)):
-            if owner is not None:
-                owner._baffle_gc_reentrant = bool(use_reentrant)
-        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": use_reentrant})
-        for owner in (model, getattr(model, "base_model", None), getattr(getattr(model, "base_model", None), "model", None)):
-            if owner is not None and hasattr(owner, "gradient_checkpointing_enable") and not getattr(owner, "_baffle_gc_pinned", False):
-                _orig_gce = owner.gradient_checkpointing_enable
-
-                def _make_pinned_gce(_fn, _holder):
-                    def _pinned_gce(gradient_checkpointing_kwargs=None, **kw):
-                        eff_kw = dict(gradient_checkpointing_kwargs or {})
-                        eff_kw["use_reentrant"] = bool(getattr(_holder, "_baffle_gc_reentrant", use_reentrant))
-                        return _fn(gradient_checkpointing_kwargs=eff_kw, **kw)
-
-                    return _pinned_gce
-
-                owner.gradient_checkpointing_enable = _make_pinned_gce(_orig_gce, owner)
-                owner._baffle_gc_pinned = True
-        return report
-    except ValueError:
-        pass
-
-    # 4. Architecture-agnostic PyTorch module-hook wrapper across each decoder block (`model.layers` / `layers`)!
-    #    Checkpoints `layer(*args, **kwargs)` cleanly regardless of custom value-residual or SWA/NoPE kwargs!
-    layer_list = None
-    for cand in (
-        getattr(getattr(model, "model", None), "layers", None),
-        getattr(model, "layers", None),
-        getattr(getattr(getattr(model, "base_model", None), "model", None), "layers", None),
-        getattr(getattr(getattr(model, "base_model", None), "model", None), "model", None)
-        and getattr(model.base_model.model.model, "layers", None),
-    ):
-        if isinstance(cand, torch.nn.ModuleList) and len(cand) > 0:
-            layer_list = cand
-            break
-    if layer_list is None:
-        best_ml: torch.nn.ModuleList | None = None
-        for _, sub in model.named_modules():
-            if isinstance(sub, torch.nn.ModuleList) and len(sub) >= 8:
-                if best_ml is None or len(sub) > len(best_ml):
-                    best_ml = sub
-        layer_list = best_ml
-
-    wrapped = 0
-    if layer_list is not None:
-        for blk in layer_list:
-            blk.gradient_checkpointing = True
-            if getattr(blk, "_baffle_ckpt_wrapped", False):
-                wrapped += 1
-                continue
-            orig_fwd = blk.forward
-
-            def _make_ckpt_fwd(_fn):
-                @functools.wraps(_fn)
-                def _ckpt_fwd(*args, **kwargs):
-                    if torch.is_grad_enabled() and getattr(blk, "training", True):
-                        return _torch_ckpt.checkpoint(
-                            lambda *a: _fn(*a, **kwargs),
-                            *args,
-                            use_reentrant=use_reentrant,
-                        )
-                    return _fn(*args, **kwargs)
-
-                return _ckpt_fwd
-
-            blk.forward = _make_ckpt_fwd(orig_fwd)
-            blk._baffle_ckpt_wrapped = True
-            wrapped += 1
-
-    for owner in (model, getattr(model, "model", None)):
-        if owner is not None:
-            owner.gradient_checkpointing = True
-            owner.supports_gradient_checkpointing = True
-            owner._gradient_checkpointing_func = functools.partial(_torch_ckpt.checkpoint, use_reentrant=use_reentrant)
-
-    # Neutralize `model.gradient_checkpointing_enable` / `activation_checkpointing_enable` so downstream `SFTTrainer`
-    # or `DPOTrainer` calls don't re-trigger `modeling_utils._set_gradient_checkpointing` ValueError!
-    def _noop_gc_enable(*_a, **_kw):
-        return None
-
-    for owner in (model, getattr(model, "base_model", None), getattr(getattr(model, "base_model", None), "model", None)):
-        if owner is not None:
-            owner.gradient_checkpointing_enable = _noop_gc_enable
-            if hasattr(owner, "activation_checkpointing_enable"):
-                owner.activation_checkpointing_enable = _noop_gc_enable
-
-    report["mode"] = "layer_checkpoint_wrapper"
-    report["wrappedLayers"] = wrapped
-    return report
-
-
-def _compute_response_only_labels(
-    input_ids: list[int],
-    inst_ids: list[int],
-    resp_ids: list[int],
-) -> list[int]:
-    """Pure-Python response-only label builder (`-100` on system/user prompts and role delimiters,
-    `input_ids[i]` on assistant turn completions). Used on `deepseek_frontier` where importing `unsloth`
-    is intentionally skipped so `unsloth_zoo` never monkey-patches multi-GPU FP8/MXFP4 MoE blocks.
-    """
-    n = len(input_ids)
-    r_len = len(resp_ids)
-    u_len = len(inst_ids)
-    if n == 0 or r_len == 0 or u_len == 0:
-        return list(input_ids)
-    labels = [-100] * n
-    supervising = False
-    supervised_count = 0
-    i = 0
-    while i < n:
-        if i + r_len <= n and input_ids[i : i + r_len] == resp_ids:
-            supervising = True
-            i += r_len
-            continue
-        if i + u_len <= n and input_ids[i : i + u_len] == inst_ids:
-            supervising = False
-            i += u_len
-            continue
-        if supervising:
-            labels[i] = input_ids[i]
-            supervised_count += 1
-        i += 1
-    if supervised_count == 0 and n > 0:
-        labels[-1] = input_ids[-1]
-    return labels
-
-
-def _apply_native_response_only_loss_mask(
-    tr: Any,
-    tokenizer: Any,
-    instruction_part: str,
-    response_part: str,
-) -> Any:
-    """Attach response-only `labels` + `DataCollatorForSeq2Seq(label_pad_token_id=-100)` to `SFTTrainer`
-    without importing `unsloth`.
-    """
-    from transformers import DataCollatorForSeq2Seq
-
-    inst_ids = tokenizer.encode(instruction_part, add_special_tokens=False)
-    resp_ids = tokenizer.encode(response_part, add_special_tokens=False)
-
-    def _map_labels(example: dict[str, Any]) -> dict[str, Any]:
-        ids = list(example["input_ids"])
-        example["labels"] = _compute_response_only_labels(ids, inst_ids, resp_ids)
-        return example
-
-    if getattr(tokenizer, "pad_token", None) is None and getattr(tokenizer, "eos_token", None) is not None:
-        tokenizer.pad_token = tokenizer.eos_token
-    drop_cols = [c for c in tr.train_dataset.column_names if c not in ("input_ids", "attention_mask", "labels")]
-    tr.train_dataset = tr.train_dataset.map(_map_labels, remove_columns=drop_cols)
-    tr.data_collator = DataCollatorForSeq2Seq(
-        tokenizer=tokenizer,
-        padding=True,
-        label_pad_token_id=-100,
-    )
-    return tr
-
-
-def _patch_ricursive_for_fast_training(
-    model: Any,
-    *,
-    gpu_total_gib: float = 180.0,
-    max_seq_length: int = 16384,
-) -> dict[str, Any]:
-    """Accelerate `RicursiveForCausalLM` (`Ripple-65B-Base-Preview` & `Ripple-65B-Preview`) HF+PEFT training:
-
-    1. **Sliding-Window Attention (`W=1024`) + Native 10:1 GQA Fast-Path (`flash_attn` -> `chunked_sdpa_swa`):**
-       `modeling_ricursive.py` expands KV 10x (`repeat_kv(k, 10)`) and builds a dense 4D `[B, 1, L, L]` bool mask
-       in `_apply_sliding_window_mask`, which disables FlashAttention and computes `O(L^2)` attention across all 80
-       heads (`~43 GiB` single-layer spike at `16k`). Replacing unmasked training SWA with `flash_attn_func(...,
-       window_size=(W-1, 0))` or `W`-chunked `F.scaled_dot_product_attention(..., enable_gqa=True)` over a cached
-       `2 MB` `[1, 1, W, 2W-1]` band view cuts `16k` SWA FLOPs by `8x-16x` and frees `~28 GiB` of VRAM.
-       Live-verified against `_orig_attn_forward` (`max_diff < 2.5e-2`) on actual layers before activation!
-    2. **Fused `torch.compile(dynamic=True)` Leaf Kernels + Shared Precomputed `(cos, sin)` Table:**
-       Compiles the 4 FP32-upcast bandwidth bottlenecks (`RicursiveRMSNorm`, `apply_rotary_pos_emb`, clamped
-       SwiGLU, and gated-attention sigmoid), raises `RIPPLE_MLP_CHUNK` (`8192` on B200, `16384` on B300), and
-       replaces 128x/step on-the-fly RoPE `cos`/`sin` recomputation with an `O(1)` slice view.
-    3. **Masked-Token-Only `lm_head` + Chunked FP32 Cross-Entropy (`_baffle_sft_masked_ce`):**
-       Slices `hidden_states` to `shift_labels != -100` before `lm_head` (in `2048`-token chunks), skipping 85-95%
-       of masked prompt tokens and saving `~14 GiB` of `[1, 16384, 100352]` FP32 logit/grad allocations.
-    """
-    import sys
-    import torch
-    import torch.nn.functional as F
-    from transformers.modeling_outputs import CausalLMOutputWithPast
-
-    causal_lm = None
-    for cand in (
-        model,
-        getattr(model, "base_model", None),
-        getattr(getattr(model, "base_model", None), "model", None),
-    ):
-        if cand is not None and cand.__class__.__name__ == "RicursiveForCausalLM":
-            causal_lm = cand
-            break
-    if causal_lm is None:
-        return {"patched": False, "reason": "not_ricursive"}
-
-    ric_model = getattr(causal_lm, "model", None)
-    layers = getattr(ric_model, "layers", None)
-    if ric_model is None or layers is None or len(layers) == 0:
-        return {"patched": False, "reason": "missing_layers"}
-
-    import torch.utils.checkpoint as _torch_ckpt
-    try:
-        from torch.nn.attention import SDPBackend as _SDPBackend, sdpa_kernel as _sdpa_kernel
-    except ImportError:
-        _SDPBackend = None
-        _sdpa_kernel = None
-
-    # Keep `RIPPLE_MLP_CHUNK` at `4096` for `>=24k` long-context training (`[4096, 40960]` = 2,230 FLOPs/byte,
-    # 8x above B300's 281 ridge point!). During backward recomputation (`torch.is_grad_enabled()`),
-    # `modeling_ricursive.py`'s `[self._forward_rows(...) for start in range(...)]` otherwise retains ALL
-    # chunks' `[L, 40960]` BF16+FP32 intermediates simultaneously (`~60 GiB` at 64k -> OOM at 267.7 GiB!).
-    eff_seq_cap = int(max_seq_length or 16384)
-    if eff_seq_cap >= 24576 or gpu_total_gib < 160.0:
-        mlp_chunk = "4096"
-    else:
-        mlp_chunk = "8192"
-    os.environ["RIPPLE_MLP_CHUNK"] = mlp_chunk
-
-    report: dict[str, Any] = {
-        "patched": True,
-        "mlpChunk": int(mlp_chunk),
-        "mlpGradSubCkpt": True,
-        "fusedAtenRmsNorm": False,
-        "disabledCudnnSdp": False,
-        "attnBackend": "orig",
-        "attnPatched": False,
-        "maskedLmHead": False,
-    }
-
-    def _rms_eager(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
-        dt = x.dtype
-        xf = x.float()
-        var = xf.pow(2).mean(-1, keepdim=True)
-        return w * (xf * torch.rsqrt(var + eps)).to(dt)
-
-    def _rope_eager(
-        q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        cos_u = cos.unsqueeze(1).float()
-        sin_u = sin.unsqueeze(1).float()
-        dt = q.dtype
-        qf, kf = q.float(), k.float()
-        half = qf.shape[-1] // 2
-        qr = torch.cat((-qf[..., half:], qf[..., :half]), dim=-1)
-        kr = torch.cat((-kf[..., half:], kf[..., :half]), dim=-1)
-        return (qf * cos_u + qr * sin_u).to(dt), (kf * cos_u + kr * sin_u).to(dt)
-
-    def _swiglu_eager(gate: torch.Tensor, up: torch.Tensor, thresh: float) -> torch.Tensor:
-        return F.silu(gate.clamp(max=thresh)) * up.clamp(min=-thresh, max=thresh)
-
-    def _gate_eager(attn_out: torch.Tensor, gate: torch.Tensor, full_prec: bool) -> torch.Tensor:
-        gf = gate.float() if full_prec else gate
-        return attn_out * torch.sigmoid(gf).to(attn_out.dtype)
-
-    # IMPORTANT: NEVER invoke `torch.compile` subgraphs (`AOTAutograd`) inside outer
-    # `torch.utils.checkpoint.checkpoint(use_reentrant=False)` (`saved_tensors_hooks`) — on `cu128`
-    # + Blackwell (`B300` `sm_103`), dynamic-shape AOTAutograd inside `saved_tensors_hooks` triggers
-    # a C++ `SIGSEGV` (exit 139) on Step 1! Instead, use PyTorch's native precompiled ATen C++/CUDA
-    # `F.rms_norm` kernel (zero Triton/Inductor JIT, 100% `saved_tensors_hooks`-safe, single-pass HBM!).
-    first_param = next(causal_lm.parameters(), None)
-    dev = first_param.device if first_param is not None else torch.device("cpu")
-    probe_dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
-
-    use_aten_rms = False
-    if hasattr(F, "rms_norm"):
-        try:
-            _xt = torch.randn(1, 32, 128, device=dev, dtype=probe_dtype, requires_grad=True)
-            _wt = torch.ones(128, device=dev, dtype=probe_dtype, requires_grad=True)
-            _yo = F.rms_norm(_xt, (128,), _wt, 1e-6)
-            _yr = _rms_eager(_xt.detach(), _wt.detach(), 1e-6)
-            _yo.sum().backward()
-            if float((_yo.detach().float() - _yr.float()).abs().max().item()) < 5e-3:
-                use_aten_rms = True
-                report["fusedAtenRmsNorm"] = True
-        except Exception:
-            use_aten_rms = False
-
-    _rope_fn = _rope_eager
-    _gate_fn = _gate_eager
-
-    rms_cls = ric_model.norm.__class__
-    if not getattr(rms_cls, "_baffle_fast_patched", False):
-        def _fast_rms_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-            if use_aten_rms and self.weight.dtype == hidden_states.dtype:
-                return F.rms_norm(hidden_states, (self.weight.shape[0],), self.weight, self.eps)
-            return _rms_eager(hidden_states, self.weight, self.eps)
-
-        rms_cls.forward = _fast_rms_forward
-        rms_cls._baffle_fast_patched = True
-
-    # Sub-checkpointed `_fast_mlp_rows`: caps simultaneous `[chunk, 40960]` SwiGLU + PEFT FP32 LoRA
-    # intermediates at `<= 4096` rows (`~2.2 GiB` peak instead of `~60 GiB` at 64k!) during layer backward!
-    mlp_cls = layers[0].mlp.__class__
-    if not getattr(mlp_cls, "_baffle_fast_patched", False):
-        def _fast_mlp_rows_inner(self, x: torch.Tensor) -> torch.Tensor:
-            gate = self.gate_proj(x)
-            up = self.up_proj(x)
-            if self.clamp_threshold:
-                act = _swiglu_eager(gate, up, float(self.clamp_threshold))
-            else:
-                act = F.silu(gate) * up
-            return self.down_proj(act)
-
-        def _fast_mlp_rows(self, x: torch.Tensor) -> torch.Tensor:
-            if torch.is_grad_enabled() and x.requires_grad and x.shape[0] >= 1024:
-                sub_c = 4096
-                if x.shape[0] <= sub_c:
-                    return _torch_ckpt.checkpoint(
-                        lambda inp: _fast_mlp_rows_inner(self, inp),
-                        x,
-                        use_reentrant=True,
-                        preserve_rng_state=False,
-                    )
-                return torch.cat(
-                    [
-                        _torch_ckpt.checkpoint(
-                            lambda inp: _fast_mlp_rows_inner(self, inp),
-                            x[s : s + sub_c],
-                            use_reentrant=True,
-                            preserve_rng_state=False,
-                        )
-                        for s in range(0, x.shape[0], sub_c)
-                    ],
-                    dim=0,
-                )
-            return _fast_mlp_rows_inner(self, x)
-
-        mlp_cls._forward_rows = _fast_mlp_rows
-        mlp_cls._baffle_fast_patched = True
-
-    # Probe fastest exact attention backend (`flash_attn_swa` -> 16-aligned Cutlass `eff_sdpa_swa` -> `ckpt_math_swa`)
-    attn0 = layers[0].self_attn
-    attn_cls = attn0.__class__
-    ric_mod = sys.modules.get(attn_cls.__module__)
-    _repeat_kv_orig = getattr(ric_mod, "repeat_kv", None)
-
-    def _repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
-        if n_rep == 1:
-            return hidden_states
-        if _repeat_kv_orig is not None:
-            return _repeat_kv_orig(hidden_states, n_rep)
-        b, n_kv, s, d = hidden_states.shape
-        return hidden_states[:, :, None, :, :].expand(b, n_kv, n_rep, s, d).reshape(b, n_kv * n_rep, s, d)
-
-    num_heads = int(getattr(causal_lm.config, "num_attention_heads", 80))
-    num_kv_heads = int(getattr(causal_lm.config, "num_key_value_heads", 8))
-    head_dim = int(getattr(causal_lm.config, "head_dim", 128))
-    rope_theta = float(getattr(causal_lm.config, "rope_theta", 10000.0))
-    n_rep_cfg = max(1, num_heads // max(1, num_kv_heads))
-
-    # On newer GPUs than `cu128`'s bundled cuDNN catalog (e.g. `NVIDIA B300` `sm_103`), cuDNN SDPA
-    # raises `[cudnn_frontend] Error: No valid execution plans built.` instead of falling through to
-    # Cutlass `mem_efficient_sdp`. Detect once and disable `cudnn_sdp` so SDPA runs cleanly!
-    if dev.type == "cuda":
-        try:
-            _qc = torch.randn(1, num_heads, 64, head_dim, device=dev, dtype=probe_dtype, requires_grad=True)
-            _oc = F.scaled_dot_product_attention(_qc, _qc, _qc, attn_mask=None, dropout_p=0.0, is_causal=True)
-            _oc.sum().backward()
-        except Exception:
-            if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
-                torch.backends.cuda.enable_cudnn_sdp(False)
-                report["disabledCudnnSdp"] = True
-
-    _fa_func = None
-    full_gqa_ok = False
-    # `swa_mode`: 'eff_bias_gqa' | 'eff_bias_repkv' | 'eff_bool_gqa' | 'eff_bool_repkv' | 'math_ckpt_gqa' | 'math_ckpt_repkv'
-    swa_mode = "math_ckpt_repkv"
-
-    if dev.type == "cuda":
-        try:
-            from flash_attn import flash_attn_func as _cand_fa
-
-            qt = torch.randn(1, 128, num_heads, head_dim, device=dev, dtype=probe_dtype, requires_grad=True)
-            kt = torch.randn(1, 128, num_kv_heads, head_dim, device=dev, dtype=probe_dtype, requires_grad=True)
-            vt = torch.randn(1, 128, num_kv_heads, head_dim, device=dev, dtype=probe_dtype, requires_grad=True)
-            ot = _cand_fa(qt, kt, vt, dropout_p=0.0, causal=True, window_size=(63, 0))
-            ot.sum().backward()
-            if torch.isfinite(ot).all() and torch.isfinite(qt.grad).all():
-                _fa_func = _cand_fa
-        except Exception:
-            _fa_func = None
-
-    if _fa_func is None:
-        try:
-            qt = torch.randn(1, num_heads, 64, head_dim, device=dev, dtype=probe_dtype, requires_grad=True)
-            kt = torch.randn(1, num_kv_heads, 64, head_dim, device=dev, dtype=probe_dtype, requires_grad=True)
-            vt = torch.randn(1, num_kv_heads, 64, head_dim, device=dev, dtype=probe_dtype, requires_grad=True)
-            if _sdpa_kernel is not None and _SDPBackend is not None and dev.type == "cuda":
-                with _sdpa_kernel([_SDPBackend.FLASH_ATTENTION, _SDPBackend.EFFICIENT_ATTENTION]):
-                    ot = F.scaled_dot_product_attention(
-                        qt, kt, vt, attn_mask=None, dropout_p=0.0, is_causal=True, enable_gqa=True
-                    )
-                    ot.sum().backward()
-            else:
-                ot = F.scaled_dot_product_attention(
-                    qt, kt, vt, attn_mask=None, dropout_p=0.0, is_causal=True, enable_gqa=True
-                )
-                ot.sum().backward()
-            full_gqa_ok = bool(torch.isfinite(ot).all() and torch.isfinite(qt.grad).all())
-        except Exception:
-            full_gqa_ok = False
-
-        # Explicitly probe `SDPBackend.EFFICIENT_ATTENTION` with 16-element aligned (`kv_len = 64`) masks!
-        # Previously `kv_c = 2047` (odd, misaligned `stride(-2) = 2047`) silently forced PyTorch out of
-        # Cutlass FMHA into `SDPBackend.MATH`, materializing 64 chunks x `[1, 80, 1024, 2047]` (`~34 GiB`!) at 64k.
-        r_p = torch.arange(32, device=dev)[:, None]
-        c_p = torch.arange(64, device=dev)[None, :]
-        bool_p = ((c_p >= r_p + 1) & (c_p <= r_p + 32))[None, None, :, :].contiguous()
-        bias_p = torch.where(
-            bool_p,
-            torch.zeros((), device=dev, dtype=probe_dtype),
-            torch.full((), float("-inf"), device=dev, dtype=probe_dtype),
-        ).contiguous()
-
-        if _sdpa_kernel is not None and _SDPBackend is not None and dev.type == "cuda":
-            for cand_name, use_bias, use_gqa in (
-                ("eff_bias_gqa", True, True),
-                ("eff_bias_repkv", True, False),
-                ("eff_bool_gqa", False, True),
-                ("eff_bool_repkv", False, False),
-            ):
-                try:
-                    qt = torch.randn(1, num_heads, 32, head_dim, device=dev, dtype=probe_dtype, requires_grad=True)
-                    kt = torch.randn(1, num_kv_heads, 64, head_dim, device=dev, dtype=probe_dtype, requires_grad=True)
-                    vt = torch.randn(1, num_kv_heads, 64, head_dim, device=dev, dtype=probe_dtype, requires_grad=True)
-                    m_arg = bias_p if use_bias else bool_p
-                    with _sdpa_kernel([_SDPBackend.EFFICIENT_ATTENTION]):
-                        if use_gqa or n_rep_cfg == 1:
-                            ot = F.scaled_dot_product_attention(
-                                qt, kt, vt, attn_mask=m_arg, dropout_p=0.0, is_causal=False, enable_gqa=True
-                            )
-                        else:
-                            ot = F.scaled_dot_product_attention(
-                                qt, _repeat_kv(kt, n_rep_cfg), _repeat_kv(vt, n_rep_cfg),
-                                attn_mask=m_arg, dropout_p=0.0, is_causal=False,
-                            )
-                        ot.sum().backward()
-                    if torch.isfinite(ot).all() and torch.isfinite(qt.grad).all():
-                        swa_mode = cand_name
-                        break
-                except Exception:
-                    continue
-
-        if swa_mode == "math_ckpt_repkv":
-            try:
-                qt = torch.randn(1, num_heads, 32, head_dim, device=dev, dtype=probe_dtype, requires_grad=True)
-                kt = torch.randn(1, num_kv_heads, 64, head_dim, device=dev, dtype=probe_dtype, requires_grad=True)
-                vt = torch.randn(1, num_kv_heads, 64, head_dim, device=dev, dtype=probe_dtype, requires_grad=True)
-                ot = F.scaled_dot_product_attention(
-                    qt, kt, vt, attn_mask=bool_p, dropout_p=0.0, is_causal=False, enable_gqa=True
-                )
-                ot.sum().backward()
-                if torch.isfinite(ot).all() and torch.isfinite(qt.grad).all():
-                    swa_mode = "math_ckpt_gqa"
-            except Exception:
-                swa_mode = "math_ckpt_repkv"
-
-    _band_mask_cache: dict[tuple[int, int, torch.dtype, bool, torch.device], torch.Tensor] = {}
-    _rope_table_cache: dict[tuple[int, float, torch.dtype, torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
-    rope_cap = max(16384, min(int(max_seq_length or 16384), 65536))
-
-    def _get_contiguous_rope(q_len: int, dtype: torch.dtype, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-        key = (head_dim, rope_theta, dtype, device)
-        cached = _rope_table_cache.get(key)
-        if cached is None or cached[0].shape[0] < q_len:
-            cap = max(rope_cap, q_len)
-            with torch.no_grad():
-                inv_freq = 1.0 / (rope_theta ** (torch.arange(0, head_dim, 2, device=device, dtype=torch.float32) / head_dim))
-                pos = torch.arange(cap, device=device, dtype=torch.float32)
-                freqs = torch.outer(pos, inv_freq)
-                emb = torch.cat((freqs, freqs), dim=-1)
-                cached = (emb.cos().to(dtype), emb.sin().to(dtype))
-                _rope_table_cache[key] = cached
-        return cached[0][:q_len].unsqueeze(0), cached[1][:q_len].unsqueeze(0)
-
-    def _sdpa_causal(qc: torch.Tensor, kc: torch.Tensor, vc: torch.Tensor) -> torch.Tensor:
-        if full_gqa_ok or qc.shape[1] == kc.shape[1]:
-            return F.scaled_dot_product_attention(qc, kc, vc, attn_mask=None, dropout_p=0.0, is_causal=True, enable_gqa=True)
-        n_rep = qc.shape[1] // kc.shape[1]
-        return F.scaled_dot_product_attention(_repeat_kv(qc, 1), _repeat_kv(kc, n_rep), _repeat_kv(vc, n_rep), attn_mask=None, dropout_p=0.0, is_causal=True)
-
-    swa_use_bias = swa_mode.startswith("eff_bias")
-    swa_use_gqa = swa_mode.endswith("_gqa")
-    swa_use_ckpt = swa_mode.startswith("math_ckpt")
-
-    def _run_swa_chunk(
-        q_sub: torch.Tensor,
-        k_sub: torch.Tensor,
-        v_sub: torch.Tensor,
-        mask_c: torch.Tensor,
-        n_rep: int,
-    ) -> torch.Tensor:
-        if swa_use_gqa or n_rep == 1:
-            return F.scaled_dot_product_attention(
-                q_sub, k_sub, v_sub, attn_mask=mask_c, dropout_p=0.0, is_causal=False, enable_gqa=True
-            )
-        return F.scaled_dot_product_attention(
-            q_sub, _repeat_kv(k_sub, n_rep), _repeat_kv(v_sub, n_rep), attn_mask=mask_c, dropout_p=0.0, is_causal=False
-        )
-
-    def _chunked_sdpa_swa(qc_all: torch.Tensor, kc_all: torch.Tensor, vc_all: torch.Tensor, window: int) -> torch.Tensor:
-        seq_l = qc_all.shape[2]
-        if window <= 0 or seq_l <= window:
-            return _sdpa_causal(qc_all, kc_all, vc_all)
-
-        # Use `swa_q_chunk = max(2048, window)` (rounded to 16) + `kv_start = start - window` so interior
-        # chunks have `q_c = 2048` and `kv_c = 3072` (both multiples of 16 -> 32-byte aligned in BF16!),
-        # keeping Cutlass `EFFICIENT_ATTENTION` fused with `O(1)` memory instead of `math_sdp` (`~34 GiB`).
-        swa_q_chunk = ((max(2048, window) + 15) // 16) * 16
-        w_aligned = ((window + 15) // 16) * 16
-        mkey = (window, swa_q_chunk, qc_all.dtype, swa_use_bias, qc_all.device)
-        full_band = _band_mask_cache.get(mkey)
-        if full_band is None:
-            r_idx = torch.arange(swa_q_chunk, device=qc_all.device)[:, None]
-            c_idx = torch.arange(swa_q_chunk + w_aligned, device=qc_all.device)[None, :]
-            # `kv_start = start - w_aligned`, so `q_pos - k_pos = r_idx + w_aligned - c_idx`
-            valid_b = ((c_idx >= r_idx + (w_aligned - window + 1)) & (c_idx <= r_idx + w_aligned))[None, None, :, :]
-            if swa_use_bias:
-                full_band = torch.where(
-                    valid_b,
-                    torch.zeros((), device=qc_all.device, dtype=qc_all.dtype),
-                    torch.full((), float("-inf"), device=qc_all.device, dtype=qc_all.dtype),
-                ).contiguous()
-            else:
-                full_band = valid_b.contiguous()
-            _band_mask_cache[mkey] = full_band
-
-        pieces = [_sdpa_causal(qc_all[:, :, :window, :], kc_all[:, :, :window, :], vc_all[:, :, :window, :])]
-        n_rep = qc_all.shape[1] // kc_all.shape[1]
-        grad_on = torch.is_grad_enabled() and (qc_all.requires_grad or kc_all.requires_grad or vc_all.requires_grad)
-
-        for start in range(window, seq_l, swa_q_chunk):
-            end = min(start + swa_q_chunk, seq_l)
-            q_c = end - start
-            if q_c == swa_q_chunk and start >= w_aligned:
-                kv_start = start - w_aligned
-                q_sub = qc_all[:, :, start:end, :]
-                k_sub = kc_all[:, :, kv_start:end, :]
-                v_sub = vc_all[:, :, kv_start:end, :]
-                mask_c = full_band
-                q_pad = 0
-            else:
-                q_pad = (-q_c) % 16
-                q_sub = qc_all[:, :, start:end, :]
-                if q_pad > 0:
-                    q_sub = F.pad(q_sub, (0, 0, 0, q_pad))
-                raw_kv_len = q_c + window
-                aligned_kv_c = ((raw_kv_len + 15) // 16) * 16
-                if aligned_kv_c <= end:
-                    kv_start = end - aligned_kv_c
-                    k_sub = kc_all[:, :, kv_start:end, :]
-                    v_sub = vc_all[:, :, kv_start:end, :]
-                    kv_pad = 0
-                else:
-                    kv_start = 0
-                    kv_pad = aligned_kv_c - end
-                    k_sub = F.pad(kc_all[:, :, 0:end, :], (0, 0, 0, kv_pad))
-                    v_sub = F.pad(vc_all[:, :, 0:end, :], (0, 0, 0, kv_pad))
-                # Clamp padded dummy query positions to `end - 1` so no row is all `-inf` (`0 * NaN` safe in bwd!)
-                q_pos = torch.arange(start, start + q_c + q_pad, device=qc_all.device).clamp(max=end - 1)[:, None]
-                k_pos = torch.arange(kv_start, kv_start + aligned_kv_c, device=qc_all.device)[None, :]
-                valid_tail = ((k_pos < end) & (k_pos <= q_pos) & ((q_pos - k_pos) < window))[None, None, :, :]
-                if swa_use_bias:
-                    mask_c = torch.where(
-                        valid_tail,
-                        torch.zeros((), device=qc_all.device, dtype=qc_all.dtype),
-                        torch.full((), float("-inf"), device=qc_all.device, dtype=qc_all.dtype),
-                    ).contiguous()
-                else:
-                    mask_c = valid_tail.contiguous()
-
-            if swa_use_ckpt and grad_on and seq_l > 4096:
-                out_c = _torch_ckpt.checkpoint(
-                    lambda _q, _k, _v, _m=mask_c: _run_swa_chunk(_q, _k, _v, _m, n_rep),
-                    q_sub,
-                    k_sub,
-                    v_sub,
-                    use_reentrant=True,
-                    preserve_rng_state=False,
-                )
-            else:
-                out_c = _run_swa_chunk(q_sub, k_sub, v_sub, mask_c, n_rep)
-            if q_pad > 0:
-                out_c = out_c[:, :, :q_c, :]
-            pieces.append(out_c)
-        return torch.cat(pieces, dim=2)
-
-    if not getattr(attn_cls, "_baffle_fast_patched", False):
-        _orig_attn_fwd = attn_cls.forward
-
-        def _gated_o_proj_rows(self, h_rows: torch.Tensor, attn_rows: torch.Tensor) -> torch.Tensor:
-            if self.config.use_gated_attention:
-                gate = self.g_proj(h_rows)
-                full_p = bool(getattr(self.config, "gate_full_precision", True))
-                if attn_rows.is_cuda and attn_rows.numel() >= 65536:
-                    attn_rows = _gate_fn(attn_rows, gate, full_p)
-                else:
-                    attn_rows = _gate_eager(attn_rows, gate, full_p)
-            return self.o_proj(attn_rows)
-
-        def _fast_attn_fwd(
-            self,
-            hidden_states: torch.Tensor,
-            attention_mask: Any = None,
-            position_ids: Any = None,
-            past_key_value: Any = None,
-            output_attentions: bool = False,
-            use_cache: bool = False,
-            cache_position: Any = None,
-            value_residual: Any = None,
-            **kwargs,
-        ):
-            bsz, q_len, _ = hidden_states.shape
-            if attention_mask is not None or past_key_value is not None or output_attentions or use_cache or q_len <= 1:
-                return _orig_attn_fwd(
-                    self,
-                    hidden_states,
-                    attention_mask=attention_mask,
-                    position_ids=position_ids,
-                    past_key_value=past_key_value,
-                    output_attentions=output_attentions,
-                    use_cache=use_cache,
-                    cache_position=cache_position,
-                    value_residual=value_residual,
-                    **kwargs,
-                )
-
-            q = self.q_proj(hidden_states)
-            k = self.k_proj(hidden_states)
-            value_states = hidden_states
-            if value_residual is not None:
-                if not self.config.use_valres:
-                    raise RuntimeError("value_residual was supplied but config.use_valres is false")
-                blend = torch.sigmoid(self.value_res_lambda[0]).to(dtype=hidden_states.dtype)
-                value_states = torch.lerp(value_residual.to(dtype=hidden_states.dtype), hidden_states, blend)
-            v = self.v_proj(value_states)
-
-            q = self.q_norm(q.view(bsz, q_len, -1, self.head_dim))
-            k = self.k_norm(k.view(bsz, q_len, -1, self.head_dim))
-            v = v.view(bsz, q_len, -1, self.head_dim)
-
-            is_swa = self.layer_type == "sliding_attention"
-            win = int(self.config.sliding_window or 0) if is_swa else 0
-
-            if is_swa:
-                q_bhtd = q.transpose(1, 2)
-                k_bhtd = k.transpose(1, 2)
-                v_bhtd = v.transpose(1, 2)
-                if q_len <= rope_cap and position_ids is not None and position_ids.shape[0] == 1:
-                    cos, sin = _get_contiguous_rope(q_len, v_bhtd.dtype, v_bhtd.device)
-                else:
-                    cos, sin = self.rotary_emb(v_bhtd, position_ids)
-                if q_bhtd.is_cuda and q_bhtd.numel() >= 65536:
-                    q_bhtd, k_bhtd = _rope_fn(q_bhtd, k_bhtd, cos, sin)
-                else:
-                    q_bhtd, k_bhtd = _rope_eager(q_bhtd, k_bhtd, cos, sin)
-
-                if _fa_func is not None:
-                    ws = (win - 1, 0) if win > 0 else (-1, -1)
-                    attn_output = _fa_func(
-                        q_bhtd.transpose(1, 2),
-                        k_bhtd.transpose(1, 2),
-                        v_bhtd.transpose(1, 2),
-                        dropout_p=0.0,
-                        causal=True,
-                        window_size=ws,
-                    )
-                else:
-                    attn_output = _chunked_sdpa_swa(q_bhtd, k_bhtd, v_bhtd, win).transpose(1, 2).contiguous()
-            else:
-                if _fa_func is not None:
-                    attn_output = _fa_func(q, k, v, dropout_p=0.0, causal=True)
-                else:
-                    attn_output = (
-                        _sdpa_causal(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
-                        .transpose(1, 2)
-                        .contiguous()
-                    )
-
-            n_tok = bsz * q_len
-            gate_o_chunk = 4096
-            if n_tok > gate_o_chunk and torch.is_grad_enabled() and (
-                hidden_states.requires_grad or attn_output.requires_grad
-            ):
-                h_2d = hidden_states.reshape(n_tok, -1)
-                a_2d = attn_output.reshape(n_tok, -1)
-                o_out = torch.cat(
-                    [
-                        _torch_ckpt.checkpoint(
-                            lambda _h, _a: _gated_o_proj_rows(self, _h, _a),
-                            h_2d[gs : gs + gate_o_chunk],
-                            a_2d[gs : gs + gate_o_chunk],
-                            use_reentrant=True,
-                            preserve_rng_state=False,
-                        )
-                        for gs in range(0, n_tok, gate_o_chunk)
-                    ],
-                    dim=0,
-                ).reshape(bsz, q_len, -1)
-                return o_out, None, None
-
-            attn_flat = attn_output.reshape(bsz, q_len, -1)
-            return _gated_o_proj_rows(self, hidden_states, attn_flat), None, None
-
-        # Verify numerical parity across initial causal + full interior 2048-chunk + odd-length tail chunk!
-        try:
-            win_cfg = int(getattr(causal_lm.config, "sliding_window", 1024) or 1024)
-            test_l = max(1536, win_cfg + 2181) if win_cfg <= 2048 else (win_cfg + 133)
-            h_dim = int(getattr(causal_lm.config, "hidden_size", 5120))
-            t_dt = first_param.dtype if first_param is not None else probe_dtype
-            with torch.no_grad():
-                x_t = torch.randn(1, test_l, h_dim, device=dev, dtype=t_dt) * 0.02
-                vr_t = x_t if getattr(causal_lm.config, "use_valres", False) else None
-                pos_t = torch.arange(test_l, device=dev, dtype=torch.long).unsqueeze(0)
-                cpos_t = pos_t.squeeze(0)
-                swa_layer = next((ly.self_attn for ly in layers if getattr(ly.self_attn, "layer_type", "") == "sliding_attention"), None)
-                full_layer = next((ly.self_attn for ly in layers if getattr(ly.self_attn, "layer_type", "") == "full_attention"), None)
-                max_err = 0.0
-                for sub_attn in (swa_layer, full_layer):
-                    if sub_attn is None:
-                        continue
-                    ref_o, _, _ = _orig_attn_fwd(
-                        sub_attn, x_t, attention_mask=None, position_ids=pos_t, cache_position=cpos_t, value_residual=vr_t
-                    )
-                    fast_o, _, _ = _fast_attn_fwd(
-                        sub_attn, x_t, attention_mask=None, position_ids=pos_t, cache_position=cpos_t, value_residual=vr_t
-                    )
-                    err = float((ref_o.float() - fast_o.float()).abs().max().item())
-                    if err > max_err:
-                        max_err = err
-            # Verify backward finiteness on patched SWA + MLP sub-checkpointing before committing
-            if swa_layer is not None:
-                xg = (torch.randn(1, test_l, h_dim, device=dev, dtype=t_dt) * 0.02).requires_grad_(True)
-                vrg = xg if getattr(causal_lm.config, "use_valres", False) else None
-                pos_g = torch.arange(test_l, device=dev, dtype=torch.long).unsqueeze(0)
-                go, _, _ = _fast_attn_fwd(
-                    swa_layer, xg, attention_mask=None, position_ids=pos_g, cache_position=pos_g.squeeze(0), value_residual=vrg
-                )
-                ym = layers[0].mlp(go)
-                ym.float().mean().backward()
-                if xg.grad is None or not torch.isfinite(xg.grad).all():
-                    raise RuntimeError("non-finite gradient in patched SWA/MLP backward probe")
-                causal_lm.zero_grad(set_to_none=True)
-            tol = 2.5e-2 if t_dt == torch.bfloat16 else 1e-4
-            if max_err <= tol:
-                attn_cls.forward = _fast_attn_fwd
-                attn_cls._baffle_fast_patched = True
-                report["attnPatched"] = True
-                report["attnBackend"] = "flash_attn_swa" if _fa_func is not None else (
-                    f"chunked_sdpa_swa(full_gqa={full_gqa_ok},mode={swa_mode})"
-                )
-                report["attnMaxDiff"] = round(max_err, 6)
-            else:
-                report["attnSkippedReason"] = f"parity_diff={max_err:.5f}>{tol}"
-        except Exception as parity_err:
-            causal_lm.zero_grad(set_to_none=True)
-            report["attnSkippedReason"] = str(parity_err)[:160]
-    else:
-        report["attnPatched"] = True
-        report["attnBackend"] = "already_patched"
-
-    # Right-padded SFT batch>=2 causal mask bypass (`kv_idx <= q_idx` already blocks trailing right-pad keys!)
-    ric_model_cls = ric_model.__class__
-    if not getattr(ric_model_cls, "_baffle_fast_mask_patched", False):
-        _orig_update_mask = ric_model_cls._update_causal_mask
-
-        def _fast_update_mask(self, attention_mask, input_tensor, cache_position, past_key_values):
-            if (
-                self.training
-                and getattr(self, "_baffle_sft_right_pad_fast", False)
-                and past_key_values is None
-                and (attention_mask is None or attention_mask.dim() == 2)
-            ):
-                return None
-            return _orig_update_mask(self, attention_mask, input_tensor, cache_position, past_key_values)
-
-        ric_model_cls._update_causal_mask = _fast_update_mask
-        ric_model_cls._baffle_fast_mask_patched = True
-
-    # Masked-token-only `lm_head` + 2048-chunked checkpointed FP32 cross-entropy for SFT
-    causal_cls = causal_lm.__class__
-    if not getattr(causal_cls, "_baffle_masked_ce_patched", False):
-        _orig_causal_fwd = causal_cls.forward
-
-        def _fast_causal_fwd(
-            self,
-            input_ids=None,
-            attention_mask=None,
-            position_ids=None,
-            past_key_values=None,
-            inputs_embeds=None,
-            labels=None,
-            use_cache=None,
-            output_attentions=None,
-            output_hidden_states=None,
-            return_dict=None,
-            cache_position=None,
-            logits_to_keep=None,
-            num_items_in_batch=None,
-            **kwargs,
-        ):
-            keep = int(logits_to_keep) if logits_to_keep is not None and logits_to_keep > 0 else 0
-            if labels is None or not getattr(self, "_baffle_sft_masked_ce", False) or keep > 0:
-                return _orig_causal_fwd(
-                    self,
-                    input_ids=input_ids,
-                    attention_mask=attention_mask,
-                    position_ids=position_ids,
-                    past_key_values=past_key_values,
-                    inputs_embeds=inputs_embeds,
-                    labels=labels,
-                    use_cache=use_cache,
-                    output_attentions=output_attentions,
-                    output_hidden_states=output_hidden_states,
-                    return_dict=return_dict,
-                    cache_position=cache_position,
-                    logits_to_keep=logits_to_keep,
-                    num_items_in_batch=num_items_in_batch,
-                    **kwargs,
-                )
-
-            eff_return_dict = return_dict if return_dict is not None else self.config.use_return_dict
-            outputs = self.model(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                past_key_values=past_key_values,
-                inputs_embeds=inputs_embeds,
-                use_cache=use_cache,
-                output_attentions=output_attentions,
-                output_hidden_states=output_hidden_states,
-                return_dict=eff_return_dict,
-                cache_position=cache_position,
-                **kwargs,
-            )
-            hidden_states = outputs[0]
-            shift_hidden = hidden_states[..., :-1, :].reshape(-1, hidden_states.size(-1))
-            shift_labels = labels[..., 1:].to(shift_hidden.device).reshape(-1)
-            valid_mask = shift_labels.ne(-100)
-            if valid_mask.any():
-                valid_hidden = shift_hidden[valid_mask]
-                valid_labels = shift_labels[valid_mask]
-                n_valid = valid_hidden.size(0)
-                ce_chunk = 2048
-                if n_valid <= ce_chunk:
-                    c_logits = self.lm_head(valid_hidden).float()
-                    loss = F.cross_entropy(
-                        c_logits,
-                        valid_labels,
-                        reduction="sum" if num_items_in_batch is not None else "mean",
-                    )
-                else:
-                    # Sub-checkpoint each 2048-token CE chunk so long `--cot keep` completions (20k-48k tokens)
-                    # hold at most ONE `[2048, 100352]` FP32 `log_softmax` buffer (`0.77 GiB`) instead of `12-18 GiB`!
-                    use_ce_ckpt = torch.is_grad_enabled() and valid_hidden.requires_grad
-                    loss_sum = torch.zeros((), dtype=torch.float32, device=valid_hidden.device)
-                    for cs in range(0, n_valid, ce_chunk):
-                        vh_c = valid_hidden[cs : cs + ce_chunk]
-                        vl_c = valid_labels[cs : cs + ce_chunk]
-                        if use_ce_ckpt:
-                            c_loss = _torch_ckpt.checkpoint(
-                                lambda _vh, _vl=vl_c: F.cross_entropy(self.lm_head(_vh).float(), _vl, reduction="sum"),
-                                vh_c,
-                                use_reentrant=True,
-                                preserve_rng_state=False,
-                            )
-                        else:
-                            c_loss = F.cross_entropy(self.lm_head(vh_c).float(), vl_c, reduction="sum")
-                        loss_sum = loss_sum + c_loss
-                    loss = loss_sum if num_items_in_batch is not None else (loss_sum / n_valid)
-                if num_items_in_batch is not None:
-                    loss = loss / torch.as_tensor(num_items_in_batch, device=loss.device, dtype=loss.dtype)
-            else:
-                loss = (self.lm_head(shift_hidden[:1]).float().sum()) * 0.0
-
-            if not eff_return_dict:
-                return (loss, None) + outputs[1:]
-            return CausalLMOutputWithPast(
-                loss=loss,
-                logits=None,
-                past_key_values=outputs.past_key_values,
-                hidden_states=outputs.hidden_states,
-                attentions=outputs.attentions,
-            )
-
-        causal_cls.forward = _fast_causal_fwd
-        causal_cls._baffle_masked_ce_patched = True
-
-    report["maskedLmHead"] = True
-    model.zero_grad(set_to_none=True)
-    if dev.type == "cuda":
-        torch.cuda.empty_cache()
-    return report
-
-
 TASK_TIMEOUT_SEC = 86400  # Modal maximum 24h ceiling; graceful self-stop saves 15 min before any cap!
 
 
@@ -2927,15 +1108,55 @@ def compute_self_opd_reverse_kl_loss(
     return per_tok_kl.mean()
 
 
-@app.function(
-    image=train_image,
-    gpu="RTX-PRO-6000",
-    memory=98304,
-    ephemeral_disk=524288,  # 512 GiB container-local NVMe (must be on @app.function, not .with_options!)
-    volumes={"/cache": hf_vol},
-    timeout=TASK_TIMEOUT_SEC,
-)
-def run_lora_training(
+def _probe_train_runtime_env() -> tuple[str, str, bool]:
+    """Probe `(sm_tag, cuda_version, grouped_mm_ok)` in a short-lived child process BEFORE `import unsloth`
+    initializes CUDA in the training parent process.
+
+    Why a child subprocess:
+      1. Keeps zero CUDA context in the parent before `os.environ` (`UNSLOTH_MOE_BACKEND`, Triton/Inductor caches)
+         and `import unsloth` run.
+      2. If `torch._grouped_mm` raises or faults (`Xid 43` on mismatched SM/CUDA builds), the fault is isolated
+         strictly to the ephemeral child process so the parent's CUDA context stays 100% healthy and can fall back
+         to `UNSLOTH_MOE_BACKEND=native` instead of crashing `FastModel.from_pretrained`!
+    """
+    import sys as _sys_probe
+
+    probe_code = (
+        "import torch\n"
+        "p = torch.cuda.get_device_properties(0)\n"
+        "sm = f'sm{p.major}{p.minor}'\n"
+        "cu = str(torch.version.cuda or '12.8')\n"
+        "gmm_ok = True\n"
+        "if hasattr(torch, '_grouped_mm'):\n"
+        "    try:\n"
+        "        a = torch.randn((16, 64), device='cuda', dtype=torch.bfloat16)\n"
+        "        b = torch.randn((2, 64, 32), device='cuda', dtype=torch.bfloat16).transpose(-1, -2)\n"
+        "        offs = torch.tensor([8, 16], device='cuda', dtype=torch.int32)\n"
+        "        y = torch._grouped_mm(a, b, offs=offs)\n"
+        "        torch.cuda.synchronize()\n"
+        "        gmm_ok = bool(torch.isfinite(y).all().item())\n"
+        "    except Exception:\n"
+        "        gmm_ok = False\n"
+        "print(f'{sm},{cu},{int(gmm_ok)}')\n"
+    )
+    res = subprocess.run([_sys_probe.executable, "-c", probe_code], capture_output=True, text=True, check=False)
+    if res.returncode == 0 and res.stdout.strip():
+        parts = res.stdout.strip().split("\n")[-1].split(",")
+        if len(parts) >= 3:
+            return parts[0].strip() or "sm100", parts[1].strip() or "12.8", parts[2].strip() == "1"
+    # If the child exited non-zero (e.g. `Xid 43` inside `_grouped_mm`), probe SM/CUDA properties alone without `_grouped_mm`.
+    _, sm_fallback, _ = probe_gpu_cluster(1)
+    cu_res = subprocess.run(
+        [_sys_probe.executable, "-c", "import torch; print(torch.version.cuda or '12.8')"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    cu_ver = cu_res.stdout.strip().split("\n")[-1].strip() if (cu_res.returncode == 0 and cu_res.stdout.strip()) else "12.8"
+    return sm_fallback, cu_ver, False
+
+
+def _run_lora_training_impl(
     job_id: str,
     base_model: str,
     sft_jsonl: str | bytes,
@@ -2985,34 +1206,6 @@ def run_lora_training(
     opd_max_new_tokens: int = 512,
     opd_lr: float = 0.0,
 ) -> dict:
-    # CRITICAL for Looped-MoE (`Inkling-2-Mini`) on large-VRAM GPUs (`B200` 180 GiB):
-    # Unsloth's `auto_fit.py` assumes stored layers == executed layers (24), undercounting Inkling's
-    # 3x recurrent middle-layer activation footprint (`48` work layers) by 2x and pinning 150 GiB of
-    # dequantized MoE experts + uncompressed activations until `nf4_dequant_triton` OOMs at 177 GiB!
-    # Setting `expandable_segments:True` + capping `UNSLOTH_GC_KEEP_LAYERS=0` BEFORE importing `unsloth`
-    # keeps peak VRAM cleanly at ~55-75 GiB on BOTH `RTX-PRO-6000` AND `B200`!
-    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
-    os.environ.setdefault("UNSLOTH_GC_KEEP_LAYERS", "0")
-    os.environ.setdefault("UNSLOTH_DEQUANT_CACHE_MB", "4096")
-    # CRITICAL (`PC-5` live findings on `4xB200` `DeepSeek-V4.1-Flash-1214`):
-    #   1. `import unsloth` MUST run so `unsloth_zoo` registers `CONFIG_MAPPING["deepseek_v41"]`
-    #      (`DeepseekV41ForCausalLM` + `DeepseekV41Compressor`) and multi-GPU FP8/MXFP4 Triton `grouped_mm` kernels!
-    #   2. Unsloth's lazy `UNSLOTH_MOE_GROUPED_MM_PROBE` MUST be disabled (`=0`, locking `UNSLOTH_MOE_BACKEND=grouped_mm`)
-    #      BEFORE `import unsloth`! Otherwise on Step 1's checkpointed forward, the probe runs an inner `.backward()`
-    #      inside `torch.utils.checkpoint`, catches `_StopRecomputationError`, saves 3 extra probe tensors (`286` vs `283`),
-    #      and crashes micro-step 0 backward with `torch.utils.checkpoint.CheckpointError`!
-    os.environ.setdefault("UNSLOTH_MOE_GROUPED_MM_PROBE", "0")
-    os.environ.setdefault("UNSLOTH_MOE_BACKEND", "grouped_mm")
-    skip_unsloth = False
-
-    import unsloth  # noqa: F401 — MUST be imported before transformers/trl/peft for Unsloth kernels & deepseek_v41 registration!
-    from unsloth import FastModel
-    from unsloth.chat_templates import train_on_responses_only
-    import torch
-    from datasets import Dataset
-    from transformers import TrainerCallback
-    from trl import DPOConfig, DPOTrainer, SFTConfig, SFTTrainer
-
     t0 = time.monotonic()
     hf_vol.reload()
 
@@ -3022,10 +1215,51 @@ def run_lora_training(
     except Exception:
         pass
 
-    train_jit_tar = Path("/cache/unsloth_jit_caches.tar")
+    # 1. Probe SM arch (`sm100` B200 vs `sm103` B300) + CUDA toolkit + `torch._grouped_mm` health in an
+    #    isolated child subprocess BEFORE extracting Triton/Inductor JIT caches or importing `unsloth`!
+    #    Never extract unpartitioned legacy `/cache/unsloth_jit_caches.tar` onto `sm103` (`B300`), which
+    #    contains `sm100` (`B200`) Triton MoE cubins that trigger `Xid 43` (`cudaErrorLaunchFailure`)!
+    sm_tag, torch_cuda_ver, grouped_mm_ok = _probe_train_runtime_env()
+    train_jit_tar = resolve_train_jit_tar_path(torch_cuda_ver, sm_tag)
     train_jit_dirs = ["/root/.triton", "/tmp/torchinductor_root"]
     if train_jit_tar.is_file():
         subprocess.run(["tar", "-xf", str(train_jit_tar), "-C", "/"], stderr=subprocess.DEVNULL, check=False)
+
+    # CRITICAL for Looped-MoE (`Inkling-2-Mini`) on large-VRAM GPUs (`B200` 180 GiB):
+    # Unsloth's `auto_fit.py` assumes stored layers == executed layers (24), undercounting Inkling's
+    # 3x recurrent middle-layer activation footprint (`48` work layers) by 2x and pinning 150 GiB of
+    # dequantized MoE experts + uncompressed activations until `nf4_dequant_triton` OOMs at 177 GiB!
+    # Setting `expandable_segments:True` + capping `UNSLOTH_GC_KEEP_LAYERS=0` BEFORE importing `unsloth`
+    # keeps peak VRAM cleanly at ~55-75 GiB on BOTH `RTX-PRO-6000` AND `B200`!
+    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+    os.environ.setdefault("UNSLOTH_GC_KEEP_LAYERS", "0")
+    os.environ.setdefault("UNSLOTH_DEQUANT_CACHE_MB", "4096")
+    # CRITICAL (`PC-5` live findings on `4xB200` `DeepSeek-V4.1-Flash-1214` + `sm103` `B300` guard):
+    #   1. `import unsloth` MUST run so `unsloth_zoo` registers `CONFIG_MAPPING["deepseek_v41"]`
+    #      (`DeepseekV41ForCausalLM` + `DeepseekV41Compressor`) and multi-GPU FP8/MXFP4 Triton `grouped_mm` kernels!
+    #   2. Unsloth's lazy `UNSLOTH_MOE_GROUPED_MM_PROBE` MUST be disabled (`=0`, locking `UNSLOTH_MOE_BACKEND=grouped_mm`)
+    #      BEFORE `import unsloth`! Otherwise on Step 1's checkpointed forward, the probe runs an inner `.backward()`
+    #      inside `torch.utils.checkpoint`, catches `_StopRecomputationError`, saves 3 extra probe tensors (`286` vs `283`),
+    #      and crashes micro-step 0 backward with `torch.utils.checkpoint.CheckpointError`!
+    #   3. If the isolated child `_grouped_mm` check failed on this SM/CUDA runtime, fall back to `native`
+    #      before `import unsloth` so the parent CUDA context is never poisoned by an illegal kernel launch!
+    os.environ.setdefault("UNSLOTH_MOE_GROUPED_MM_PROBE", "0")
+    if grouped_mm_ok:
+        os.environ.setdefault("UNSLOTH_MOE_BACKEND", "grouped_mm")
+    else:
+        os.environ.setdefault("UNSLOTH_MOE_BACKEND", "native")
+    # Disable Unsloth 2026.11+ auto-packing: packing merges multiple trajectories into one row,
+    # breaking 1:1 row-plan alignment (`ROW_INDEX_COLUMN`, rejected-turn span masks, and `sft_weight`).
+    os.environ.setdefault("UNSLOTH_DEFAULT_PACKING", "0")
+    skip_unsloth = False
+
+    import unsloth  # noqa: F401 — MUST be imported before transformers/trl/peft for Unsloth kernels & deepseek_v41 registration!
+    from unsloth import FastModel
+    from unsloth.chat_templates import train_on_responses_only
+    import torch
+    from datasets import Dataset
+    from transformers import TrainerCallback
+    from trl import DPOConfig, DPOTrainer, SFTConfig, SFTTrainer
 
     num_cuda_devices = max(1, torch.cuda.device_count())
     gpu_props = torch.cuda.get_device_properties(0)
@@ -3135,7 +1369,7 @@ def run_lora_training(
     if merge_only:
         resume_adapter = True
         merge_16bit = True
-    sft_rows = _unpack_jsonl_arg(sft_jsonl) if not (merge_only or dpo_only or inspect_only) else []
+    sft_rows = _unpack_jsonl_arg(sft_jsonl) if not (merge_only or dpo_only) else []
     if sft_rows and (include_tags or exclude_tags):
         eff_rep = min(0.85, max(0.0, float(replay_ratio or 0.0)))
         if include_tags and eff_rep > 0.0:
@@ -3918,8 +2152,30 @@ def run_lora_training(
             or cfg_obj
         )
         eff_layer_types = getattr(cfg_obj, "layer_types", None) or getattr(text_cfg_obj, "layer_types", None)
+        sft_preflight: dict[str, Any] | None = None
+        if sft_rows:
+            sft_preflight = preflight_sft_rows(
+                prepare_sft_rows(
+                    sft_rows,
+                    tokenizer=tokenizer,
+                    family_spec=family_spec,
+                    cot_mode=cot_mode,
+                    max_seq_length=max_seq_length,
+                    reasoning_effort=eff_reasoning_effort,
+                ),
+                tokenizer=tokenizer,
+                family_spec=family_spec,
+                cot_mode=cot_mode,
+                max_seq_length=max_seq_length,
+            )
+            _record_ev({"event": "stage", "stage": "sft_preflight", "job_id": job_id, **sft_preflight})
+            if not sft_preflight["ok"]:
+                raise SftMaskError(f"SFT preflight failed: {sft_preflight['problem']}")
+        else:
+            _record_ev({"event": "stage", "stage": "sft_preflight_skipped", "job_id": job_id, "reason": "no SFT rows supplied"})
         inspect_meta = {
             "mode": "inspect_only",
+            "sftPreflight": sft_preflight,
             "jobId": job_id,
             "baseModel": base_model,
             "family": family_spec.family,
@@ -4285,124 +2541,46 @@ def run_lora_training(
                 )
             return control
 
-    uses_sovereign_jinja = bool(
-        family_spec.inject_sovereign_chatml or getattr(family_spec, "use_sovereign_template_on_lora", False)
-    )
-
-    use_native_reasoning_field = (
-        bool(getattr(family_spec, "uses_native_reasoning_field", False) or family_spec.family == "deepseek_frontier")
-        and not uses_sovereign_jinja
-    )
-
     def _render_chat(
         messages: list[dict],
         add_gen: bool = False,
         extra_tpl_kwargs: dict[str, Any] | None = None,
     ) -> str:
-        norm_extra = normalize_harness_template_kwargs(extra_tpl_kwargs)
-        uses_baffle_native_jinja = uses_sovereign_jinja or use_native_reasoning_field
-        eff_msgs = messages if uses_baffle_native_jinja else apply_harness_mode_to_messages(messages, norm_extra)
-        tpl_kwargs: dict[str, Any] = {"tokenize": False, "add_generation_prompt": add_gen}
-        if family_spec.supports_reasoning_effort_kwarg:
-            row_re = (
-                extra_tpl_kwargs.get("reasoning_effort")
-                if isinstance(extra_tpl_kwargs, dict) and extra_tpl_kwargs.get("reasoning_effort") is not None
-                else eff_reasoning_effort
-            )
-            tpl_kwargs["reasoning_effort"] = row_re
-        if uses_sovereign_jinja and norm_extra:
-            tpl_kwargs.update(norm_extra)
-        elif use_native_reasoning_field:
-            if norm_extra:
-                tpl_kwargs.update(norm_extra)
-        else:
-            if family_spec.supports_enable_thinking_kwarg and "enable_thinking" in norm_extra:
-                tpl_kwargs["enable_thinking"] = norm_extra["enable_thinking"]
-        return tokenizer.apply_chat_template(eff_msgs, **tpl_kwargs)
+        return render_training_chat(
+            tokenizer,
+            family_spec,
+            messages,
+            reasoning_effort=eff_reasoning_effort,
+            add_gen=add_gen,
+            extra_tpl_kwargs=extra_tpl_kwargs,
+        )
 
-    supports_think_kw = bool(
-        family_spec.supports_enable_thinking_kwarg
-        or family_spec.inject_sovereign_chatml
-        or getattr(family_spec, "use_sovereign_template_on_lora", False)
-    )
-    pad_cotless_sft = bool(str(cot_mode or "strip").lower() == "keep" and supports_think_kw)
-    # Detect if `tokenizer(text, add_special_tokens=True)` prepends a duplicate BOS onto template-rendered strings
-    # that already start with `tokenizer.bos_token` (which Unsloth normally strips; handle natively when `skip_unsloth=True`!).
-    _strip_leading_bos = ""
-    if skip_unsloth:
-        _cand_bos = getattr(tokenizer, "bos_token", None)
-        if isinstance(_cand_bos, str) and _cand_bos:
-            try:
-                _probe_ids = tokenizer.encode(_cand_bos + "x", add_special_tokens=True)
-                if len(_probe_ids) >= 2 and _probe_ids[0] == _probe_ids[1]:
-                    _strip_leading_bos = _cand_bos
-            except Exception:
-                _strip_leading_bos = ""
-
-    formatted_texts: list[dict[str, str]] = []
-    padded_empty_think_flags: list[bool] = []
-    compacted_sft_rows_count = 0
-    dropped_overlong_sft_rows = 0
+    prepared_sft = None
     if sft_rows:
-        kept_sft_rows: list[dict[str, Any]] = []
-        for r in sft_rows:
-            comp_msgs, did_comp, fits_ctx = _compact_sft_messages_to_fit_context(
-                r.get("messages") or [],
-                max_seq_length=max_seq_length,
-            )
-            if not fits_ctx and len(sft_rows) > 8:
-                # Never right-truncate a multi-turn trajectory mid-exploration (slicing off the final winning patch
-                # & prose conclusion turn trains infinite exploration loops!).
-                dropped_overlong_sft_rows += 1
-                continue
-            if did_comp:
-                compacted_sft_rows_count += 1
-                r = {**r, "messages": comp_msgs}
-            kept_sft_rows.append(r)
-
-            r_kw = r.get("chat_template_kwargs") or {}
-            force_zero_cot_prefill = bool(supports_think_kw and (r_kw.get("enable_thinking") is False))
-            row_allow_pad = pad_cotless_sft and not force_zero_cot_prefill
-            proj_msgs = _apply_cot_mode_to_messages(
-                r["messages"],
-                cot_mode,
-                pad_missing_cot=row_allow_pad,
-                force_empty_think=force_zero_cot_prefill,
-                native_reasoning_field=use_native_reasoning_field,
-                family_name=family_spec.family,
-            )
-            last_proj_asst = next((m for m in reversed(proj_msgs) if m.get("role") == "assistant"), None)
-            did_pad_empty_think = bool(
-                (row_allow_pad or force_zero_cot_prefill)
-                and last_proj_asst is not None
-                and (
-                    str(last_proj_asst.get("content") or "").startswith("<think>\n\n</think>\n")
-                    or bool(last_proj_asst.get("empty_self_channel"))
-                )
-            )
-            padded_empty_think_flags.append(did_pad_empty_think)
-            rendered_row_txt = _render_chat(
-                proj_msgs,
-                add_gen=False,
-                extra_tpl_kwargs=r.get("chat_template_kwargs"),
-            )
-            if _strip_leading_bos and rendered_row_txt.startswith(_strip_leading_bos):
-                rendered_row_txt = rendered_row_txt[len(_strip_leading_bos) :]
-            formatted_texts.append({"text": rendered_row_txt})
-        sft_rows = kept_sft_rows
-        if compacted_sft_rows_count > 0 or dropped_overlong_sft_rows > 0:
+        prepared_sft = prepare_sft_rows(
+            sft_rows,
+            tokenizer=tokenizer,
+            family_spec=family_spec,
+            cot_mode=cot_mode,
+            max_seq_length=max_seq_length,
+            reasoning_effort=eff_reasoning_effort,
+            # Unsloth strips a duplicate BOS itself.
+            strip_leading_bos=duplicate_bos_prefix(tokenizer) if skip_unsloth else "",
+        )
+        sft_rows = prepared_sft.rows
+        if prepared_sft.compacted > 0 or prepared_sft.dropped_overlong > 0:
             _record_ev(
                 {
                     "event": "stage",
                     "stage": "sft_context_tail_guard",
                     "job_id": job_id,
                     "kept": len(sft_rows),
-                    "compacted_middle_obs": compacted_sft_rows_count,
-                    "dropped_overlong": dropped_overlong_sft_rows,
+                    "compacted_middle_obs": prepared_sft.compacted,
+                    "dropped_overlong": prepared_sft.dropped_overlong,
                     "max_seq_length": max_seq_length,
                 }
             )
-    sft_ds = Dataset.from_list(formatted_texts) if formatted_texts else None
+    sft_ds = Dataset.from_list(prepared_sft.texts) if prepared_sft else None
 
     # Compute target `max_steps` cleanly for `--add-steps N` bursts (`blenderbot` 3DGS burst style!):
     #   e.g. saved at step 300 + `--resume --add-steps 200` -> `target_sft_steps = 500`, picking up at step 301
@@ -4495,6 +2673,8 @@ def run_lora_training(
                 seed=3407,
                 report_to="none",
             )
+            if "packing" in _sft_cfg_params:
+                sft_cfg_kwargs["packing"] = False
             if skip_unsloth and "gradient_checkpointing" in _sft_cfg_params:
                 sft_cfg_kwargs["gradient_checkpointing"] = True
                 if "gradient_checkpointing_kwargs" in _sft_cfg_params:
@@ -4519,206 +2699,47 @@ def run_lora_training(
                 callbacks=[BaffleLiveTelemetryCallback("sft")],
             )
 
-            sample_rendered = formatted_texts[0]["text"] if formatted_texts else ""
-            resp_delims = detect_response_delimiters(sample_rendered, family_spec) if sample_rendered else None
-            if resp_delims:
-                # Use `sft_turn_start_response_part` (`<|eot|><|start|>assistant` on `muse_glimmer`) when present so
-                # internal `<|eom|><|start|>assistant to=user` channel switches stay inside one supervised turn span!
-                turn_start_resp = getattr(family_spec, "sft_turn_start_response_part", None)
-                eff_resp_part = (
-                    turn_start_resp
-                    if (isinstance(turn_start_resp, str) and turn_start_resp and turn_start_resp in sample_rendered)
-                    else resp_delims[1]
+            def _response_masker(tr_obj: Any, *, instruction_part: str, response_part: str) -> Any:
+                # When `sft_turn_start_response_part` is active (e.g. Muse-Glimmer `<|eot|><|start|>assistant`),
+                # Unsloth's `train_on_responses_only` re-splits at every mid-turn `<|eom|><|start|>assistant` channel
+                # boundary into 2 spans per turn (causing `span_mismatch` against `assistant_turns`!). Always use our
+                # exact `_apply_native_response_only_loss_mask` (identical to `preflight_sft_rows`) when turn-start
+                # delimiters are present.
+                has_turn_start_delim = bool(getattr(family_spec, "sft_turn_start_response_part", None))
+                if skip_unsloth or train_on_responses_only is None or has_turn_start_delim:
+                    return _apply_native_response_only_loss_mask(
+                        tr_obj,
+                        tokenizer,
+                        instruction_part=instruction_part,
+                        response_part=response_part,
+                    )
+                return train_on_responses_only(
+                    tr_obj,
+                    instruction_part=instruction_part,
+                    response_part=response_part,
                 )
-                try:
-                    if skip_unsloth or train_on_responses_only is None:
-                        tr = _apply_native_response_only_loss_mask(
-                            tr,
-                            tokenizer,
-                            instruction_part=resp_delims[0],
-                            response_part=eff_resp_part,
-                        )
-                    else:
-                        tr = train_on_responses_only(
-                            tr,
-                            instruction_part=resp_delims[0],
-                            response_part=eff_resp_part,
-                        )
-                    # Guard multi-turn `--cot keep`, Turn-2 CoW sandbox recovery turns, & truncated historical stubs:
-                    #   1. Under `cot_mode == "keep"`, `_apply_cot_mode_to_messages` strips `<think>` from historical
-                    #      assistant turns (`0 .. k-1`) to match `BaffleAgent` runtime `clear_thinking=True` KV history,
-                    #      keeping `<think>...</think>` ONLY on the final assistant turn (`k`). Leaving earlier stripped
-                    #      turns unmasked trains `P(<think>) -> 0` on 80%+ of multi-turn tokens!
-                    #   2. In ALL modes (`strip` & `keep`), mask Turn-1 broken sandbox errors (`tx-sandbox-recovery` /
-                    #      `:live_turn2`) and historical `[…large ops payload omitted...]` stubs to `-100`.
-                    row_mask_meta = [
-                        _row_requires_final_turn_only_loss_mask(
-                            r,
-                            cot_mode,
-                            native_reasoning_field=use_native_reasoning_field,
-                        )
-                        for r in sft_rows
-                    ]
-                    row_rejected_turns = [_find_rejected_assistant_turn_indices(r) for r in sft_rows]
 
-                    # Collect atomic turn-closing boundary token IDs (`<|im_end|>`, `<|eot|>`, etc.) so accidental
-                    # `AddedToken` collisions inside prose/code are masked (`labels = -100`) everywhere EXCEPT
-                    # the genuine turn-closing boundary at the end of a span!
-                    _unk_tid = getattr(tokenizer, "unk_token_id", None)
-                    _boundary_tids: set[int] = set()
-                    for _btok in (
-                        "<|im_end|>",
-                        "<|im_start|>",
-                        "<|endoftext|>",
-                        "<｜end▁of▁sentence｜>",
-                        "<｜User｜>",
-                        "<｜Assistant｜>",
-                        "<｜System｜>",
-                        *(getattr(family_spec, "atomic_boundary_tokens", ()) or ()),
-                    ):
-                        try:
-                            _bid = tokenizer.convert_tokens_to_ids(_btok)
-                            if isinstance(_bid, int) and _bid >= 0 and _bid != _unk_tid:
-                                _boundary_tids.add(_bid)
-                        except Exception:
-                            pass
-
-                    # On `deepseek_frontier` (`baffle_deepseek_v41.jinja`), `add_generation_prompt=True` already
-                    # prefills `<｜Assistant｜><think>` (`:think`) or `<｜Assistant｜></think>` (`:nocot`), whereas
-                    # `train_on_responses_only(..., response_part="<｜Assistant｜>")` starts supervising at `<think>` / `</think>`.
-                    # Masking that single prompt-prefilled tag token aligns Token 0 of SFT gradient with Token 0 of vLLM decode!
-                    _prefilled_think_tag_tids: set[int] = set()
-                    if family_spec.family == "deepseek_frontier" and use_native_reasoning_field:
-                        for _ttok in ("<think>", "</think>"):
-                            try:
-                                _tid = tokenizer.convert_tokens_to_ids(_ttok)
-                                if isinstance(_tid, int) and _tid >= 0 and _tid != _unk_tid:
-                                    _prefilled_think_tag_tids.add(_tid)
-                            except Exception:
-                                pass
-
-                    _empty_think_prefix_len = 0
-                    if any(padded_empty_think_flags):
-                        try:
-                            _et_str = (
-                                " to=self<|message|><|eom|><|start|>assistant to=user<|message|>"
-                                if family_spec.family == "muse_glimmer"
-                                else "<think>\n\n</think>\n"
-                            )
-                            _et_ids = tokenizer.encode(_et_str, add_special_tokens=False)
-                            if isinstance(_et_ids, list) and 1 <= len(_et_ids) <= 24:
-                                _empty_think_prefix_len = len(_et_ids)
-                        except Exception:
-                            _empty_think_prefix_len = 0
-
-                    if hasattr(tr, "train_dataset") and "labels" in tr.train_dataset.column_names and (
-                        any(flag for flag, _ in row_mask_meta)
-                        or any(bool(s) for s in row_rejected_turns)
-                        or _boundary_tids
-                        or _empty_think_prefix_len > 0
-                        or _prefilled_think_tag_tids
-                    ):
-                        def _mask_prior_and_interior_eos(example: dict[str, Any], idx: int) -> dict[str, Any]:
-                            lbls = list(example["labels"])
-                            spans: list[tuple[int, int]] = []
-                            in_span = False
-                            s0 = 0
-                            for pos, val in enumerate(lbls):
-                                if val != -100 and not in_span:
-                                    in_span = True
-                                    s0 = pos
-                                elif val == -100 and in_span:
-                                    in_span = False
-                                    spans.append((s0, pos))
-                            if in_span:
-                                spans.append((s0, len(lbls)))
-                            # 0. Mask template-prefilled `<think>` / `</think>` at `sp_start` on `deepseek_frontier`
-                            if _prefilled_think_tag_tids:
-                                for sp_start, sp_end in spans:
-                                    if (sp_end - sp_start) >= 2 and lbls[sp_start] in _prefilled_think_tag_tids:
-                                        lbls[sp_start] = -100
-                            # 1. Mask accidental interior `<|im_end|>` / `<|im_start|>` tokens strictly inside a span
-                            #    (keep the final 2 tokens of each span untouched so real turn-ending `<|im_end|>\n` stays supervised!)
-                            if _boundary_tids:
-                                for sp_start, sp_end in spans:
-                                    for p_i in range(sp_start, max(sp_start, sp_end - 2)):
-                                        if lbls[p_i] in _boundary_tids:
-                                            lbls[p_i] = -100
-                            # 2. Mask earlier stripped assistant turns under `--cot keep` (never producing all -100 -> NaN!)
-                            if idx < len(row_mask_meta) and row_mask_meta[idx][0] and len(spans) >= 2:
-                                last_start = spans[-1][0]
-                                lbls = [-100] * last_start + lbls[last_start:]
-                            # 2b. On full-episode multi-turn rows (`needs_final_only=False`), mask any intermediate
-                            #     assistant span (`0 .. len(spans)-2`) that triggered `BATCH REJECTED` / `[PROTOCOL_ERROR]`!
-                            elif idx < len(row_rejected_turns) and row_rejected_turns[idx] and len(spans) >= 2:
-                                bad_set = row_rejected_turns[idx]
-                                for sp_idx in range(len(spans) - 1):
-                                    if sp_idx in bad_set:
-                                        b0, b1 = spans[sp_idx]
-                                        for p_b in range(b0, b1):
-                                            lbls[p_b] = -100
-                            # 3. On CoT-less harvested `davai` rows padded with `<think>\n\n</think>\n`, mask those
-                            #    tag tokens (`-100`) so only the post-`</think>` body (`da_ops` / prose) gets gradient!
-                            if (
-                                _empty_think_prefix_len > 0
-                                and idx < len(padded_empty_think_flags)
-                                and padded_empty_think_flags[idx]
-                                and spans
-                            ):
-                                f_start, f_end = spans[-1]
-                                if (f_end - f_start) >= (_empty_think_prefix_len + 2):
-                                    for p_j in range(f_start, f_start + _empty_think_prefix_len):
-                                        lbls[p_j] = -100
-                            example["labels"] = lbls
-                            return example
-
-                        tr.train_dataset = tr.train_dataset.map(_mask_prior_and_interior_eos, with_indices=True)
-
-                    # 4. Install SFT per-row turn-mass (`1/sqrt(K)`) + marginality NLL saturation (`min_ce_margin=0.18` on
-                    #    RL-calibrated instruct checkpoints; `0.0` on blank-slate pretrain bases) so 15-turn already-solved
-                    #    trajectories cannot drown out concise 1-turn RFT & stop-convergence examples!
-                    sft_row_weights = [
-                        _compute_sft_row_marginal_weight(
-                            r,
-                            needs_final_only=row_mask_meta[ri][0] if ri < len(row_mask_meta) else False,
-                            rejected_turn_count=len(row_rejected_turns[ri]) if ri < len(row_rejected_turns) else 0,
-                        )
-                        for ri, r in enumerate(sft_rows)
-                    ]
-                    eff_sft_min_ce = 0.0 if family_spec.inject_sovereign_chatml else 0.18
-                    _install_weighted_marginal_sft_loss(
-                        tr,
-                        sft_row_weights,
-                        min_ce_margin=eff_sft_min_ce,
-                    )
-                except Exception as mask_err:
-                    _record_ev(
-                        {
-                            "event": "stage",
-                            "stage": "response_loss_mask_fallback",
-                            "job_id": job_id,
-                            "reason": str(mask_err)[:160],
-                        }
-                    )
+            try:
+                tr, mask_report = install_sft_masks_and_weights(
+                    tr,
+                    prepared=prepared_sft,
+                    tokenizer=tokenizer,
+                    family_spec=family_spec,
+                    cot_mode=cot_mode,
+                    max_seq_length=max_seq_length,
+                    response_masker=_response_masker,
+                )
+            except Exception as mask_err:
                 _record_ev(
                     {
                         "event": "stage",
-                        "stage": "response_loss_mask_enabled",
+                        "stage": "response_loss_mask_failed",
                         "job_id": job_id,
-                        "instruction_part": resp_delims[0],
-                        "response_part": resp_delims[1],
-                        "rejected_spans_masked": sum(len(s) for s in row_rejected_turns),
+                        "reason": str(mask_err)[:400],
                     }
                 )
-            else:
-                _record_ev(
-                    {
-                        "event": "stage",
-                        "stage": "response_loss_mask_skipped",
-                        "job_id": job_id,
-                        "reason": "chat template delimiters not matched in rendered sample",
-                    }
-                )
+                raise
+            _record_ev({"event": "stage", "stage": "response_loss_mask_enabled", "job_id": job_id, **mask_report})
             return tr
 
         trainer = _build_sft_trainer(sft_batch_size, sft_grad_accum)
@@ -5725,10 +3746,231 @@ def run_lora_training(
         "costUsd": total_cost_usd,
     }
     (out_dir / "baffle_forge_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    _jit_stop.set()
     _safe_tar_pack(train_jit_tar, train_jit_dirs)
     hf_vol.commit()
     _record_ev({"event": "done", **meta})
     return meta
+
+
+@app.function(
+    image=train_image,
+    gpu="RTX-PRO-6000",
+    memory=98304,
+    ephemeral_disk=524288,  # 512 GiB container-local NVMe (must be on @app.function, not .with_options!)
+    volumes={"/cache": hf_vol},
+    timeout=TASK_TIMEOUT_SEC,
+)
+def run_lora_training(
+    job_id: str,
+    base_model: str,
+    sft_jsonl: str | bytes,
+    dpo_jsonl: str | bytes = b"",
+    adapter_name: str = "inkling2_26b_bf_ops_v1",
+    lora_rank: int = 16,
+    max_seq_length: int = 8192,
+    num_epochs: int = 1,
+    max_steps: int = -1,
+    add_steps: int = 0,
+    dpo_only: bool = False,
+    merge_only: bool = False,
+    sft_only_backup: bool = False,
+    from_adapter: str = "",
+    merged_name: str = "",
+    learning_rate: float = 1e-4,
+    dpo_beta: float = 0.35,
+    dpo_lr: float = 2e-6,
+    dpo_max_margin: float = 1.5,
+    dpo_loss_type: str = "robust",
+    dpo_label_smoothing: float = 0.1,
+    dpo_rpo_alpha: float = 0.1,
+    dpo_steps: int = 0,
+    no_hesitant_dpo: bool = False,
+    reasoning_effort: str = "",
+    load_in_4bit_mode: str = "auto",
+    inspect_only: bool = False,
+    resume_adapter: bool = False,
+    merge_16bit: bool = False,
+    export_gguf: str = "",
+    push_to_hub: str = "",
+    hf_token: str = "",
+    gpu_spec: str = "RTX-PRO-6000",
+    cached_repos: dict | None = None,
+    probe_every: int = 0,
+    probe_prompts: int = 4,
+    probe_max_tokens: int = 256,
+    include_tags: str = "",
+    exclude_tags: str = "",
+    replay_ratio: float = 0.0,
+    cot_mode: str = "strip",
+    grad_accum: int = 0,
+    opd_self: bool = False,
+    opd_only: bool = False,
+    opd_steps: int = 0,
+    opd_topk: int = 64,
+    opd_max_new_tokens: int = 512,
+    opd_lr: float = 0.0,
+) -> dict:
+    return _run_lora_training_impl(
+        job_id=job_id,
+        base_model=base_model,
+        sft_jsonl=sft_jsonl,
+        dpo_jsonl=dpo_jsonl,
+        adapter_name=adapter_name,
+        lora_rank=lora_rank,
+        max_seq_length=max_seq_length,
+        num_epochs=num_epochs,
+        max_steps=max_steps,
+        add_steps=add_steps,
+        dpo_only=dpo_only,
+        merge_only=merge_only,
+        sft_only_backup=sft_only_backup,
+        from_adapter=from_adapter,
+        merged_name=merged_name,
+        learning_rate=learning_rate,
+        dpo_beta=dpo_beta,
+        dpo_lr=dpo_lr,
+        dpo_max_margin=dpo_max_margin,
+        dpo_loss_type=dpo_loss_type,
+        dpo_label_smoothing=dpo_label_smoothing,
+        dpo_rpo_alpha=dpo_rpo_alpha,
+        dpo_steps=dpo_steps,
+        no_hesitant_dpo=no_hesitant_dpo,
+        reasoning_effort=reasoning_effort,
+        load_in_4bit_mode=load_in_4bit_mode,
+        inspect_only=inspect_only,
+        resume_adapter=resume_adapter,
+        merge_16bit=merge_16bit,
+        export_gguf=export_gguf,
+        push_to_hub=push_to_hub,
+        hf_token=hf_token,
+        gpu_spec=gpu_spec,
+        cached_repos=cached_repos,
+        probe_every=probe_every,
+        probe_prompts=probe_prompts,
+        probe_max_tokens=probe_max_tokens,
+        include_tags=include_tags,
+        exclude_tags=exclude_tags,
+        replay_ratio=replay_ratio,
+        cot_mode=cot_mode,
+        grad_accum=grad_accum,
+        opd_self=opd_self,
+        opd_only=opd_only,
+        opd_steps=opd_steps,
+        opd_topk=opd_topk,
+        opd_max_new_tokens=opd_max_new_tokens,
+        opd_lr=opd_lr,
+    )
+
+
+@app.function(
+    image=train_b300_image,
+    gpu="B300",
+    memory=131072,
+    ephemeral_disk=524288,  # 512 GiB container-local NVMe (must be on @app.function, not .with_options!)
+    volumes={"/cache": hf_vol},
+    timeout=TASK_TIMEOUT_SEC,
+)
+def run_lora_training_b300(
+    job_id: str,
+    base_model: str,
+    sft_jsonl: str | bytes,
+    dpo_jsonl: str | bytes = b"",
+    adapter_name: str = "inkling2_26b_bf_ops_v1",
+    lora_rank: int = 16,
+    max_seq_length: int = 8192,
+    num_epochs: int = 1,
+    max_steps: int = -1,
+    add_steps: int = 0,
+    dpo_only: bool = False,
+    merge_only: bool = False,
+    sft_only_backup: bool = False,
+    from_adapter: str = "",
+    merged_name: str = "",
+    learning_rate: float = 1e-4,
+    dpo_beta: float = 0.35,
+    dpo_lr: float = 2e-6,
+    dpo_max_margin: float = 1.5,
+    dpo_loss_type: str = "robust",
+    dpo_label_smoothing: float = 0.1,
+    dpo_rpo_alpha: float = 0.1,
+    dpo_steps: int = 0,
+    no_hesitant_dpo: bool = False,
+    reasoning_effort: str = "",
+    load_in_4bit_mode: str = "auto",
+    inspect_only: bool = False,
+    resume_adapter: bool = False,
+    merge_16bit: bool = False,
+    export_gguf: str = "",
+    push_to_hub: str = "",
+    hf_token: str = "",
+    gpu_spec: str = "B300",
+    cached_repos: dict | None = None,
+    probe_every: int = 0,
+    probe_prompts: int = 4,
+    probe_max_tokens: int = 256,
+    include_tags: str = "",
+    exclude_tags: str = "",
+    replay_ratio: float = 0.0,
+    cot_mode: str = "strip",
+    grad_accum: int = 0,
+    opd_self: bool = False,
+    opd_only: bool = False,
+    opd_steps: int = 0,
+    opd_topk: int = 64,
+    opd_max_new_tokens: int = 512,
+    opd_lr: float = 0.0,
+) -> dict:
+    return _run_lora_training_impl(
+        job_id=job_id,
+        base_model=base_model,
+        sft_jsonl=sft_jsonl,
+        dpo_jsonl=dpo_jsonl,
+        adapter_name=adapter_name,
+        lora_rank=lora_rank,
+        max_seq_length=max_seq_length,
+        num_epochs=num_epochs,
+        max_steps=max_steps,
+        add_steps=add_steps,
+        dpo_only=dpo_only,
+        merge_only=merge_only,
+        sft_only_backup=sft_only_backup,
+        from_adapter=from_adapter,
+        merged_name=merged_name,
+        learning_rate=learning_rate,
+        dpo_beta=dpo_beta,
+        dpo_lr=dpo_lr,
+        dpo_max_margin=dpo_max_margin,
+        dpo_loss_type=dpo_loss_type,
+        dpo_label_smoothing=dpo_label_smoothing,
+        dpo_rpo_alpha=dpo_rpo_alpha,
+        dpo_steps=dpo_steps,
+        no_hesitant_dpo=no_hesitant_dpo,
+        reasoning_effort=reasoning_effort,
+        load_in_4bit_mode=load_in_4bit_mode,
+        inspect_only=inspect_only,
+        resume_adapter=resume_adapter,
+        merge_16bit=merge_16bit,
+        export_gguf=export_gguf,
+        push_to_hub=push_to_hub,
+        hf_token=hf_token,
+        gpu_spec=gpu_spec,
+        cached_repos=cached_repos,
+        probe_every=probe_every,
+        probe_prompts=probe_prompts,
+        probe_max_tokens=probe_max_tokens,
+        include_tags=include_tags,
+        exclude_tags=exclude_tags,
+        replay_ratio=replay_ratio,
+        cot_mode=cot_mode,
+        grad_accum=grad_accum,
+        opd_self=opd_self,
+        opd_only=opd_only,
+        opd_steps=opd_steps,
+        opd_topk=opd_topk,
+        opd_max_new_tokens=opd_max_new_tokens,
+        opd_lr=opd_lr,
+    )
 
 
 @app.local_entrypoint()
@@ -5987,6 +4229,10 @@ def main(
     if merge_only or inspect_only:
         sft_gz = b""
         dpo_gz = b""
+        if inspect_only and not dpo_only and sft_file and Path(sft_file).is_file():
+            sample = _read_maybe_slice(sft_file, PREFLIGHT_MAX_ROWS, stride_across_file=True)
+            sft_gz = gzip.compress(sample, compresslevel=6)
+            sft_arg = sft_gz
     else:
         sft_gz = gzip.compress(_read_maybe_slice(sft_file, slice_n, stride_across_file=True), compresslevel=6) if not dpo_only else b""
         dpo_gz = (
@@ -6036,7 +4282,8 @@ def main(
 
     tp_est = int(modal_gpu.split(":", 1)[1]) if ":" in modal_gpu and modal_gpu.split(":", 1)[1].isdigit() else 1
     host_mem_mib = compute_host_memory_mib(base_model, tp_est, for_training=True)
-    fn = run_lora_training.with_options(gpu=modal_gpu, memory=host_mem_mib)
+    target_train_fn = run_lora_training_b300 if _is_b300_gpu_spec(modal_gpu) else run_lora_training
+    fn = target_train_fn.with_options(gpu=modal_gpu, memory=host_mem_mib)
     res = fn.remote(
         job_id=eff_job_id,
         base_model=base_model,

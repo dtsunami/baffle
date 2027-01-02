@@ -445,6 +445,7 @@ function isBaffleObsText(txt) {
   return (
     s.includes('```bf_results') ||
     s.includes('```da_results') ||
+    s.includes('```fb_results') ||
     s.startsWith('Results of your da_ops batch') ||
     s.startsWith('Results of your bf_ops batch')
   );

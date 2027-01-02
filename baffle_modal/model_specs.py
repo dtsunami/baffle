@@ -888,6 +888,8 @@ def normalize_harness_template_kwargs(raw_kwargs: dict[str, Any] | None = None) 
 
     if isinstance(raw_kwargs.get("prefill_thinking"), str) and raw_kwargs["prefill_thinking"].strip():
         out["prefill_thinking"] = raw_kwargs["prefill_thinking"].strip()[:32768]
+    if "continue_thinking" in raw_kwargs and raw_kwargs["continue_thinking"] is not None:
+        out["continue_thinking"] = bool(raw_kwargs["continue_thinking"])
     if isinstance(raw_kwargs.get("prefill_assistant"), str) and len(raw_kwargs["prefill_assistant"]) > 0:
         # Preserve exact trailing whitespace/newlines on `prefill_assistant` for KV prefix-cache alignment!
         out["prefill_assistant"] = raw_kwargs["prefill_assistant"][:65536]

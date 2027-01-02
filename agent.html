@@ -545,6 +545,18 @@
           <button id="btn-phone-unlock-cancel" style="margin-top:12px">Cancel</button>
         </div>
       </div>
+      <div id="vault-secret-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.75);z-index:9999;align-items:center;justify-content:center">
+        <div style="background:var(--panel,#111827);border:1px solid var(--border,#374151);border-radius:12px;padding:20px;width:380px;max-width:92vw;">
+          <h3 id="vault-secret-title" style="margin:0 0 6px">🔒 Screen-Redacted Vault Input</h3>
+          <p id="vault-secret-desc" style="margin:0 0 12px;font-size:12.5px;color:var(--muted,#9ca3af)">Characters are hidden from screen capture and never saved to prompt history.</p>
+          <input type="password" id="vault-secret-input" autocomplete="off" spellcheck="false" placeholder="Enter secret…" style="width:100%;padding:8px 10px;margin-bottom:10px;font-family:var(--mono,monospace);" />
+          <p id="vault-secret-status" style="margin:0 0 10px;font-family:var(--mono,monospace);font-size:12px;color:var(--cyan,#22d3ee);display:none;"></p>
+          <div style="display:flex;gap:8px;justify-content:flex-end;">
+            <button id="btn-vault-secret-cancel">Cancel</button>
+            <button class="primary" id="btn-vault-secret-submit">Submit ↵</button>
+          </div>
+        </div>
+      </div>
       <!-- obf pill lives in the Settings pane -->
     </div>
     <!-- studio nav moved to the sidebar -->
@@ -960,6 +972,7 @@
             <span class="pill warn" id="pill-vault">🔒 vault</span>
             <span class="pill purple" id="pill-obf">obf:pii (0 @sym)</span>
             <span class="pill" id="pill-reveal" style="display:none">👁 reveal <span id="lbl-reveal-countdown"></span></span>
+            <button class="pill" id="btn-passphrase-unlock" title="Unlock vault via screen-redacted passphrase prompt (/vault unlock)">🔑 Unlock</button>
             <button class="pill" id="btn-phone-unlock" title="Unlock vault via phone (Face ID / passcode, 10s challenge)">📱 Unlock</button>
           </div>
           <div>
@@ -1028,6 +1041,17 @@
     ['/modal spawn 1xb200 inkling-2-mini', 'spawn Inkling-2-Mini on 1×B200'],
     ['/agentic boost 16', 'enable 16-stream KV-Forest consensus'],
     ['/agentic solo', 'single-stream agentic mode'],
+    ['/vault unlock', 'unlock vault via screen-redacted passphrase prompt'],
+    ['/vault unlock phone', 'unlock vault via 10s iPhone QR challenge'],
+    ['/vault set ', 'store @vault:<slug> via screen-redacted prompt'],
+    ['/vault bind ', 'pin @vault:<slug> browser fills to domain(s)'],
+    ['/vault list', 'list stored @vault:<slug> handles & bound origins'],
+    ['/vault lock', 'wipe unlocked vault keys from RAM'],
+    ['/sync fountain --keys', 'stream encrypted sessions, @vault secrets & API keys via Fountain-QR'],
+    ['/sync pickup', 'chirp 256-bit acoustic key & stage multi-harness fleet for Pocket'],
+    ['/sync dropoff', 'receive single-chirp re-sealed fleet archive from Pocket'],
+    ['/sync dsss-rx', 'receive encrypted keyring, API keys & encryption keys beamed from Pocket'],
+    ['/sync ingest ', 'import BF2:... armored envelope or .bfpocket air-gap bundle from Pocket'],
     ['/yolo on', 'auto-approve irreversible ops for session'],
     ['/yolo off', 'require approval on irreversible ops'],
     ['/audit', 'verify SHA-256 tamper-evident receipt chain'],
@@ -1256,6 +1280,67 @@
     renderSpinnerMount();
   }
 
+  let activeVaultSecretPrompt = null;
+  function openVaultSecretModal(spec) {
+    activeVaultSecretPrompt = spec;
+    const modal = $('vault-secret-modal');
+    const inp = $('vault-secret-input');
+    const st = $('vault-secret-status');
+    if (!modal || !inp) return;
+    $('vault-secret-title').textContent =
+      spec.kind === 'vault-set' ? `🔒 Set @vault:${spec.slug}` : `🔒 ${spec.title || 'Unlock Vault'}`;
+    $('vault-secret-desc').textContent =
+      spec.kind === 'vault-set'
+        ? `Secret value for @vault:${spec.slug} is masked from screen capture and never enters prompt history.`
+        : 'Passphrase is masked from screen capture and never enters prompt history.';
+    inp.value = '';
+    inp.placeholder = spec.kind === 'vault-set' ? 'Paste or type secret…' : 'Enter vault passphrase…';
+    st.style.display = 'none';
+    st.textContent = '';
+    modal.style.display = 'flex';
+    setTimeout(() => inp.focus(), 20);
+  }
+  function closeVaultSecretModal() {
+    const inp = $('vault-secret-input');
+    if (inp) inp.value = '';
+    const modal = $('vault-secret-modal');
+    if (modal) modal.style.display = 'none';
+    activeVaultSecretPrompt = null;
+  }
+  async function submitVaultSecretModal() {
+    const spec = activeVaultSecretPrompt;
+    const inp = $('vault-secret-input');
+    const st = $('vault-secret-status');
+    if (!spec || !inp) return;
+    const val = inp.value.trim();
+    inp.value = '';
+    if (!val) { closeVaultSecretModal(); return; }
+    st.style.display = 'block';
+    st.textContent = '⏳ Encrypting in RAM…';
+    try {
+      const r =
+        spec.kind === 'vault-set'
+          ? await api('/api/vault/set', { slug: spec.slug, secret: val })
+          : await api('/api/vault/unlock', { passphrase: val });
+      if (!r.ok) {
+        st.textContent = `✗ ${r.error || 'Vault action failed'}`;
+        return;
+      }
+      if (r.message) appendMsg('system', r.message, 'vault');
+      closeVaultSecretModal();
+      refreshState();
+    } catch (err) {
+      st.textContent = `✗ ${err?.message || err}`;
+    }
+  }
+  $('btn-passphrase-unlock')?.addEventListener('click', () => openVaultSecretModal({ kind: 'vault-unlock', title: 'Unlock Vault' }));
+  $('btn-vault-secret-cancel')?.addEventListener('click', closeVaultSecretModal);
+  $('btn-vault-secret-submit')?.addEventListener('click', submitVaultSecretModal);
+  $('vault-secret-input')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); submitVaultSecretModal(); }
+    else if (e.key === 'Escape') { e.preventDefault(); closeVaultSecretModal(); }
+  });
+
   function renderApprovals(list = []) {
     const mount = $('approvals-mount');
     if (!mount) return;
@@ -1263,14 +1348,27 @@
     mount.innerHTML = list.map((req) => {
       const op = req.hydratedPreview || req.op || {};
       const isShell = (req.op?.op || op.op) === 'shell';
+      const vd = req.vaultDisclosure || null;
+      const crossOrigin = Boolean(req.forceHumanApproval || vd?.escalatedCrossOrigin);
+      const headerColor = crossOrigin ? '#f87171' : '#fcd34d';
+      const headerText = crossOrigin
+        ? `▲ Cross-Origin Vault Secret Disclosure Approval [${escHtml(req.op?.op || op.op || 'op')}]`
+        : `▲ Irreversible Op Approval Required [${escHtml(req.op?.op || op.op || 'op')}]`;
+      const vdBanner = vd
+        ? `<div style="margin-bottom:8px;padding:6px 8px;border-radius:6px;background:rgba(248,113,113,${crossOrigin ? '0.16' : '0.08'});border:1px solid ${headerColor};font-family:var(--mono);font-size:12px;color:${headerColor};">
+            <div>🔑 Hydrates ${escHtml((vd.slugs || []).map((s) => '@vault:' + s).join(', '))} → ${escHtml(vd.targetOrigin || '')}${crossOrigin ? ' (UNBOUND / MISMATCHED ORIGIN)' : ''}</div>
+            ${(vd.reasons || []).map((reason) => `<div style="color:var(--muted);margin-top:2px;">↳ ${escHtml(reason)}</div>`).join('')}
+          </div>`
+        : '';
       return `<div class="approval-card" data-aid="${escHtml(req.id)}">
-        <div style="font-weight:700;color:#fcd34d;margin-bottom:6px;">▲ Irreversible Op Approval Required [${escHtml(req.op?.op || op.op || 'op')}]</div>
+        <div style="font-weight:700;color:${headerColor};margin-bottom:6px;">${headerText}</div>
+        ${vdBanner}
         ${isShell
           ? `<input type="text" id="edit-cmd-${escHtml(req.id)}" value="${escHtml(op.cmd || '')}" style="width:100%;margin-bottom:8px;padding:7px;" />`
           : `<pre>${escHtml(JSON.stringify(op, null, 2))}</pre>`}
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button class="ok" data-approve="1" data-allow="1" data-yolo="0">✓ Approve &amp; Run</button>
-          <button class="warn" data-approve="1" data-allow="1" data-yolo="1">⚡ Approve + Enable YOLO</button>
+          ${crossOrigin ? '' : '<button class="warn" data-approve="1" data-allow="1" data-yolo="1">⚡ Approve + Enable YOLO</button>'}
           <button class="danger" data-approve="1" data-allow="0" data-yolo="0">✗ Deny</button>
         </div>
       </div>`;
@@ -2055,8 +2153,9 @@
           mbRender(mbModal, mbQueue);
         }
         if (r.tabTitle) applySessionTitle(r.sessionName || '', r.tabTitle);
+        if (r.promptSecret) openVaultSecretModal(r.promptSecret);
         if (r.commandOutput !== undefined) {
-          if (r.commandOutput) appendMsg('system', r.commandOutput, 'slash');
+          if (r.commandOutput && !r.promptSecret) appendMsg('system', r.commandOutput, 'slash');
           if (!lastState?.busy) setBusySpinner(false);
         } else if (!r.ok && r.error) {
           setBusySpinner(false);

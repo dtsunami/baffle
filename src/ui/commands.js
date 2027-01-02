@@ -12,12 +12,78 @@ import { handleModelForgeModalCommand } from './commands/model_forge.js';
 import { handleVoiceModemCommand } from './commands/voice_modem.js';
 import { handleCanaryCommand } from './commands/canary_deception.js';
 import { handleTwoFactorCommand } from './commands/two_factor.js';
+import { handleWalkingJournalCommand } from './commands/walking_journal.js';
 import { handleSyncSlashCommand } from '../channels/modem/coupler_workflow.js';
 
+/**
+ * Return true when a slash command carries (or prompts for) a passphrase, API key, PSK, or TOTP seed
+ * that must NEVER enter persistent `history.jsonl`, composer up-arrow history, or unredacted Web/TUI logs.
+ */
+export function isSensitiveSlashCommand(rawLine) {
+  const s = String(rawLine || '').trim();
+  if (!s.startsWith('/')) return false;
+  return /^\/(?:vault\s+(?:unlock|set)|modal\s+hf-token|keys?\s+|sip\s+setup\s+(?:api|manual)|(?:2fa|totp)\s+add|rendezvous\s+(?:init|join)\s+\S|sync\s+(?:pickup|dropoff|fountain|dsss-tx|css-tx|dsss-rx|css-rx|ingest)\s+\S)/i.test(
+    s,
+  );
+}
+
+/**
+ * Redact secret/passphrase arguments from slash commands before echoing to Web/TUI scrollback or logs.
+ */
+export function redactSensitiveSlashCommand(rawLine) {
+  const raw = String(rawLine ?? '');
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('/')) return raw;
+
+  // `/vault unlock <passphrase>` (preserve bare `/vault unlock` and `/vault unlock phone`)
+  const vaultUnlock = /^(\/vault\s+unlock)(?:\s+([\s\S]+))?$/i.exec(trimmed);
+  if (vaultUnlock) {
+    const arg = (vaultUnlock[2] || '').trim();
+    if (!arg || arg.toLowerCase() === 'phone') return trimmed;
+    return `${vaultUnlock[1]} [REDACTED]`;
+  }
+
+  // `/vault set <slug> <secret>`
+  const vaultSet = /^(\/vault\s+set\s+\S+)\s+[\s\S]+$/i.exec(trimmed);
+  if (vaultSet) return `${vaultSet[1]} [REDACTED]`;
+
+  // `/modal hf-token <token>`
+  const hfTok = /^(\/modal\s+hf-token)\s+[\s\S]+$/i.exec(trimmed);
+  if (hfTok) return `${hfTok[1]} [REDACTED]`;
+
+  // `/key <provider> <secret>` or `/keys [set] <provider> <secret>`
+  const keySet = /^(\/keys?(?:\s+set)?\s+\S+)\s+[\s\S]+$/i.exec(trimmed);
+  if (keySet) return `${keySet[1]} [REDACTED]`;
+
+  // `/sip setup api <email> <api_password> [cell]` or `/sip setup manual <server> <user> <password>`
+  const sipApi = /^(\/sip\s+setup\s+api\s+\S+)\s+\S+(\s+[\s\S]+)?$/i.exec(trimmed);
+  if (sipApi) return `${sipApi[1]} [REDACTED]${sipApi[2] || ''}`;
+  const sipManual = /^(\/sip\s+setup\s+manual\s+\S+\s+\S+)\s+[\s\S]+$/i.exec(trimmed);
+  if (sipManual) return `${sipManual[1]} [REDACTED]`;
+
+  // `/2fa add <label> <secret|otpauth>` or `/totp add <label> <secret|otpauth>`
+  const totpAdd = /^(\/(?:2fa|totp)\s+add\s+\S+)\s+[\s\S]+$/i.exec(trimmed);
+  if (totpAdd) return `${totpAdd[1]} [REDACTED]`;
+
+  // `/sync ingest <target> <psk>`
+  const syncIngest = /^(\/sync\s+(?:ingest|import)\s+\S+)\s+[\s\S]+$/i.exec(trimmed);
+  if (syncIngest) return `${syncIngest[1]} [REDACTED]`;
+
+  // `/rendezvous <init|join> <psk>` or `/sync <pickup|dropoff|fountain|dsss-tx|css-tx|dsss-rx|css-rx> [--keys] <psk>`
+  const pskCmd =
+    /^(\/(?:rendezvous\s+(?:init|join)|sync\s+(?:pickup|dropoff|fountain|dsss-tx|css-tx|dsss-rx|css-rx)(?:\s+--(?:keys|all))*))\s+(?!--)[\s\S]+$/i.exec(
+      trimmed,
+    );
+  if (pskCmd) return `${pskCmd[1]} [REDACTED]`;
+
+  return trimmed;
+}
+
 export const BAFFLE_HELP = `Baffle Slash Commands
-  /vault unlock <pass>             unlock (or initialize) Argon2id/XChaCha20 vault.enc in RAM
-  /vault set <slug> <secret>       save secret as @vault:<slug> (scrubbed everywhere!)
-  /vault list                      list stored @vault:<slug> handles
+  /vault unlock [phone]            unlock vault.enc via screen-redacted prompt (or 10s iPhone QR)
+  /vault set <slug>                save secret as @vault:<slug> via screen-redacted prompt
+  /vault bind <slug> <domain...>   pin @vault:<slug> browser fills to allowed domain(s)
+  /vault list                      list stored @vault:<slug> handles & bound origins
   /2fa [setup|add|verify|sms]      offline iPhone Pocket TOTP + Acoustic 2FA chirp + voip.ms SMS OTPs!
   /obfuscate <off|pii|full-ast>    set sentinel redaction level (or /obfuscate term <word>)
   tx <code>                        run JS in the sentinel-safe CoW tx REPL (queues if busy; Ctrl+X toggles mode)
@@ -41,7 +107,9 @@ export const BAFFLE_HELP = `Baffle Slash Commands
   /maneuver <list|run <id> <target> <proof>|runs> run Standing-Mandate anti-friction maneuvers
   /mail <status|dns <domain>|poll|complaint <tag>> catch-all statutory email & deadline tracker
   /rendezvous <init|join|verify-sas> [psk] speakerphone cell-call -> direct P2P SRTP link!
-  /sync <pickup|dropoff|fountain|pocket|dsss-tx|dsss-rx> air-gap iPhone Pocket & Fountain-QR sync
+  /journal <status|distill|check|print|printers|pocket> Walking Journal -> Top-3 laser printer & iPhone Walk app
+  /overwhelm [on|off|<text>]       shrink replies or transcripts down to 1-2 crisp sentences
+  /sync <pickup|dropoff|fountain|ingest|pocket|dsss-tx|dsss-rx|css-rx> [--keys] air-gap Pocket sync
   /modem <devices|test|send <prof> <msg>> send encrypted AFSK/BPSK/QPSK/DSSS/CSS audio burst
   $ <cmd> | sh <cmd>               run shell command directly in sandbox (Ctrl+G toggles persistent $sh mode)
   /think <off|1k..32k|auto> · /act · /nudge live <think> budget (Alt+↑/↓), act-now cut (Alt+A) & nudge
@@ -72,6 +140,7 @@ export async function handleSlashCommand(rawLine, deps) {
   try {
     if (await handleVaultAndPostureCommand(cmdLower, rest, argStr, fullDeps)) return true;
     if (await handleTwoFactorCommand(cmdLower, rest, argStr, fullDeps)) return true;
+    if (await handleWalkingJournalCommand(cmdLower, rest, argStr, fullDeps)) return true;
     if (await handleModelForgeModalCommand(cmdLower, rest, fullDeps)) return true;
     if (await handleVoiceModemCommand(cmdLower, rest, argStr, fullDeps)) return true;
     if (await handleCanaryCommand(cmdLower, rest, argStr, fullDeps)) return true;

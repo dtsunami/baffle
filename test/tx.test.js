@@ -250,7 +250,7 @@ describe('tx Copy-on-Write execution, sandbox, verification, and rollback', () =
     expect(exists('src/corrupt.js')).toBe(false);
   });
 
-  it('enforces Sandbox write jail, .bfignore, locked @vault guard, and blocks ambient Node globals', async () => {
+  it('enforces Sandbox write jail, .bfignore, live-channel @vault lock guard, literal placeholder passthrough, and blocks ambient Node globals', async () => {
     const escapeWrite = await run([{ op: 'tx', code: 'write("../outside.txt", "nope");' }]);
     expect(escapeWrite.status).toBe('plan-failed');
     expect(escapeWrite.errors[0].message).toMatch(/writes confined/);
@@ -259,12 +259,66 @@ describe('tx Copy-on-Write execution, sandbox, verification, and rollback', () =
     expect(ignoredRead.status).toBe('plan-failed');
     expect(ignoredRead.errors[0].message).toMatch(/\.bfignore/);
 
-    // Dynamically constructed `@vault:*` inside JS is still caught before disk write!
-    const lockedVault = await run([
-      { op: 'tx', code: 'write("src/v.js", "const k = " + "@" + "vault:api/key;\\n");' },
+    // 1. Live secret-consuming channel ops (`browse.fill`, `shell`, `modem.send`, etc.) MUST reject when vault is locked!
+    const lockedChannel = await run([
+      { op: 'browse.fill', target: 'Password', value: '@' + 'vault:api/key' },
     ]);
-    expect(lockedVault.status).toBe('plan-failed');
-    expect(lockedVault.errors[0].message).toMatch(/Vault is locked/);
+    expect(lockedChannel.status).toBe('plan-failed');
+    expect(lockedChannel.errors[0].message).toMatch(/Vault is locked/);
+
+    // 2. Filesystem & `tx` ops editing code/docs/regexes containing literal `@vault:*` placeholders
+    //    or `/@vault:/g` regexes succeed without false-positive vault lock errors, preserving placeholders verbatim!
+    fs.writeFileSync(
+      path.join(root, 'src', 'trainer_stub.py'),
+      'def push():\n    raise ValueError("requires HF_TOKEN or ' + '@' + 'vault:hf/token")\n',
+    );
+    const placeholderTx = await run([
+      {
+        op: 'tx',
+        code: [
+          'const hits = read("src/trainer_stub.py").match(/@vault:/g) || [];',
+          'replace("src/trainer_stub.py", "def push():", "def push_model():");',
+          'write("src/doc_stub.md", "Manage entries (`@vault:slug`) and example `@vault:prod/jwt`.\\n");',
+          'return { hits: hits.length };',
+        ].join('\n'),
+      },
+      {
+        op: 'replace',
+        path: 'src/doc_stub.md',
+        old: 'Manage entries (`@vault:slug`)',
+        new: 'Manage Argon2id entries (`@vault:slug`)',
+      },
+    ]);
+    expect(placeholderTx.status).toBe('ok');
+    expect(read('src/trainer_stub.py')).toContain('def push_model():');
+    expect(read('src/trainer_stub.py')).toContain('@' + 'vault:hf/token');
+    expect(read('src/doc_stub.md')).toContain('Manage Argon2id entries (`' + '@' + 'vault:slug`)');
+
+    // 3. Even when the vault IS unlocked and holds `hf/token`, editing an existing file that already
+    //    contains literal `@vault:hf/token` on disk preserves that placeholder instead of leaking the secret!
+    const unlockedVault = new Vault({ file: path.join(base, 'vault.enc'), fastForTests: true });
+    await unlockedVault.unlock('unlock-pass');
+    await unlockedVault.set('hf/token', 'hf_RealSecretTokenShouldNeverReplaceDocLiteral99');
+    await unlockedVault.set('deploy/fresh', 'FreshInjectedSecret123');
+    const unlockedSanitizer = new SentinelSanitizer({ level: 'pii', vault: unlockedVault });
+    const unlockedEdit = await run(
+      [
+        {
+          op: 'tx',
+          code: [
+            'replace("src/trainer_stub.py", "def push_model():", "def push_to_hub():");',
+            'write("src/injected.env", "TOKEN=@vault:deploy/fresh\\nDOC=@vault:unregistered/example\\n");',
+          ].join('\n'),
+        },
+      ],
+      { vault: unlockedVault, sanitizer: unlockedSanitizer },
+    );
+    expect(unlockedEdit.status).toBe('ok');
+    expect(read('src/trainer_stub.py')).toContain('@' + 'vault:hf/token');
+    expect(read('src/trainer_stub.py')).not.toContain('hf_RealSecretTokenShouldNeverReplaceDocLiteral99');
+    expect(read('src/injected.env')).toContain('TOKEN=FreshInjectedSecret123');
+    expect(read('src/injected.env')).toContain('DOC=' + '@' + 'vault:unregistered/example');
+    unlockedVault.wipe();
 
     const ambient = await run([
       {

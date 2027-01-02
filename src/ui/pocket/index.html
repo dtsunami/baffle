@@ -6,300 +6,655 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Baffle Pocket" />
-  <meta name="theme-color" content="#070b10" />
+  <meta name="theme-color" content="#06090e" />
   <link rel="manifest" href="/manifest.json" />
   <link rel="apple-touch-icon" href="/icon.svg" />
   <link rel="stylesheet" href="/pocket.css" />
-  <title>Baffle Pocket — Air-Gap Acoustic &amp; Fountain Keyring</title>
+  <title>Baffle Pocket — Air-Gap Keyring &amp; Session Courier</title>
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <img src="/icon.svg" alt="Baffle" />
-      <div>
-        <h1>Baffle Pocket</h1>
-        <div class="sub">Offline Spread-Spectrum &amp; Fountain Courier</div>
-      </div>
-    </div>
-    <span id="vaultBadge" class="pill locked">Vault Locked</span>
-  </header>
+  <!-- Non-blocking tactile toast -->
+  <div id="pocketToast" class="toast" role="status" aria-live="polite"></div>
 
-  <nav class="tabbar">
-    <button data-tab="tab-acoustic" class="active">Acoustic</button>
-    <button data-tab="tab-2fa">2FA Codes</button>
-    <button data-tab="tab-optical">Fountain QR</button>
-    <button data-tab="tab-vault">Vault</button>
-  </nav>
-
-  <!-- Shown automatically on iPhone if opened over plain http:// instead of https:// -->
-  <div id="iosSecureBanner" class="card" style="display:none;margin:10px 12px 0;border-color:rgba(250,204,21,0.55)">
-    <h2 style="color:#facc15"><span>iPhone Secure Context Needed (Mic, Camera &amp; Vault)</span></h2>
-    <p class="hint">
-      iOS Safari requires <code>https://</code> for raw microphone, QR camera, and WebCrypto.
-      Either tap <b>Open HTTPS Now</b> (and tap <i>Show Details &rarr; Visit This Website</i>), or install
-      <a href="/ca.crt" style="color:var(--cyan)">Local Root CA (/ca.crt)</a> once in iOS Settings for permanent offline PWA trust.
-    </p>
-    <div class="row">
-      <a id="btnOpenHttps" href="#" class="btn" style="text-align:center;text-decoration:none">Open HTTPS Now</a>
-      <a href="/ca.crt" class="btn secondary" style="text-align:center;text-decoration:none">Install iOS CA (.crt)</a>
-    </div>
-  </div>
-
-  <!-- TAB 1: ACOUSTIC SPREAD-SPECTRUM TRANSCEIVER -->
-  <section id="tab-acoustic" class="tab-pane active">
-    <div class="card">
-      <h2>
-        <span>Air-Gap Courier Status</span>
-        <span id="couplerStat" style="color:var(--green);font-size:11.5px;font-weight:700">Ready</span>
-      </h2>
-
-      <!-- Big clear live banner -->
-      <div id="statusHero" class="status-hero">
-        <div id="statusHeroIcon" class="hero-icon">●</div>
-        <div class="hero-body">
-          <div id="statusHeroTitle" class="hero-title">Ready for Pickup or Dropoff</div>
-          <div id="statusHeroSub" class="hero-sub">Step 1: Run /sync pickup on Rig A, then tap Step 1 below.</div>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <img src="/icon.svg" alt="Baffle" />
+        <div>
+          <h1>Baffle Pocket</h1>
+          <div class="sub">Air-Gap Keyring &amp; Courier</div>
         </div>
       </div>
-
-      <!-- 4-step checkmark tracker -->
-      <div class="step-grid">
-        <div id="stepHttps" class="step-chip">
-          <span class="chk">1</span>
-          <span>HTTPS &amp; Mic Ready</span>
-        </div>
-        <div id="stepPickup" class="step-chip">
-          <span class="chk">2</span>
-          <span id="stepPickupLabel">Rig A Pickup</span>
-        </div>
-        <div id="stepUpload" class="step-chip">
-          <span class="chk">3</span>
-          <span id="stepUploadLabel">Rig B Upload</span>
-        </div>
-        <div id="stepDropoff" class="step-chip">
-          <span class="chk">4</span>
-          <span id="stepDropoffLabel">Rig B Unlock</span>
-        </div>
+      <div class="topbar-pills">
+        <button id="btnPskPill" type="button" class="pill subtle" title="Configure shared Acoustic &amp; Fountain PSK">
+          PSK <span id="pskTagBadge">#----</span>
+        </button>
+        <button id="vaultBadge" type="button" class="pill locked" title="Open Pocket Vault">
+          Vault Locked
+        </button>
       </div>
+    </header>
 
-      <!-- Live countdown + mic dBFS level bar while listening -->
-      <div id="listenMeterWrap" class="meter-wrap">
-        <div class="meter-label">
-          <span id="listenMeterText">Listening…</span>
-          <span id="listenMeterDb">-100 dBFS</span>
-        </div>
-        <div class="meter-track">
-          <div id="listenMeterFill" class="meter-fill"></div>
-        </div>
+    <!-- Collapsible Shared Air-Gap PSK Drawer (syncs Acoustic + Fountain QR encryption) -->
+    <div id="pskDrawer" class="card compact-card" style="display:none">
+      <div class="section-head">
+        <span class="eyebrow">Shared Air-Gap Channel Key (PSK)</span>
+        <button id="btnClosePskDrawer" type="button" class="ghost-btn">Done</button>
       </div>
-
-      <!-- Primary responsive 1-tap action buttons -->
+      <p class="hint">
+        Seeds DSSS spread-spectrum chips and encrypts bi-directional Fountain-QR / Acoustic bundles.
+        Match <code>@vault:sync/psk</code> on your rig (default: <code>baffle-pocket-sync</code>).
+      </p>
       <div class="row">
-        <button id="btnListenRx" class="btn green">1 · Pickup from Rig A</button>
-        <button id="btnDropoffSync" class="btn purple">2 · Dropoff to Rig B</button>
+        <input id="acousticPsk" type="password" autocomplete="off" spellcheck="false" placeholder="Shared Air-Gap PSK" value="baffle-pocket-sync" />
+        <button id="btnUseVaultPsk" type="button" class="btn secondary" style="flex:0 0 auto;display:none">Use @vault:sync/psk</button>
       </div>
-      <div class="row" id="cancelListenRow" style="display:none">
-        <button id="btnCancelListen" class="btn danger">✕ Stop Listening</button>
+      <div class="row" style="margin-bottom:0">
+        <select id="acousticMode">
+          <option value="dsss">DSSS Stealth Hiss (PSK-Seeded PN Chips · LPI)</option>
+          <option value="css">CSS Audio-LoRa (Multipath Chirp Sweep)</option>
+        </select>
       </div>
-      <div class="row" id="rechirpRow" style="display:none">
-        <button id="btnRechirpKey" class="btn green">🔊 Re-Chirp 256-bit Key to Rig B</button>
+    </div>
+
+    <!-- Primary 5-Tab Bar -->
+    <nav class="tabbar" aria-label="Baffle Pocket Views">
+      <button data-tab="tab-walk" type="button">
+        <span>Walk</span>
+        <span id="badgeWalk" class="tab-count" style="display:none">0/3</span>
+      </button>
+      <button data-tab="tab-acoustic" class="active" type="button">
+        <span>Acoustic</span>
+        <span id="badgeAcoustic" class="tab-dot" style="display:none"></span>
+      </button>
+      <button data-tab="tab-optical" type="button">
+        <span>QR</span>
+      </button>
+      <button data-tab="tab-vault" type="button">
+        <span>Vault</span>
+        <span id="badgeVaultCount" class="tab-count" style="display:none">0</span>
+      </button>
+      <button data-tab="tab-2fa" type="button">
+        <span>2FA</span>
+      </button>
+    </nav>
+
+    <!-- Shown automatically on iPhone if opened over plain http:// instead of https:// -->
+    <div id="iosSecureBanner" class="card warn-card" style="display:none">
+      <h2><span>HTTPS Needed for Mic, Camera &amp; WebCrypto</span></h2>
+      <p class="hint">
+        iOS Safari requires <code>https://</code> for raw microphone DSP, QR camera, and AES-256-GCM Vault.
+        Tap <b>Open HTTPS Now</b>, or install <a href="/ca.crt" style="color:var(--cyan)">Local Root CA (/ca.crt)</a> once in iOS Settings for permanent offline trust.
+      </p>
+      <div class="row" style="margin-bottom:0">
+        <a id="btnOpenHttps" href="#" class="btn">Open HTTPS Now</a>
+        <a href="/ca.crt" class="btn secondary">Install iOS CA (.crt)</a>
+      </div>
+    </div>
+
+    <!-- ================================================================== -->
+    <!-- TAB 1: ACOUSTIC SPREAD-SPECTRUM (FLEET COUPLER + DIRECT KEYRING)   -->
+    <!-- ================================================================== -->
+    <section id="tab-acoustic" class="tab-pane active">
+      <div class="seg-control" role="tablist" aria-label="Acoustic Transfer Flow">
+        <button type="button" class="seg-btn active" data-acoustic-sub="coupler">Rig A ⇄ Rig B Coupler</button>
+        <button type="button" class="seg-btn" data-acoustic-sub="direct">Direct Keyring Audio</button>
       </div>
 
-      <div class="row" style="margin-top:4px">
-        <button id="btnSaveCarryFile" class="btn secondary" style="display:none">💾 Save .bfpocket</button>
-        <button id="btnLoadCarryFile" class="btn secondary">📂 Load .bfpocket</button>
-        <a id="btnInstallCaAcoustic" href="/ca.crt" class="btn secondary">🛡 Install iOS CA</a>
-        <input id="carryFileInput" type="file" accept=".bfpocket,application/octet-stream" style="display:none" />
-      </div>
+      <!-- SUB-FLOW 1A: WALK-ACROSS RIG A -> PHONE -> RIG B COUPLER -->
+      <div id="acousticSubCoupler" class="sub-pane active">
+        <div class="card">
+          <h2>
+            <span>Walk-Across Session Courier</span>
+            <span id="couplerStat" class="stat-tag ok">Ready</span>
+          </h2>
 
-      <details style="margin-top:8px">
-        <summary style="cursor:pointer;font-size:12px;color:var(--muted);padding:4px 0">
-          Advanced Radio Settings (DSSS / PSK / Manual Keyring Chirp) &amp; Live Log
-        </summary>
-        <div style="margin-top:8px">
-          <canvas id="spectrumCanvas" class="ring-canvas" width="260" height="180" style="height:160px;max-width:260px"></canvas>
+          <div id="statusHero" class="status-hero">
+            <div id="statusHeroIcon" class="hero-icon">●</div>
+            <div class="hero-body">
+              <div id="statusHeroTitle" class="hero-title">Ready for Pickup or Dropoff</div>
+              <div id="statusHeroSub" class="hero-sub">Run /sync pickup on Rig A, then tap Pickup below.</div>
+            </div>
+          </div>
+
+          <div class="step-grid">
+            <div id="stepHttps" class="step-chip">
+              <span class="chk">1</span>
+              <span>HTTPS &amp; Mic</span>
+            </div>
+            <div id="stepPickup" class="step-chip">
+              <span class="chk">2</span>
+              <span id="stepPickupLabel">Rig A Pickup</span>
+            </div>
+            <div id="stepUpload" class="step-chip">
+              <span class="chk">3</span>
+              <span id="stepUploadLabel">Rig B Upload</span>
+            </div>
+            <div id="stepDropoff" class="step-chip">
+              <span class="chk">4</span>
+              <span id="stepDropoffLabel">Rig B Unlock</span>
+            </div>
+          </div>
+
+          <!-- Live mic dBFS level bar while listening -->
+          <div id="listenMeterWrap" class="meter-wrap">
+            <div class="meter-label">
+              <span id="listenMeterText">Listening…</span>
+              <span id="listenMeterDb">-100 dBFS</span>
+            </div>
+            <div class="meter-track">
+              <div id="listenMeterFill" class="meter-fill"></div>
+            </div>
+          </div>
+
           <div class="row">
-            <select id="acousticMode">
-              <option value="dsss">DSSS Stealth Hiss (PSK-Seeded PN Chips)</option>
-              <option value="css">CSS Audio-LoRa (Multipath Chirp Sweep)</option>
+            <button id="btnListenRx" type="button" class="btn green">⬇ 1 · Pickup (Rig A)</button>
+            <button id="btnDropoffSync" type="button" class="btn purple">⬆ 2 · Dropoff (Rig B)</button>
+          </div>
+          <div class="row" id="cancelListenRow" style="display:none">
+            <button id="btnCancelListen" type="button" class="btn danger">✕ Stop Listening</button>
+          </div>
+          <div class="row" id="rechirpRow" style="display:none">
+            <button id="btnRechirpKey" type="button" class="btn green">🔊 Re-Chirp 256-bit Key to Rig B</button>
+          </div>
+
+          <div class="row" style="margin-bottom:0">
+            <button id="btnSaveCarryFile" type="button" class="btn secondary" style="display:none">💾 Save .bfpocket</button>
+            <button id="btnLoadCarryFile" type="button" class="btn secondary">📂 Load .bfpocket</button>
+            <a id="btnInstallCaAcoustic" href="/ca.crt" class="btn secondary">🛡 iOS CA</a>
+            <input id="carryFileInput" type="file" accept=".bfpocket,application/octet-stream" style="display:none" />
+          </div>
+        </div>
+      </div>
+
+      <!-- SUB-FLOW 1B: PURE ZERO-NETWORK ACOUSTIC KEYRING IN & OUT -->
+      <div id="acousticSubDirect" class="sub-pane">
+        <div class="card">
+          <h2>
+            <span>⬇ Receive INTO Pocket (Pure Audio)</span>
+            <span id="directRxStat" class="stat-tag">Zero-Network</span>
+          </h2>
+          <p class="hint">
+            Run <code>/sync dsss-tx --keys</code> (or <code>css-tx</code>) on your rig to beam API keys, encryption keys,
+            <code>@vault</code> secrets, and <code>@sym</code> keymaps over room air into Pocket.
+          </p>
+          <div class="row" style="margin-bottom:0">
+            <button id="btnDirectAcousticRx" type="button" class="btn green">🎙 Listen for Acoustic Bundle (11s)</button>
+            <button id="btnStopDirectRx" type="button" class="btn danger" style="display:none;flex:0 0 110px">✕ Stop</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>
+            <span>⬆ Beam OUT OF Pocket (Pure Audio)</span>
+            <span id="acousticEstBadge" class="stat-tag cyan">AES-256-GCM</span>
+          </h2>
+          <p class="hint">
+            Run <code>/sync dsss-rx</code> (or <code>css-rx</code>) on your target rig, choose which decrypted Pocket assets to include, and chirp across room air:
+          </p>
+          <div id="acousticScopeChips" class="scope-chips">
+            <button type="button" class="scope-chip active" data-scope="api">API Keys</button>
+            <button type="button" class="scope-chip active" data-scope="enc">Enc Keys</button>
+            <button type="button" class="scope-chip active" data-scope="secret">Secrets</button>
+            <button type="button" class="scope-chip active" data-scope="totp">2FA Seeds</button>
+          </div>
+          <div class="row" style="margin-bottom:0">
+            <button id="btnChirpTx" type="button" class="btn purple">🔊 Chirp Selected Keyring to Rig</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Compact Radio Diagnostics & Constellation Drawer -->
+      <details class="card diag-details">
+        <summary>
+          <span>Spread-Spectrum Monitor &amp; Radio Log</span>
+          <span id="radioModeSummary" class="mono-dim">DSSS · 16kHz</span>
+        </summary>
+        <div class="diag-body">
+          <canvas id="spectrumCanvas" class="ring-canvas" width="260" height="150" style="height:135px;max-width:250px"></canvas>
+          <div class="log-box" id="acousticLog">Ready — operates 100% offline in Airplane Mode once added to Home Screen.</div>
+        </div>
+      </details>
+    </section>
+
+    <!-- ================================================================== -->
+    <!-- TAB 2: FOUNTAIN-QR & OPTICAL AIR-GAP (RECEIVE IN / EMIT OUT)       -->
+    <!-- ================================================================== -->
+    <section id="tab-optical" class="tab-pane">
+      <div class="seg-control" role="tablist" aria-label="Optical Transfer Direction">
+        <button type="button" class="seg-btn active" data-optical-sub="scan">⬇ Scan INTO Pocket</button>
+        <button type="button" class="seg-btn" data-optical-sub="emit">⬆ Emit OUT OF Pocket</button>
+      </div>
+
+      <!-- SUB-FLOW 2A: UNIVERSAL OPTICAL SCANNER (FOUNTAIN BF1 + SINGLE BF2 + UNLOCK + 2FA) -->
+      <div id="opticalSubScan" class="sub-pane active">
+        <div class="card">
+          <h2>
+            <span>Optical Air-Gap Scanner</span>
+            <span id="fountainStat" class="stat-tag purple">0 / 0 slices</span>
+          </h2>
+          <p class="hint">
+            Point at <code>/sync fountain [--keys]</code> for rateless Luby-Transform transfer. Also auto-detects
+            single-frame <code>BF2:</code> bundles, <code>/vault unlock phone</code> QRs, and <code>otpauth://</code> 2FA QRs!
+          </p>
+
+          <div class="viewfinder-wrap" id="qrViewfinderWrap" style="display:none">
+            <video id="qrVideo" playsinline muted autoplay></video>
+            <div class="reticle"></div>
+          </div>
+
+          <div id="fountainScanDiag" class="scan-diag">
+            Idle — tap Start Camera Scan and hold 20–35 cm from terminal QR.
+          </div>
+          <div class="progress-track"><div id="fountainProgress" class="progress-fill"></div></div>
+
+          <div class="row">
+            <button id="btnScanStart" type="button" class="btn green">📷 Start Camera Scan</button>
+            <button id="btnScanPhoto" type="button" class="btn secondary" style="flex:0 0 auto">🖼 Photo</button>
+            <button id="btnScanStop" type="button" class="btn danger" style="display:none;flex:0 0 auto">✕ Stop</button>
+          </div>
+          <input id="qrPhotoInput" type="file" accept="image/*" capture="environment" style="display:none" />
+
+          <!-- Staged incoming bundle summary & 1-tap Vault Merge -->
+          <div id="incomingBundleCard" class="incoming-box" style="display:none"></div>
+
+          <div class="row" style="margin-top:8px;margin-bottom:0">
+            <input id="manualDroplet" type="text" autocomplete="off" spellcheck="false" placeholder="Paste BF2:... envelope or BF1:... droplet" />
+            <button id="btnIngestDroplet" type="button" class="btn secondary" style="flex:0 0 88px">Ingest</button>
+          </div>
+
+          <details style="margin-top:10px;font-size:11.5px;color:var(--muted)">
+            <summary style="cursor:pointer;color:var(--amber)">iOS Trust Tip: Installing Local Root CA in Safari</summary>
+            <div style="margin-top:6px;line-height:1.45">
+              1. Tap <a id="linkSafariCa" href="/ca.crt" style="color:var(--cyan);font-weight:600">Open CA Profile in Safari</a>
+              &rarr; <b>Allow</b> &rarr; iOS <b>Settings &rarr; Profile Downloaded &rarr; Install</b>.<br/>
+              2. Enable <b>Settings &rarr; General &rarr; About &rarr; Certificate Trust Settings</b> &rarr; toggle <b>ON</b> <i>Baffle Pocket Root CA</i>.
+            </div>
+          </details>
+        </div>
+      </div>
+
+      <!-- SUB-FLOW 2B: EMIT FOUNTAIN-QR / SINGLE-QR / BF2 ARMORED / .BFPOCKET OUT OF POCKET -->
+      <div id="opticalSubEmit" class="sub-pane">
+        <div class="card">
+          <h2>
+            <span>Emit Fountain-QR &amp; Armored Bundle</span>
+            <span id="emitMetaBadge" class="stat-tag cyan">Ready</span>
+          </h2>
+          <p class="hint">
+            Select assets to seal with AES-256-GCM under your Air-Gap PSK. Stream via animated Fountain-QR to another device camera, or export a <code>BF2:</code> envelope / <code>.bfpocket</code> file for <code>/sync ingest</code>.
+          </p>
+
+          <div id="opticalScopeChips" class="scope-chips">
+            <button type="button" class="scope-chip active" data-scope="api">API Keys</button>
+            <button type="button" class="scope-chip active" data-scope="enc">Enc Keys</button>
+            <button type="button" class="scope-chip active" data-scope="secret">Secrets</button>
+            <button type="button" class="scope-chip active" data-scope="totp">2FA Seeds</button>
+            <button type="button" class="scope-chip active" data-scope="sessions">Sessions</button>
+          </div>
+
+          <div class="row">
+            <select id="emitSourceSelect" title="Bundle source">
+              <option value="selected">Selected Vault &amp; Decoded Sessions</option>
+            </select>
+            <select id="emitFpsSelect" style="flex:0 0 118px" title="Frame rate">
+              <option value="220">4.5 fps (Safe)</option>
+              <option value="125" selected>8 fps (Fast)</option>
+              <option value="85">12 fps (Turbo)</option>
             </select>
           </div>
+
+          <canvas id="opticalCanvas" class="ring-canvas" width="320" height="320"></canvas>
+          <div id="emitFrameCaption" class="scan-diag" style="text-align:center">
+            Tap Stream Fountain-QR below to seal &amp; display optical frames.
+          </div>
+
           <div class="row">
-            <input id="acousticPsk" type="password" placeholder="Shared Acoustic PSK" value="baffle-pocket-sync" />
-            <button id="btnChirpTx" class="btn secondary" style="flex:0 0 130px">Chirp Vault</button>
+            <button id="btnEmitFountain" type="button" class="btn purple">💠 Stream Fountain-QR</button>
+            <button id="btnStopEmit" type="button" class="btn secondary" style="flex:0 0 92px">Pause</button>
           </div>
-          <div class="log-box" id="acousticLog">Ready — works 100% offline in Airplane Mode once added to Home Screen.</div>
-        </div>
-      </details>
-    </div>
-  </section>
-
-  <!-- TAB 2: FOUNTAIN-QR & APPLE-STYLE OPTICAL CONSTELLATION -->
-  <section id="tab-optical" class="tab-pane">
-    <div class="card">
-      <h2>
-        <span>Scan Host TUI Fountain-QR</span>
-        <span id="fountainStat" style="color:var(--purple);font-size:11px">0 / 0 slices</span>
-      </h2>
-      <p class="hint">
-        Run <code>/sync fountain</code> in your Windows, macOS, or SSH Pi terminal and point the iPhone camera
-        at the animated Unicode QR. Rateless Luby-Transform codes reassemble frames in any order!
-      </p>
-      <video id="qrVideo" playsinline muted autoplay></video>
-      <div id="fountainScanDiag" style="font-family:ui-monospace,monospace;font-size:11px;color:var(--cyan);margin:6px 0 4px">
-        Idle — tap Start Camera Scan and hold 20–35 cm from terminal QR.
-      </div>
-      <div class="progress-track"><div id="fountainProgress" class="progress-fill"></div></div>
-      <div class="row">
-        <button id="btnScanStart" class="btn">Start Camera Scan</button>
-        <button id="btnScanPhoto" class="btn secondary">Photo Frame</button>
-        <button id="btnScanStop" class="btn secondary">Stop</button>
-      </div>
-      <details style="margin-top:8px;font-size:11.5px;color:var(--muted)">
-        <summary style="cursor:pointer;color:var(--amber)">Why did Chrome still ask for "Advanced &rarr; Proceed"?</summary>
-        <div style="margin-top:6px;line-height:1.45">
-          1. Chrome on iOS cannot install system certificates (it just downloads a dead file). Tap
-          <a id="linkSafariCa" href="/ca.crt" style="color:var(--cyan);font-weight:600">Open CA Installer in Safari</a>
-          &rarr; <b>Allow</b> &rarr; iOS <b>Settings &rarr; Profile Downloaded &rarr; Install</b>.<br/>
-          2. <b>Apple's hidden 2nd toggle:</b> Go to <b>Settings &rarr; General &rarr; About &rarr; Certificate Trust Settings</b>
-          (very bottom) &rarr; turn <b>ON</b> <i>Baffle Pocket Root CA (&lt;rig-name&gt;)</i>, then restart Chrome!
-        </div>
-      </details>
-      <input id="qrPhotoInput" type="file" accept="image/*" capture="environment" style="display:none" />
-      <div class="row" style="margin-top:6px">
-        <input id="manualDroplet" type="text" placeholder="Or paste BF1:... droplet string" />
-        <button id="btnIngestDroplet" class="btn secondary" style="flex:0 0 90px">Ingest</button>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>
-        <span>Emit Fountain-QR / Sync Ring</span>
-        <span style="color:var(--cyan);font-size:11px">12 fps</span>
-      </h2>
-      <p class="hint">
-        Display an animated Fountain-QR + radial Apple-style optical sync ring on your iPhone screen
-        to transfer stored sessions onto another rig's webcam.
-      </p>
-      <canvas id="opticalCanvas" class="ring-canvas" width="320" height="320"></canvas>
-      <div class="row">
-        <button id="btnEmitFountain" class="btn">Animate Current Bundle</button>
-        <button id="btnStopEmit" class="btn secondary">Pause</button>
-      </div>
-    </div>
-  </section>
-
-  <!-- TAB 3: ENCRYPTED POCKET VAULT & SESSIONS -->
-  <section id="tab-vault" class="tab-pane">
-    <div class="card">
-      <h2>Pocket WebCrypto Vault (AES-256-GCM + PBKDF2-SHA256)</h2>
-      <p class="hint">
-        Stored locally in iOS Origin-Private / IndexedDB storage. Master key lives in RAM only and wipes when locked.
-      </p>
-      <div class="row">
-        <input id="vaultPass" type="password" placeholder="Master Vault Passphrase" />
-        <button id="btnUnlockVault" class="btn" style="flex:0 0 105px">Unlock</button>
-        <button id="btnFaceIdUnlock" class="btn secondary" style="display:none;flex:0 0 112px">Face ID</button>
-      </div>
-      <div class="card" style="margin-top:10px">
-        <h2>📱 Unlock Rig Vault (10s challenge)</h2>
-        <p class="hint">Scan the QR shown by <code>/vault unlock phone</code> or the GUI Unlock button, then Face ID / Touch ID / passcode. The passphrase is sealed to the rig — never sent in plaintext.</p>
-        <div class="row">
-          <button id="btnScanUnlockQr" class="btn green">📷 Scan Unlock QR</button>
-          <button id="btnStopUnlockScan" class="btn danger" style="display:none">✕ Stop</button>
-        </div>
-        <video id="unlockQrVideo" playsinline muted autoplay style="width:100%;max-height:220px;border-radius:12px;background:#000;object-fit:cover;display:none;margin:8px 0"></video>
-        <div id="unlockScanStatus" style="display:none;font-family:ui-monospace,monospace;font-size:11.5px;color:var(--cyan);margin-top:8px"></div>
-      </div>
-      <div id="vaultControls" style="display:none;margin-top:10px">
-        <div class="row">
-          <input id="newSlug" type="text" placeholder="slug (e.g. sip/password)" />
-          <input id="newSecret" type="password" placeholder="secret value" />
-        </div>
-        <div class="row">
-          <button id="btnSaveSecret" class="btn green">Save @vault Entry</button>
-          <button id="btnLockVault" class="btn secondary">Wipe &amp; Lock</button>
-        </div>
-        <ul id="vaultList" class="kv-list"></ul>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>Carried Sessions &amp; <code>keymap.enc</code></h2>
-      <p class="hint">Sentinel-redacted transcripts carried between your Windows, Mac, and Pi rigs:</p>
-      <ul id="sessionList" class="kv-list"></ul>
-    </div>
-  </section>
-
-  <!-- TAB 4: OFFLINE TOTP AUTHENTICATOR, ACOUSTIC 2FA BEAM & SIM-SWAP-PROOF SMS CODES -->
-  <section id="tab-2fa" class="tab-pane">
-    <div class="card">
-      <h2>
-        <span>Offline 2FA Authenticator (RFC 6238)</span>
-        <span id="totpClockBadge" style="color:var(--cyan);font-size:11.5px;font-family:ui-monospace,monospace">30s</span>
-      </h2>
-      <p class="hint">
-        100% offline TOTP seeds encrypted in your iPhone AES-256-GCM Vault. Tap any code to copy, or tap
-        <b>🔊 Chirp</b> to beam the 6-digit code over room audio to <code>/2fa verify acoustic</code>!
-      </p>
-
-      <!-- Zero-friction inline vault unlock if locked -->
-      <div id="totpUnlockGate" class="status-hero">
-        <div class="hero-icon">🔒</div>
-        <div class="hero-body">
-          <div class="hero-title">Unlock Pocket Vault for 2FA Codes</div>
-          <div class="row" style="margin:6px 0 0">
-            <input id="totpQuickPass" type="password" placeholder="Vault Passphrase" />
-            <button id="btnTotpQuickUnlock" class="btn" style="flex:0 0 96px;min-height:40px;padding:8px 12px">Unlock</button>
+          <div class="row" style="margin-bottom:0">
+            <button id="btnCopyArmoredBf2" type="button" class="btn secondary">📋 Copy BF2: Envelope</button>
+            <button id="btnExportAirgapFile" type="button" class="btn secondary">💾 Save .bfpocket</button>
           </div>
         </div>
       </div>
+    </section>
 
-      <div id="totpUnlockedBody" style="display:none">
-        <div id="totpCodeList" class="totp-grid"></div>
+    <!-- ================================================================== -->
+    <!-- TAB 3: ENCRYPTED POCKET VAULT, API KEYS, ENC KEYS & SESSIONS       -->
+    <!-- ================================================================== -->
+    <section id="tab-vault" class="tab-pane">
+      <!-- Unlock / Status Card -->
+      <div class="card">
+        <h2>
+          <span>Pocket Vault (AES-256-GCM)</span>
+          <span id="vaultKdfBadge" class="mono-dim">PBKDF2 · 210k</span>
+        </h2>
+        <p class="hint" id="vaultStatusHint">
+          Encrypted in iPhone IndexedDB / Secure Enclave. Master key lives strictly in RAM and zeroes on lock.
+        </p>
 
-        <video id="totpQrVideo" playsinline muted autoplay style="width:100%;max-height:220px;border-radius:12px;background:#000;object-fit:cover;display:none;margin:8px 0"></video>
-        <div id="totpScanStatus" style="display:none;font-family:ui-monospace,monospace;font-size:11.5px;color:var(--cyan);margin-bottom:8px"></div>
-
-        <div class="row" style="margin-top:8px">
-          <button id="btnScanTotpQr" class="btn green">📷 Scan 2FA QR</button>
-          <button id="btnPhotoTotpQr" class="btn secondary">🖼 Photo QR</button>
-          <button id="btnStopTotpQr" class="btn danger" style="display:none">✕ Stop</button>
+        <div id="vaultLockedRow" class="row" style="margin-bottom:0">
+          <input id="vaultPass" type="password" autocomplete="current-password" placeholder="Master Vault Passphrase" />
+          <button id="btnUnlockVault" type="button" class="btn" style="flex:0 0 96px">Unlock</button>
+          <button id="btnFaceIdUnlock" type="button" class="btn green" style="display:none;flex:0 0 104px">Face ID</button>
         </div>
-        <input id="totpPhotoInput" type="file" accept="image/*" capture="environment" style="display:none" />
 
-        <details style="margin-top:8px">
-          <summary style="cursor:pointer;font-size:12px;color:var(--muted);padding:4px 0">
-            + Paste Base32 Secret or <code>otpauth://</code> URI Manually
-          </summary>
-          <div style="margin-top:8px">
-            <div class="row">
-              <input id="totpLabelInput" type="text" placeholder="Account label (e.g. GitHub, AWS, Baffle)" />
-            </div>
-            <div class="row">
-              <input id="totpSecretInput" type="text" placeholder="JBSWY3DPEHPK3PXP or otpauth://totp/..." />
-              <button id="btnAddTotpManual" class="btn green" style="flex:0 0 96px">Add</button>
+        <div id="vaultUnlockedToolbar" style="display:none">
+          <div class="vault-summary-bar">
+            <span id="vaultSummaryCounts">0 items in RAM</span>
+            <div style="display:flex;gap:6px">
+              <button id="btnBeamAllVault" type="button" class="mini-action purple">↗ Air-Gap Out</button>
+              <button id="btnLockVault" type="button" class="mini-action danger">🔒 Wipe &amp; Lock</button>
             </div>
           </div>
-        </details>
+        </div>
       </div>
-    </div>
 
-    <div class="card">
-      <h2>
-        <span>SIM-Swap-Proof 2FA Text Codes</span>
-        <button id="btnRefreshSms2fa" class="btn secondary" style="flex:0 0 auto;min-height:30px;padding:4px 10px;font-size:11.5px">↻ Sync Rig</button>
-      </h2>
-      <p class="hint">
-        Inbound 2FA SMS codes caught on your isolated <code>voip.ms</code> DID (<code>/2fa sms</code>) — zero carrier SIM exposure:
+      <!-- 1-Tap Rig Phone Unlock (10s P-256 ECDH Challenge) -->
+      <div class="card compact-card">
+        <h2>
+          <span>📱 Unlock Rig Vault (10s QR Challenge)</span>
+          <span class="mono-dim">P-256 ECDH</span>
+        </h2>
+        <p class="hint">
+          Scan <code>/vault unlock phone</code> or Web GUI <b>📱 Unlock</b> QR — seals passphrase to rig's ephemeral public key.
+        </p>
+        <div class="row" style="margin-bottom:0">
+          <button id="btnScanUnlockQr" type="button" class="btn green">📷 Scan Rig Unlock QR</button>
+          <button id="btnStopUnlockScan" type="button" class="btn danger" style="display:none;flex:0 0 96px">✕ Stop</button>
+        </div>
+        <video id="unlockQrVideo" playsinline muted autoplay class="inline-video"></video>
+        <div id="unlockScanStatus" class="scan-diag" style="display:none"></div>
+      </div>
+
+      <!-- Unlocked Keyring Manager: API Keys, Encryption Keys, Secrets -->
+      <div id="vaultControls" style="display:none">
+        <div class="card">
+          <div class="section-head" style="margin-bottom:10px">
+            <span style="font-size:14px;font-weight:700">Keyring &amp; Secrets</span>
+            <button id="btnToggleAddDrawer" type="button" class="mini-action cyan">+ Add / Mint Key</button>
+          </div>
+
+          <!-- Category Filter Segmented Control -->
+          <div id="vaultCategoryFilter" class="filter-pills">
+            <button type="button" class="f-pill active" data-vcat="all">All</button>
+            <button type="button" class="f-pill" data-vcat="api">API Keys</button>
+            <button type="button" class="f-pill" data-vcat="enc">Enc Keys</button>
+            <button type="button" class="f-pill" data-vcat="secret">Secrets</button>
+          </div>
+
+          <!-- Add / Offline Key Mint Drawer -->
+          <div id="vaultAddDrawer" class="add-drawer" style="display:none">
+            <div class="seg-control small" id="addKindTabs">
+              <button type="button" class="seg-btn active" data-add-kind="api">API Key</button>
+              <button type="button" class="seg-btn" data-add-kind="enc">Encryption Key</button>
+              <button type="button" class="seg-btn" data-add-kind="secret">@vault Secret</button>
+            </div>
+
+            <!-- Add Kind 1: Provider API Key -->
+            <div id="addFormApi" class="add-form">
+              <div class="row">
+                <select id="apiProviderSelect">
+                  <option value="api/anthropic">Anthropic (ANTHROPIC_API_KEY)</option>
+                  <option value="api/openai">OpenAI (OPENAI_API_KEY)</option>
+                  <option value="api/gemini">Google Gemini (GEMINI_API_KEY)</option>
+                  <option value="api/openrouter">OpenRouter (OPENROUTER_API_KEY)</option>
+                  <option value="api/grok">xAI Grok (XAI_API_KEY)</option>
+                  <option value="hf/token">HuggingFace (@vault:hf/token)</option>
+                  <option value="custom">Custom API Slug…</option>
+                </select>
+              </div>
+              <div class="row" id="apiCustomSlugRow" style="display:none">
+                <input id="apiCustomSlug" type="text" autocomplete="off" spellcheck="false" placeholder="api/service-name" />
+              </div>
+              <div class="row">
+                <input id="apiSecretInput" type="password" autocomplete="off" spellcheck="false" placeholder="sk-... / api token" />
+                <button id="btnSaveApiKey" type="button" class="btn green" style="flex:0 0 92px">Save</button>
+              </div>
+            </div>
+
+            <!-- Add Kind 2: Encryption Key (Paste or Offline CSPRNG Mint) -->
+            <div id="addFormEnc" class="add-form" style="display:none">
+              <div class="row">
+                <input id="encKeyName" type="text" autocomplete="off" spellcheck="false" placeholder="Key name (e.g. fleet-aes256, age-main)" />
+                <select id="encKeyPreset" style="flex:0 0 148px">
+                  <option value="aes256-hex">AES-256 (Hex)</option>
+                  <option value="key256-b64">256-bit (Base64Url)</option>
+                  <option value="p256-keypair">ECDH P-256 Pair</option>
+                  <option value="psk-hex">Acoustic PSK</option>
+                </select>
+              </div>
+              <div class="row">
+                <input id="encKeyValue" type="text" autocomplete="off" spellcheck="false" placeholder="Paste hex/base64 key or tap ⚡ Mint Offline" />
+                <button id="btnMintEncKey" type="button" class="btn secondary" style="flex:0 0 auto">⚡ Mint</button>
+              </div>
+              <div class="row" style="margin-bottom:0">
+                <button id="btnSaveEncKey" type="button" class="btn green">Save Encryption Key</button>
+              </div>
+            </div>
+
+            <!-- Add Kind 3: Generic @vault Secret + Domain Origin Pin -->
+            <div id="addFormSecret" class="add-form" style="display:none">
+              <div class="row">
+                <input id="newSlug" type="text" autocomplete="off" spellcheck="false" placeholder="slug (e.g. sip/password, github/pat)" />
+              </div>
+              <div class="row">
+                <input id="newSecret" type="password" autocomplete="off" spellcheck="false" placeholder="secret value" />
+              </div>
+              <div class="row">
+                <input id="newOrigins" type="text" autocomplete="off" spellcheck="false" placeholder="Optional bound domain(s): github.com, *.acme.org" />
+                <button id="btnSaveSecret" type="button" class="btn green" style="flex:0 0 96px">Save</button>
+              </div>
+            </div>
+          </div>
+
+          <ul id="vaultList" class="kv-list"></ul>
+        </div>
+      </div>
+
+      <!-- Carried Sessions & @sym Keymaps -->
+      <div class="card">
+        <div class="section-head" style="margin-bottom:6px">
+          <span style="font-size:14px;font-weight:700">Carried Sessions &amp; <code>@sym</code> Keymaps</span>
+          <button id="btnImportSessionFile" type="button" class="mini-action">📂 Import .bfpocket</button>
+        </div>
+        <p class="hint">
+          Sentinel-redacted sessions &amp; encrypted <code>keymap.enc</code> tables carried between Windows, Mac, and Pi rigs:
+        </p>
+        <ul id="sessionList" class="kv-list"></ul>
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <!-- TAB 4: OFFLINE TOTP 2FA, ACOUSTIC 2FA CHIRP & SIM-SWAP-PROOF SMS   -->
+    <!-- ================================================================== -->
+    <section id="tab-2fa" class="tab-pane">
+      <div class="card">
+        <h2>
+          <span>Offline 2FA Authenticator</span>
+          <span id="totpClockBadge" class="stat-tag cyan">30s</span>
+        </h2>
+        <p class="hint">
+          RFC 6238 seeds encrypted in your Pocket Vault. Tap digits to copy, or tap <b>🔊 Chirp</b> to beam a
+          24-byte HMAC-signed code over room audio to <code>/2fa verify acoustic</code>.
+        </p>
+
+        <div id="totpUnlockGate" class="status-hero">
+          <div class="hero-icon">🔒</div>
+          <div class="hero-body">
+            <div class="hero-title">Unlock Pocket Vault for 2FA</div>
+            <div class="row" style="margin:6px 0 0">
+              <input id="totpQuickPass" type="password" placeholder="Vault Passphrase" />
+              <button id="btnTotpQuickUnlock" type="button" class="btn" style="flex:0 0 90px;min-height:40px;padding:8px 12px">Unlock</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="totpUnlockedBody" style="display:none">
+          <div id="totpCodeList" class="totp-grid"></div>
+
+          <video id="totpQrVideo" playsinline muted autoplay class="inline-video"></video>
+          <div id="totpScanStatus" class="scan-diag" style="display:none"></div>
+
+          <div class="row" style="margin-top:10px">
+            <button id="btnScanTotpQr" type="button" class="btn green">📷 Scan 2FA QR</button>
+            <button id="btnPhotoTotpQr" type="button" class="btn secondary" style="flex:0 0 auto">🖼 Photo</button>
+            <button id="btnStopTotpQr" type="button" class="btn danger" style="display:none;flex:0 0 auto">✕ Stop</button>
+          </div>
+          <input id="totpPhotoInput" type="file" accept="image/*" capture="environment" style="display:none" />
+
+          <details style="margin-top:8px">
+            <summary style="cursor:pointer;font-size:12px;color:var(--muted);padding:4px 0">
+              + Paste Base32 Secret or <code>otpauth://</code> URI
+            </summary>
+            <div style="margin-top:8px">
+              <div class="row">
+                <input id="totpLabelInput" type="text" placeholder="Account label (e.g. GitHub, AWS, Baffle)" />
+              </div>
+              <div class="row" style="margin-bottom:0">
+                <input id="totpSecretInput" type="text" autocomplete="off" spellcheck="false" placeholder="JBSWY3DPEHPK3PXP or otpauth://totp/..." />
+                <button id="btnAddTotpManual" type="button" class="btn green" style="flex:0 0 88px">Add</button>
+              </div>
+            </div>
+          </details>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>
+          <span>SIM-Swap-Proof 2FA SMS</span>
+          <button id="btnRefreshSms2fa" type="button" class="mini-action">↻ Sync Rig</button>
+        </h2>
+        <p class="hint">
+          Inbound 2FA texts caught on your isolated <code>voip.ms</code> DID (<code>/2fa sms</code>) — zero carrier SIM exposure:
+        </p>
+        <div id="sms2faList" class="totp-grid"></div>
+        <div class="row" style="margin-top:8px;margin-bottom:0">
+          <input id="smsExtractInput" type="text" placeholder="Paste any SMS text to extract OTP…" />
+          <button id="btnExtractSmsCode" type="button" class="btn secondary" style="flex:0 0 88px">Extract</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <!-- TAB 0: WALKING JOURNAL -> :OVERWHELM -> TOP-3 LASER PRINTER        -->
+    <!-- ================================================================== -->
+    <section id="tab-walk" class="tab-pane">
+      <!-- Retro jvim / bbt437 Recorder Card -->
+      <div class="card walk-term-card">
+        <div class="walk-vim-tabs">
+          <span class="active">1:overwhelm</span>
+          <span>2:walk.wav</span>
+          <span>3:today.md</span>
+          <span id="walkRouteBadge" class="walk-route-pill">Offline / Local</span>
+        </div>
+
+        <div class="walk-rec-display">
+          <div class="walk-rec-head">
+            <span id="walkRecState" class="walk-rec-tag">:record · IDLE</span>
+            <span id="walkClock" class="walk-clock">00:00</span>
+          </div>
+          <canvas id="walkWaveCanvas" class="walk-wave-canvas" width="380" height="58"></canvas>
+          <div class="walk-rec-foot">
+            <span id="walkAudioMeta">AirPods / iPhone Mic · Live Speech + Audio</span>
+            <span id="walkWordCount">0 words</span>
+          </div>
+        </div>
+
+        <div class="row" style="margin-top:10px">
+          <button id="btnWalkRecord" type="button" class="btn green">🎙 Start Morning Walk</button>
+          <button id="btnWalkImportAudio" type="button" class="btn secondary" style="flex:0 0 auto" title="Import Apple Voice Memo (.m4a / .wav)">📂 Memo</button>
+          <input id="walkAudioFileInput" type="file" accept="audio/*,.m4a,.wav,.mp3,.webm" style="display:none" />
+        </div>
+
+        <textarea
+          id="walkTranscriptInput"
+          class="walk-textarea"
+          rows="4"
+          placeholder="Pop AirPods in &amp; tap Start Morning Walk — or ramble / paste voice memo notes here…"
+        ></textarea>
+
+        <div class="walk-options-row">
+          <label class="walk-toggle-label">
+            <input id="walkAutoPrintChk" type="checkbox" />
+            <span>Auto-print on Rig Laser</span>
+          </label>
+          <select id="walkPrinterSelect" class="walk-printer-select" title="Target Rig Laser Printer">
+            <option value="">Default Rig Printer</option>
+          </select>
+        </div>
+
+        <div class="row" style="margin-bottom:0">
+          <button id="btnWalkDistill" type="button" class="btn purple">⚡ Distill Top 3</button>
+          <button id="btnWalkOverwhelm" type="button" class="btn secondary" style="flex:0 0 auto">:overwhelm</button>
+        </div>
+      </div>
+
+      <!-- `:overwhelm` 1-2 Sentence Strip -->
+      <div id="walkOverwhelmCard" class="card walk-overwhelm-card" style="display:none">
+        <div class="section-head" style="margin-bottom:4px">
+          <span class="eyebrow">:overwhelm · 2 sentences max</span>
+          <span id="walkPlanSourceBadge" class="mono-dim">local</span>
+        </div>
+        <div id="walkOverwhelmText" class="walk-overwhelm-body"></div>
+      </div>
+
+      <!-- Top Three Table-Stakes Card (Big Kinesthetic Checkboxes + Gated Backlog) -->
+      <div id="walkPlanCard" class="card walk-plan-card">
+        <div class="walk-plan-hdr">
+          <div>
+            <div id="walkBannerTitle" class="walk-plan-title">Top three</div>
+            <div class="walk-plan-sub" id="walkRuleSub">Finish all 3 table-stakes boxes first — or the day didn't day.</div>
+          </div>
+          <div id="walkScoreBadge" class="walk-score-badge">0/3</div>
+        </div>
+
+        <div id="walkTopThreeList" class="walk-top-list"></div>
+
+        <div id="walkSecondaryWrap" class="walk-sec-wrap" style="display:none">
+          <div class="walk-sec-hdr">
+            <span id="walkSecLockLabel">🔒 Locked until Top 3 = 3/3</span>
+            <span id="walkSecCount" class="mono-dim">0 items</span>
+          </div>
+          <div id="walkSecondaryList" class="walk-sec-list"></div>
+        </div>
+
+        <div id="walkUnblocksWrap" class="walk-unblocks-wrap" style="display:none">
+          <div class="eyebrow" style="margin-bottom:5px">Motion Unblocks</div>
+          <ul id="walkUnblocksList" class="walk-unblocks-list"></ul>
+        </div>
+
+        <div class="row" style="margin-top:12px;margin-bottom:0">
+          <button id="btnWalkRigPrint" type="button" class="btn green">🖨 Laser Print</button>
+          <button id="btnWalkAirPrint" type="button" class="btn secondary">📄 AirPrint</button>
+          <button id="btnWalkCopyMd" type="button" class="btn secondary" style="flex:0 0 auto">📋 .md</button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Clean Bottom Sheet for 1-Tap Single-Item / Scoped Air-Gap Export -->
+  <div id="beamSheetBackdrop" class="sheet-backdrop" style="display:none">
+    <div class="sheet-card" role="dialog" aria-modal="true" aria-labelledby="beamSheetTitle">
+      <div class="section-head" style="margin-bottom:6px">
+        <span id="beamSheetTitle" style="font-size:15px;font-weight:700">Air-Gap Beam Out</span>
+        <button id="btnCloseBeamSheet" type="button" class="ghost-btn">✕ Close</button>
+      </div>
+      <p id="beamSheetDesc" class="hint" style="margin-bottom:12px">
+        Encrypted with AES-256-GCM under your active Air-Gap PSK.
       </p>
-      <div id="sms2faList" class="totp-grid"></div>
-      <div class="row" style="margin-top:8px">
-        <input id="smsExtractInput" type="text" placeholder="Or paste any 2FA SMS text to extract &amp; copy code…" />
-        <button id="btnExtractSmsCode" class="btn secondary" style="flex:0 0 92px">Extract</button>
+      <div class="sheet-actions">
+        <button id="btnSheetChirpAudio" type="button" class="btn green">🔊 Acoustic Chirp (Room Audio → /sync dsss-rx)</button>
+        <button id="btnSheetStreamQr" type="button" class="btn purple">💠 Stream Fountain-QR (Optical Camera)</button>
+        <div class="row" style="margin-bottom:0">
+          <button id="btnSheetCopyBf2" type="button" class="btn secondary">📋 Copy BF2: String</button>
+          <button id="btnSheetSaveFile" type="button" class="btn secondary">💾 Save .bfpocket</button>
+        </div>
       </div>
     </div>
-  </section>
+  </div>
 
   <script type="module" src="/pocket.js"></script>
 </body>

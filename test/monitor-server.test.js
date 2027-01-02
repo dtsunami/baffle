@@ -354,4 +354,83 @@ describe('monitor_server & CLI --port / --host flags', () => {
       iso.dispose();
     }
   });
+
+  it('redacts sensitive /vault slash commands from webEvents and supports screen-redacted /api/vault/unlock & /api/vault/set modals', async () => {
+    const { EventEmitter } = await import('node:events');
+    const iso = isolatedHome();
+    let mon = null;
+    let sess = null;
+    try {
+      sess = await createBaffleSession({
+        cwd: iso.work,
+        fastForTests: true,
+        providerOverride: { name: 'mock', model: 'm', async *send() {} },
+      });
+      sess.webEvents = new EventEmitter();
+      const tuiTranscriptEchoes = [];
+      sess.webEvents.on('transcript', (ev) => tuiTranscriptEchoes.push(ev.text));
+
+      mon = await startMonitorServer({
+        host: '127.0.0.1',
+        port: 0,
+        home: iso.home,
+        session: sess,
+      });
+      const headers = { 'content-type': 'application/json', ...mon.authHeaders };
+
+      // 1. Bare `/vault unlock` from Web GUI returns `promptSecret` so `agent.html` opens `<input type="password">` modal
+      const bareUnlock = await (
+        await fetch(`${mon.url}/api/agent/send`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ text: '/vault unlock' }),
+        })
+      ).json();
+      expect(bareUnlock.ok).toBe(true);
+      expect(bareUnlock.promptSecret?.kind).toBe('vault-unlock');
+
+      // 2. Submitting via `/api/vault/unlock` unlocks vault without leaking passphrase into `webEvents`
+      const modalUnlock = await (
+        await fetch(`${mon.url}/api/vault/unlock`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ passphrase: 'UltraSecretGuiPassphrase42!' }),
+        })
+      ).json();
+      expect(modalUnlock.ok).toBe(true);
+      expect(modalUnlock.vaultUnlocked).toBe(true);
+
+      // 3. Even if an operator types `/vault set slug secret` inline in Web GUI, `webEvents` masks the secret!
+      const inlineSet = await (
+        await fetch(`${mon.url}/api/agent/send`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ text: '/vault set api/key SuperSensitiveInlineSecret999' }),
+        })
+      ).json();
+      expect(inlineSet.ok).toBe(true);
+      expect(sess.vault.get('api/key')).toBe('SuperSensitiveInlineSecret999');
+
+      // 4. `/api/vault/set` modal endpoint stores secrets cleanly with zero secret echo
+      const modalSet = await (
+        await fetch(`${mon.url}/api/vault/set`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ slug: 'stripe/key', secret: 'ModalHiddenSecret888' }),
+        })
+      ).json();
+      expect(modalSet.ok).toBe(true);
+      expect(sess.vault.get('stripe/key')).toBe('ModalHiddenSecret888');
+
+      const allEchoed = tuiTranscriptEchoes.join('\n');
+      expect(allEchoed).not.toContain('UltraSecretGuiPassphrase42!');
+      expect(allEchoed).not.toContain('SuperSensitiveInlineSecret999');
+      expect(allEchoed).not.toContain('ModalHiddenSecret888');
+      expect(allEchoed).toContain('[web /vault set api/key [REDACTED]]');
+    } finally {
+      await mon?.close();
+      await sess?.teardown('test');
+      iso.dispose();
+    }
+  });
 });

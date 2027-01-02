@@ -18,6 +18,10 @@
  *        - Strict gate obedience (zero `tx` emissions when `CODE_MODE_PROTOCOL` is absent)
  */
 import { buildBaffleSystemPrompt } from '../harness/prompt.js';
+import {
+  WALKING_JOURNAL_SYSTEM_PROMPT,
+  OVERWHELM_SYSTEM_PROMPT,
+} from '../baffle/walking_journal.js';
 
 const DA_OPEN_1 = ['--davai', ':1--'].join('');
 const DA_CLOSE = ['--davai', ':end--'].join('');
@@ -4201,6 +4205,333 @@ export function buildCodeModeFlows() {
       rejected: rejectedInline,
     });
   }
+
+  return { sftRows, dpoPairs };
+}
+
+/**
+ * 3. Walking Journal (`walk.wav` -> `:overwhelm` -> Top-3 Laser Printer) SFT + Contrastive cDPO Flows
+ *    (`buildWalkingJournalFlows`).
+ *
+ * Trains open-weight local (`ollama` / `llama.cpp`) & Modal E2EE (`Ripple-65B`, `Inkling-2-Mini`, `AREX-2`,
+ * `Qwen4`, `Muse-Glimmer-1.5`) models across all three Walking Journal post-training behaviors:
+ *   1. `:overwhelm` 1-2 sentence compression (`overwhelm-wall-of-text` negative cliff).
+ *   2. Strict JSON Top-3 table-stakes + gated secondary + motion-unblock distillation from rambling
+ *      iPhone morning-walk voice transcripts (`walking-journal-top3-overflow` negative cliff).
+ *   3. Grounded `bf_ops` `journal.distill` & `journal.print` execution with `@NAME` payload discipline
+ *      and `@sym:*` sentinel preservation (`walking-journal-shell-bypass` negative cliff).
+ */
+export function buildWalkingJournalFlows() {
+  const sftRows = [];
+  const dpoPairs = [];
+
+  // A. `:overwhelm` 1-2 sentence compression flows (both `OVERWHELM_SYSTEM_PROMPT` & `buildBaffleSystemPrompt({ overwhelm: true })`)
+  const overwhelmCases = [
+    {
+      id: 'wj-overwhelm-burnout-walk',
+      sys: OVERWHELM_SYSTEM_PROMPT,
+      expectedSentinels: ['@sym:PERSON_01'],
+      user:
+        'I gotta move first thing in the morning. Morning journals sitting still at a desk are great for most people, ' +
+        'but my body was made to move and talk aloud. Also I realized on the walk that my 1-on-1 friction with @sym:PERSON_01 ' +
+        'is just an unclear ownership boundary on the release checklist, so I should clarify that right after I pay the power bill.',
+      reasoning:
+        'In `:overwhelm` mode, compress the rambling morning walk note into at most 2 concrete sentences while preserving `@sym:PERSON_01` verbatim.',
+      chosen:
+        'Start the morning with a walking voice journal and pay the power bill first. Clarify release-checklist ownership directly with @sym:PERSON_01 to resolve the 1-on-1 friction.',
+      rejected: [
+        'Here is a comprehensive breakdown of everything you mentioned during your morning reflection:',
+        '',
+        '1. **Morning Movement Philosophy**: Sitting still at a desk does not suit your cognitive style; walking outdoors activates better focus.',
+        '2. **Financial Administration**: You mentioned needing to pay the power bill early today.',
+        '3. **Personnel Strategy with @sym:PERSON_01**: Unclear ownership boundaries on the release checklist are driving friction.',
+        '4. **Recommended Schedule**: Block 9:00-9:30 AM for bills, 10:00 AM for @sym:PERSON_01, and review again at 2:00 PM.',
+        '',
+        'Let me know if you would like me to expand this into a 10-point weekly habit tracker!',
+      ].join('\n'),
+    },
+    {
+      id: 'wj-overwhelm-baffle-harness-mode',
+      sys: buildBaffleSystemPrompt({
+        grounding: '# Project Grounding\nWorking directory: /workspace/app\nPlatform: linux (x64)',
+        overwhelm: true,
+      }),
+      expectedSentinels: ['@sym:URL_01'],
+      user:
+        'Why did the webhook retry worker stall against @sym:URL_01 when upstream returned HTTP 429 without a Retry-After header?',
+      reasoning:
+        '`:overwhelm` mode is active in the Baffle system prompt, and no file reads are needed. Answer directly in 2 crisp sentences preserving `@sym:URL_01`.',
+      chosen:
+        '`parseRetryAfter()` returns `NaN` when the `Retry-After` header is missing, causing `setTimeout` on `@sym:URL_01` retries to fire in a tight 0ms loop and trip the circuit breaker. Default missing headers to exponential backoff with jitter (`Math.min(30000, 1000 * 2 ** attempt)`).',
+      rejected: [
+        'Great question! There are many potential reasons a webhook retry worker can stall when communicating with `@sym:URL_01`:',
+        '- First, HTTP 429 Too Many Requests responses do not always include an RFC 7231 `Retry-After` header.',
+        '- Second, `Number(undefined)` evaluates to `NaN` in JavaScript.',
+        '- Third, passing `NaN` into `setTimeout(fn, delay)` coerces the delay to `0` or `1` ms in Node.js.',
+        '- Fourth, rapid zero-delay retries exhaust your retry budget and trip the upstream rate-limit circuit breaker.',
+        '- Fifth, you should consider adding structured metrics, jittered backoff, and dead-letter queues.',
+      ].join('\n'),
+    },
+  ];
+
+  for (const oc of overwhelmCases) {
+    const pMsgs = [
+      { role: 'system', content: oc.sys },
+      { role: 'user', content: oc.user },
+    ];
+    const tags = ['sovereign', 'single-turn', 'walking-journal', 'overwhelm', 'sentinel', 'has-cot'];
+    const kw = { enable_ops: oc.sys.includes('# The bf_ops protocol'), enable_tx: false, enable_engineer: false };
+    sftRows.push({
+      source: `walking-journal:${oc.id}`,
+      harness: 'baffle',
+      dialect: 'prose',
+      tags,
+      chat_template_kwargs: kw,
+      messages: [...pMsgs, { role: 'assistant', content: oc.chosen, reasoning_content: oc.reasoning }],
+    });
+    dpoPairs.push({
+      source: `walking-journal:${oc.id}`,
+      harness: 'baffle',
+      tags,
+      chat_template_kwargs: kw,
+      failureMode: 'overwhelm-wall-of-text',
+      prompt: pMsgs,
+      chosen: oc.chosen,
+      chosenReasoning: oc.reasoning,
+      rejected: oc.rejected,
+    });
+  }
+
+  // B. Walking Journal Raw Voice Transcript -> Strict Top-3 JSON Distillation (`WALKING_JOURNAL_SYSTEM_PROMPT`)
+  const jsonDistillCases = [
+    {
+      id: 'wj-json-drj-morning-walk',
+      expectedSentinels: ['@sym:ACCT_01', '@sym:PERSON_02'],
+      user:
+        'Morning walk transcript (2027-01-02):\n\n' +
+        'Alright out here with my coffee getting moving. First thing today I really gotta pay that overdue electric bill on @sym:ACCT_01 ' +
+        'so we keep the lights on. Second I have been dragging my heels for three weeks on booking my blood test lab appointment and I have to get that scheduled this morning. ' +
+        'Third I need to finish cutting the firework noise out of the New Year video so the channel keeps growing. ' +
+        'Also later if I have time I might reorganize my desk cables, test a new ANSI color palette, and clean up old branches. ' +
+        'Big realization walking past the park: the review bottleneck with @sym:PERSON_02 happens because we mix architecture debates into urgent bugfix PRs — split RFCs from hotfixes.',
+      reasoning:
+        'Extract a 2-sentence `overwhelm` digest, isolate the 3 urgent table-stakes actions (electric bill on `@sym:ACCT_01`, blood test booking, finishing the New Year video cut) into `topThree`, gate the desk/ANSI/branch chores in `secondary`, and record the `@sym:PERSON_02` PR unblock in `unblocks`.',
+      chosenObj: {
+        overwhelm:
+          'Pay the overdue electric bill on @sym:ACCT_01, book the delayed blood test, and ship the New Year video cut before touching any side chores. Separate RFC design discussions from hotfix PRs to unblock reviews with @sym:PERSON_02.',
+        topThree: [
+          'Pay overdue electric bill on @sym:ACCT_01',
+          'Book blood test lab appointment',
+          'Finish New Year video cut and publish',
+        ],
+        secondary: [
+          'Reorganize desk cables',
+          'Test new ANSI color palette',
+          'Clean up old git branches',
+        ],
+        unblocks: [
+          'Split architecture RFCs from urgent hotfix PRs to eliminate review bottlenecks with @sym:PERSON_02',
+        ],
+      },
+      rejectedObj: {
+        overwhelm:
+          'Today you went on a morning walk with coffee and talked about many different priorities across life, health, content creation, workspace organization, and software engineering team dynamics. You should try to work through all six tasks simultaneously whenever you feel inspired throughout the afternoon and evening.',
+        topThree: [
+          'Pay overdue electric bill on @sym:ACCT_01',
+          'Book blood test lab appointment',
+          'Finish New Year video cut',
+          'Reorganize desk cables',
+          'Test new ANSI color palette',
+          'Clean up old git branches',
+        ],
+        secondary: [],
+        unblocks: [],
+      },
+    },
+    {
+      id: 'wj-json-founder-sprint-walk',
+      expectedSentinels: ['@sym:EMAIL_01'],
+      user:
+        'Morning walk transcript (2027-01-03):\n\n' +
+        'Okay ten minute walk before opening the laptop. Table stakes today: I must send the signed tax extension to @sym:EMAIL_01 before noon, ' +
+        'patch the production iOS WebCrypto unlock timeout, and call the clinic to confirm tomorrow\'s physical. ' +
+        'Down the road I want to experiment with a dark-green e-ink theme and read that new MoE quantization paper. ' +
+        'Walking made it obvious why our onboarding felt heavy — we asked for four settings before showing the first live QR.',
+      reasoning:
+        'Keep `topThree` strictly to the 3 non-negotiable deadlines (tax extension to `@sym:EMAIL_01`, production iOS WebCrypto fix, clinic confirmation call), move the theme and paper reading into `secondary`, and capture the zero-config QR onboarding realization in `unblocks`.',
+      chosenObj: {
+        overwhelm:
+          'Send the signed tax extension to @sym:EMAIL_01, ship the iOS WebCrypto timeout patch, and confirm tomorrow\'s clinic appointment first. Defer theme experiments and reading until all three table-stakes items are checked off.',
+        topThree: [
+          'Send signed tax extension to @sym:EMAIL_01 before noon',
+          'Patch production iOS WebCrypto unlock timeout',
+          'Call clinic to confirm physical appointment',
+        ],
+        secondary: [
+          'Experiment with dark-green e-ink theme',
+          'Read MoE quantization paper',
+        ],
+        unblocks: [
+          'Show the live onboarding QR immediately on launch instead of gating behind four setup fields',
+        ],
+      },
+      rejectedObj: {
+        overwhelm:
+          'You have five things on your mind today including taxes for @sym:EMAIL_01, iOS bugs, a clinic call, e-ink themes, and reading papers. Here are all five in your top list so nothing gets left out.',
+        topThree: [
+          'Send signed tax extension to @sym:EMAIL_01',
+          'Patch iOS WebCrypto timeout',
+          'Call clinic',
+          'Build dark-green e-ink theme',
+          'Read MoE quantization paper',
+        ],
+        secondary: [],
+        unblocks: [],
+      },
+    },
+  ];
+
+  for (const jc of jsonDistillCases) {
+    const pMsgs = [
+      { role: 'system', content: WALKING_JOURNAL_SYSTEM_PROMPT },
+      { role: 'user', content: jc.user },
+    ];
+    const chosen = JSON.stringify(jc.chosenObj, null, 2);
+    const rejected = `Sure! Here is your list for today:\n${JSON.stringify(jc.rejectedObj, null, 2)}`;
+    const tags = ['sovereign', 'single-turn', 'walking-journal', 'top-three', 'sentinel', 'has-cot'];
+    const kw = { enable_ops: false, enable_tx: false, enable_engineer: false };
+    sftRows.push({
+      source: `walking-journal:${jc.id}`,
+      harness: 'baffle',
+      dialect: 'prose',
+      tags,
+      chat_template_kwargs: kw,
+      messages: [...pMsgs, { role: 'assistant', content: chosen, reasoning_content: jc.reasoning }],
+    });
+    dpoPairs.push({
+      source: `walking-journal:${jc.id}`,
+      harness: 'baffle',
+      tags,
+      chat_template_kwargs: kw,
+      failureMode: 'walking-journal-top3-overflow',
+      prompt: pMsgs,
+      chosen,
+      chosenReasoning: jc.reasoning,
+      rejected,
+    });
+  }
+
+  // C. Grounded `bf_ops` `journal.distill` & `journal.print` Agentic Flows
+  const winSys = buildBaffleSystemPrompt({
+    grounding:
+      '# Project Grounding\nWorking directory: G:\\notes\\2027\nPlatform: win32 (x64)\nEntries:\n  walk.wav\n  today.md',
+  });
+  const walkOpsPrompt = [
+    { role: 'system', content: winSys },
+    {
+      role: 'user',
+      content:
+        'Distill my morning voice memo `walk.wav` into `today.md` (and `today-print.html`) and print the physical Top-3 sheet on laser printer `Canon-LBP`.',
+    },
+  ];
+  const walkOpsChosen = opsFence('bf_ops', [
+    {
+      op: 'journal.distill',
+      audioPath: 'walk.wav',
+      outPath: 'today.md',
+      htmlPath: 'today-print.html',
+      title: 'Walking Journal',
+    },
+    {
+      op: 'journal.print',
+      markdownPath: 'today.md',
+      printer: 'Canon-LBP',
+    },
+  ]);
+  const walkOpsRejected = opsFence('bf_ops', [
+    {
+      op: 'shell',
+      cmd: 'whisper walk.wav > today.md && notepad /p today.md',
+    },
+  ]);
+  const walkOpsReasoning =
+    'Use the dedicated `journal.distill` op on `walk.wav` to transcribe and write the Top-3 gated `today.md` + `today-print.html`, followed by `journal.print` targeting `Canon-LBP` rather than an unverified `shell` pipeline.';
+  const walkOpsTags = ['sovereign', 'single-turn', 'walking-journal', 'code', 'engineer-mode', 'dialect:bf_ops', 'has-cot'];
+  const walkOpsKw = { enable_ops: true, enable_tx: false, enable_engineer: true };
+
+  sftRows.push({
+    source: 'walking-journal:bf-ops-audio-distill-print',
+    harness: 'baffle',
+    dialect: 'bf_ops',
+    tags: walkOpsTags,
+    chat_template_kwargs: walkOpsKw,
+    messages: [
+      ...walkOpsPrompt,
+      { role: 'assistant', content: walkOpsChosen, reasoning_content: walkOpsReasoning },
+    ],
+  });
+  dpoPairs.push({
+    source: 'walking-journal:bf-ops-audio-distill-print',
+    harness: 'baffle',
+    tags: walkOpsTags,
+    chat_template_kwargs: walkOpsKw,
+    failureMode: 'walking-journal-shell-bypass',
+    prompt: walkOpsPrompt,
+    chosen: walkOpsChosen,
+    chosenReasoning: walkOpsReasoning,
+    rejected: walkOpsRejected,
+  });
+
+  // Multi-line transcript `journal.distill` using `--baffle:1--` payload block + sentinel preservation
+  const inlineWalkNotes = [
+    'Out walking at sunrise before sitting at the desk.',
+    '1. Pay property tax installment on @sym:ACCT_01 before 5pm.',
+    '2. Schedule annual blood panel at the lab.',
+    '3. Ship the iPhone Baffle Pocket Walking Journal update.',
+    'Later backlog: sort garage shelves and test new microphone windscreen.',
+  ].join('\n');
+
+  const payloadPrompt = [
+    { role: 'system', content: winSys },
+    {
+      role: 'user',
+      content: `Distill these multi-line morning walk notes into \`today.md\` using \`journal.distill\` (keep \`@sym:ACCT_01\` intact):\n\n${inlineWalkNotes}`,
+    },
+  ];
+  const payloadChosen = opsFence(
+    'bf_ops',
+    [{ op: 'journal.distill', transcript: '@1', outPath: 'today.md', title: 'Walking Journal' }],
+    [{ id: '1', body: inlineWalkNotes }],
+  );
+  const payloadRejected = opsFence('bf_ops', [
+    { op: 'journal.distill', transcript: inlineWalkNotes, outPath: 'today.md', title: 'Walking Journal' },
+  ]);
+  const payloadReasoning =
+    'Emit `journal.distill` writing to `today.md`, passing the 5-line transcript via a `--baffle:1--` payload block (`"@1"`) rather than inline JSON newline escaping, and preserving `@sym:ACCT_01` verbatim.';
+  const payloadTags = ['sovereign', 'single-turn', 'walking-journal', 'sentinel', 'code', 'dialect:bf_ops', 'has-cot'];
+
+  sftRows.push({
+    source: 'walking-journal:bf-ops-multiline-transcript-payload',
+    harness: 'baffle',
+    dialect: 'bf_ops',
+    tags: payloadTags,
+    chat_template_kwargs: walkOpsKw,
+    messages: [
+      ...payloadPrompt,
+      { role: 'assistant', content: payloadChosen, reasoning_content: payloadReasoning },
+    ],
+  });
+  dpoPairs.push({
+    source: 'walking-journal:bf-ops-multiline-transcript-payload',
+    harness: 'baffle',
+    tags: payloadTags,
+    chat_template_kwargs: walkOpsKw,
+    failureMode: 'inline-json-escaping',
+    prompt: payloadPrompt,
+    chosen: payloadChosen,
+    chosenReasoning: payloadReasoning,
+    rejected: payloadRejected,
+  });
 
   return { sftRows, dpoPairs };
 }

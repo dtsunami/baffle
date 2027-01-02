@@ -562,7 +562,7 @@ export function formatForgeDryRunSummary(ctl) {
               ? ` (${ctl.smokeSteps} steps)`
               : ` (${ctl.numEpochs} epoch)`;
   const sftDesc =
-    ctl.mergeOnly || ctl.dpoOnly || ctl.inspectOnly || ctl.cacheOnly || ctl.pushOnly
+    ctl.mergeOnly || ctl.dpoOnly || ctl.cacheOnly || ctl.pushOnly
       ? '(skipped)'
       : fs.existsSync(ctl.sftFile)
         ? `${ctl.sftFile} (${(fs.statSync(ctl.sftFile).size / (1024 * 1024)).toFixed(2)} MB)`
@@ -807,6 +807,20 @@ export class ForgeTrainController extends EventEmitter {
           `✓ Robust DPO chosen-anchor guard: chosenEMA ${ev.chosen_reward_ema} drifted negative at step ${ev.step} ` +
             `with marginEMA=${ev.margin_ema} — stopping DPO to preserve SFT fluency`,
         );
+      } else if (ev.stage === 'sft_preflight') {
+        this.#pushLog(
+          (ev.ok ? '✓' : '✗') + ' SFT preflight: ' + ev.rows_checked + ' rows · status=' + JSON.stringify(ev.row_status) +
+            ' · supervised=' + ev.supervised_tokens + ' tok · missing stop=' + ev.rows_missing_stop_token +
+            (ev.problem ? ' · ' + ev.problem : ''),
+        );
+      } else if (ev.stage === 'sft_preflight_skipped') {
+        this.#pushLog('⚠ SFT preflight skipped: ' + ev.reason);
+      } else if (ev.stage === 'response_loss_mask_enabled') {
+        this.#pushLog(
+          '✓ SFT masks + weights: ' + ev.rows_trained + '/' + ev.rows_in + ' rows · status=' + JSON.stringify(ev.row_status),
+        );
+      } else if (ev.stage === 'response_loss_mask_failed') {
+        this.#pushLog('✗ SFT masking failed, stopping: ' + ev.reason);
       } else if (ev.stage === 'stopped_early_saving') {
         this.#pushLog(`⏹ Stop requested at ${ev.phase} step ${ev.step} — saving & committing adapter…`);
       }
@@ -860,7 +874,7 @@ export class ForgeTrainController extends EventEmitter {
       ...(includeJobId ? ['--job-id', this.jobId] : []),
       '--base-model',
       this.baseModel,
-      ...(!skipData && this.sftFile && fs.existsSync(this.sftFile) ? ['--sft-file', this.sftFile] : []),
+      ...((!skipData || this.inspectOnly) && this.sftFile && fs.existsSync(this.sftFile) ? ['--sft-file', this.sftFile] : []),
       ...(!skipData && this.dpoFile && fs.existsSync(this.dpoFile) ? ['--dpo-file', this.dpoFile] : []),
       '--adapter-name',
       this.adapterName,

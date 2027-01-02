@@ -96,6 +96,85 @@ describe('vault', () => {
     expect(normalizeSlug('hf/token')).toBe('hf/token');
     expect(() => normalizeSlug('bad slug!')).toThrow(/Invalid vault slug/);
   });
+
+  it('persists optional per-slug origin bindings encrypted inside vault.enc and prompts screen-redacted on bare /vault unlock & /vault set', async () => {
+    const { handleSlashCommand, redactSensitiveSlashCommand, isSensitiveSlashCommand } = await import(
+      '../src/ui/commands.js'
+    );
+    const { maskSensitiveInlineDisplay } = await import('../src/ui/highlight.js');
+    const { PromptHistory } = await import('../src/session/history.js');
+
+    const iso = isolatedHome();
+    try {
+      const vault = newVault(iso.home);
+      const sanitizer = new SentinelSanitizer({ level: 'pii', vault });
+      const hist = new PromptHistory({ home: iso.home, cwd: iso.work });
+      const session = { vault, sanitizer, cfg: { home: iso.home }, sandbox: { writeRoot: iso.work }, history: hist };
+      const msgs = [];
+      let pendingPrompt = null;
+
+      // 1. Bare `/vault unlock` triggers screen-redacted `promptMaskedSecret` instead of echoing passphrase
+      await handleSlashCommand('/vault unlock', {
+        session,
+        push: (m) => msgs.push(m.text),
+        promptMaskedSecret: (req) => {
+          pendingPrompt = req;
+        },
+        exit: () => {},
+      });
+      expect(pendingPrompt?.kind).toBe('vault-unlock');
+      await pendingPrompt.onSubmit('screen-safe-passphrase');
+      expect(vault.unlocked).toBe(true);
+
+      // 2. Bare `/vault set acme/pass` triggers screen-redacted `promptMaskedSecret`
+      pendingPrompt = null;
+      await handleSlashCommand('/vault set acme/pass', {
+        session,
+        push: (m) => msgs.push(m.text),
+        promptMaskedSecret: (req) => {
+          pendingPrompt = req;
+        },
+        exit: () => {},
+      });
+      expect(pendingPrompt?.kind).toBe('vault-set');
+      expect(pendingPrompt?.slug).toBe('acme/pass');
+      await pendingPrompt.onSubmit('TopSecretAcme99!');
+      expect(vault.get('acme/pass')).toBe('TopSecretAcme99!');
+
+      // 3. `/vault bind` pins browser origin metadata and survives lock/unlock round-trip
+      await handleSlashCommand('/vault bind acme/pass https://portal.acme.com/login *.acme.org', {
+        session,
+        push: (m) => msgs.push(m.text),
+        exit: () => {},
+      });
+      expect(vault.getMeta('acme/pass')).toEqual({ origins: ['portal.acme.com', 'acme.org'] });
+
+      vault.wipe();
+      expect(vault.getMeta('acme/pass')).toBeNull();
+
+      const reopened = newVault(iso.home);
+      await reopened.unlock('screen-safe-passphrase');
+      expect(reopened.getMeta('acme/pass')).toEqual({ origins: ['portal.acme.com', 'acme.org'] });
+      reopened.wipe();
+
+      // 4. Redaction helpers & PromptHistory block passphrases/secrets from scrollback, screencap, and history.jsonl
+      expect(isSensitiveSlashCommand('/vault unlock my-secret-pass')).toBe(true);
+      expect(redactSensitiveSlashCommand('/vault unlock my-secret-pass')).toBe('/vault unlock [REDACTED]');
+      expect(redactSensitiveSlashCommand('/vault unlock')).toBe('/vault unlock');
+      expect(redactSensitiveSlashCommand('/vault unlock phone')).toBe('/vault unlock phone');
+      expect(redactSensitiveSlashCommand('/vault set acme/pass hunter2')).toBe('/vault set acme/pass [REDACTED]');
+      expect(redactSensitiveSlashCommand('/sip setup api me@x.com ApiPass123 +14155550199')).toBe(
+        '/sip setup api me@x.com [REDACTED] +14155550199',
+      );
+      expect(maskSensitiveInlineDisplay('/vault unlock hunter2')).toBe('/vault unlock •••••••');
+      expect(maskSensitiveInlineDisplay('/vault unlock phone')).toBe('/vault unlock phone');
+      expect(maskSensitiveInlineDisplay('/vault set hf/token hf_12345')).toBe('/vault set hf/token ••••••••');
+      expect(hist.add('/vault unlock leaked-pass')).toBeNull();
+      expect(hist.add('/vault set a/b leaked-val')).toBeNull();
+    } finally {
+      iso.dispose();
+    }
+  });
 });
 
 describe('session keymap (keymap.enc)', () => {

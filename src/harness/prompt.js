@@ -65,6 +65,8 @@ Note: \`@vault:<slug>\` and \`@sym:<ID>\` are live security sentinels, NOT paylo
 | \`modem.send\` | \`payload\`, \`profile\`? (\`dsss\`\|\`css\`\|\`acoustic-fsk\`\|\`pstn-qpsk\`\|\`bt-bpsk\`), \`dest\`?, \`wavPath\`? | irreversible |
 | \`modem.decode\` | \`wavPath\`, \`profile\`? | write |
 | \`sync.fountain\` | \`compactOnly\`? | write (prepares Fountain-QR sync stream) |
+| \`journal.distill\` | \`transcript\` or \`audioPath\`, \`outPath\`?, \`htmlPath\`?, \`title\`?, \`date\`? | write (\`:overwhelm\` + Top-3 gated \`today.md\` plan) |
+| \`journal.print\` | \`topThree\`?/\`transcript\`?/\`markdownPath\`?, \`printer\`?, \`outPath\`?, \`htmlPath\`?, \`dryRun\`? | irreversible (spools Top-3 sheet to laser printer; write if \`dryRun: true\`) |
 | \`session.name\` | \`name\` | write (sets session & TUI/GUI tab title to \`baffle-<name>\`) |
 
 ## Execution Rules
@@ -165,12 +167,25 @@ export const BAFFLE_SHARD_MODE_PROTOCOL = [
   'a compact JSON digest (<2 KB/shard) in `bf_results` so you can apply the exact atomic edit on Turn 2.',
 ].join('\n');
 
-export function buildBaffleSystemPrompt({ grounding = '', codeMode = false, agenticMode = 'solo' } = {}) {
+export const BAFFLE_OVERWHELM_PROTOCOL = [
+  '## Overwhelm Mode (`:overwhelm` — enabled)',
+  '',
+  'Keep every prose reply to AT MOST 2 short, concrete sentences unless the operator explicitly asks for detail.',
+  'Skip bullet walls, preamble, and restatements. You may still emit one `bf_ops` block when taking action.',
+].join('\n');
+
+export function buildBaffleSystemPrompt({
+  grounding = '',
+  codeMode = false,
+  agenticMode = 'solo',
+  overwhelm = false,
+} = {}) {
   return [
     BAFFLE_PREAMBLE,
     BAFFLE_PROTOCOL,
     codeMode ? BAFFLE_CODE_MODE_PROTOCOL : '',
     agenticMode === 'shard' ? BAFFLE_SHARD_MODE_PROTOCOL : '',
+    overwhelm ? BAFFLE_OVERWHELM_PROTOCOL : '',
     grounding,
   ]
     .filter(Boolean)

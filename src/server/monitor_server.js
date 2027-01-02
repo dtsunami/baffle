@@ -902,6 +902,8 @@ export async function startMonitorServer({
             id,
             op: req.op,
             hydratedPreview: req.hydratedPreview || req.op,
+            vaultDisclosure: req.vaultDisclosure || null,
+            forceHumanApproval: Boolean(req.forceHumanApproval),
             respond: (decision) => {
               // Settlement cleanup + broadcast happens in onApprovalResolved
               // (emitted by the harness loop's single finish() resolver), so
@@ -914,7 +916,13 @@ export async function startMonitorServer({
               }
             },
           });
-          broadcast({ event: 'agent_approval', id, op: req.hydratedPreview || req.op });
+          broadcast({
+            event: 'agent_approval',
+            id,
+            op: req.hydratedPreview || req.op,
+            vaultDisclosure: req.vaultDisclosure || null,
+            forceHumanApproval: Boolean(req.forceHumanApproval),
+          });
         };
         const onApprovalResolved = ({ id } = {}) => {
           if (id && webApprovals.delete(id)) {
@@ -2661,7 +2669,97 @@ export async function startMonitorServer({
         return;
       }
 
-      // ── Vault secrets (reveal-gated) & previous-session transcripts ──
+      // ── Vault unlock/set (screen-redacted modal endpoints) & reveal-gated secrets ──
+      if (req.method === 'POST' && pathname === '/api/vault/unlock') {
+        if (!session?.vault) {
+          res.writeHead(400, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'No active session' }));
+          return;
+        }
+        const body = await readJsonBody(req).catch(() => ({}));
+        const pass = String(body.passphrase ?? '').trim();
+        if (!pass) {
+          res.writeHead(400, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'Vault passphrase is required' }));
+          return;
+        }
+        try {
+          const info = await session.vault.unlock(pass);
+          if (session.priorDir) {
+            const { SessionKeymap } = await import('../baffle/keymap.js');
+            const byId = new Map(listBaffleSessions(home).map((s) => [s.id, s]));
+            const chain = [];
+            const seen = new Set();
+            let cur = session.resumed?.id ? byId.get(session.resumed.id) : null;
+            while (cur && !seen.has(cur.id)) {
+              seen.add(cur.id);
+              chain.unshift(cur);
+              cur = cur.resumedFrom ? byId.get(cur.resumedFrom) : null;
+            }
+            if (!chain.length && session.resumed?.id) {
+              chain.push({ dir: session.priorDir, id: session.resumed.id });
+            }
+            for (const anc of chain) {
+              const pk = new SessionKeymap({ sessionDir: anc.dir, sessionId: anc.id, vault: session.vault });
+              if (pk.exists) {
+                try {
+                  session.sanitizer.loadMap(await pk.load());
+                } catch {
+                  /* ignore */
+                }
+              }
+            }
+            if (session.sanitizer.symbolCount > 0) {
+              await session.keymap?.save(session.sanitizer.exportMap()).catch(() => {});
+            }
+          }
+          const msg = info.created
+            ? `✓ Created & unlocked new ${info.kdf} vault`
+            : `✓ Unlocked ${info.kdf} vault (${info.count} @vault:* secrets in RAM; wiped on exit)`;
+          session.webEvents?.emit('transcript', { role: 'system', text: `[web /vault unlock]\n${msg}` });
+          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: true, vaultUnlocked: true, ...info, message: msg }));
+        } catch (err) {
+          res.writeHead(400, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+        }
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/vault/set') {
+        if (!session?.vault) {
+          res.writeHead(400, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'No active session' }));
+          return;
+        }
+        if (!session.vault.unlocked) {
+          res.writeHead(403, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'Vault is locked — unlock first' }));
+          return;
+        }
+        const body = await readJsonBody(req).catch(() => ({}));
+        const slug = String(body.slug ?? '').trim();
+        const secret = String(body.secret ?? '');
+        if (!slug || !secret) {
+          res.writeHead(400, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: 'Both slug and secret are required' }));
+          return;
+        }
+        try {
+          const meta = Array.isArray(body.origins) ? { origins: body.origins } : undefined;
+          await session.vault.set(slug, secret, meta);
+          const cleanSlug = slug.replace(/^@vault:/, '');
+          const msg = `✓ Stored @vault:${cleanSlug} (literal occurrences auto-scrubbed)`;
+          session.webEvents?.emit('transcript', { role: 'system', text: `[web /vault set ${cleanSlug}]\n${msg}` });
+          res.writeHead(200, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: true, slug: cleanSlug, message: msg }));
+        } catch (err) {
+          res.writeHead(400, { 'content-type': MIME['.json'] });
+          res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+        }
+        return;
+      }
+
       if (req.method === 'GET' && pathname === '/api/vault/secrets') {
         if (!session?.vault) {
           res.writeHead(400, { 'content-type': MIME['.json'] });
@@ -2887,11 +2985,15 @@ export async function startMonitorServer({
               recentSessions: enrichSessionStats(home, listBaffleSessions(home).slice(0, 15), session.id),
               sqliteEnabled: Boolean(db),
             },
-            approvals: [...webApprovals.values()].map(({ id, op, hydratedPreview }) => ({
-              id,
-              op,
-              hydratedPreview,
-            })),
+            approvals: [...webApprovals.values()].map(
+              ({ id, op, hydratedPreview, vaultDisclosure, forceHumanApproval }) => ({
+                id,
+                op,
+                hydratedPreview,
+                ...(vaultDisclosure ? { vaultDisclosure } : {}),
+                ...(forceHumanApproval ? { forceHumanApproval: true } : {}),
+              }),
+            ),
           }),
         );
         return;
@@ -3078,20 +3180,29 @@ export async function startMonitorServer({
           return;
         }
         if (text.startsWith('/')) {
-          const { handleSlashCommand } = await import('../ui/commands.js');
+          const { handleSlashCommand, redactSensitiveSlashCommand } = await import('../ui/commands.js');
           const outLines = [];
+          let promptSecret = null;
           await handleSlashCommand(text, {
             session,
             push: (m) => outLines.push(m.text),
+            onWebPromptSecret: (spec) => {
+              promptSecret = spec;
+            },
             exit: () => {},
           });
-          const joined = outLines.join('\n');
-          session.webEvents?.emit('transcript', { role: 'system', text: `[web ${text}]\n${joined}` });
+          const rawJoined = outLines.join('\n');
+          const safeSlashEcho = redactSensitiveSlashCommand(text);
+          const safeJoined = session.sanitizer
+            ? session.sanitizer.hydrate(session.sanitizer.scrub(rawJoined), { includeVault: false })
+            : rawJoined;
+          session.webEvents?.emit('transcript', { role: 'system', text: `[web ${safeSlashEcho}]\n${safeJoined}` });
           res.writeHead(200, { 'content-type': MIME['.json'] });
           res.end(
             JSON.stringify({
               ok: true,
-              commandOutput: joined,
+              commandOutput: safeJoined,
+              ...(promptSecret ? { promptSecret } : {}),
               sessionName: session.name || '',
               tabTitle: session.tabTitle || 'baffle',
             }),
@@ -3216,12 +3327,15 @@ export async function startMonitorServer({
           res.end(JSON.stringify({ ok: false, error: 'Approval already settled or not found' }));
           return;
         }
-        if (body.enableYolo && session?.cfg) session.cfg.yolo = true;
+        const canEnableYolo = Boolean(
+          body.enableYolo && !entry.forceHumanApproval && !entry.vaultDisclosure?.escalatedCrossOrigin,
+        );
+        if (canEnableYolo && session?.cfg) session.cfg.yolo = true;
         const editedOp =
           body.editedCmd && entry.op?.op === 'shell' ? { ...entry.op, cmd: String(body.editedCmd) } : undefined;
         entry.respond({
           allow: Boolean(body.allow),
-          enabledYolo: Boolean(body.enableYolo),
+          enabledYolo: canEnableYolo,
           ...(editedOp ? { editedOp } : {}),
           reason: body.allow ? '' : 'denied via Agent Web GUI',
         });

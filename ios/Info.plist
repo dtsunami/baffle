@@ -28,6 +28,8 @@
 	<string>Baffle Pocket uses unprocessed microphone audio locally for offline spread-spectrum (DSSS/CSS) acoustic key sync.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Baffle Pocket uses Face ID to unwrap your vault passphrase from the hardware Secure Enclave.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Baffle Pocket transcribes your morning Walking Journal locally on-device into your Top-3 daily plan.</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>

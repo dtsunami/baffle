@@ -21,6 +21,7 @@ export const BAFFLE_EPHEMERAL_DESCRIPTIONS = new Set([
   'baffle-forge-dflash',
   'baffle-inkling-quant',
   'baffle-ut-harbor',
+  'fedbot-private',
 ]);
 
 export function isBaffleModalApp(row) {

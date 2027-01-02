@@ -276,3 +276,68 @@ export function EnvPane({ session, onClose, onNotice }) {
     ),
   );
 }
+
+/**
+ * Screen-redacted modal prompt for `/vault unlock` and `/vault set <slug>`.
+ * Renders zero character echo and hides exact secret length so screen captures / recordings
+ * cannot observe passphrases or secrets.
+ */
+export function SecretPromptPane({ promptReq, onClose, onError }) {
+  const [submitting, setSubmitting] = useState(false);
+
+  const editor = useLineEditor({
+    initialValue: '',
+    isActive: !submitting,
+    multiline: false,
+    enableHistory: false,
+    enableSearch: false,
+    onSubmit: async (val) => {
+      const secret = String(val ?? '').trim();
+      editor.setBuffer('', 0);
+      if (!secret) {
+        onClose();
+        return;
+      }
+      setSubmitting(true);
+      try {
+        await promptReq.onSubmit(secret);
+      } catch (err) {
+        onError?.(err);
+      } finally {
+        onClose();
+      }
+    },
+    onEscape: () => {
+      editor.setBuffer('', 0);
+      onClose();
+    },
+  });
+
+  const hasChars = editor.value.length > 0;
+
+  return h(
+    Box,
+    {
+      flexDirection: 'column',
+      borderStyle: 'round',
+      borderColor: colors.warn,
+      paddingX: 1,
+      marginTop: 1,
+    },
+    h(
+      Box,
+      {},
+      h(Text, { color: colors.warn, bold: true }, promptReq.label || '🔒 Secret (screen-redacted): '),
+      submitting
+        ? h(Text, { color: colors.accent }, 'verifying…')
+        : hasChars
+          ? h(Text, { color: colors.ok }, '[screen-redacted input ready]', h(Text, { inverse: true }, ' '))
+          : h(Text, { color: colors.dim }, h(Text, { inverse: true }, ' '), ' (typing hidden)'),
+    ),
+    h(
+      Text,
+      { color: colors.dim },
+      promptReq.hint || `Type secret & press Enter (hidden from screencap & history) ${glyphs.bullet} Esc cancel`,
+    ),
+  );
+}

@@ -52,6 +52,7 @@ from baffle_modal.logprobs_sidecar import (
 )
 from baffle_modal.model_specs import get_model_family_spec, resolve_model_repo
 from baffle_modal.vllm_runtime import (
+    align_draft_config_max_position_embeddings,
     boot_vllm_and_wait_healthy,
     build_vllm_chat_payload,
     build_vllm_serve_cmd,
@@ -61,10 +62,12 @@ from baffle_modal.vllm_runtime import (
     muse_prompt_preopens_user_channel,
     prepare_vllm_env,
     probe_gpu_cluster,
+    resolve_cached_draft_model_dir,
     resolve_cached_model_dir,
     resolve_chatml_stop_token_ids,
     resolve_reasoning_parser,
     select_worker_variant,
+    should_enable_speculative_drafter,
     split_muse_channel_completion,
     summarize_vllm_fatal_tail,
 )
@@ -547,7 +550,7 @@ def _is_cacheable_candidates(
         return False
     for c in cands:
         fin = str(c.get("finishReason") or "")
-        if fin.startswith("http_") or fin.startswith("err:"):
+        if fin != "stop":
             return False
         if require_logprobs and not c.get("logprobsBlob"):
             return False
@@ -767,9 +770,24 @@ def _run_batch_vllm_impl(
     serving_lora = bool(cache_res.get("serving_lora"))
     eff_served_model = lora_name if serving_lora and lora_name else model_repo
 
-    # 2. Probe cluster VRAM + SM arch & prepare CUDA/vLLM environment (`sm103` B300 JIT-safe!)
+    # 2. Probe cluster VRAM + SM arch, restore warm JIT kernel bundle, & prepare CUDA/vLLM environment!
     _, sm_tag, total_vram = probe_gpu_cluster(tp_size)
     vllm_env = prepare_vllm_env(family_spec, _setup_cuda13_toolkit, sm_tag=sm_tag)
+
+    cuda_tag = "cu132" if family_spec.use_nightly_vllm else "cu130"
+    jit_tar = Path(f"/cache/jit_{cuda_tag}_{sm_tag}.tar")
+    legacy_jit_tar = Path("/cache/jit_caches_cu132.tar" if family_spec.use_nightly_vllm else "/cache/jit_caches.tar")
+    jit_dirs = ["/root/.humming", "/root/.cache/vllm", "/root/.cache/flashinfer", "/root/.tilelang", "/root/.triton"]
+    had_warm_jit = jit_tar.is_file()
+    src_jit_tar = (
+        None
+        if variant in ("ergo", "nemochonk", "qwen4")
+        else (jit_tar if had_warm_jit else (legacy_jit_tar if legacy_jit_tar.is_file() else None))
+    )
+    if src_jit_tar:
+        print(f"[baffle-distill] Extracting warm JIT kernel bundle ({src_jit_tar}) -> local NVMe...", flush=True)
+        subprocess.run(["tar", "-xf", str(src_jit_tar), "-C", "/"], stderr=subprocess.DEVNULL, check=False)
+
     ctx_len, cpu_offload_gb = compute_effective_ctx_and_offload(
         model_repo,
         family_spec,
@@ -783,6 +801,31 @@ def _run_batch_vllm_impl(
     chosen_reasoning_parser = resolve_reasoning_parser(family_spec)
     stop_token_ids = resolve_chatml_stop_token_ids(local_model_dir, family_spec)
 
+    # Co-load `DFlash2` (`k=15` on Muse-Glimmer-1.5-30B / aligned `/cache/dflash/<lora_name>`) or built-in `MTP`
+    # in batch mode when `active_slots <= 64` and logprob sidecars are off! On `1xB200` (2,250 TFLOPS BF16 vs
+    # 7.5 TB/s HBM3e -> ~300-tok ridge point), `B=10..64` at 1 tok/step is memory-bandwidth bound (~920 tok/s @ B=10),
+    # whereas `DFlash2 (k=15)` verifies `16` tokens per weight read -> `~2x-2.5x` aggregate decode `tok/s`!
+    active_slots = min(max(1, concurrency), len(pending_indices) * max(1, samples_per_teacher))
+    spec_env_off = os.environ.get("BAFFLE_DISABLE_SPECULATIVE", "").strip().lower() in ("1", "true", "yes")
+    use_batch_spec = bool(not want_lp and not serving_lora and not spec_env_off and active_slots <= 64)
+    local_draft_dir: str | None = None
+    if use_batch_spec and should_enable_speculative_drafter(
+        family_spec,
+        total_cluster_vram_gib=int(total_vram or 0),
+        serving_lora=serving_lora,
+        disable_speculative=False,
+    ):
+        local_draft_dir = resolve_cached_draft_model_dir(
+            family_spec.speculative_draft_repo,
+            lora_name=lora_name,
+            stage_nvme=True,
+            log_prefix="[baffle-distill]",
+        )
+        if local_draft_dir and ctx_len > 131072:
+            align_draft_config_max_position_embeddings(local_draft_dir, ctx_len, log_prefix="[baffle-distill]")
+
+    eff_batched_tokens = 32768 if (int(total_vram or 0) >= 140 and cpu_offload_gb == 0) else 16384
+
     cmd = build_vllm_serve_cmd(
         local_model_dir=local_model_dir,
         model_repo=model_repo,
@@ -794,14 +837,24 @@ def _run_batch_vllm_impl(
         chosen_reasoning_parser=chosen_reasoning_parser,
         serving_merged=serving_merged,
         lora_name=lora_name if serving_lora else "",
+        draft_model_dir=local_draft_dir,
+        enable_batch_speculative=use_batch_spec,
         concurrency=concurrency,
+        total_cluster_vram_gib=int(total_vram or 0),
+        max_num_batched_tokens=eff_batched_tokens,
         max_logprobs=eff_lp_topk,
     )
 
+    spec_tag = (
+        f", spec={family_spec.speculative_method}(k={family_spec.speculative_num_tokens})"
+        if (use_batch_spec and "--speculative-config" in cmd)
+        else ""
+    )
     print(
         f"[baffle-distill] Booting batch teacher '{model_repo}' "
         f"(variant={variant}, tp={tp_size}, sm={sm_tag}, vram={total_vram}GiB, ctx={ctx_len}, "
-        f"reasoning={chosen_reasoning_parser or 'think-tag'}"
+        f"max_seqs={concurrency}, batched_toks={eff_batched_tokens}, "
+        f"reasoning={chosen_reasoning_parser or 'think-tag'}{spec_tag}"
         f"{f', logprobs_top_k={eff_lp_topk}' if want_lp else ''})...",
         flush=True,
     )
@@ -1078,6 +1131,21 @@ def _run_batch_vllm_impl(
             return [r for r in results if r is not None]
 
         rows = asyncio.run(_drive_all())
+        if variant not in ("ergo", "nemochonk", "qwen4") and (not had_warm_jit or local_draft_dir):
+            try:
+                existing_jit = [d for d in jit_dirs if Path(d).is_dir()]
+                if existing_jit:
+                    tmp_tar = Path("/tmp/jit_caches.tar")
+                    rc = subprocess.run(
+                        ["tar", "--warning=no-file-changed", "--ignore-failed-read", "-cf", str(tmp_tar), *existing_jit],
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    ).returncode
+                    if rc in (0, 1) and tmp_tar.is_file():
+                        subprocess.run(["cp", "-f", str(tmp_tar), str(jit_tar)], check=False)
+                        dirty_ckpt_rows += 1
+            except Exception:
+                pass
         out_str = "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n"
         return gzip.compress(out_str.encode("utf-8"), compresslevel=6)
     finally:
@@ -1327,9 +1395,15 @@ def main(
             except ValueError:
                 continue
 
-    # Pre-warm all teacher weights on $0-GPU CPU containers first (parallel fan-out, $0 GPU burn).
-    # De-duplicate so a repeated teacher repo isn't downloaded twice.
-    unique_repos = list(dict.fromkeys(resolve_model_repo(t["model"]) for t in teachers))
+    # Pre-warm all teacher + auxiliary DFlash2 drafter weights on $0-GPU CPU containers first!
+    raw_repos: list[str] = []
+    for t in teachers:
+        m_r = resolve_model_repo(t["model"])
+        raw_repos.append(m_r)
+        f_sp = get_model_family_spec(m_r)
+        if getattr(f_sp, "speculative_draft_repo", None):
+            raw_repos.append(str(f_sp.speculative_draft_repo))
+    unique_repos = list(dict.fromkeys(raw_repos))
     list(
         ensure_teacher_cached.starmap(
             [(r, hf_token) for r in unique_repos],

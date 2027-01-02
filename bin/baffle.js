@@ -163,6 +163,10 @@ export function parseBaffleArgs(argv) {
         out.codeMode = true;
         out.overrides.BAFFLE_CODE_MODE = 'true';
         break;
+      case '--overwhelm':
+        out.overwhelm = true;
+        out.overrides.BAFFLE_OVERWHELM = 'true';
+        break;
       case '--extended':
       case '--all':
         out.extended = true;
@@ -2930,7 +2934,29 @@ async function main() {
     const { exportSyncBundle, createFountainQrStream } = await import('../src/channels/modem/acoustic_sync.js');
     const { listBaffleSessions } = await import('../src/session/bootstrap.js');
 
-    const srv = await startPocketServer();
+    const { createBaffleSession } = await import('../src/session/bootstrap.js');
+    const pocketSession = await createBaffleSession({
+      cwd: args.cwd,
+      overrides: args.overrides,
+      name: args.name || 'pocket',
+    });
+    if (args.modalGpu) {
+      const effPocketGpu = args.modalGpu === 'auto' ? undefined : args.modalGpu;
+      process.stdout.write(
+        `\n  [baffle --pocket] Spawning E2EE Modal ${(effPocketGpu || pocketSession.modalManager.gpuConfig.gpu).toUpperCase()} worker for iPhone Walking Journal…\n`,
+      );
+      await pocketSession.modalManager.spawn({
+        gpu: effPocketGpu,
+        lora: args.lora || null,
+        maxModelLen: args.maxModelLen,
+        onLog: (l) => process.stdout.write(`    ${l}\n`),
+      });
+    }
+    const srv = await startPocketServer({
+      session: pocketSession,
+      smsInbox: pocketSession.smsInbox,
+      phoneUnlock: pocketSession.phoneUnlock,
+    });
     const appUrl = `${srv.httpsUrl}/?mode=fountain`;
     const dual = renderDualQrPair(
       { title: '[1] Open Baffle Pocket (HTTPS)', subtitle: appUrl, data: appUrl },
@@ -3008,6 +3034,7 @@ async function main() {
     });
     stopAnim();
     await srv.close();
+    await pocketSession.teardown('pocket-cli-exit');
     return 0;
   }
 

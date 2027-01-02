@@ -48,6 +48,7 @@ from baffle_modal.vllm_runtime import (
     compute_effective_ctx_and_offload,
     compute_host_memory_mib,
     is_inkling_repo,
+    muse_prompt_initial_recipient,
     muse_prompt_preopens_user_channel,
     prepare_vllm_env,
     probe_gpu_cluster,
@@ -290,6 +291,7 @@ def _run_ephemeral_worker_impl(
     kv_cache_dtype: str = "",
     enable_prefix_caching: bool = True,
     enforce_eager: bool = False,
+    session_auth: str = "",
 ) -> None:
     import httpx
     import uvicorn
@@ -606,6 +608,7 @@ def _run_ephemeral_worker_impl(
         last_activity=last_activity,
         on_shutdown=kill_everything,
         on_first_turn_done=_on_first_turn_done,
+        session_auth=session_auth,
     )
 
     # 4. Open Modal Tunnel INSIDE the GPU container and print authenticated E2EE handshake + phase timings!
@@ -1332,6 +1335,7 @@ def create_e2ee_fastapi_app(
     on_shutdown: Any = None,
     on_first_turn_done: Any = None,
     vllm_port: int = 8001,
+    session_auth: str = "",
 ) -> Any:
     """Construct the complete FastAPI E2EE server shared across standard ephemeral workers
     (`_run_ephemeral_worker_impl`) and GPU-memory-snapshotted workers (`SnapshotE2eeWorker`).
@@ -1348,7 +1352,16 @@ def create_e2ee_fastapi_app(
 
     def unseal_json(body: dict) -> dict:
         raw = unseal_box.decrypt(base64.b64decode(body["payload"]))
-        return json.loads(raw.decode("utf-8"))
+        inner = json.loads(raw.decode("utf-8"))
+        if session_auth:
+            import hmac
+
+            from fastapi import HTTPException
+
+            given = str(inner.pop("auth", "")).encode("utf-8")
+            if not hmac.compare_digest(given, session_auth.encode("utf-8")):
+                raise HTTPException(status_code=403, detail="bad session secret")
+        return inner
 
     def seal_stream_event(event_obj: dict, reply_key: bytes, seq: int) -> bytes:
         pt = json.dumps(event_obj, separators=(",", ":")).encode("utf-8")
@@ -1675,8 +1688,8 @@ def create_e2ee_fastapi_app(
 
     @api.post("/e2ee/chat/stream", response_model=None)
     async def chat_stream(body: dict):
-        activity[0] = time.monotonic()
         inner = unseal_json(body)
+        activity[0] = time.monotonic()
         reply_key = base64.b64decode(inner["replyKey"])
         stream_id = str(inner.get("streamId") or f"s-{time.monotonic_ns()}")
         if inner.get("cancelPrior", True):
@@ -1717,12 +1730,10 @@ def create_e2ee_fastapi_app(
             saw_visible_content = False
             muse_splitter = (
                 MuseChannelStreamSplitter(
-                    initial_recipient="user"
-                    if muse_prompt_preopens_user_channel(
+                    initial_recipient=muse_prompt_initial_recipient(
                         vllm_payload.get("chat_template_kwargs"),
                         vllm_payload.get("reasoning_effort"),
                     )
-                    else None
                 )
                 if family_spec.family == "muse_glimmer"
                 else None
@@ -1935,8 +1946,8 @@ def create_e2ee_fastapi_app(
         while registering each leaf's `streamId` in `active_stream_tasks` so `/e2ee/abort` can
         dynamically prune individual leaves mid-thought and free compute slots immediately!
         """
-        activity[0] = time.monotonic()
         inner = unseal_json(body)
+        activity[0] = time.monotonic()
         reply_key = base64.b64decode(inner["replyKey"])
         boost_id = str(inner.get("boostId") or f"bst-{time.monotonic_ns()}")
         if inner.get("cancelPrior", False):

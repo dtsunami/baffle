@@ -1024,24 +1024,32 @@ _MUSE_BARE_SWITCH_RE = re.compile(r"to=([^\s<]+)<\|message\|>")
 _MUSE_TAIL_TO_PREFIX_RE = re.compile(r"(?:^|\s)(?:t|to|to=[^\s<]*)$")
 
 
-def muse_prompt_preopens_user_channel(
+def muse_prompt_initial_recipient(
     chat_template_kwargs: dict[str, Any] | None = None,
     reasoning_effort: Any = None,
-) -> bool:
-    """Return True when `baffle_muse_glimmer.jinja` pre-opens `<|start|>assistant to=user<|message|>`
-    in the prompt (`prefill_thinking`, `prefill_assistant`, `enable_thinking=False`, or `reasoning_effort='none'`).
-    """
+) -> str | None:
+    """Return the pre-opened Muse recipient channel (`'self'`, `'user'`, or `None`) in `baffle_muse_glimmer.jinja`."""
     kw = chat_template_kwargs if isinstance(chat_template_kwargs, dict) else {}
+    if kw.get("prefill_thinking") and kw.get("continue_thinking") and not kw.get("prefill_assistant"):
+        return "self"
     if kw.get("prefill_thinking") or kw.get("prefill_assistant"):
-        return True
+        return "user"
     if kw.get("enable_thinking") is False:
-        return True
+        return "user"
     eff_re = kw.get("reasoning_effort") if kw.get("reasoning_effort") is not None else reasoning_effort
     if eff_re is not None:
         _, zero_cot = normalize_muse_glimmer_reasoning_effort(eff_re)
         if zero_cot and kw.get("enable_thinking") is not True:
-            return True
-    return False
+            return "user"
+    return None
+
+
+def muse_prompt_preopens_user_channel(
+    chat_template_kwargs: dict[str, Any] | None = None,
+    reasoning_effort: Any = None,
+) -> bool:
+    """Return True when `baffle_muse_glimmer.jinja` pre-opens `<|start|>assistant to=user<|message|>`."""
+    return muse_prompt_initial_recipient(chat_template_kwargs, reasoning_effort) == "user"
 
 
 def _partial_marker_holdback(text: str, markers: tuple[str, ...]) -> int:
@@ -1337,7 +1345,7 @@ def compute_effective_ctx_and_offload(
     cpu_offload_gb = 0
     effective_max_len = int(requested_ctx or 0)
     if "deepseek-v4" in model_repo.lower() and total_cluster_vram_gib < 400:
-        cpu_offload_gb = 24
+        cpu_offload_gb = 28
         effective_max_len = min(effective_max_len if effective_max_len > 0 else 32768, 32768)
     elif effective_max_len <= 0:
         effective_max_len = (
@@ -1547,6 +1555,7 @@ def build_vllm_serve_cmd(
     enable_dspark: bool = False,
     draft_model_dir: str | None = None,
     disable_speculative: bool = False,
+    enable_batch_speculative: bool = False,
     loop_passes: int = 0,
     fp8_kv: bool = False,
     concurrency: int = 32,
@@ -1686,6 +1695,10 @@ def build_vllm_serve_cmd(
         ]
 
     if cpu_offload_gb > 0:
+        # Include BOTH V3/1017 (`q_a_proj`, `kv_a_proj_with_mqa`, `o_proj`) AND native vLLM 0.34+ `DeepseekV41ForCausalLM`
+        # (`1214`: `fused_wqa_wkv`, `wq_a`, `wq_b`, `wkv`, `wo_a`, `wo_b`) non-MoE projection names! Without `1214`'s
+        # native `attn.*` names, only `embed_tokens`/`lm_head` (~1.8 GiB/rank) matched on `4xH100` (`79.19 GiB`/rank),
+        # leaving `76.82 GiB` on GPU and OOMing inside Humming's 1.2 GiB `transform_humming_weight_scale` transpose.
         cmd += [
             "--cpu-offload-gb",
             str(cpu_offload_gb),
@@ -1697,6 +1710,12 @@ def build_vllm_serve_cmd(
             "kv_a_proj_with_mqa",
             "kv_b_proj",
             "o_proj",
+            "fused_wqa_wkv",
+            "wq_a",
+            "wq_b",
+            "wkv",
+            "wo_a",
+            "wo_b",
             "embed_tokens",
             "lm_head",
             "--disable-custom-all-reduce",
@@ -1882,7 +1901,7 @@ def build_vllm_serve_cmd(
     #   - External auxiliary drafter (`DFlash2` on Ripple-65B-Preview / Muse-Glimmer-1.5-30B): passes `"model": draft_model_dir`
     #   - Built-in checkpoint MTP (`mtp` k=3 on NemoChonk 95B/422B & Qwen4-35B-A3B): ships inside the main safetensors!
     if (
-        mode == "interactive"
+        (mode == "interactive" or enable_batch_speculative)
         and not disable_speculative
         and not lora_attached
         and getattr(family_spec, "speculative_method", None)
@@ -2180,6 +2199,11 @@ def build_vllm_chat_payload(
             chat_tpl_kw["reasoning_effort"] = raw_re
         elif eff_re.isdigit() and 0 <= int(eff_re) <= 100:
             chat_tpl_kw["reasoning_effort"] = int(eff_re)
+        elif family_spec.family == "deepseek_frontier" and eff_re == "medium":
+            # vLLM's DeepSeek-V4.1 validator rejects `"medium"` (accepts `low|high|xhigh|max` or `1..100`); `"high"` == 75.
+            chat_tpl_kw["reasoning_effort"] = "high"
+        elif family_spec.family == "deepseek_frontier" and eff_re == "minimal":
+            chat_tpl_kw["reasoning_effort"] = 20
         else:
             chat_tpl_kw["reasoning_effort"] = eff_re or fallback_re
     elif family_spec.supports_enable_thinking_kwarg:
@@ -2204,6 +2228,7 @@ def build_vllm_chat_payload(
             "enable_tx",
             "enable_engineer",
             "prefill_thinking",
+            "continue_thinking",
             "prefill_assistant",
         ):
             if _nc_k in norm_harness_kw:
@@ -2233,10 +2258,12 @@ def build_vllm_chat_payload(
             chat_tpl_kw["allow_dsml"] = norm_harness_kw["allow_dsml"]
         pf_think = norm_harness_kw.get("prefill_thinking") or ""
         pf_asst = norm_harness_kw.get("prefill_assistant") or ""
+        pf_cont = bool(norm_harness_kw.get("continue_thinking") and pf_think and not pf_asst)
         if pf_think or pf_asst:
             if family_spec.family == "deepseek_frontier":
                 # DeepSeek-V4.1 opens `<｜Assistant｜><think>` on the user transition and renders
-                # `(m.reasoning_content or "") ~ "</think>" ~ m.content` inside the assistant block;
+                # `(m.reasoning_content or "") ~ "</think>" ~ m.content` inside the assistant block
+                # (or leaves `<think>...` open when `open_thinking=True` for mid-thought nudges);
                 # `wo_eos=True` omits `<｜end▁of▁sentence｜>` cleanly for KV-cached continuation!
                 eff_messages = [
                     *eff_messages,
@@ -2245,6 +2272,7 @@ def build_vllm_chat_payload(
                         "reasoning_content": pf_think,
                         "content": pf_asst,
                         "wo_eos": True,
+                        **({"open_thinking": True} if pf_cont else {}),
                     },
                 ]
                 continue_final_msg = True

@@ -138,6 +138,7 @@ export function loadBaffleConfig({ cwd = process.cwd(), overrides = {} } = {}) {
     chaffCount: Number(merged.BAFFLE_CHAFF || 0),
     yolo: /^(1|true|on|yes)$/i.test(merged.BAFFLE_YOLO || ''),
     codeMode: /^(1|true|on|yes)$/i.test(merged.BAFFLE_CODE_MODE || ''),
+    overwhelm: /^(1|true|on|yes)$/i.test(merged.BAFFLE_OVERWHELM || ''),
     mouse: /^(1|true|on|yes)$/i.test(merged.BAFFLE_MOUSE || merged.BAFFLE_WHEEL_ALWAYS || ''),
     agenticMode: ['solo', 'boost', 'shard'].includes(String(merged.BAFFLE_AGENTIC_MODE || '').trim().toLowerCase())
       ? String(merged.BAFFLE_AGENTIC_MODE).trim().toLowerCase()
@@ -694,6 +695,7 @@ export async function createBaffleSession(opts = {}) {
     grounding: buildWorkspaceGrounding(sandbox),
     codeMode: Boolean(cfg.codeMode),
     agenticMode: cfg.agenticMode || 'solo',
+    overwhelm: Boolean(cfg.overwhelm),
   });
 
   const agent = new BaffleAgent({

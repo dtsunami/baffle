@@ -16,6 +16,7 @@ export {
   buildDavaiForgeSystemPrompt,
   buildOperatorNextStepsFlows,
   buildCodeModeFlows,
+  buildWalkingJournalFlows,
   synthesizeCodeModeNegative,
   CODE_MODE_FAILURE_MODES,
 } from './flows.js';

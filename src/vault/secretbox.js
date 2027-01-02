@@ -271,12 +271,15 @@ export class Vault {
     this.#kdf = null;
     /** @type {Map<string, string>} slug -> secret value */
     this.#entries = new Map();
+    /** @type {Map<string, {origins?: string[]}>} slug -> optional policy metadata */
+    this.#meta = new Map();
   }
 
   #masterKey;
   #salt;
   #kdf;
   #entries;
+  #meta;
 
   get exists() {
     return fs.existsSync(this.file);
@@ -307,6 +310,7 @@ export class Vault {
       this.#masterKey = key;
       this.#kdf = kdf;
       this.#entries.clear();
+      this.#meta.clear();
       await this.#save();
       return { created: true, count: 0, kdf };
     }
@@ -328,20 +332,62 @@ export class Vault {
     this.#salt = salt;
     this.#kdf = kdf;
     this.#entries = new Map(Object.entries(parsed.entries || {}));
+    this.#meta = new Map(
+      Object.entries(parsed.meta || {}).filter(([, v]) => v && typeof v === 'object' && !Array.isArray(v)),
+    );
     return { created: false, count: this.#entries.size, kdf };
   }
 
-  async set(slug, value) {
+  async set(slug, value, meta = undefined) {
     if (!this.unlocked) throw new Error('Vault is locked — run `/vault unlock` first');
     const clean = normalizeSlug(slug);
     this.#entries.set(clean, String(value));
+    if (meta && typeof meta === 'object') {
+      const origins = Array.isArray(meta.origins)
+        ? [...new Set(meta.origins.map(normalizeOriginHost).filter(Boolean))]
+        : undefined;
+      if (origins && origins.length) this.#meta.set(clean, { origins });
+      else this.#meta.delete(clean);
+    }
     await this.#save();
+  }
+
+  async bindOrigins(slug, originsInput) {
+    if (!this.unlocked) throw new Error('Vault is locked — run `/vault unlock` first');
+    const clean = normalizeSlug(slug);
+    if (!this.#entries.has(clean)) {
+      throw new Error(`Vault entry "@vault:${clean}" not found`);
+    }
+    const rawList = Array.isArray(originsInput)
+      ? originsInput
+      : String(originsInput || '')
+          .split(/[\s,]+/)
+          .filter(Boolean);
+    const origins = [...new Set(rawList.map(normalizeOriginHost).filter(Boolean))];
+    if (!origins.length) {
+      this.#meta.delete(clean);
+    } else {
+      this.#meta.set(clean, { ...(this.#meta.get(clean) || {}), origins });
+    }
+    await this.#save();
+    return origins;
+  }
+
+  getMeta(slug) {
+    if (!this.unlocked) return null;
+    try {
+      const clean = normalizeSlug(slug);
+      return this.#meta.get(clean) || null;
+    } catch {
+      return null;
+    }
   }
 
   async delete(slug) {
     if (!this.unlocked) throw new Error('Vault is locked — run `/vault unlock` first');
     const clean = normalizeSlug(slug);
     const existed = this.#entries.delete(clean);
+    this.#meta.delete(clean);
     if (existed) await this.#save();
     return existed;
   }
@@ -383,17 +429,31 @@ export class Vault {
   }
 
   /**
-   * Resolve all `@vault:<slug>` handles inside a string (used in `executor.js` right at execution).
+   * Resolve `@vault:<slug>` handles inside a string (used in `executor.js` right at execution).
+   * When `preserveMissing` is true, literal placeholder/doc handles that do not exist in `vault.enc`
+   * (or regex fragments like `/@vault:/g`) pass through verbatim instead of throwing.
+   * Any slug present in `skipSlugs` (e.g. pre-existing literal `@vault:*` placeholders in source files)
+   * also passes through verbatim so editing repo files never leaks unlocked secrets onto disk.
    */
-  hydrateString(input) {
+  hydrateString(input, { preserveMissing = false, skipSlugs = null } = {}) {
     if (typeof input !== 'string' || !input.includes('@vault:')) return input;
-    return input.replace(/@vault:([A-Za-z0-9_./-]+)/g, (_m, slug) => this.get(slug));
+    return input.replace(/@vault:([A-Za-z0-9_./-]+)/g, (full, slug) => {
+      if (skipSlugs && skipSlugs.has(slug)) return full;
+      if (preserveMissing) {
+        if (!this.unlocked || !this.has(slug)) return full;
+      }
+      return this.get(slug);
+    });
   }
 
   async #save() {
     const dir = path.dirname(this.file);
     fs.mkdirSync(dir, { recursive: true });
-    const payload = JSON.stringify({ entries: Object.fromEntries(this.#entries) });
+    const metaObj = Object.fromEntries(this.#meta);
+    const payload = JSON.stringify({
+      entries: Object.fromEntries(this.#entries),
+      ...(Object.keys(metaObj).length ? { meta: metaObj } : {}),
+    });
     const box = await aeadEncrypt(payload, this.#masterKey, 'baffle-vault-v1');
     const doc = {
       version: VAULT_VERSION,
@@ -420,7 +480,22 @@ export class Vault {
       this.#salt = null;
     }
     this.#entries.clear();
+    this.#meta.clear();
   }
+}
+
+export function normalizeOriginHost(raw) {
+  const trimmed = String(raw || '').trim().toLowerCase();
+  if (!trimmed) return '';
+  const unstarred = trimmed.replace(/^\*\./, '');
+  if (/^https?:\/\//i.test(unstarred)) {
+    try {
+      return new URL(unstarred).hostname.toLowerCase().replace(/\.$/, '');
+    } catch {
+      return '';
+    }
+  }
+  return unstarred.split('/')[0].split(':')[0].replace(/\.$/, '');
 }
 
 export function normalizeSlug(slug) {

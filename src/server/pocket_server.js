@@ -23,6 +23,18 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { ensurePocketTls } from './pocket_tls.js';
+import {
+  normalizeJournalPlan,
+  toggleJournalTask,
+  renderPrintableJournalHtml,
+} from '../baffle/walking_journal.js';
+import {
+  transcribeWalkingAudio,
+  distillWalkingJournal,
+  runOverwhelmCondenser,
+  listSystemPrinters,
+  saveAndPrintJournal,
+} from '../channels/journal/printer.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const POCKET_DIR = path.resolve(HERE, '..', 'ui', 'pocket');
@@ -82,6 +94,11 @@ export function startPocketServer({
   persistCa,
   smsInbox = null,
   phoneUnlock = null,
+  session = null,
+  autoPrint = false,
+  printer = '',
+  journalTranscriber = null,
+  printExecImpl = undefined,
 } = {}) {
   /** @type {Map<string, Uint8Array>} ticketId -> AEAD-encrypted sync bundle */
   const couplerDrops = new Map();
@@ -94,16 +111,22 @@ export function startPocketServer({
     .replace(/^-+|-+$/g, '') || 'local';
   const caFilename = `baffle-pocket-${safeRigSlug}-ca.crt`;
 
-  // Serve shared pure-JS DSP, Fountain-QR, TOTP (RFC 6238), and jsQR computer-vision decoder directly to the PWA!
+  // Serve shared pure-JS DSP, Fountain-QR, Air-Gap Bundle Codec, TOTP (RFC 6238), and jsQR decoder directly to the PWA!
   const sharedModules = new Map([
     ['/shared/dsss_chirp.js', path.join(MODEM_DIR, 'dsss_chirp.js')],
     ['/shared/rs_fec.js', path.join(MODEM_DIR, 'rs_fec.js')],
     ['/shared/fountain_qr.js', path.join(MODEM_DIR, 'fountain_qr.js')],
+    ['/shared/airgap_bundle.js', path.join(MODEM_DIR, 'airgap_bundle.js')],
     ['/shared/totp.js', path.resolve(HERE, '..', 'baffle', 'totp.js')],
+    ['/shared/walking_journal.js', path.resolve(HERE, '..', 'baffle', 'walking_journal.js')],
     ['/shared/phone_unlock.js', path.resolve(HERE, '..', 'vault', 'phone_unlock.js')],
     ['/shared/dsp_crc.js', null],
     ['/shared/jsqr.js', null],
   ]);
+
+  /** @type {Set<(ev: { plan: object, printed: boolean, printer: string, sttBackend: string }) => void>} */
+  const journalListeners = new Set();
+  let latestJournalPlan = session?.walkingJournalPlan || null;
 
   /** @type {Set<(id: string, bytes: Uint8Array, meta: object) => void>} */
   const dropListeners = new Set();
@@ -385,6 +408,218 @@ export function startPocketServer({
       return;
     }
 
+    // ── Walking Journal, `:overwhelm` Condenser & Top-3 Physical Laser Printer Bridge (`/api/journal/*`) ──
+    if (pathname === '/api/journal/status' && req.method === 'GET') {
+      const routerLabel = session?.router
+        ? `${session.router.name}/${session.router.model}`
+        : 'offline-deterministic';
+      res.writeHead(200, { ...corsHeaders, 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          rigName: tls.rigName,
+          router: routerLabel,
+          sovereignOnly: Boolean(session?.cfg?.sovereignOnly),
+          modalReady: Boolean(session?.modalManager?.isReady?.()),
+          autoPrint: Boolean(autoPrint),
+          defaultPrinter: printer || '',
+          printers: listSystemPrinters(printExecImpl ? { execImpl: printExecImpl } : {}),
+          latestPlan: latestJournalPlan,
+        }),
+      );
+      return;
+    }
+
+    if (pathname === '/api/journal/overwhelm' && req.method === 'POST') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', async () => {
+        try {
+          const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+          const text = String(body.text || '').trim();
+          if (!text) {
+            res.writeHead(400, { ...corsHeaders, 'content-type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'Missing text to condense' }));
+            return;
+          }
+          const out = await runOverwhelmCondenser(text, {
+            router: session?.router || null,
+            sanitizer: session?.sanitizer || null,
+          });
+          res.writeHead(200, { ...corsHeaders, 'content-type': 'application/json', 'cache-control': 'no-store' });
+          res.end(JSON.stringify({ ok: true, ...out }));
+        } catch (err) {
+          res.writeHead(500, { ...corsHeaders, 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+        }
+      });
+      return;
+    }
+
+    if (pathname === '/api/journal/walk' && req.method === 'POST') {
+      const chunks = [];
+      let total = 0;
+      req.on('data', (c) => {
+        total += c.length;
+        if (total <= 48 * 1024 * 1024) chunks.push(c);
+      });
+      req.on('end', async () => {
+        try {
+          const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+          let transcript = String(body.transcript || '').trim();
+          let sttBackend = transcript ? 'iphone-live-speech' : 'none';
+
+          if (!transcript && body.audioBase64) {
+            const audioBuf = Buffer.from(String(body.audioBase64), 'base64');
+            const stt = await transcribeWalkingAudio(audioBuf, {
+              mimeType: String(body.mimeType || 'audio/wav'),
+              sanitizer: session?.sanitizer || null,
+              transcriber: journalTranscriber,
+              sovereignOnly: Boolean(session?.cfg?.sovereignOnly),
+              sttCloudOptIn: Boolean(session?.cfg?.sttCloudOptIn),
+              openaiApiKey: session?.cfg?.keys?.openai || '',
+            });
+            transcript = stt.transcript;
+            sttBackend = stt.sttBackend;
+          }
+
+          if (!transcript) {
+            res.writeHead(400, { ...corsHeaders, 'content-type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                ok: false,
+                error:
+                  'Empty transcript (dictate with iPhone Live Speech or ensure local `whisper-cli` / `ffmpeg` is on PATH for raw audio).',
+              }),
+            );
+            return;
+          }
+
+          const plan = await distillWalkingJournal(transcript, {
+            router: session?.router || null,
+            sanitizer: session?.sanitizer || null,
+            title: body.title,
+            date: body.date,
+          });
+          latestJournalPlan = plan;
+          if (session) session.walkingJournalPlan = plan;
+
+          const outDir = session?.cfg?.home || path.join(os.homedir(), '.baffle');
+          const shouldPrint = Boolean(body.autoPrint ?? autoPrint);
+          const dryRun = Boolean(body.dryRun);
+          const chosenPrinter = String(body.printer || printer || '').trim();
+
+          const printRes = saveAndPrintJournal(plan, {
+            outDir,
+            printer: chosenPrinter || undefined,
+            spool: shouldPrint,
+            dryRun,
+            sanitizer: session?.sanitizer || null,
+            hydrateForPaper: Boolean(session?.vault?.unlocked),
+            ...(printExecImpl ? { execImpl: printExecImpl } : {}),
+          });
+
+          const evPayload = {
+            plan,
+            printed: Boolean(printRes.printed),
+            printer: printRes.printer,
+            sttBackend,
+          };
+          for (const fn of journalListeners) {
+            try {
+              fn(evPayload);
+            } catch {
+              /* ignore */
+            }
+          }
+
+          res.writeHead(200, { ...corsHeaders, 'content-type': 'application/json', 'cache-control': 'no-store' });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              plan,
+              sttBackend,
+              printed: Boolean(printRes.printed),
+              dryRun: Boolean(printRes.dryRun),
+              printer: printRes.printer,
+              printError: printRes.ok ? null : printRes.error,
+              printableHtml: renderPrintableJournalHtml(plan, { autoPrint: false }),
+            }),
+          );
+        } catch (err) {
+          res.writeHead(500, { ...corsHeaders, 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+        }
+      });
+      return;
+    }
+
+    if (pathname === '/api/journal/check' && req.method === 'POST') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        try {
+          const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+          const basePlan = body.plan ? normalizeJournalPlan(body.plan) : latestJournalPlan;
+          if (!basePlan) {
+            res.writeHead(404, { ...corsHeaders, 'content-type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'No active Walking Journal plan' }));
+            return;
+          }
+          const toggled = toggleJournalTask(basePlan, String(body.itemId || ''));
+          if (toggled.ok) {
+            latestJournalPlan = toggled.plan;
+            if (session) session.walkingJournalPlan = toggled.plan;
+          }
+          res.writeHead(toggled.ok ? 200 : 409, {
+            ...corsHeaders,
+            'content-type': 'application/json',
+            'cache-control': 'no-store',
+          });
+          res.end(JSON.stringify(toggled));
+        } catch (err) {
+          res.writeHead(500, { ...corsHeaders, 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+        }
+      });
+      return;
+    }
+
+    if (pathname === '/api/journal/print' && req.method === 'POST') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        try {
+          const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+          const targetPlan = body.plan ? normalizeJournalPlan(body.plan) : latestJournalPlan;
+          if (!targetPlan) {
+            res.writeHead(400, { ...corsHeaders, 'content-type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'No Walking Journal plan supplied to print' }));
+            return;
+          }
+          const outDir = session?.cfg?.home || path.join(os.homedir(), '.baffle');
+          const pr = saveAndPrintJournal(targetPlan, {
+            outDir,
+            printer: String(body.printer || printer || '').trim() || undefined,
+            dryRun: Boolean(body.dryRun),
+            sanitizer: session?.sanitizer || null,
+            hydrateForPaper: Boolean(session?.vault?.unlocked),
+            ...(printExecImpl ? { execImpl: printExecImpl } : {}),
+          });
+          res.writeHead(pr.ok ? 200 : 500, {
+            ...corsHeaders,
+            'content-type': 'application/json',
+            'cache-control': 'no-store',
+          });
+          res.end(JSON.stringify(pr));
+        } catch (err) {
+          res.writeHead(500, { ...corsHeaders, 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+        }
+      });
+      return;
+    }
+
     // One-time encrypted coupler drop (ciphertext only; key is beamed acoustically/optically!)
     if (pathname.startsWith('/api/coupler/')) {
       const id = pathname.slice('/api/coupler/'.length);
@@ -584,6 +819,13 @@ export function startPocketServer({
           fountainDoneListeners.add(fn);
           return () => fountainDoneListeners.delete(fn);
         },
+        onJournalPlan(fn) {
+          journalListeners.add(fn);
+          return () => journalListeners.delete(fn);
+        },
+        get latestJournalPlan() {
+          return latestJournalPlan;
+        },
         waitForClient(timeoutMs = 120_000) {
           if (connectedClients.length > 0) {
             return Promise.resolve(connectedClients[connectedClients.length - 1]);
@@ -675,6 +917,7 @@ export function startPocketServer({
           diagListeners.clear();
           hostMicReadyListeners.clear();
           fountainDoneListeners.clear();
+          journalListeners.clear();
           dropListeners.clear();
           couplerDrops.clear();
           dropMeta.clear();

@@ -24,7 +24,7 @@ import path from 'node:path';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Box, Text, Static, useApp, useInput, useStdout } from 'ink';
 import Spinner from 'ink-spinner';
-import { handleSlashCommand } from './commands.js';
+import { handleSlashCommand, isSensitiveSlashCommand } from './commands.js';
 import { useLineEditor } from './editor.js';
 import { FountainQrPane } from './FountainQrPane.js';
 import { ForgeTrainPane } from './ForgeTrainPane.js';
@@ -51,7 +51,7 @@ import { ThroughputPane } from './ThroughputPane.js';
 import { VllmMonitorPane } from './VllmMonitorPane.js';
 import { ContextPane } from './ContextPane.js';
 import { ArtifactPane } from './ArtifactPane.js';
-import { ModelPane, KeyPane, EnvPane } from './ConfigPanes.js';
+import { ModelPane, KeyPane, EnvPane, SecretPromptPane } from './ConfigPanes.js';
 import { HighlightedInput } from './highlight.js';
 import { renderMarkdown } from './markdown.js';
 import { stripBfOpsForDisplay } from '../harness/parser.js';
@@ -258,6 +258,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
   const [fountainState, setFountainState] = useState(null);
   const [forgeController, setForgeController] = useState(null);
   const [modalFlowStore, setModalFlowStore] = useState(null);
+  const [secretPromptReq, setSecretPromptReq] = useState(null);
   const [modalLogs, setModalLogs] = useState([]);
   const [showModalLogs, setShowModalLogs] = useState(true);
   const [perfSnap, setPerfSnap] = useState({ ttftMs: null, tps: 0 });
@@ -703,6 +704,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
       fountainState ||
       forgeController ||
       modalFlowStore ||
+      secretPromptReq ||
       activePane,
   );
 
@@ -826,6 +828,7 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           openModelPane: () => setActivePane('model'),
           openKeyPane: () => setActivePane('keys'),
           openEnvPane: () => setActivePane('env'),
+          promptMaskedSecret: (req) => setSecretPromptReq(req),
           onReplay: (replayText) => submitLineRef.current(replayText),
           exit,
         });
@@ -973,7 +976,9 @@ export function App({ session, initialInput, modalAutoSpawn }) {
     },
     onSubmit: (text) => {
       if (!text.trim()) return;
-      editor.pushHistory(text);
+      if (!isSensitiveSlashCommand(text)) {
+        editor.pushHistory(text);
+      }
       editor.setBuffer('', 0);
       if (txMode && !text.startsWith('/') && text !== 'tx' && !/^tx[\s\n]/.test(text)) {
         submitLine(`tx ${text}`);
@@ -1297,6 +1302,14 @@ export function App({ session, initialInput, modalAutoSpawn }) {
           session,
           onClose: () => setActivePane(null),
           onAttachThread: (tid) => submitLine(`/sip attach ${tid}`),
+        })
+      : null,
+
+    secretPromptReq
+      ? h(SecretPromptPane, {
+          promptReq: secretPromptReq,
+          onClose: () => setSecretPromptReq(null),
+          onError: (err) => push({ role: 'error', text: `✗ Vault error: ${err.message}` }),
         })
       : null,
 

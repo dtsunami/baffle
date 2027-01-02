@@ -249,9 +249,9 @@ export class SentinelSanitizer {
    * Hydrate `@sym:*` (and optionally `@vault:*`) back to real local values in RAM.
    *
    * @param {string} input
-   * @param {{includeVault?: boolean}} [opts]
+   * @param {{includeVault?: boolean, preserveMissingVault?: boolean, skipVaultSlugs?: Set<string>|null}} [opts]
    */
-  hydrate(input, { includeVault = false } = {}) {
+  hydrate(input, { includeVault = false, preserveMissingVault = false, skipVaultSlugs = null } = {}) {
     if (typeof input !== 'string' || (!input.includes('@sym:') && !input.includes('@vault:'))) {
       return input;
     }
@@ -259,19 +259,26 @@ export class SentinelSanitizer {
       this.symToReal.has(full) ? this.symToReal.get(full) : full,
     );
     if (includeVault && this.vault && this.vault.unlocked) {
-      out = this.vault.hydrateString(out);
+      out = this.vault.hydrateString(out, {
+        preserveMissing: preserveMissingVault,
+        skipSlugs: skipVaultSlugs,
+      });
     }
     return out;
   }
 
   /** Hydrate all string fields inside an op object right before local execution. */
-  hydrateOp(op, { includeVault = true } = {}) {
-    if (typeof op === 'string') return this.hydrate(op, { includeVault });
-    if (Array.isArray(op)) return op.map((v) => this.hydrateOp(v, { includeVault }));
+  hydrateOp(op, { includeVault = true, preserveMissingVault = false, skipVaultSlugs = null } = {}) {
+    if (typeof op === 'string') {
+      return this.hydrate(op, { includeVault, preserveMissingVault, skipVaultSlugs });
+    }
+    if (Array.isArray(op)) {
+      return op.map((v) => this.hydrateOp(v, { includeVault, preserveMissingVault, skipVaultSlugs }));
+    }
     if (op && typeof op === 'object') {
       const out = {};
       for (const [k, v] of Object.entries(op)) {
-        out[k] = this.hydrateOp(v, { includeVault });
+        out[k] = this.hydrateOp(v, { includeVault, preserveMissingVault, skipVaultSlugs });
       }
       return out;
     }
